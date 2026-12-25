@@ -2045,6 +2045,20 @@ void Browser::render_toolbar(term::Screen& s, const Palette& p) {
   }
 }
 
+// The page is laid out in a centred column of at most kMaxPageCols cells, so
+// centred text lands on the terminal's centre line. Narrow terminals use the
+// full width with a 2-cell margin on each side.
+void page_geometry(int w, int& x_left, int& tw) {
+  constexpr int kMaxPageCols = 100;
+  if (w < 4) {
+    x_left = 0;
+    tw = std::max(0, w);
+    return;
+  }
+  tw = std::min(w - 4, kMaxPageCols);
+  x_left = (w - tw) / 2;
+}
+
 void Browser::render_page(term::Screen& s, const Palette& p) {
   const int w = layout_.w;
   const int h = layout_.h;
@@ -2054,8 +2068,9 @@ void Browser::render_page(term::Screen& s, const Palette& p) {
 
   const int vh = std::max(0, h - y0 - 1);  // the bottom row is the status row
   const std::string url = tabs_[cur_].url();
-  const int x_left = w >= 64 ? (w - 58) / 2 : 2;
-  const int tw = w - x_left - 2;
+  int x_left = 0;
+  int tw = 0;
+  page_geometry(w, x_left, tw);
   layout_.page_x0 = x_left;
   layout_.page_y0 = y0;
   layout_.page_tw = std::max(0, tw);
@@ -2223,8 +2238,10 @@ std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& 
     blank();
     add("Try btui://newtab, btui://about or btui://capture.", p.page);
   } else if (is_network_url(url)) {
-    const int x_left = w >= 64 ? (w - 58) / 2 : 2;
-    append_loaded_page(lines, p, tab.entry(), w - x_left - 2);
+    int x_left = 0;
+    int tw = 0;
+    page_geometry(w, x_left, tw);
+    append_loaded_page(lines, p, tab.entry(), tw);
   } else {
     add("This page can't be shown", p.page_heading);
     add(url, p.page_dim);

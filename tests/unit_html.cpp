@@ -2151,6 +2151,23 @@ void test_layout_wrap_align() {
     EXPECT_STR(line_text(rp.lines[2]), "                  end");
   }
   {
+    // Presentational hint: the align attribute on old pages.
+    const RenderedPage rp = layout_html(
+        "<div align=\"center\">mid</div><p align=right>end</p><p align=left>left</p>", st,
+        "http://example.com/", 21);
+    std::vector<std::string> rows;
+    for (const auto& l : rp.lines) {
+      const std::string t = line_text(l);
+      if (!t.empty()) rows.push_back(t);
+    }
+    CHECK(rows.size() == 3);
+    if (rows.size() == 3) {
+      EXPECT_STR(rows[0], "         mid");
+      EXPECT_STR(rows[1], "                  end");
+      EXPECT_STR(rows[2], "left");
+    }
+  }
+  {
     const RenderedPage rp = layout_html(
         "<div style=\"padding-left: 1em\">indented</div><p style=\"text-indent: 2em\">first line wraps here maybe more words</p>",
         st, "http://example.com/", 21);

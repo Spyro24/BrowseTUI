@@ -945,6 +945,13 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   }
   if (tag == "th") st.align = TextAlign::Center;
   if (tag == "center") st.align = TextAlign::Center;
+  // Presentational hint from old pages: <p align=center>, <div align=right>...
+  if (const std::string* al = el.attr("align"); al != nullptr) {
+    const std::string lo = to_lower(trim(*al));
+    if (lo == "center") st.align = TextAlign::Center;
+    else if (lo == "right") st.align = TextAlign::Right;
+    else if (lo == "left" || lo == "justify") st.align = TextAlign::Left;
+  }
   if (tag == "mark") {
     st.bg = term::Color{11};
     st.fg = term::Color{0};
