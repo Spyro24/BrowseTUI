@@ -971,10 +971,10 @@ is the living definition of progress: each release updates it.
 | M1 | **Terminal layer** — termios guard, key decoding, resize, cell grid, diffed SGR, restore on panic/signal; demo screen | 1.5–2 d · **done** | resize, wide chars, Ctrl-C/kill leave the terminal clean |
 | M2 | **HTTP/1.1 client** — URL, plain GET, TLS, redirects, chunked, gzip, timeouts, caps, error taxonomy; `--dump` prints raw body | 2–3 d · **done** | 10 real HTTPS sites + local server cases pass |
 | M3 | **HTML → DOM → text** — charset, entities, tokenizer, full WHATWG tree builder, XML parser, text extraction, text-symbol SVG renderer; `--dump` prints visible text / SVG art | 2–3 d · **done** | html5lib tree-construction suite green (1792/1792 tests, 3549/3549 runs); sensible text for 10 real sites; fuzz clean under ASan |
-| M4 | **Layout + page view** — minimal style (UA sheet, inline declarations, presentational hints) behind the interface the CSS engine later implements | 2–3 d | fixtures + 5 real articles render/wrap; golden tests |
-| M5 | **Links, navigation, address bar** — focus/follow, relative URLs, back/forward/reload, fragments, editing, error pages | 2 d | a static docs site browsable start to finish |
+| M4 | **Layout + page view** — CSS subset (UA sheet, `<style>` sheets, inline declarations; type/class/id/attribute/compound, descendant/child/comma selectors, specificity/order), styled runs, wrap, alignment, indents, lists, aligned tables, pre, inline SVG blocks | 2–3 d · **done** | fixtures + real pages render/wrap; unit + smoke tests (`src/html/style.*`, `src/html/layout.*`) |
+| M5 | **Links, navigation, address bar** — clickable absolute/relative links, `javascript:`/empty links rejected, back/forward/reload, editing, error pages | 2 d · **done** | a static docs site browsable start to finish |
 | M6 | **Tabs, history, find, config, themes** | 2 d | comfortable daily use on simple sites |
-| M7 | **Forms & cookies** — widgets, GET + urlencoded POST, cookie jar, search from address bar | 2 d | search results page + GET form work |
+| M7 | **Forms & cookies** — widgets, GET + urlencoded POST, cookie jar, search from address bar | 2 d · **partial (done: controls, keyboard/mouse editing, reset, GET + urlencoded POST with redirect rules; open: cookie jar, multipart/file upload, search page)** | search results page + GET form work |
 | M8 | **v0.1 release** | 1 d | fresh clone builds and runs from README alone |
 
 ### Phase 2 — CSS engine core → v0.2 (≈ 4–6 weeks)
@@ -1339,10 +1339,12 @@ Platform code lives only under `src/platform/<os>/`; everything else includes
    official html5lib tree-construction suite at 1792/1792 tests and 3549/3549
    runs, visible-text extraction with structure, own XML parser and
    text-symbol SVG renderer for standalone and inline SVG). `--dump` and the
-   page view now show visible text and SVG art, and the tab bar uses
-   `<title>`. Start M4 (layout + page view): put a minimal style engine behind
-   the renderer interface — UA sheet, inline declarations, presentational
-   hints — so blocks, inline runs, lists, tables and images get a laid-out
-   page instead of plain wrapped text.
+   `--dump` output now shows visible text and SVG art, and the tab bar uses
+   `<title>`. M4 and M5 are done on top of that: own CSS subset (`src/html/style`),
+   cell-grid layout engine (`src/html/layout`), styled/aligned page view, clickable
+   links with relative URL resolution, and interactive form controls with keyboard
+   and mouse editing, reset, GET query submission and urlencoded POST bodies
+   (early M7). Next: M6 (find, config, themes persistence) and the rest of M7
+   (cookie jar, multipart forms), then the Phase 2 CSS engine core.
 3. Keep `docs/PARITY.md` (already created from the §1 table, rewritten for this target)
    updated in every release commit.

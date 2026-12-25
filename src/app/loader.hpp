@@ -31,6 +31,10 @@ struct LoadJob {
 // immediately. The job keeps itself alive until it finishes.
 std::shared_ptr<LoadJob> start_fetch(const std::string& url);
 
+// Same as start_fetch, but sends an application/x-www-form-urlencoded POST
+// with body (form submission). Redirects follow the usual POST rules.
+std::shared_ptr<LoadJob> start_fetch_post(const std::string& url, const std::string& body);
+
 // Non-blocking check for completion.
 bool fetch_done(LoadJob& job);
 

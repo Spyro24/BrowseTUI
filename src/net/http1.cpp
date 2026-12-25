@@ -996,6 +996,13 @@ Result<Response> HttpClient::get(std::string_view url, const RequestOptions& opt
   return fetch(*parsed, opts);
 }
 
+Result<Response> HttpClient::post(std::string_view url, std::string body, std::string_view content_type, RequestOptions opts) {
+  opts.method = "POST";
+  opts.body = std::move(body);
+  opts.content_type = std::string(content_type);
+  return get(url, opts);
+}
+
 Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts) {
   Url cur = start;
   cur.fragment.clear();
@@ -1005,6 +1012,22 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
   dl.total_ms = opts.total_timeout_ms;
   dl.idle_ms = opts.idle_timeout_ms;
   std::vector<std::pair<int, std::string>> redirects;
+
+  auto eq_ci = [](std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      char x = a[i];
+      char y = b[i];
+      if (x >= 'a' && x <= 'z') x = static_cast<char>(x - 'a' + 'A');
+      if (y >= 'a' && y <= 'z') y = static_cast<char>(y - 'a' + 'A');
+      if (x != y) return false;
+    }
+    return true;
+  };
+  const bool is_post = eq_ci(opts.method, "POST");
+  bool send_body = is_post;
+  const std::string post_body = opts.body;
+  const std::string post_type = opts.content_type.empty() ? std::string("application/x-www-form-urlencoded") : opts.content_type;
 
   for (int hop = 0;; ++hop) {
     if (cur.scheme != "http" && cur.scheme != "https") {
@@ -1021,16 +1044,21 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
 
     // Request.
     std::string req;
-    req.reserve(256 + cur.path_query().size());
-    req += "GET ";
+    req.reserve(256 + cur.path_query().size() + (send_body ? post_body.size() : 0));
+    req += send_body ? "POST " : "GET ";
     req += cur.path_query();
     req += " HTTP/1.1\r\n";
     req += "Host: " + cur.host_header() + "\r\n";
     req += "User-Agent: " + opts.user_agent + "\r\n";
     req += "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n";
     req += "Accept-Encoding: gzip, deflate\r\n";
+    if (send_body) {
+      req += "Content-Type: " + post_type + "\r\n";
+      req += "Content-Length: " + std::to_string(post_body.size()) + "\r\n";
+    }
     req += "Connection: close\r\n";
     req += "\r\n";
+    if (send_body) req += post_body;
     if (!conn.write_all(req, dl, opts, e)) return e;
 
     Reader reader(conn, dl, opts);
@@ -1064,6 +1092,9 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
         cur = *target;
         cur.fragment.clear();
         cur.has_fragment = false;
+        // 303 switches to GET; 301/302 do the same for POST; 307/308 keep
+        // the method and resend the body.
+        if (send_body && (head.status == 303 || head.status == 301 || head.status == 302)) send_body = false;
         continue;
       }
     }

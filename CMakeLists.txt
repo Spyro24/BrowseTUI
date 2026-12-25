@@ -30,6 +30,8 @@ add_executable(btui
   src/html/tokenizer.cpp
   src/html/parser.cpp
   src/html/text.cpp
+  src/html/style.cpp
+  src/html/layout.cpp
   src/html/page.cpp
   src/xml/xml.cpp
   src/svg/svg.cpp
@@ -68,7 +70,11 @@ if(BUILD_TESTING)
     src/html/tokenizer.cpp
     src/html/parser.cpp
     src/html/text.cpp
+    src/html/style.cpp
+    src/html/layout.cpp
     src/html/page.cpp
+    src/term/screen.cpp
+    src/net/url.cpp
     src/xml/xml.cpp
     src/svg/svg.cpp
   )

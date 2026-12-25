@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "app/loader.hpp"
+#include "html/layout.hpp"
 #include "term/screen.hpp"
 #include "term/term.hpp"
 
@@ -74,6 +75,19 @@ struct HistoryEntry {
   std::shared_ptr<LoadJob> job;            // the fetch in flight while loading
   std::shared_ptr<const FetchResult> doc;  // finished load, kept for back/forward
   bool loading = false;
+  // Set for a form submission: the request is a POST of post_body instead of
+  // a GET. Kept on the entry so reload resubmits it.
+  bool post = false;
+  std::string post_body;
+  // Live form state of the HTML document (control values, focus) and the
+  // laid-out page for the current width. Filled in lazily while rendering.
+  mutable std::shared_ptr<html::PageState> state;
+  mutable std::shared_ptr<html::RenderedPage> rendered;
+  mutable int rendered_w = -1;
+  mutable bool rendered_dirty = true;
+  // Index of the first laid-out HTML line in the browser's page lines (the
+  // response header lines come before it).
+  mutable int rendered_line0 = 0;
 };
 
 struct Tab {
@@ -120,9 +134,12 @@ class Browser {
   const char* theme_name() const;
 
  private:
+  // One displayed row. Internal pages and plain text fill text/style; an
+  // HTML document fills runs (text mirrors the joined run text).
   struct PageLine {
     std::string text;
     term::Style style;
+    std::vector<html::PageRun> runs;
   };
 
   struct Layout {
@@ -161,7 +178,23 @@ class Browser {
 
   // Navigation
   void navigate_input(const std::string& text);
+  void navigate_to(const std::string& url, bool use_post, const std::string& post_body);
   void start_entry_load(HistoryEntry& e);
+  // Lays out the entry's HTML document for tw cells (cached per entry).
+  void ensure_rendered(const HistoryEntry& e, int tw) const;
+  html::PageState* entry_state(const HistoryEntry& e) const;
+  // Interaction with a laid-out page.
+  const html::PageRun* run_at(int line, int col) const;
+  bool page_press(int line, int col);
+  void follow_link(int link);
+  void activate_control(int ctl);
+  void submit_form(int form, int submitter);
+  void reset_form(int form);
+  bool page_control_key(const term::KeyEvent& k);
+  void page_tab_focus(bool backward);
+  void mark_rendered_dirty();
+  std::string focused_control_hint() const;
+  std::string link_hint() const;
   static bool is_network_url(const std::string& url);
   std::string normalize_input(const std::string& text) const;
   std::string search_url(const std::string& query) const;
@@ -191,7 +224,7 @@ class Browser {
   PagePos page_hit(int mx, int my) const;
   std::string page_selection_text(const Tab& tab) const;
   std::vector<PageLine> build_page(const Palette& p, const Tab& tab, int w) const;
-  void append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e) const;
+  void append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e, int tw) const;
 
   // Events
   void on_key(const term::KeyEvent& k, bool& quit);

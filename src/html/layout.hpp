@@ -1,0 +1,90 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+#include "html/dom.hpp"
+#include "html/style.hpp"
+#include "term/screen.hpp"
+
+namespace btui::html {
+
+// One styled run of a laid-out page line.
+struct PageRun {
+  std::string text;         // UTF-8, no newlines
+  term::Style style;
+  int link = -1;            // index into RenderedPage::links, or -1
+  int control = -1;         // index into RenderedPage::controls, or -1
+  bool widget = false;      // part of an interactive control's box
+  bool field_text = false;  // the editable text part of a text control
+  bool caret = false;       // the one-cell caret inside a focused text control
+};
+
+struct PageLine {
+  std::vector<PageRun> runs;
+};
+
+struct LinkInfo {
+  std::string href;      // as written in the document
+  std::string resolved;  // absolute URL, or the raw href when it cannot be resolved
+};
+
+struct ControlInfo {
+  enum class Kind { Text, Password, Textarea, Checkbox, Radio, Select, Submit, Button, Reset, Hidden };
+  Kind kind = Kind::Text;
+  std::string name;
+  std::string value;                 // submit/button label, or the value attribute
+  std::string placeholder;
+  std::vector<std::string> options;  // select option labels
+  std::vector<std::string> option_values;
+  int form = -1;                     // index into RenderedPage::forms, or -1
+  bool disabled = false;
+  // Initial values from the markup, used for a fresh PageState and form reset.
+  std::string default_text;
+  bool default_checked = false;
+  int default_selected = 0;
+};
+
+struct FormInfo {
+  std::string action;            // as written
+  std::string resolved_action;   // absolute URL (falls back to the page URL)
+  std::string method;            // lowercase "get" or "post"
+};
+
+// Mutable per-document form state: control values plus the keyboard focus.
+struct PageState {
+  struct Value {
+    std::string text;       // text / password / textarea content
+    bool checked = false;   // checkbox / radio
+    int selected = 0;       // select option index
+    size_t caret = 0;       // byte offset into text
+  };
+  std::vector<Value> values;
+  int focus = -1;       // focused control index, or -1
+  int focus_link = -1;  // keyboard-focused link index, or -1
+};
+
+struct RenderedPage {
+  std::vector<PageLine> lines;
+  std::vector<LinkInfo> links;
+  std::vector<ControlInfo> controls;
+  std::vector<FormInfo> forms;
+};
+
+// Lays out a parsed document at the given width in terminal cells: styled
+// runs with bold/italic/underline/colours, word wrapping, alignment, indents,
+// list markers, aligned tables, preformatted blocks, SVG art blocks, and
+// interactive widgets for links and form controls. Control values from state
+// are shown in the widgets; missing state entries get their defaults.
+// state.focus / state.focus_link are preserved. base_url resolves relative
+// hrefs, form actions and is used as the fallback action.
+RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width);
+
+// Plain UTF-8 text of a line's runs (no trailing spaces stripped).
+std::string line_text(const PageLine& line);
+
+// Display width of a line in terminal cells.
+int line_width(const PageLine& line);
+
+}  // namespace btui::html

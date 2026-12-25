@@ -4,23 +4,32 @@ A terminal web browser written from scratch in C++20. Only the OS, OpenSSL and
 zlib are used as external code; the terminal layer, input decoding, renderer and
 browser engine are own code.
 
-**Status: M3 — HTML → DOM → text.** btui fetches http/https URLs in the
-background (HTTP/1.1 over TCP or TLS with certificate and hostname
-verification, redirects, chunked transfer, gzip/deflate, timeouts and size
-caps) and turns HTML into readable visible text: charset detection (HTTP
-header, BOM, `<meta charset>`, windows-1252 fallback), HTML entities, a
-WHATWG tokenizer and full WHATWG tree construction (the html5lib
-tree-construction suite passes: 1792/1792 tests, 3549/3549 runs), then text
-extraction with structure (headings, paragraphs, lists, tables, preformatted
-text; scripts, styles, templates and comments hidden). SVGs (standalone
-`image/svg+xml` pages and inline `<svg>`) are rendered as text-symbol art:
-braille cells and full blocks for shapes, with `<text>` overlaid as literal
-characters. Other non-HTML responses are shown raw. M4 will add CSS and
-layout, so links, forms and scripts do not work yet. The tab bar, toolbar
-(back / forward / reload), address + search bar, settings menu, keyboard/mouse
-page cursor with text selection and clipboard copy, wheel scrolling and the
-page input-capture model (Shift+Esc releases it) all work. Target and roadmap:
-[PLAN.md](PLAN.md) and [docs/PARITY.md](docs/PARITY.md).
+**Status: M5 — styled layout and interactive pages (early M7).** btui
+fetches http/https URLs in the background (HTTP/1.1 over TCP or TLS with
+certificate and hostname verification, redirects, chunked transfer,
+gzip/deflate, timeouts and size caps) and renders HTML through its own CSS
+and layout engines: charset detection (HTTP header, BOM, `<meta charset>`,
+windows-1252 fallback), HTML entities, a WHATWG tokenizer and full WHATWG
+tree construction (the html5lib tree-construction suite passes: 1792/1792
+tests, 3549/3549 runs). The CSS subset covers the UA sheet, `<style>` sheets
+and inline `style` attributes with type/class/id/attribute/compound,
+descendant, child and comma selectors, specificity and order; display,
+visibility, colours, bold/italic/underline, alignment, white-space, indents
+and margins. Layout produces styled runs with word wrap, centred/right
+alignment, indents, list markers, tables with aligned columns, preformatted
+blocks and inline SVG art blocks. Links are clickable (absolute, relative,
+`javascript:` links ignored) and form controls are live widgets: text,
+password, textarea, checkbox, radio, select, submit, reset, button and
+hidden inputs, driven by mouse or keyboard (Tab, typing, Enter), submitted
+as GET query strings or urlencoded POST bodies. Scripts do not run yet, and
+external stylesheets are not fetched. SVGs (standalone `image/svg+xml` pages
+and inline `<svg>`) are rendered as text-symbol art: braille cells and full
+blocks for shapes, with `<text>` overlaid as literal characters. Other
+non-HTML responses are shown raw. The tab bar, toolbar (back / forward /
+reload), address + search bar, settings menu, keyboard/mouse page cursor with
+text selection and clipboard copy, wheel scrolling and the page input-capture
+model (Shift+Esc releases it) all work. Target and roadmap: [PLAN.md](PLAN.md)
+and [docs/PARITY.md](docs/PARITY.md).
 
 ## Build and run
 
@@ -57,7 +66,9 @@ response bytes for anything else. A bare host gets `https://`; `localhost`,
 | Key | Action |
 |-----|--------|
 | `Ctrl-L`, `g`, `:` | Focus the address bar (the current URL is selected) |
-| `Enter` / `Esc` | Navigate / cancel editing; in the page `Esc` clears the selection |
+| `Enter` / `Esc` | Navigate / cancel editing; in the page `Enter` activates a focused button/select or submits a focused text field, `Esc` leaves the focused control or clears the selection |
+| `Tab` / `Shift+Tab` | Move focus between form controls (skips hidden and disabled ones) |
+| typing, `Backspace`, `Delete`, `←` `→` `Home` `End` | Edit the focused text field or textarea (`↑` `↓` move between textarea lines) |
 | `Alt-←`, `H` / `Alt-→`, `L` | Back / forward |
 | `r`, `Ctrl-R` | Reload |
 | `t`, `Ctrl-T` | New tab |
@@ -90,20 +101,47 @@ response arrives. A finished page starts with an
 `HTTP <status> <reason> · <content-type> · <N> bytes` line, followed by the
 page text (chunked transfer, gzip/deflate, redirects, TLS and caps are handled
 by the client). HTML responses are decoded (HTTP charset, BOM, `<meta
-charset>`, windows-1252 fallback), parsed and shown as visible text: headings,
-paragraphs, lists, tables and preformatted text keep their structure while
-scripts, styles, templates, comments and attributes are dropped; the tab
-title comes from `<title>`. SVG documents and inline `<svg>` become blocks of
-braille / full-block characters (with `<text>` shown as plain characters)
-inside the page text; standalone SVG keeps its `<title>` as the tab title.
-Other non-HTML responses (such as `text/plain`) are shown raw. Control characters and invalid UTF-8 are replaced before anything
-reaches the terminal, lines are word-wrapped to the page width, and very long
-responses are cut off with a truncation note. HTTP error statuses (4xx/5xx) appear as
-pages with their body; network failures (DNS, connection, TLS, timeout,
-protocol, size caps, too many redirects) show an error page. Back/forward
-reuse the stored document without refetching, `r` refetches it, and the
-status row reports `Loaded HTTP ...` or `Load failed: ...` when a load
-finishes.
+charset>`, windows-1252 fallback), parsed and rendered by the style and
+layout engines: headings, paragraphs, lists, tables, preformatted text,
+bold/underline and 256-colour text keep their structure, aligned and wrapped
+to the page width; scripts, templates, comments and `display: none` content
+are not shown; the tab title comes from `<title>`. The `--dump` output keeps
+the plain text-extraction format. SVG documents and inline `<svg>` become
+blocks of braille / full-block characters (with `<text>` shown as plain
+characters) inside the page; standalone SVG keeps its `<title>` as the tab
+title. Other non-HTML responses (such as `text/plain`) are shown raw. Control
+characters and invalid UTF-8 are replaced before anything reaches the
+terminal, and very long responses are cut off with a truncation note. HTTP
+error statuses (4xx/5xx) appear as pages with their body; network failures
+(DNS, connection, TLS, timeout, protocol, size caps, too many redirects) show
+an error page. Back/forward reuse the stored document without refetching
+(including unsent form edits), `r` refetches it, and the status row reports
+`Loaded HTTP ...` or `Load failed: ...` when a load finishes.
+
+## Links and forms
+
+- **Links.** Click a link to follow it; the status row shows the resolved
+  target under the cursor. Relative links resolve against the page URL;
+  `javascript:` and empty links do nothing (a notice explains why); only
+  http/https and `btui://` targets are opened.
+- **Form controls.** Text fields, password fields, textareas, checkboxes,
+  radios, selects, submit/reset/button buttons and hidden inputs are drawn as
+  widgets and work with mouse and keyboard: click a control to focus it, type
+  to edit, `Tab`/`Shift+Tab` to move, `Space` to toggle/cycle, `Enter` to
+  submit, `Esc` to leave. While a text control has focus, typing goes to the
+  field instead of browser shortcuts (Ctrl/Alt shortcuts still reach the
+  browser).
+- **Submission.** A submit button (or Enter in a text field) sends the form's
+  controls to the form's `action` (resolved against the page URL):
+  `GET` appends a urlencoded query string, `POST` sends an
+  `application/x-www-form-urlencoded` body with the `Content-Length` and
+  `Content-Type` headers. Disabled controls and unchecked boxes/radios are
+  skipped; the pressed submit button's name/value is included; redirects
+  switch POST to GET for 303/301/302 and keep the body for 307/308. Reset
+  restores the page's original values.
+- **Not yet:** no cookies (so login sessions cannot persist), no external
+  stylesheets, no scripts, no `multipart/form-data` or file uploads, no
+  keyboard link focus yet.
 
 ## Page cursor, mouse and input capture
 
@@ -157,8 +195,10 @@ python3 tests/http_real.py ./build/btui           # 13 public HTTPS sites, needs
 - `tests/unit_html.cpp` — HTML engine unit and fuzz checks: entities, charset
 decoding (UTF-8, UTF-16, 26 single-byte encodings), charset sniffing,
 tokenizer states, tree builder, text extraction, XML parser, SVG
-text-symbol renderer, page sniffing and random malformed-input fuzzing with
-invariants.
+text-symbol renderer, page sniffing, CSS colours/declarations/selectors and
+cascade, layout (styled runs, wrap, alignment, indents, lists, tables,
+resolved links, form controls, state, focus caret, hidden inputs), and random
+malformed-input fuzzing with invariants.
 - `tests/html5lib_runner.cpp` runs the vendored official html5lib
   tree-construction corpus (`tests/html5lib-tests/`) through btui's parser:
   1792/1792 tests, 3549/3549 runs pass (the 3 scripted files are skipped).
@@ -170,7 +210,9 @@ invariants.
   server (loading state, body text, 404, error page, cached back/forward,
   reload, navigating away mid-load, control-character sanitization, HTML
   visible text/entities/lists/tables/pre, `<title>` in the tab bar, meta
-  charset decoding).
+  charset decoding, clicking links and relative links, CSS hiding, keyboard
+  and mouse form editing, select/checkbox toggling, reset, GET submission,
+  urlencoded POST with hidden inputs).
 - `tests/http_smoke.py` runs btui's `--dump` against local raw TCP/TLS test
   servers: requests, redirects, chunked, gzip/deflate, caps, timeouts,
   malformed responses, CLI errors, and TLS trust/hostname/SNI checks.

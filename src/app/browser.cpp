@@ -250,6 +250,57 @@ void draw_page_row(term::Screen& s, const Palette& p, int x, int y, int tw, std:
   }
 }
 
+
+// Draws one row made of styled runs (an HTML document line). focus_ctl is the
+// focused control index or -1: a focused control's frame and caret cell are
+// drawn reversed. mono strips CSS colours (the Mono theme is monochrome).
+void draw_page_runs(term::Screen& s, const Palette& p, int x, int y, int tw, const std::vector<html::PageRun>& runs,
+                    int hl0, int hl1, int cur_col, int focus_ctl, bool mono) {
+  int col = 0;
+  bool full = false;
+  for (const html::PageRun& run : runs) {
+    term::Style base = run.style;
+    if (mono) {
+      base.fg.v = -1;
+      base.bg.v = -1;
+    }
+    size_t i = 0;
+    while (i < run.text.size()) {
+      const char32_t cp = term::next_cp(run.text, i);
+      const int cw = term::char_width(cp);
+      if (cw <= 0) continue;
+      if (col + cw > tw) {
+        full = true;
+        break;
+      }
+      term::Style st = base;
+      if (focus_ctl >= 0 && run.control == focus_ctl && (run.caret || (run.widget && !run.field_text))) {
+        st.reverse = !st.reverse;
+      }
+      if (hl1 > hl0 && col >= hl0 && col < hl1) st = p.page_selection;
+      if (cur_col >= col && cur_col < col + cw) {
+        st = base;
+        st.reverse = !st.reverse;
+      }
+      s.set(x + col, y, cp, st);
+      if (cw == 2) s.set(x + col + 1, y, 0, st);
+      col += cw;
+    }
+    if (full) break;
+  }
+  for (; col < tw; ++col) {
+    const bool cur = col == cur_col;
+    const bool hl = hl1 > hl0 && col >= hl0 && col < hl1;
+    if (!cur && !hl) {
+      if (cur_col < 0 || col > cur_col) break;
+      continue;
+    }
+    term::Style st = cur ? p.page : p.page_selection;
+    if (cur) st.reverse = !st.reverse;
+    s.set(x + col, y, U' ', st);
+  }
+}
+
 // ---- response body to display lines -------------------------------------
 
 // Makes one logical line of response bytes safe for the terminal: valid UTF-8
@@ -572,24 +623,34 @@ void Browser::start_entry_load(HistoryEntry& e) {
   e.doc.reset();
   e.job.reset();
   e.loading = false;
+  // A load starts with a fresh document state and layout; the old rendered
+  // page must not be used with the new document.
+  e.state.reset();
+  e.rendered.reset();
+  e.rendered_w = -1;
+  e.rendered_dirty = true;
   if (is_network_url(e.url)) {
     e.loading = true;
-    e.job = start_fetch(e.url);
+    if (e.post) e.job = start_fetch_post(e.url, e.post_body);
+    else e.job = start_fetch(e.url);
   }
 }
 
-void Browser::navigate_input(const std::string& text) {
-  const std::string url = normalize_input(text);
+void Browser::navigate_input(const std::string& text) { navigate_to(normalize_input(text), false, std::string()); }
+
+void Browser::navigate_to(const std::string& url, bool use_post, const std::string& post_body) {
   Tab& t = tabs_[cur_];
   if (t.entries.empty()) {
     t.entries.push_back(HistoryEntry{});
     t.entries.back().url = home_;
     t.hist = 0;
   }
-  if (t.url() == url) return;
+  if (!use_post && t.url() == url) return;
   if (t.hist + 1 < t.entries.size()) t.entries.resize(t.hist + 1);
   HistoryEntry e;
   e.url = url;
+  e.post = use_post;
+  if (use_post) e.post_body = post_body;
   t.entries.push_back(std::move(e));
   t.hist = t.entries.size() - 1;
   // A new document starts with no scroll, cursor or selection, and any input
@@ -604,6 +665,20 @@ void Browser::navigate_input(const std::string& text) {
     notice_ = "Page locked input — Shift+Esc releases";
   }
 }
+
+void Browser::ensure_rendered(const HistoryEntry& e, int tw) const {
+  if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) return;
+  if (e.state == nullptr) e.state = std::make_shared<html::PageState>();
+  if (e.rendered != nullptr && e.rendered_w == tw && !e.rendered_dirty) return;
+  const std::string final_url = e.doc->response.url.serialize();
+  e.rendered = std::make_shared<html::RenderedPage>(html::layout_document(e.doc->page.doc, *e.state, final_url, std::max(8, tw)));
+  e.rendered_w = tw;
+  e.rendered_dirty = false;
+}
+
+html::PageState* Browser::entry_state(const HistoryEntry& e) const { return e.state.get(); }
+
+void Browser::mark_rendered_dirty() { tabs_[cur_].entry().rendered_dirty = true; }
 
 std::string Browser::page_title_from_url(const std::string& url) {
   if (url.empty() || url == "btui://newtab") return "New Tab";
@@ -691,6 +766,10 @@ void Browser::tick() {
       e.job.reset();
       e.loading = false;
       e.doc = std::make_shared<const FetchResult>(std::move(fr));
+      e.state.reset();
+      e.rendered.reset();
+      e.rendered_w = -1;
+      e.rendered_dirty = true;
       e.view = PageView{};
       if (ti != cur_ || ei != tab.hist) continue;  // background tab or old entry
       const FetchResult& d = *e.doc;
@@ -894,9 +973,382 @@ PagePos Browser::page_hit(int mx, int my) const {
   return pt;
 }
 
+
+const html::PageRun* Browser::run_at(int line, int col) const {
+  const HistoryEntry& e = tabs_[cur_].entry();
+  line -= e.rendered_line0;
+  if (e.rendered == nullptr || line < 0 || line >= static_cast<int>(e.rendered->lines.size())) return nullptr;
+  const html::PageLine& ln = e.rendered->lines[static_cast<size_t>(line)];
+  int c = 0;
+  for (const html::PageRun& r : ln.runs) {
+    const int w = disp_width(r.text);
+    if (w <= 0) continue;
+    if (col >= c && col < c + w) return &r;
+    c += w;
+  }
+  return nullptr;
+}
+
+// A press on the laid-out page: links navigate, controls activate, and any
+// other spot clears the focused control and falls through to text selection.
+bool Browser::page_press(int line, int col) {
+  HistoryEntry& e = tabs_[cur_].entry();
+  if (e.state == nullptr || e.rendered == nullptr) return false;
+  const html::PageRun* run = run_at(line, col);
+  if (run != nullptr) {
+    const int link = run->link;
+    const int ctl = run->control;
+    if (link >= 0 && link < static_cast<int>(e.rendered->links.size())) {
+      follow_link(link);
+      return true;
+    }
+    if (ctl >= 0 && ctl < static_cast<int>(e.rendered->controls.size())) {
+      activate_control(ctl);
+      return true;
+    }
+  }
+  if (e.state->focus >= 0) {
+    e.state->focus = -1;
+    e.rendered_dirty = true;
+  }
+  return false;
+}
+
+void Browser::follow_link(int link) {
+  HistoryEntry& e = tabs_[cur_].entry();
+  if (e.rendered == nullptr || link < 0 || link >= static_cast<int>(e.rendered->links.size())) return;
+  const html::LinkInfo li = e.rendered->links[static_cast<size_t>(link)];
+  if (li.resolved.empty()) {
+    notice_ = "This link has no web address";
+    return;
+  }
+  if (is_network_url(li.resolved) || li.resolved.rfind("btui://", 0) == 0) {
+    navigate_to(li.resolved, false, std::string());
+  } else {
+    notice_ = "Can't open link: " + (li.href.empty() ? li.resolved : li.href);
+  }
+}
+
+void Browser::activate_control(int ctl) {
+  HistoryEntry& e = tabs_[cur_].entry();
+  if (e.state == nullptr || e.rendered == nullptr) return;
+  if (ctl < 0 || ctl >= static_cast<int>(e.rendered->controls.size()) || ctl >= static_cast<int>(e.state->values.size())) return;
+  const html::ControlInfo& c = e.rendered->controls[static_cast<size_t>(ctl)];
+  if (c.kind == html::ControlInfo::Kind::Hidden) return;
+  if (c.disabled) {
+    notice_ = "This control is disabled";
+    return;
+  }
+  html::PageState::Value& v = e.state->values[static_cast<size_t>(ctl)];
+  e.state->focus = ctl;
+  e.state->focus_link = -1;
+  switch (c.kind) {
+    case html::ControlInfo::Kind::Checkbox:
+      v.checked = !v.checked;
+      e.rendered_dirty = true;
+      break;
+    case html::ControlInfo::Kind::Radio: {
+      for (size_t i = 0; i < e.rendered->controls.size() && i < e.state->values.size(); ++i) {
+        const html::ControlInfo& o = e.rendered->controls[i];
+        if (o.kind == html::ControlInfo::Kind::Radio && o.form == c.form && !c.name.empty() && o.name == c.name) {
+          e.state->values[i].checked = false;
+        }
+      }
+      v.checked = true;
+      e.rendered_dirty = true;
+      break;
+    }
+    case html::ControlInfo::Kind::Select:
+      if (!c.options.empty()) {
+        const int cur = std::clamp(v.selected, 0, static_cast<int>(c.options.size()) - 1);
+        v.selected = (cur + 1) % static_cast<int>(c.options.size());
+      }
+      e.rendered_dirty = true;
+      break;
+    case html::ControlInfo::Kind::Submit:
+      submit_form(c.form, ctl);
+      return;
+    case html::ControlInfo::Kind::Reset:
+      reset_form(c.form);
+      return;
+    case html::ControlInfo::Kind::Button:
+      notice_ = "Button: " + c.value;
+      e.rendered_dirty = true;
+      break;
+    default:  // text fields: focusing is the action
+      v.caret = std::min(v.caret, v.text.size());
+      e.rendered_dirty = true;
+      break;
+  }
+}
+
+void Browser::submit_form(int form, int submitter) {
+  HistoryEntry& e = tabs_[cur_].entry();
+  if (form < 0 || e.state == nullptr || e.rendered == nullptr || form >= static_cast<int>(e.rendered->forms.size())) {
+    notice_ = "This button is not in a form";
+    return;
+  }
+  const html::FormInfo f = e.rendered->forms[static_cast<size_t>(form)];
+  std::string query;
+  auto add_pair = [&](const std::string& k, const std::string& val) {
+    if (k.empty()) return;
+    if (!query.empty()) query.push_back('&');
+    query += url_encode(k);
+    query.push_back('=');
+    query += url_encode(val);
+  };
+  for (size_t i = 0; i < e.rendered->controls.size() && i < e.state->values.size(); ++i) {
+    const html::ControlInfo& c = e.rendered->controls[i];
+    const html::PageState::Value& v = e.state->values[i];
+    if (c.form != form || c.disabled) continue;
+    switch (c.kind) {
+      case html::ControlInfo::Kind::Text:
+      case html::ControlInfo::Kind::Password:
+      case html::ControlInfo::Kind::Textarea: add_pair(c.name, v.text); break;
+      case html::ControlInfo::Kind::Hidden: add_pair(c.name, v.text); break;
+      case html::ControlInfo::Kind::Checkbox:
+      case html::ControlInfo::Kind::Radio:
+        if (v.checked) add_pair(c.name, c.value.empty() ? std::string("on") : c.value);
+        break;
+      case html::ControlInfo::Kind::Select:
+        if (!c.option_values.empty()) {
+          const int si = std::clamp(v.selected, 0, static_cast<int>(c.option_values.size()) - 1);
+          add_pair(c.name, c.option_values[static_cast<size_t>(si)]);
+        }
+        break;
+      case html::ControlInfo::Kind::Submit:
+        if (static_cast<int>(i) == submitter) add_pair(c.name, c.value);
+        break;
+      default: break;
+    }
+  }
+  if (f.method == "post") {
+    notice_ = "Submitting form (POST)";
+    navigate_to(f.resolved_action, true, query);
+  } else {
+    std::string url = f.resolved_action;
+    if (!query.empty()) {
+      url += url.find('?') == std::string::npos ? "?" : "&";
+      url += query;
+    }
+    notice_ = "Submitting form";
+    navigate_to(url, false, std::string());
+  }
+}
+
+void Browser::reset_form(int form) {
+  HistoryEntry& e = tabs_[cur_].entry();
+  if (form < 0 || e.state == nullptr || e.rendered == nullptr) return;
+  for (size_t i = 0; i < e.rendered->controls.size() && i < e.state->values.size(); ++i) {
+    const html::ControlInfo& c = e.rendered->controls[i];
+    if (c.form != form) continue;
+    html::PageState::Value& v = e.state->values[i];
+    v.text = c.default_text;
+    v.caret = v.text.size();
+    v.checked = c.default_checked;
+    v.selected = c.default_selected;
+  }
+  e.state->focus = -1;
+  e.rendered_dirty = true;
+  notice_ = "Form reset";
+}
+
+void Browser::page_tab_focus(bool backward) {
+  HistoryEntry& e = tabs_[cur_].entry();
+  if (e.state == nullptr || e.rendered == nullptr) return;
+  const int n = static_cast<int>(e.rendered->controls.size());
+  if (n <= 0) return;
+  const int cur = e.state->focus;
+  int next = -1;
+  for (int step = 0; step < n; ++step) {
+    const int cand_idx = cur < 0 ? (backward ? n - 1 - step : step) : ((cur + (backward ? -1 : 1) * (step + 1)) % n + n) % n;
+    const html::ControlInfo& cand = e.rendered->controls[static_cast<size_t>(cand_idx)];
+    if (cand.kind != html::ControlInfo::Kind::Hidden && !cand.disabled) {
+      next = cand_idx;
+      break;
+    }
+  }
+  if (next < 0) return;
+  e.state->focus = next;
+  e.state->focus_link = -1;
+  e.rendered_dirty = true;
+  if (next < static_cast<int>(e.state->values.size())) {
+    html::PageState::Value& v = e.state->values[static_cast<size_t>(next)];
+    v.caret = std::min(v.caret, v.text.size());
+  }
+  // Scroll the focused control into view.
+  const int vh = std::max(1, layout_.page_rows);
+  for (size_t li = 0; li < e.rendered->lines.size(); ++li) {
+    for (const html::PageRun& r : e.rendered->lines[li].runs) {
+      if (r.control == next) {
+        PageView& v = e.view;
+        const int line = static_cast<int>(li) + e.rendered_line0;
+        if (line < v.scroll) v.scroll = line;
+        else if (line >= v.scroll + vh) v.scroll = line - vh + 1;
+        return;
+      }
+    }
+  }
+}
+
+// Keyboard input for the focused form control. Returns true when consumed;
+// browser shortcuts keep working when false is returned.
+bool Browser::page_control_key(const term::KeyEvent& k) {
+  using term::KeyKind;
+  HistoryEntry& e = tabs_[cur_].entry();
+  if (e.state == nullptr || e.rendered == nullptr) return false;
+  const int ctl = e.state->focus;
+  if (ctl < 0 || ctl >= static_cast<int>(e.rendered->controls.size()) || ctl >= static_cast<int>(e.state->values.size())) {
+    return false;
+  }
+  const html::ControlInfo& c = e.rendered->controls[static_cast<size_t>(ctl)];
+  html::PageState::Value& v = e.state->values[static_cast<size_t>(ctl)];
+
+  if (k.kind == KeyKind::Tab) {
+    page_tab_focus(k.shift);
+    return true;
+  }
+  if (k.ctrl || k.alt) return false;
+
+  const bool texty = c.kind == html::ControlInfo::Kind::Text || c.kind == html::ControlInfo::Kind::Password ||
+                     c.kind == html::ControlInfo::Kind::Textarea;
+  if (!texty) {
+    const bool space = k.kind == KeyKind::Char && k.ch == ' ';
+    if (space || k.kind == KeyKind::Enter) {
+      activate_control(ctl);
+      return true;
+    }
+    return false;
+  }
+
+  v.caret = std::min(v.caret, v.text.size());
+  auto changed = [&]() {
+    e.rendered_dirty = true;
+    return true;
+  };
+  switch (k.kind) {
+    case KeyKind::Char: {
+      if (k.ch < 0x20 || k.ch == 0x7F) return true;
+      std::string tmp;
+      term::append_utf8(tmp, k.ch);
+      v.text.insert(v.caret, tmp);
+      v.caret += tmp.size();
+      return changed();
+    }
+    case KeyKind::Back: {
+      if (v.caret == 0) return true;
+      const size_t p = prev_boundary(v.text, v.caret);
+      v.text.erase(p, v.caret - p);
+      v.caret = p;
+      return changed();
+    }
+    case KeyKind::Del:
+      if (v.caret >= v.text.size()) return true;
+      v.text.erase(v.caret, next_boundary(v.text, v.caret) - v.caret);
+      return changed();
+    case KeyKind::Left:
+      v.caret = prev_boundary(v.text, v.caret);
+      return changed();
+    case KeyKind::Right:
+      v.caret = next_boundary(v.text, v.caret);
+      return changed();
+    case KeyKind::Home:
+      if (c.kind == html::ControlInfo::Kind::Textarea) {
+        const size_t nl = v.caret == 0 ? std::string::npos : v.text.rfind('\n', v.caret - 1);
+        v.caret = nl == std::string::npos ? 0 : nl + 1;
+      } else {
+        v.caret = 0;
+      }
+      return changed();
+    case KeyKind::End:
+      if (c.kind == html::ControlInfo::Kind::Textarea) {
+        const size_t nl = v.text.find('\n', v.caret);
+        v.caret = nl == std::string::npos ? v.text.size() : nl;
+      } else {
+        v.caret = v.text.size();
+      }
+      return changed();
+    case KeyKind::Up:
+    case KeyKind::Down: {
+      if (c.kind != html::ControlInfo::Kind::Textarea) return false;
+      auto line_bounds = [&](size_t pos, size_t& a, size_t& b) {
+        a = pos;
+        while (a > 0 && v.text[a - 1] != '\n') --a;
+        b = v.text.find('\n', pos);
+        if (b == std::string::npos) b = v.text.size();
+      };
+      size_t a = 0;
+      size_t b = 0;
+      line_bounds(v.caret, a, b);
+      const size_t col = v.caret - a;
+      if (k.kind == KeyKind::Up) {
+        if (a == 0) return true;
+        size_t pa = 0;
+        size_t pb = 0;
+        line_bounds(a - 1, pa, pb);
+        v.caret = std::min(pa + col, pb);
+      } else {
+        if (b >= v.text.size()) return true;
+        size_t na = 0;
+        size_t nb = 0;
+        line_bounds(b + 1, na, nb);
+        v.caret = std::min(na + col, nb);
+      }
+      return changed();
+    }
+    case KeyKind::Enter: {
+      if (c.kind == html::ControlInfo::Kind::Textarea) {
+        v.text.insert(v.caret, 1, '\n');
+        ++v.caret;
+        return changed();
+      }
+      const int form = c.form;
+      submit_form(form, -1);
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+// Status-row hint: the link target under the cursor, or what the focused
+// control accepts.
+std::string Browser::link_hint() const {
+  const Tab& t = tabs_[cur_];
+  const HistoryEntry& e = t.entry();
+  if (e.rendered == nullptr || e.state == nullptr || e.state->focus >= 0) return {};
+  const PageView& v = t.view();
+  const html::PageRun* run = run_at(v.cur_line, v.cur_col);
+  if (run != nullptr && run->link >= 0 && run->link < static_cast<int>(e.rendered->links.size())) {
+    const html::LinkInfo& li = e.rendered->links[static_cast<size_t>(run->link)];
+    if (!li.resolved.empty()) return " → " + li.resolved;
+  }
+  return {};
+}
+
+std::string Browser::focused_control_hint() const {
+  const HistoryEntry& e = tabs_[cur_].entry();
+  if (e.rendered == nullptr || e.state == nullptr) return {};
+  const int ctl = e.state->focus;
+  if (ctl < 0 || ctl >= static_cast<int>(e.rendered->controls.size())) return {};
+  const html::ControlInfo& c = e.rendered->controls[static_cast<size_t>(ctl)];
+  switch (c.kind) {
+    case html::ControlInfo::Kind::Text:
+    case html::ControlInfo::Kind::Password:
+    case html::ControlInfo::Kind::Textarea:
+      return " Editing " + (c.name.empty() ? std::string("field") : c.name) + " · Enter submits · Esc leaves ";
+    case html::ControlInfo::Kind::Select: return " Select " + (c.name.empty() ? std::string("option") : c.name) + " · Space changes · Esc leaves ";
+    case html::ControlInfo::Kind::Submit: return " Submit button · Enter submits · Esc leaves ";
+    case html::ControlInfo::Kind::Reset: return " Reset button · Enter resets · Esc leaves ";
+    case html::ControlInfo::Kind::Button: return " Button · Enter presses · Esc leaves ";
+    default: return " Space toggles · Esc leaves ";
+  }
+}
+
 void Browser::page_click(int mx, int my) {
   PageView& v = tabs_[cur_].view();
   const PagePos pt = page_hit(mx, my);
+  if (page_press(pt.line, pt.col)) return;
   v.cur_line = pt.line;
   v.cur_col = pt.col;
   v.sel = true;  // anchor for a drag; a click without dragging leaves it empty
@@ -1034,11 +1486,20 @@ void Browser::on_page_key(const term::KeyEvent& k, bool& quit) {
       release_page_lock();
     } else if (page_locked(tabs_[cur_])) {
       notice_ = "Page holds keys/mouse — Shift+Esc releases";
-    } else if (tabs_[cur_].view().sel) {
-      tabs_[cur_].view().sel = false;
+    } else {
+      HistoryEntry& e = tabs_[cur_].entry();
+      if (e.state != nullptr && e.state->focus >= 0) {
+        e.state->focus = -1;
+        e.rendered_dirty = true;
+      } else if (tabs_[cur_].view().sel) {
+        tabs_[cur_].view().sel = false;
+      }
     }
     return;
   }
+
+  // Typing and control keys go to the focused form control first.
+  if (!page_locked(tabs_[cur_]) && page_control_key(k)) return;
 
   if (k.kind == KeyKind::Char) {
     const char32_t ch = k.ch;
@@ -1123,6 +1584,9 @@ void Browser::on_page_key(const term::KeyEvent& k, bool& quit) {
   }
 
   switch (k.kind) {
+    case KeyKind::Tab:
+      page_tab_focus(k.shift);
+      break;
     case KeyKind::Left:
       if (k.alt) go_history(-1);
       break;
@@ -1633,7 +2097,13 @@ void Browser::render_page(term::Screen& s, const Palette& p) {
         if (hl1 < hl0) std::swap(hl0, hl1);
       }
       const int cur_col = (focus && li == v.cur_line) ? v.cur_col : -1;
-      draw_page_row(s, p, x_left, y0 + r, tw, fitted, ln.style, hl0, hl1, cur_col);
+      if (!ln.runs.empty()) {
+        const html::PageState* st = entry_state(tab.entry());
+        const int fctl = (focus && st != nullptr) ? st->focus : -1;
+        draw_page_runs(s, p, x_left, y0 + r, tw, ln.runs, hl0, hl1, cur_col, fctl, theme_ == ThemeKind::Mono);
+      } else {
+        draw_page_row(s, p, x_left, y0 + r, tw, fitted, ln.style, hl0, hl1, cur_col);
+      }
     }
   }
 
@@ -1666,12 +2136,24 @@ void Browser::render_status(term::Screen& s, const Palette& p, const Tab& tab) {
     const int max_w = std::min(w, notice_x0);
     if (max_w >= 8) s.put(0, y, term::fit_text(badge, max_w), p.status_lock, max_w);
   }
+
+  // Left: hint for the focused control, else the link target under the cursor.
+  if (!page_locked(tab)) {
+    std::string hint = focused_control_hint();
+    if (hint.empty()) hint = link_hint();
+    if (!hint.empty()) {
+      while (!hint.empty() && hint.back() == ' ') hint.pop_back();
+      if (!hint.empty()) hint.push_back(' ');
+    }
+    const int max_w = std::min(w, notice_x0);
+    if (!hint.empty() && max_w >= 8) s.put(0, y, term::fit_text(hint, max_w), p.page_dim, max_w);
+  }
 }
 
 std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& tab, int w) const {
   std::vector<PageLine> lines;
-  auto add = [&](std::string text, const Style& st) { lines.push_back(PageLine{std::move(text), st}); };
-  auto blank = [&]() { lines.push_back(PageLine{std::string(), p.page}); };
+  auto add = [&](std::string text, const Style& st) { lines.push_back(PageLine{std::move(text), st, {}}); };
+  auto blank = [&]() { lines.push_back(PageLine{std::string(), p.page, {}}); };
 
   const std::string url = tab.url();
   if (url.empty() || url == "btui://newtab") {
@@ -1741,7 +2223,8 @@ std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& 
     blank();
     add("Try btui://newtab, btui://about or btui://capture.", p.page);
   } else if (is_network_url(url)) {
-    append_loaded_page(lines, p, tab.entry());
+    const int x_left = w >= 64 ? (w - 58) / 2 : 2;
+    append_loaded_page(lines, p, tab.entry(), w - x_left - 2);
   } else {
     add("This page can't be shown", p.page_heading);
     add(url, p.page_dim);
@@ -1751,9 +2234,9 @@ std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& 
   return lines;
 }
 
-void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e) const {
-  auto add = [&](std::string text, const Style& st) { lines.push_back(PageLine{std::move(text), st}); };
-  auto blank = [&]() { lines.push_back(PageLine{std::string(), p.page}); };
+void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e, int tw) const {
+  auto add = [&](std::string text, const Style& st) { lines.push_back(PageLine{std::move(text), st, {}}); };
+  auto blank = [&]() { lines.push_back(PageLine{std::string(), p.page, {}}); };
 
   if (e.doc == nullptr) {
     // Still loading (or the load never started): show progress instead of a
@@ -1797,6 +2280,24 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
   bool truncated = false;
   const bool page_content = d.page.is_html || d.page.is_svg;
   const std::string_view shown = page_content ? std::string_view(d.page.text) : std::string_view(r.body);
+  if (d.page.is_html) {
+    // HTML documents render through the style + layout engine: styled runs,
+    // aligned blocks and tables, and interactive links and form controls.
+    ensure_rendered(e, std::max(8, tw));
+    if (e.rendered == nullptr || e.rendered->lines.empty()) {
+      add("The page has no visible text.", p.page_dim);
+      return;
+    }
+    e.rendered_line0 = static_cast<int>(lines.size());
+    for (const html::PageLine& hl : e.rendered->lines) {
+      PageLine pl;
+      pl.text = html::line_text(hl);
+      pl.style = p.page;
+      pl.runs = hl.runs;
+      lines.push_back(std::move(pl));
+    }
+    return;
+  }
   if (page_content && shown.empty()) {
     add("The page has no visible text.", p.page_dim);
     return;

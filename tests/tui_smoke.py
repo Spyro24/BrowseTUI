@@ -448,6 +448,8 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
     def reply(self, status, body, ctype='text/plain; charset=utf-8', extra=()):
+        if isinstance(body, str):
+            body = body.encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
@@ -455,6 +457,16 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+    def do_POST(self):
+        it = urllib.parse.urlsplit(self.path)
+        n = int(self.headers.get('Content-Length', '0'))
+        data = self.rfile.read(n).decode('utf-8', 'replace')
+        hits[it.path + ' POST'] = hits.get(it.path + ' POST', 0) + 1
+        if it.path == '/echo-post':
+            ctype = self.headers.get('Content-Type', '')
+            self.reply(200, ('posted %s %s' % (ctype, data)).encode())
+        else:
+            self.reply(404, b'no such route')
     def do_GET(self):
         it = urllib.parse.urlsplit(self.path)
         path, qs = it.path, urllib.parse.parse_qs(it.query)
@@ -476,6 +488,35 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
         elif path == '/evil':
             body = b'evil \x1b[31mRED\x1b[0m \x07 end\ninvalid \xff\xfe bytes\nwide \xe4\xb8\xad\xe6\x96\x87 ok\n'
             self.reply(200, body)
+        elif path == '/links':
+            body = ('<!doctype html><html><head><title>Links</title>'
+                    '<style>.gone { display: none; }</style></head><body>'
+                    '<p><a href="/page2">Go to page two</a></p>'
+                    '<p><a href="page">Relative page</a> and <a href="javascript:void(0)">dead link</a></p>'
+                    '<div class="gone">hidden by css</div>'
+                    '<p>After hidden.</p>'
+                    '</body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/echo':
+            self.reply(200, ('echo ' + it.query).encode())
+        elif path == '/form':
+            body = ('<!doctype html><html><head><title>Form</title></head><body>'
+                    '<form action="/echo" method="get">'
+                    '<input type="text" name="q" value="hi"> '
+                    '<input type="checkbox" name="c" value="yes"> '
+                    '<select name="s"><option value="one">One</option>'
+                    '<option value="two" selected>Two</option><option value="three">Three</option></select> '
+                    '<input type="submit" value="Go" name="go"> <input type="reset" value="Clear">'
+                    '</form></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/postform':
+            body = ('<!doctype html><html><head><title>Post</title></head><body>'
+                    '<form action="/echo-post" method="post">'
+                    '<input type="text" name="msg" value="hello world"> '
+                    '<input type="hidden" name="h" value="1">'
+                    '<input type="submit" value="Send">'
+                    '</form></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/html':
             body = ('<!doctype html><html><head><title>Local &amp; HTML</title>'
                     '<style>body { color: red; }</style>'
@@ -530,6 +571,16 @@ def goto(s, url):
     s.send('\x0c', 0.2)
     s.send(url, 0.15)
     s.send('\r', 0.1)
+
+def find_text(s, needle, y0=2, y1=23):
+    for y in range(y0, y1):
+        x = s.g.text(y).find(needle)
+        if x >= 0:
+            return x, y
+    return None
+
+def click(s, x, y, wait=0.25):
+    s.send('\x1b[<0;%d;%dM\x1b[<0;%d;%dm' % (x + 1, y + 1, x + 1, y + 1), wait)
 
 # a) load a plain page; header line, body text, title, address, notice
 s = Session(); s.read(0.6)
@@ -611,11 +662,85 @@ check('text/html' in s.g.text(2) and 'HTTP 200 OK' in s.g.text(2), 'HTML page ke
 check('First paragraph with bold and \u00a9 entity.' in ht, 'inline tags are stripped and entities decoded')
 check('Second paragraph' in ht and 'with a break.' in ht, 'paragraph text and <br> break are shown')
 check('\u2022 alpha' in ht and '\u2022 beta' in ht, 'list items are marked with bullets')
-check('Name | Value' in ht and 'a | 1' in ht and 'b | 2' in ht, 'table rows are rendered as cell | cell')
+row_hdr = next((l for l in ht.split('\n') if 'Name' in l and 'Value' in l), '')
+row_a = next((l for l in ht.split('\n') if l.strip().split() == ['a', '1']), '')
+row_b = next((l for l in ht.split('\n') if l.strip().split() == ['b', '2']), '')
+check(row_hdr and row_a and row_b and row_hdr.index('Name') == row_a.index('a') == row_b.index('b') and row_hdr.index('Value') == row_a.index('1') == row_b.index('2'), 'table rows are aligned in columns under their headers')
 check('pre line' in ht and 'indented' in ht, 'preformatted text is shown')
 check('not text' not in ht and 'color: red' not in ht and 'a comment' not in ht, 'script, style and comment content is dropped')
 check('Local & HTML' in s.g.text(0), 'tab title comes from the <title> element')
 check('Local & HTML' not in ht, 'the title is not repeated in the page body')
+
+# g2b) links, CSS hiding, clicking through history, form controls
+goto(s, '%s/links' % BASE)
+check(wait_for(s, lambda: 'Go to page two' in page_text(s)), 'links page is laid out and shown')
+lt = page_text(s)
+check('hidden by css' not in lt, 'author CSS display:none content is not rendered')
+check('After hidden.' in lt, 'content after a CSS-hidden block is shown')
+pos = find_text(s, 'Go to page two')
+check(pos is not None, 'link text is on screen')
+click(s, pos[0] + 2, pos[1])
+check(wait_for(s, lambda: 'Another local page entirely.' in page_text(s)), 'clicking a link follows it')
+check((' %s/page2 ' % BASE) in s.g.text(1), 'clicking a link navigates to the resolved absolute URL')
+s.send('\x1b[1;3D', 0.5)   # Alt-Left back to the cached links page
+check(wait_for(s, lambda: 'Go to page two' in page_text(s)), 'back returns to the links page')
+pos = find_text(s, 'Relative page')
+click(s, pos[0] + 2, pos[1])
+check(wait_for(s, lambda: 'Hello from the local test server.' in page_text(s)), 'relative link resolves against the page URL')
+check((' %s/page ' % BASE) in s.g.text(1), 'relative link target is an absolute URL')
+s.send('\x1b[1;3D', 0.4)
+check(wait_for(s, lambda: 'Go to page two' in page_text(s)), 'back to the links page again')
+pos = find_text(s, 'dead link')
+click(s, pos[0] + 1, pos[1])
+check(wait_for(s, lambda: 'no web address' in s.g.text(23), 2.0) and 'Go to page two' in page_text(s), 'javascript: link does not navigate')
+
+# GET form: keyboard editing, Tab/Space/Enter, reset button, mouse clicks
+goto(s, '%s/form' % BASE)
+check(wait_for(s, lambda: '[ Two' in page_text(s)), 'form controls render with their default values')
+ft = page_text(s)
+check('[hi        ]' in ft and '[ ]' in ft and '[ Two \u25be ]' in ft and '[ Go ]' in ft and '[ Clear ]' in ft, 'text, checkbox, select, submit and reset controls are drawn as widgets')
+pos = find_text(s, '[hi')
+click(s, pos[0] + 3, pos[1])
+s.send('\x7f\x7f', 0.2)
+s.send('cat', 0.3)
+check('[cat       ]' in page_text(s), 'clicking a text field focuses it and typing edits its value')
+s.send('\t', 0.3)
+s.send(' ', 0.3)
+check('[x]' in page_text(s), 'Tab focuses the checkbox and Space toggles it')
+s.send('\t', 0.25)
+s.send(' ', 0.3)
+check('[ Three \u25be ]' in page_text(s), 'Space cycles a focused select')
+s.send('\t', 0.25)
+s.send('\r', 0.25)
+check(wait_for(s, lambda: 'echo q=cat&c=yes&s=three&go=Go' in page_text(s)), 'Enter on the focused submit button submits the GET form')
+check('/echo?q=cat&c=yes&s=three&go=Go' in s.g.text(1), 'GET form submission puts the fields in the query string')
+s.send('\x1b[1;3D', 0.5)
+check(wait_for(s, lambda: '[cat' in page_text(s)), 'back returns to the form with its values preserved')
+pos = find_text(s, '[ Clear ]')
+click(s, pos[0] + 2, pos[1])
+check('[hi        ]' in page_text(s) and '[ ]' in page_text(s) and '[ Two \u25be ]' in page_text(s), 'clicking the reset button restores the form defaults')
+pos = find_text(s, '[ ]')
+click(s, pos[0] + 1, pos[1])
+check('[x]' in page_text(s), 'clicking a checkbox toggles it')
+pos = find_text(s, 'Two \u25be')
+click(s, pos[0] + 1, pos[1])
+check('[ Three \u25be ]' in page_text(s), 'clicking a select cycles its option')
+pos = find_text(s, '[ Go ]')
+click(s, pos[0] + 2, pos[1])
+check(wait_for(s, lambda: 'echo q=hi&c=yes&s=three&go=Go' in page_text(s)), 'clicking the submit button submits the form')
+
+# POST form: typed edit, hidden input included, urlencoded body
+goto(s, '%s/postform' % BASE)
+check(wait_for(s, lambda: 'hello world' in page_text(s)), 'POST form page is shown')
+pos = find_text(s, 'hello world')
+click(s, pos[0] + 2, pos[1])
+s.send('\x7f' * 11, 0.3)
+s.send('yo', 0.25)
+check('[yo        ]' in page_text(s), 'editing replaces the prefilled text')
+s.send('\t', 0.25)   # skips the hidden input and lands on Send
+s.send('\r', 0.3)
+check(wait_for(s, lambda: 'posted application/x-www-form-urlencoded msg=yo&h=1' in page_text(s)), 'POST form submission sends the urlencoded body including hidden fields')
+check(hits.get('/echo-post POST', 0) == 1, 'the server saw exactly one POST request for the form')
 
 # meta charset decoding in the browser
 goto(s, '%s/html-latin1' % BASE)

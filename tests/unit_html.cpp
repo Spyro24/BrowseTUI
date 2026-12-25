@@ -1,5 +1,6 @@
 // Unit tests for the HTML module (entities, charset, tokenizer, tree builder,
 // text extraction, page sniffing). Built as btui_html_test, run via CTest.
+#include <clocale>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -11,8 +12,10 @@
 #include "html/charset.hpp"
 #include "html/dom.hpp"
 #include "html/entities.hpp"
+#include "html/layout.hpp"
 #include "html/page.hpp"
 #include "html/parser.hpp"
+#include "html/style.hpp"
 #include "html/text.hpp"
 #include "html/tokenizer.hpp"
 #include "svg/svg.hpp"
@@ -1874,6 +1877,582 @@ void test_page_svg() {
   CHECK(served_html.text.find(block) != std::string::npos);
 }
 
+
+// ------------------------------------------------------------------ CSS + layout
+
+RenderedPage layout_html(const std::string& html, PageState& state, const std::string& base, int width) {
+  const PageContent pc = parse_page(html, "text/html; charset=utf-8");
+  return layout_document(pc.doc, state, base, width);
+}
+
+std::string trimmed(std::string s) {
+  while (!s.empty() && s.back() == ' ') s.pop_back();
+  size_t a = 0;
+  while (a < s.size() && s[a] == ' ') ++a;
+  return s.substr(a);
+}
+
+const PageRun* find_run(const RenderedPage& rp, std::string_view needle, int line = -1) {
+  for (size_t li = 0; li < rp.lines.size(); ++li) {
+    if (line >= 0 && static_cast<int>(li) != line) continue;
+    for (const PageRun& r : rp.lines[li].runs) {
+      if (r.text.find(needle) != std::string::npos) return &r;
+    }
+  }
+  return nullptr;
+}
+
+int control_index(const RenderedPage& rp, std::string_view name) {
+  for (size_t i = 0; i < rp.controls.size(); ++i) {
+    if (rp.controls[i].name == name) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+int xterm_rgb(int r, int g, int b) { return rgb_to_xterm(r, g, b); }
+
+void test_css_colors() {
+  btui::term::Color c;
+  CHECK(rgb_to_xterm(255, 0, 0) == xterm_rgb(255, 0, 0));
+  CHECK(rgb_to_xterm(0, 255, 0) == xterm_rgb(0, 255, 0));
+  CHECK(rgb_to_xterm(0, 0, 255) == xterm_rgb(0, 0, 255));
+  CHECK(rgb_to_xterm(255, 255, 255) == 15);  // the ANSI palette is searched too
+  CHECK(rgb_to_xterm(0, 0, 0) == 0);
+  CHECK(parse_css_color("#ff0000", c) && c.v == xterm_rgb(255, 0, 0));
+  CHECK(parse_css_color("#f00", c) && c.v == xterm_rgb(255, 0, 0));
+  CHECK(parse_css_color("#00FF00", c) && c.v == xterm_rgb(0, 255, 0));
+  CHECK(parse_css_color("rgb(0, 0, 255)", c) && c.v == xterm_rgb(0, 0, 255));
+  CHECK(parse_css_color("rgba(255, 0, 0, 0.5)", c) && c.v == xterm_rgb(255, 0, 0));
+  CHECK(parse_css_color("red", c) && c.v == xterm_rgb(255, 0, 0));
+  CHECK(parse_css_color(" Blue ", c) && c.v == xterm_rgb(0, 0, 255));
+  CHECK(parse_css_color("green", c) && c.v == rgb_to_xterm(0, 128, 0));
+  CHECK(parse_css_color("rebeccapurple", c) && c.v == rgb_to_xterm(102, 51, 153));
+  CHECK(parse_css_color("transparent", c) && c.v == -1);
+  // Invalid values are reported rather than guessed.
+  CHECK(!parse_css_color("notacolor", c));
+  CHECK(!parse_css_color("#12", c));
+  CHECK(!parse_css_color("", c));
+}
+
+void test_css_declarations() {
+  StylePatch p;
+  parse_declarations(
+      "color: #ff0000; background-color: blue; font-weight: bold; font-style: italic; "
+      "text-decoration: underline; display: none; visibility: hidden; text-align: center; "
+      "white-space: pre; padding-left: 1em; margin-left: 2ch; text-indent: 1em; "
+      "--custom: 3; bogus: 2; list-style: none",
+      p);
+  CHECK(p.fg && p.fg->v == xterm_rgb(255, 0, 0));
+  CHECK(p.bg && p.bg->v == xterm_rgb(0, 0, 255));
+  CHECK(p.bold && *p.bold);
+  CHECK(p.italic && *p.italic);
+  CHECK(p.underline && *p.underline);
+  CHECK(p.display && *p.display == Display::None);
+  CHECK(p.visible && !*p.visible);
+  CHECK(p.align && *p.align == TextAlign::Center);
+  CHECK(p.white_space && *p.white_space == 1);
+  CHECK(p.padding_left && *p.padding_left == 2);
+  CHECK(p.margin_left && *p.margin_left == 2);
+  CHECK(p.text_indent && *p.text_indent == 2);
+  CHECK(p.list_none && *p.list_none);
+  CHECK(!patch_empty(p));
+
+  ComputedStyle st = root_style();
+  CHECK(st.fg.v == -1 && st.bg.v == -1);
+  p.apply_to(st);
+  CHECK(st.display == Display::None);
+  CHECK(!st.visible);
+  CHECK(st.bold && st.italic && st.underline);
+  CHECK(st.fg.v == xterm_rgb(255, 0, 0) && st.bg.v == xterm_rgb(0, 0, 255));
+  CHECK(st.align == TextAlign::Center);
+  CHECK(st.pre_space && !st.nowrap);
+  CHECK(st.indent == 4);
+  CHECK(st.text_indent == 2);
+  CHECK(st.list_none);
+
+  // A later patch overrides earlier properties but keeps the rest.
+  StylePatch q;
+  parse_declarations("color: blue; font-weight: normal; display: inline; white-space: nowrap; margin-top: 1em", q);
+  q.apply_to(st);
+  CHECK(st.fg.v == xterm_rgb(0, 0, 255));
+  CHECK(!st.bold && st.italic);
+  CHECK(st.display == Display::Inline);
+  CHECK(!st.pre_space && st.nowrap);
+  CHECK(st.margin_before == 1);
+
+  // Shorthands and defaults.
+  StylePatch r;
+  parse_declarations("margin: 1em 0 2em 3em; padding: 0 0 0 2ch; color: red !important", r);
+  CHECK(r.margin_before && *r.margin_before == 1);
+  CHECK(r.margin_after && *r.margin_after == 1);
+  CHECK(r.margin_left && *r.margin_left == 6);
+  CHECK(r.padding_left && *r.padding_left == 2);
+  CHECK(r.fg && r.fg->v == xterm_rgb(255, 0, 0));
+
+  StylePatch empty;
+  CHECK(patch_empty(empty));
+  parse_declarations("unknown: value; color: #zzzzzz", empty);
+  CHECK(patch_empty(empty));
+}
+
+void test_css_selectors() {
+  const PageContent pc = parse_page(
+      "<!doctype html><html><body><div id=\"x\" class=\"b\"><p class=\"a\">one</p>"
+      "<p>two</p><section><p>three</p></section></div><span>s</span></body></html>",
+      "text/html");
+  const Node* html_el = find_first(pc.doc.root.get(), "html");
+  const Node* body_el = find_first(pc.doc.root.get(), "body");
+  const Node* div_el = find_first(pc.doc.root.get(), "div");
+  const Node* p1 = find_first(div_el, "p");
+  const Node* sec_el = find_first(div_el, "section");
+  const Node* p3 = find_first(sec_el, "p");
+  const Node* span_el = find_first(pc.doc.root.get(), "span");
+  CHECK(html_el && body_el && div_el && p1 && sec_el && p3 && span_el);
+  if (!(html_el && body_el && div_el && p1 && sec_el && p3 && span_el)) return;
+
+  StyleSheet sheet;
+  sheet.add_css(
+      "p { color: red; } .a { font-weight: bold; } #x { text-align: center; } "
+      "div > p { text-decoration: underline; } div p { font-style: italic; } "
+      "p.a, span { color: blue; } * { margin-top: 1em; } "
+      "a:hover { color: green; } p::before { content: 'x'; } "
+      "[class~=\"b\"] { background-color: #00ff00; } "
+      "p[class=\"a\"] { text-indent: 1em; }");
+  // Universal, child and descendant selectors, plus pseudo-class rules skipped.
+  ComputedStyle root = root_style();
+  ComputedStyle st_div = ua_style(*html_el, root);
+  st_div = ua_style(*body_el, st_div);
+  st_div = ua_style(*div_el, st_div);
+  sheet.apply(*div_el, st_div);
+  CHECK(st_div.align == TextAlign::Center);
+  CHECK(st_div.margin_before == 1);
+  CHECK(st_div.bg.v == xterm_rgb(0, 255, 0));  // [class~="b"]
+
+  ComputedStyle st1 = ua_style(*p1, st_div);
+  sheet.apply(*p1, st1);
+  CHECK(st1.bold);             // .a
+  CHECK(st1.italic);           // div p
+  CHECK(st1.underline);        // div > p
+  CHECK(st1.fg.v == xterm_rgb(0, 0, 255));       // p.a (class beats tag, and the later rule)
+  CHECK(st1.align == TextAlign::Center);  // inherited from #x
+  CHECK(st1.text_indent == 2); // p[class="a"]
+
+  ComputedStyle st3 = ua_style(*p3, st_div);
+  sheet.apply(*p3, st3);
+  CHECK(!st3.bold);
+  CHECK(st3.italic);           // div p matches at any depth
+  CHECK(!st3.underline);       // div > p does not match a grandchild
+  CHECK(st3.fg.v == xterm_rgb(255, 0, 0));      // plain p rule
+
+  ComputedStyle st_span = ua_style(*span_el, st_div);
+  sheet.apply(*span_el, st_span);
+  CHECK(st_span.fg.v == xterm_rgb(0, 0, 255));   // span { color: blue }
+
+  // Specificity: an id beats a class; equal specificity uses source order.
+  StyleSheet s2;
+  s2.add_css("p { color: red; } p { color: blue; } #i { color: green; } .c { color: #ff0000; }");
+  ComputedStyle t = ua_style(*p1, root_style());
+  s2.apply(*p1, t);
+  CHECK(t.fg.v == xterm_rgb(0, 0, 255));
+
+  // An inline style attribute patch beats any sheet rule.
+  StylePatch inline_p;
+  parse_declarations("color: #ff0000", inline_p);
+  inline_p.apply_to(t);
+  CHECK(t.fg.v == xterm_rgb(255, 0, 0));
+
+  // Hidden attribute and head elements are display:none by UA style.
+  const PageContent hd = parse_page("<style>p{color:red}</style><p hidden>x</p><p>y</p>", "text/html");
+  const Node* hp = find_first(hd.doc.root.get(), "p");
+  CHECK(hp != nullptr);
+  if (hp != nullptr) {
+    ComputedStyle hs = ua_style(*hp, root_style());
+    CHECK(hs.display == Display::None);
+  }
+
+  // collect_style_sheets picks up screen/all sheets only.
+  StyleSheet col;
+  const PageContent sp = parse_page(
+      "<style>p { color: red }</style><style media=\"print\">p { color: blue }</style>"
+      "<style media=\"screen\">p { font-weight: bold }</style><p>x</p>",
+      "text/html");
+  collect_style_sheets(sp.doc, col);
+  CHECK(col.rule_count() == 2);
+}
+
+void test_layout_styles() {
+  PageState state;
+  const RenderedPage rp = layout_html(
+      "<!doctype html><html><head><style>.gone { display: none; } .c { color: #ff0000; } #h { display: none; }"
+      " ul.none { list-style: none; }</style></head><body>"
+      "<p style=\"color: blue\">plain <b>bold</b> <i>it</i> <u>un</u> <a href=\"/x\">link</a> "
+      "<span class=c>red</span> <span class=gone>gone</span></p>"
+      "<p id=h>hidden para</p><p hidden>attr hidden</p><ul class=none><li>nobullet</ul></body></html>",
+      state, "http://example.com/dir/page.html", 80);
+  EXPECT_STR(trimmed(line_text(rp.lines[0])), "plain bold it un link red");
+  const std::string all = line_text(rp.lines[0]) + "\n" + trimmed(line_text(rp.lines[2]));
+  CHECK(all.find("gone") == std::string::npos);
+  CHECK(all.find("hidden para") == std::string::npos);
+  CHECK(all.find("attr hidden") == std::string::npos);
+  CHECK(all.find("nobullet") != std::string::npos);
+  bool bullet = false;
+  for (const PageLine& l : rp.lines) {
+    if (line_text(l).find("\xE2\x80\xA2") != std::string::npos) bullet = true;
+  }
+  CHECK(!bullet);
+
+  const PageRun* plain = find_run(rp, "plain", 0);
+  const PageRun* bold = find_run(rp, "bold", 0);
+  const PageRun* it = find_run(rp, "it", 0);
+  const PageRun* un = find_run(rp, "un", 0);
+  const PageRun* link = find_run(rp, "link", 0);
+  const PageRun* red = find_run(rp, "red", 0);
+  CHECK(plain && bold && it && un && link && red);
+  if (!(plain && bold && it && un && link && red)) return;
+  CHECK(plain->style.fg.v == xterm_rgb(0, 0, 255));  // inline style="color: blue"
+  CHECK(!plain->style.bold);
+  CHECK(plain->link == -1 && plain->control == -1);
+  CHECK(bold->style.bold && bold->style.fg.v == xterm_rgb(0, 0, 255));
+  CHECK(it != nullptr && !it->style.bold);
+  CHECK(un->style.underline);
+  CHECK(link->style.underline && link->link == 0);
+  CHECK(red->style.fg.v == xterm_rgb(255, 0, 0));
+  CHECK(rp.links.size() == 1 && rp.links[0].resolved == "http://example.com/x");
+}
+
+void test_layout_wrap_align() {
+  PageState st;
+  {
+    const RenderedPage rp = layout_html(
+        "<p>aaa bbb ccc ddd eee fff ggg hhh</p>", st, "http://example.com/", 21);
+    CHECK(rp.lines.size() >= 2);
+    if (rp.lines.size() >= 2) {
+      EXPECT_STR(trimmed(line_text(rp.lines[0])), "aaa bbb ccc ddd eee");
+      EXPECT_STR(trimmed(line_text(rp.lines[1])), "fff ggg hhh");
+      CHECK(line_width(rp.lines[0]) <= 21 && line_width(rp.lines[1]) <= 21);
+    }
+  }
+  {
+    // Long words stay unbroken; wrapping happens at spaces.
+    const RenderedPage rp = layout_html("<p>supercalifragilistic word</p>", st, "http://example.com/", 10);
+    CHECK(rp.lines.size() >= 3);
+    if (rp.lines.size() >= 3) {
+      // A word wider than the column is broken across lines, never dropped.
+      EXPECT_STR(line_text(rp.lines[0]) + line_text(rp.lines[1]), "supercalifragilistic");
+      EXPECT_STR(trimmed(line_text(rp.lines[2])), "word");
+      CHECK(line_width(rp.lines[0]) <= 10 && line_width(rp.lines[1]) <= 10);
+    }
+  }
+  {
+    const RenderedPage rp = layout_html(
+        "<p style=\"text-align:center\">mid</p><p style=\"text-align: right\">end</p>", st,
+        "http://example.com/", 21);
+    EXPECT_STR(line_text(rp.lines[0]), "         mid");
+    EXPECT_STR(line_text(rp.lines[2]), "                  end");
+  }
+  {
+    const RenderedPage rp = layout_html(
+        "<div style=\"padding-left: 1em\">indented</div><p style=\"text-indent: 2em\">first line wraps here maybe more words</p>",
+        st, "http://example.com/", 21);
+    EXPECT_STR(line_text(rp.lines[0]), "  indented");
+    EXPECT_STR(line_text(rp.lines[1]), "    first line wraps");
+    EXPECT_STR(line_text(rp.lines[2]), "here maybe more words");
+  }
+  {
+    const RenderedPage rp = layout_html(
+        "<p>line1<br>line2</p><pre>  a  b\n    c</pre><p>p1</p><p>p2</p><div>d1</div><div>d2</div>", st,
+        "http://example.com/", 40);
+    EXPECT_STR(line_text(rp.lines[0]), "line1");
+    EXPECT_STR(line_text(rp.lines[1]), "line2");
+    EXPECT_STR(line_text(rp.lines[2]), "");
+    EXPECT_STR(line_text(rp.lines[3]), "  a  b");
+    EXPECT_STR(line_text(rp.lines[4]), "    c");
+    // Paragraphs are separated by a blank line; plain divs are not.
+    EXPECT_STR(line_text(rp.lines[5]), "");
+    EXPECT_STR(line_text(rp.lines[6]), "p1");
+    CHECK(rp.lines.size() >= 12);
+    if (rp.lines.size() >= 12) {
+      EXPECT_STR(line_text(rp.lines[7]), "");
+      EXPECT_STR(line_text(rp.lines[8]), "p2");
+      EXPECT_STR(line_text(rp.lines[9]), "");
+      EXPECT_STR(line_text(rp.lines[10]), "d1");
+      EXPECT_STR(line_text(rp.lines[11]), "d2");
+    }
+  }
+  {
+    // Display widths: wide characters count as two cells, combining = zero.
+    PageLine pl;
+    PageRun r;
+    r.text = "\xE4\xB8\xAD\xE6\x96\x87 ab";
+    pl.runs.push_back(r);
+    CHECK(line_text(pl) == "\xE4\xB8\xAD\xE6\x96\x87 ab");
+    // Wide characters take two cells, but wcwidth depends on the locale.
+    const char* prev = std::setlocale(LC_CTYPE, nullptr);
+    const std::string saved = prev != nullptr ? prev : "C";
+    std::setlocale(LC_CTYPE, "C.UTF-8");
+    if (btui::term::char_width(0x4E2D) == 2) CHECK(line_width(pl) == 7);
+    std::setlocale(LC_CTYPE, saved.c_str());
+  }
+}
+
+void test_layout_lists_tables() {
+  PageState st;
+  {
+    const RenderedPage rp = layout_html(
+        "<ol start=\"3\"><li>three<li>four</ol><ul><li>one</ul>", st, "http://example.com/", 40);
+    EXPECT_STR(trimmed(line_text(rp.lines[0])), "3. three");
+    EXPECT_STR(trimmed(line_text(rp.lines[1])), "4. four");
+    EXPECT_STR(trimmed(line_text(rp.lines[3])), "\xE2\x80\xA2 one");
+    // Nested list items indent past the parent's marker column.
+    const RenderedPage nested = layout_html(
+        "<ul><li>outer<ul><li>inner</ul><li>next</ul>", st, "http://example.com/", 40);
+    const std::string outer_raw = line_text(nested.lines[0]);
+    const std::string inner_raw = line_text(nested.lines[1]);
+    const std::string next_raw = line_text(nested.lines[2]);
+    EXPECT_STR(trimmed(outer_raw), "\xE2\x80\xA2 outer");
+    const size_t outer_pos = outer_raw.find("\xE2\x80\xA2 outer");
+    const size_t inner_pos = inner_raw.find("\xE2\x80\xA2 inner");
+    CHECK(outer_pos != std::string::npos && inner_pos != std::string::npos && inner_pos > outer_pos);
+    // "next" is a sibling of "outer", so its marker aligns with outer's.
+    CHECK(next_raw.find("\xE2\x80\xA2 next") == outer_pos);
+  }
+  {
+    const RenderedPage rp = layout_html(
+        "<table><caption>Cap</caption><tr><th>N<th>Value<tr><td>alpha<td>1<tr><td>bb<td>22</table>",
+        st, "http://example.com/", 40);
+    bool found_cap = false;
+    int hdr = -1;
+    for (size_t i = 0; i < rp.lines.size(); ++i) {
+      const std::string t = line_text(rp.lines[i]);
+      if (trimmed(t) == "Cap") {
+        found_cap = true;
+        EXPECT_STR(t, "                  Cap");
+      }
+      if (t.find("Value") != std::string::npos) hdr = static_cast<int>(i);
+    }
+    CHECK(found_cap);
+    CHECK(hdr >= 0);
+    if (hdr >= 0 && hdr + 2 < static_cast<int>(rp.lines.size())) {
+      const std::string h = line_text(rp.lines[static_cast<size_t>(hdr)]);
+      const std::string a = line_text(rp.lines[static_cast<size_t>(hdr) + 1]);
+      const std::string b = line_text(rp.lines[static_cast<size_t>(hdr) + 2]);
+      EXPECT_STR(h, "   N      Value");
+      EXPECT_STR(a, " alpha    1");
+      EXPECT_STR(b, " bb       22");
+      CHECK(h.find("N") == a.find("alpha") + 2);  // th is centred over its column
+      CHECK(h.find("Value") == a.find("1") && a.find("1") == b.find("22"));
+    }
+  }
+}
+
+void test_layout_links() {
+  PageState st;
+  const RenderedPage rp = layout_html(
+      "<a href=\"/page2\">abs</a> <a href=\"page\">rel</a> <a href=\"https://other.test/x?q=1#f\">full</a> "
+      "<a href=\"javascript:void(0)\">dead</a> <a href=\"\">empty</a> <a>no href</a>",
+      st, "http://example.com/dir/page.html", 100);
+  CHECK(rp.links.size() == 4);
+  if (rp.links.size() == 4) {
+    EXPECT_STR(rp.links[0].href, "/page2");
+    EXPECT_STR(rp.links[0].resolved, "http://example.com/page2");
+    EXPECT_STR(rp.links[1].href, "page");
+    EXPECT_STR(rp.links[1].resolved, "http://example.com/dir/page");
+    EXPECT_STR(rp.links[2].resolved, "https://other.test/x?q=1#f");
+    EXPECT_STR(rp.links[3].href, "javascript:void(0)");
+    EXPECT_STR(rp.links[3].resolved, "");
+  }
+  const PageRun* abs_run = find_run(rp, "abs");
+  const PageRun* full_run = find_run(rp, "full");
+  const PageRun* nohref = find_run(rp, "no href");
+  const PageRun* empty = find_run(rp, "empty");
+  CHECK(empty && empty->link == -1 && !empty->style.underline);  // an empty href is not a link
+  CHECK(abs_run && abs_run->link == 0 && abs_run->style.underline);
+  CHECK(full_run && full_run->link == 2 && full_run->style.underline);
+  CHECK(nohref && nohref->link == -1 && !nohref->style.underline);
+}
+
+void test_layout_controls() {
+  const std::string html =
+      "<!doctype html><html><body><form action=\"/echo\" method=\"get\">"
+      "<input type=\"text\" name=\"q\" value=\"hi\" placeholder=\"type\">"
+      "<input type=\"password\" name=\"pw\" value=\"secret\">"
+      "<input type=\"checkbox\" name=\"c\" value=\"yes\">"
+      "<input type=\"radio\" name=\"r\" value=\"1\" checked>"
+      "<input type=\"radio\" name=\"r\" value=\"2\">"
+      "<select name=\"s\"><option value=\"one\">One</option>"
+      "<option value=\"two\" selected>Two</option><option value=\"three\">Three</option></select>"
+      "<textarea name=\"t\">line1\nline2</textarea>"
+      "<input type=\"submit\" name=\"go\" value=\"Go\">"
+      "<button type=\"reset\">Clear</button>"
+      "<input type=\"hidden\" name=\"h\" value=\"7\">"
+      "<input type=\"text\" name=\"d\" value=\"off\" disabled>"
+      "</form><form action=\"https://other.test/save\" method=\"post\"></form></body></html>";
+  PageState st;
+  RenderedPage rp = layout_html(html, st, "http://example.com/dir/form.html", 100);
+
+  CHECK(rp.forms.size() == 2);
+  if (rp.forms.size() == 2) {
+    EXPECT_STR(rp.forms[0].action, "/echo");
+    EXPECT_STR(rp.forms[0].resolved_action, "http://example.com/echo");
+    EXPECT_STR(rp.forms[0].method, "get");
+    EXPECT_STR(rp.forms[1].resolved_action, "https://other.test/save");
+    EXPECT_STR(rp.forms[1].method, "post");
+  }
+  CHECK(rp.controls.size() == 11);
+  if (rp.controls.size() != 11) return;
+  CHECK(st.values.size() == 11);
+
+  const ControlInfo& q = rp.controls[0];
+  CHECK(q.kind == ControlInfo::Kind::Text);
+  EXPECT_STR(q.name, "q");
+  EXPECT_STR(q.placeholder, "type");
+  EXPECT_STR(q.default_text, "hi");
+  CHECK(q.form == 0 && !q.disabled);
+  CHECK(rp.controls[1].kind == ControlInfo::Kind::Password);
+  EXPECT_STR(rp.controls[1].default_text, "secret");
+  CHECK(rp.controls[2].kind == ControlInfo::Kind::Checkbox && rp.controls[2].value == "yes");
+  CHECK(!rp.controls[2].default_checked);
+  CHECK(rp.controls[3].kind == ControlInfo::Kind::Radio && rp.controls[3].default_checked);
+  CHECK(rp.controls[4].kind == ControlInfo::Kind::Radio && !rp.controls[4].default_checked);
+  const ControlInfo& sel = rp.controls[5];
+  CHECK(sel.kind == ControlInfo::Kind::Select);
+  CHECK(sel.options.size() == 3 && sel.option_values.size() == 3);
+  if (sel.options.size() == 3 && sel.option_values.size() == 3) {
+    EXPECT_STR(sel.options[0], "One");
+    EXPECT_STR(sel.options[1], "Two");
+    EXPECT_STR(sel.option_values[1], "two");
+    CHECK(sel.default_selected == 1);
+  }
+  const ControlInfo& ta = rp.controls[6];
+  CHECK(ta.kind == ControlInfo::Kind::Textarea);
+  EXPECT_STR(ta.default_text, "line1\nline2");
+  CHECK(rp.controls[7].kind == ControlInfo::Kind::Submit && rp.controls[7].value == "Go" && rp.controls[7].name == "go");
+  CHECK(rp.controls[8].kind == ControlInfo::Kind::Reset && rp.controls[8].value == "Clear");
+  CHECK(rp.controls[9].kind == ControlInfo::Kind::Hidden && rp.controls[9].name == "h");
+  EXPECT_STR(rp.controls[9].default_text, "7");
+  CHECK(rp.controls[10].kind == ControlInfo::Kind::Text && rp.controls[10].disabled);
+  CHECK(rp.controls[10].form == 0);
+
+  // Initial state mirrors the markup defaults.
+  EXPECT_STR(st.values[0].text, "hi");
+  CHECK(st.values[0].caret == 2);  // starts at the end of "hi"
+  EXPECT_STR(st.values[1].text, "secret");
+  CHECK(!st.values[2].checked);
+  CHECK(st.values[3].checked && !st.values[4].checked);
+  CHECK(st.values[5].selected == 1);
+  EXPECT_STR(st.values[6].text, "line1\nline2");
+  CHECK(st.focus == -1);
+
+  // Controls render as widgets using the state values; hidden ones draw nothing.
+  std::string text;
+  for (const PageLine& l : rp.lines) text += line_text(l) + "\n";
+  CHECK(text.find("[hi        ]") != std::string::npos);
+  CHECK(text.find("[\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2    ]") != std::string::npos);
+  CHECK(text.find("secret") == std::string::npos);
+  CHECK(text.find("[ ]") != std::string::npos);
+  CHECK(text.find("(\xE2\x80\xA2)") != std::string::npos);  // only the checked radio
+  CHECK(text.find("( )") != std::string::npos);
+  CHECK(text.find("[ Two \xE2\x96\xBE ]") != std::string::npos);
+  CHECK(text.find("[ line1 ") != std::string::npos);
+  CHECK(text.find("[ line2 ") != std::string::npos);
+  CHECK(text.find("[ Go ]") != std::string::npos);
+  CHECK(text.find("[ Clear ]") != std::string::npos);
+  CHECK(text.find("[off       ]") != std::string::npos);
+  CHECK(text.find(" 7 ") == std::string::npos);  // hidden input value is not drawn
+
+  // Editing state changes what the next layout shows.
+  st.values[0].text = "bye";
+  st.values[2].checked = true;
+  st.values[4].checked = true;
+  st.values[3].checked = false;
+  st.values[5].selected = 2;
+  st.values[6].text = "edited";
+  rp = layout_html(html, st, "http://example.com/dir/form.html", 100);
+  text.clear();
+  for (const PageLine& l : rp.lines) text += line_text(l) + "\n";
+  CHECK(text.find("[bye       ]") != std::string::npos);
+  CHECK(text.find("[x]") != std::string::npos);
+  CHECK(text.find("( )(\xE2\x80\xA2)") != std::string::npos);  // the second radio is now checked
+  CHECK(text.find("[ Three \xE2\x96\xBE ]") != std::string::npos);
+  CHECK(text.find("[ edited ") != std::string::npos);
+  CHECK(text.find("[hi        ]") == std::string::npos);
+
+  // Focused text field: exactly one caret run, inside the field's box.
+  const int qi = control_index(rp, "q");
+  CHECK(qi == 0);
+  st.focus = qi;
+  st.values[0].caret = 1;
+  rp = layout_html(html, st, "http://example.com/dir/form.html", 100);
+  int carets = 0;
+  std::string caret_text;
+  for (const PageLine& l : rp.lines) {
+    for (const PageRun& r : l.runs) {
+      if (r.caret) {
+        ++carets;
+        caret_text = r.text;
+        CHECK(r.control == qi && r.field_text && r.widget);
+      }
+    }
+  }
+  CHECK(carets == 1);
+  EXPECT_STR(caret_text, "y");  // caret is on the second character of "bye"
+
+  // The field keeps its width when focused and the caret sits at the end.
+  st.values[0].caret = 3;
+  rp = layout_html(html, st, "http://example.com/dir/form.html", 100);
+  carets = 0;
+  for (const PageLine& l : rp.lines) {
+    for (const PageRun& r : l.runs) {
+      if (r.caret) {
+        ++carets;
+        CHECK(r.control == qi && r.text == " ");
+      }
+    }
+  }
+  CHECK(carets == 1);
+  text.clear();
+  for (const PageLine& l : rp.lines) text += line_text(l) + "\n";
+  CHECK(text.find("[bye       ]") != std::string::npos);
+
+  // Focused textarea: the caret lands on the right row and character.
+  const int ti = control_index(rp, "t");
+  st.focus = ti;
+  st.values[6].text = "line1\nline2";
+  st.values[6].caret = 8;  // 'n' of "line2"
+  rp = layout_html(html, st, "http://example.com/dir/form.html", 100);
+  carets = 0;
+  for (const PageLine& l : rp.lines) {
+    for (const PageRun& r : l.runs) {
+      if (r.caret) {
+        ++carets;
+        CHECK(r.control == ti && r.text == "n");
+      }
+    }
+  }
+  CHECK(carets == 1);
+
+  // A focused empty field shows a blank editable cell for the caret.
+  PageState st2;
+  const RenderedPage empty_rp = layout_html(
+      "<form action=\"/e\"><input type=\"text\" name=\"e\" value=\"\"></form>", st2, "http://example.com/", 60);
+  CHECK(!empty_rp.controls.empty() && empty_rp.controls[0].kind == ControlInfo::Kind::Text);
+  st2.focus = 0;
+  st2.values[0].caret = 0;
+  const RenderedPage focused_empty = layout_html(
+      "<form action=\"/e\"><input type=\"text\" name=\"e\" value=\"\"></form>", st2, "http://example.com/", 60);
+  int empty_carets = 0;
+  for (const PageLine& l : focused_empty.lines) {
+    for (const PageRun& r : l.runs) {
+      if (r.caret) {
+        ++empty_carets;
+        CHECK(r.control == 0 && r.text == " ");
+      }
+    }
+  }
+  CHECK(empty_carets == 1);
+  CHECK(line_width(focused_empty.lines[0]) >= 12);
+}
+
 }  // namespace
 
 int main() {
@@ -1897,6 +2476,14 @@ int main() {
   test_xml_parser();
   test_svg_render();
   test_page_svg();
+  test_css_colors();
+  test_css_declarations();
+  test_css_selectors();
+  test_layout_styles();
+  test_layout_wrap_align();
+  test_layout_lists_tables();
+  test_layout_links();
+  test_layout_controls();
   test_fuzz();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
