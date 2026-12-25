@@ -4,12 +4,16 @@ A terminal web browser written from scratch in C++20. Only the OS, OpenSSL and
 zlib are used as external code; the terminal layer, input decoding, renderer and
 browser engine are own code.
 
-**Status: M2 — HTTP/1.1 client + real page loading.** btui fetches http/https
-URLs in the background (HTTP/1.1 over TCP or TLS with certificate and hostname
+**Status: M3 — HTML → DOM → text.** btui fetches http/https URLs in the
+background (HTTP/1.1 over TCP or TLS with certificate and hostname
 verification, redirects, chunked transfer, gzip/deflate, timeouts and size
-caps). A fetched page shows its HTTP status line and the response body as
-plain wrapped text; M3/M4 will replace the raw body with parsed HTML, CSS and
-layout, so links, forms and scripts do not work yet. The tab bar, toolbar
+caps) and turns HTML into readable visible text: charset detection (HTTP
+header, BOM, `<meta charset>`, windows-1252 fallback), HTML entities, a
+WHATWG-style tokenizer and a simplified tree builder, then text extraction
+with structure (headings, paragraphs, lists, tables, preformatted text;
+scripts, styles, templates and comments hidden). Non-HTML responses are
+shown raw. M4 will add CSS and layout, so links, forms and scripts do not
+work yet. The tab bar, toolbar
 (back / forward / reload), address + search bar, settings menu, keyboard/mouse
 page cursor with text selection and clipboard copy, wheel scrolling and the
 page input-capture model (Shift+Esc releases it) all work. Target and roadmap:
@@ -33,15 +37,16 @@ A sanitizer build (ASan + UBSan) is available with `-DBTUI_SANITIZE=ON`.
 ## Command line
 
 ```sh
-./build/btui --dump example.com      # print the raw response body to stdout
+./build/btui --dump example.com      # print the visible page text to stdout
 ./build/btui --dump http://127.0.0.1:8000/ --timeout 5
 ```
 
-`--dump URL` fetches a URL and writes the raw response bytes to stdout without
-HTML processing. A bare host gets `https://`; `localhost`, `127.x` and `[::1]`
-get `http://`. It exits 0 for any HTTP response (including 4xx/5xx) and 1 for
-network or URL errors, printing `btui: <message>` to stderr. `--timeout SEC`
-(1–3600) sets the connect, idle and total timeouts for `--dump`.
+`--dump URL` fetches a URL and writes the page to stdout: visible text for
+HTML/XHTML (decoded, entities expanded, hidden elements dropped), and the raw
+response bytes for anything else. A bare host gets `https://`; `localhost`,
+`127.x` and `[::1]` get `http://`. It exits 0 for any HTTP response (including
+4xx/5xx) and 1 for network or URL errors, printing `btui: <message>` to stderr.
+`--timeout SEC` (1–3600) sets the connect, idle and total timeouts for `--dump`.
 
 ## Keys
 
@@ -79,11 +84,15 @@ Address-bar URLs and the optional start URL are fetched on a background
 thread while the UI stays responsive; the page shows `Loading…` until the
 response arrives. A finished page starts with an
 `HTTP <status> <reason> · <content-type> · <N> bytes` line, followed by the
-decoded body (chunked transfer, gzip/deflate, redirects, TLS and caps are
-handled by the client). Until M3/M4 the body is shown as plain text: control
-characters and invalid UTF-8 are replaced before anything reaches the
-terminal, lines are word-wrapped to the page width, and very long responses
-are cut off with a truncation note. HTTP error statuses (4xx/5xx) appear as
+page text (chunked transfer, gzip/deflate, redirects, TLS and caps are handled
+by the client). HTML responses are decoded (HTTP charset, BOM, `<meta
+charset>`, windows-1252 fallback), parsed and shown as visible text: headings,
+paragraphs, lists, tables and preformatted text keep their structure while
+scripts, styles, templates, comments and attributes are dropped; the tab
+title comes from `<title>`. Non-HTML responses (such as `text/plain`) are
+shown raw. Control characters and invalid UTF-8 are replaced before anything
+reaches the terminal, lines are word-wrapped to the page width, and very long
+responses are cut off with a truncation note. HTTP error statuses (4xx/5xx) appear as
 pages with their body; network failures (DNS, connection, TLS, timeout,
 protocol, size caps, too many redirects) show an error page. Back/forward
 reuse the stored document without refetching, `r` refetches it, and the
@@ -129,24 +138,35 @@ enabling it in their settings.
 ## Tests
 
 ```sh
-ctest --test-dir build --output-on-failure        # runs unit_url, tui_smoke, http_smoke
+ctest --test-dir build --output-on-failure        # unit_url, unit_html, tui_smoke, http_smoke, html_smoke
 # or directly, optionally against another build:
 python3 tests/tui_smoke.py ./build/btui
 BTUI_BIN=./build-asan/btui python3 tests/tui_smoke.py
 python3 tests/http_smoke.py ./build/btui          # local servers only, no internet
+python3 tests/html_smoke.py ./build/btui          # HTML pipeline via --dump, local server only
 python3 tests/http_real.py ./build/btui           # 13 public HTTPS sites, needs network
 ```
 
 - `tests/unit_url.cpp` — URL parser unit checks.
+- `tests/unit_html.cpp` — HTML engine unit and fuzz checks: entities, charset
+decoding (UTF-8, UTF-16, 26 single-byte encodings), charset sniffing,
+tokenizer states, tree builder, text extraction, page sniffing and random
+malformed-input fuzzing with invariants.
 - `tests/tui_smoke.py` drives the real binary on a pseudo-terminal, parses its
   ANSI output into a cell grid with text, reverse-video and background
   attributes, and checks the rendered screen: chrome, keys, mouse, cursor,
   selection/copy, wheel scrolling, lock badge and Shift+Esc, resize, themes,
   signals, terminal restore, and page loading against an in-process HTTP
   server (loading state, body text, 404, error page, cached back/forward,
-  reload, navigating away mid-load, control-character sanitization).
+  reload, navigating away mid-load, control-character sanitization, HTML
+  visible text/entities/lists/tables/pre, `<title>` in the tab bar, meta
+  charset decoding).
 - `tests/http_smoke.py` runs btui's `--dump` against local raw TCP/TLS test
   servers: requests, redirects, chunked, gzip/deflate, caps, timeouts,
   malformed responses, CLI errors, and TLS trust/hostname/SNI checks.
+- `tests/html_smoke.py` runs `--dump` against a local server and checks the
+  HTML pipeline end to end: visible text and structure, script/style/template/
+  comment hiding, MIME sniffing, transport/BOM/meta/fallback charsets, entity
+  decoding, malformed markup, deep nesting and large inputs.
 - `tests/http_real.py` fetches public HTTPS sites over the real internet and
-  requires HTTP 2xx with a non-empty body; it is not part of CTest.
+  requires HTTP 2xx with sensible extracted text; it is not part of CTest.

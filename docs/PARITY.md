@@ -10,7 +10,7 @@ Status values: `todo` · `partial` · `done`
 
 | Area | v1.0 target (PLAN.md) | Status | Release | Notes |
 |------|-----------------------|--------|---------|-------|
-| HTML tree construction & DOM | WHATWG HTML complete, DOM Living Standard | todo | v0.1 → v0.5 | simplified builder until v0.5 |
+| HTML tree construction & DOM | WHATWG HTML complete, DOM Living Standard | partial | v0.1 → v0.5 | v0.1 (M3): charset sniffing (HTTP/BOM/meta/windows-1252 fallback, 26 single-byte encodings, UTF-8/UTF-16), full entity set, WHATWG tokenizer, simplified tree builder (implied end tags, tables + foster parenting, RCDATA/RAWTEXT/script data, SVG/MathML foreign content, template/noscript hiding), visible-text extraction; no adoption agency or active-formatting reconstruction, no SVG attribute case adjustment, no XML parser, no CSS/layout yet |
 | Shadow DOM, custom elements, templates | complete | todo | v0.5 / v0.7 | |
 | CSS core (selectors, cascade, box model, flex, tables, floats, positioning) | CSS 2024: layout-affecting subset | todo | v0.2 | |
 | CSS grid, multicol, bidi, logical props | complete | todo | v0.5 | subgrid tier 3 |

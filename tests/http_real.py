@@ -2,7 +2,8 @@
 """Real-network checks for btui's HTTP client (--dump).
 
 Fetches a handful of public HTTPS sites over the real internet and requires
-every one to come back as HTTP 2xx with a non-empty body. Needs network
+every one to come back as HTTP 2xx with sensible extracted text (--dump
+prints visible text for HTML, the raw body for anything else). Needs network
 access and working system trust store; not part of the default CTest run.
 
     python3 tests/http_real.py ./build/btui
@@ -16,8 +17,8 @@ import tempfile
 BTUI = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.abspath("build/btui")
 
 SITES = [
-    ("https://example.com/", b"Example Domain"),
-    ("https://example.org/", b"Example Domain"),
+    ("https://example.com/", b"This domain is for use in documentation"),
+    ("https://example.org/", b"This domain is for use in documentation"),
     ("https://www.iana.org/", None),
     ("https://www.gnu.org/", None),
     ("https://www.kernel.org/", None),
@@ -26,7 +27,7 @@ SITES = [
     ("https://news.ycombinator.com/", None),
     ("https://www.rfc-editor.org/", None),
     ("https://en.wikipedia.org/wiki/HTTP", None),
-    ("https://www.example.net/", b"Example Domain"),
+    ("https://www.example.net/", b"This domain is for use in documentation"),
     ("https://httpbin.org/gzip", None),
     ("https://httpbingo.org/redirect/1", None),
 ]
@@ -69,7 +70,7 @@ def main():
             body_ok = p.returncode == 0 and len(p.stdout) >= 100
             needle_ok = needle is None or needle in p.stdout
             detail = f"code={p.returncode} bytes={len(p.stdout)} err={err!r} log={log.strip()[-160:]!r}"
-            check(f"{url} -> HTTP 2xx with body", bool(status_ok) and body_ok and needle_ok, detail)
+            check(f"{url} -> HTTP 2xx with text", bool(status_ok) and body_ok and needle_ok, detail)
     print(f"\nRESULT: http_real {passed} passed, {failed} failed")
     return 1 if failed else 0
 

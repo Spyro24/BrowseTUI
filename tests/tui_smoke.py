@@ -202,6 +202,11 @@ def check(cond, msg):
 def menu_dump(s):
     return s.g.dump(rows=range(2, 14))
 
+def is_example_tab(t):
+    # example.com's <title> is "Example Domain"; without a title (or offline)
+    # the tab falls back to the host name.
+    return 'example.com' in t or 'Example Domain' in t
+
 # ---------------------------------------------------------------- main flow
 s = Session()
 s.read(0.6)
@@ -233,22 +238,22 @@ check('btui://newtab' in s.g.text(1), 'Esc cancels editing and restores the URL'
 s.send('\x0c', 0.2)
 s.send('example.com', 0.15)
 s.send('\r', 0.3)
-check('example.com' in s.g.text(0), 'navigating sets the tab title')
+check(is_example_tab(s.g.text(0)), 'navigating sets the tab title')
 check('https://example.com' in s.g.text(1), 'bare host is normalized to https')
 check('https://example.com' in s.g.dump(rows=range(2, 6)), 'page area shows the new URL')
 s.send('\x1b[1;3D', 0.25)                   # Alt-Left
 check('New Tab' in s.g.text(0) and 'btui://newtab' in s.g.text(1), 'Alt-Left goes back')
 s.send('\x1b[1;3C', 0.25)                   # Alt-Right
-check('example.com' in s.g.text(0), 'Alt-Right goes forward')
+check(is_example_tab(s.g.text(0)), 'Alt-Right goes forward')
 s.send('H', 0.2); check('New Tab' in s.g.text(0), 'H goes back')
-s.send('L', 0.2); check('example.com' in s.g.text(0), 'L goes forward')
-s.send('r', 0.2); check('example.com' in s.g.text(0), 'r reloads')
+s.send('L', 0.2); check(is_example_tab(s.g.text(0)), 'L goes forward')
+s.send('r', 0.2); check(is_example_tab(s.g.text(0)), 'r reloads')
 
 # tabs
 s.send('t', 0.25)
 check(s.g.text(0).count('×') == 2 and 'New Tab' in s.g.text(0), 't opens a new active tab')
 s.send('1', 0.2)
-check('example.com' in s.g.text(0).split('×')[0], '1 switches to tab 1')
+check(is_example_tab(s.g.text(0).split('×')[0]), '1 switches to tab 1')
 s.send('2', 0.2)
 check('New Tab' in s.g.text(0), '2 switches to tab 2')
 s.send('T', 0.2)                            # reopen with nothing closed: no-op
@@ -260,7 +265,7 @@ s.send('terminal browser', 0.15)
 s.send('\r', 0.3)
 check('duckduckgo.com/?q=terminal+browser' in s.g.text(1), 'plain query searches with DuckDuckGo')
 s.send('x', 0.3)                            # close tab 2 -> tab 1 active
-check(s.g.text(0).count('×') == 1 and 'example.com' in s.g.text(0), 'x closes the active tab')
+check(s.g.text(0).count('×') == 1 and is_example_tab(s.g.text(0)), 'x closes the active tab')
 s.send('T', 0.25)                           # reopen closed tab (search tab) after current
 check(s.g.text(0).count('×') == 2, 'T reopens the closed tab')
 
@@ -471,6 +476,27 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
         elif path == '/evil':
             body = b'evil \x1b[31mRED\x1b[0m \x07 end\ninvalid \xff\xfe bytes\nwide \xe4\xb8\xad\xe6\x96\x87 ok\n'
             self.reply(200, body)
+        elif path == '/html':
+            body = ('<!doctype html><html><head><title>Local &amp; HTML</title>'
+                    '<style>body { color: red; }</style>'
+                    '<script>var x = "<p>not text</p>";</script></head>'
+                    '<body><h1>Heading One</h1>'
+                    '<p>First paragraph with <b>bold</b> and &copy; entity.</p>'
+                    '<p>Second paragraph<br>with a break.</p>'
+                    '<ul><li>alpha<li>beta</ul>'
+                    '<table><caption>Grid</caption>'
+                    '<tr><th>Name<th>Value<tr><td>a<td>1<tr><td>b<td>2</table>'
+                    '<pre>  pre line\n    indented</pre>'
+                    '<!-- a comment that must not show --></body></html>').encode('utf-8')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/html-latin1':
+            body = (b'<html><head><meta charset="windows-1252"><title>Caf\xe9 page</title></head>'
+                    b'<body><p>caf\xe9 \x93quoted\x94</p></body></html>')
+            self.reply(200, body, 'text/html')
+        elif path == '/html-evil':
+            body = (b'<html><head><title>bad \x1b[31m title</title></head>'
+                    b'<body><p>safe \x1b[31mRED\x1b[0m end</p></body></html>')
+            self.reply(200, body, 'text/html')
         elif path == '/chunked':
             self.send_response(200)
             self.send_header('Content-Type', 'text/plain')
@@ -576,6 +602,34 @@ check('\u4e2d\u6587' in ev, 'valid UTF-8 text in the body is kept')
 goto(s, '%s/chunked' % BASE)
 check(wait_for(s, lambda: 'chunk three' in page_text(s)), 'chunked response body is displayed')
 check('chunk one chunk two chunk three' in page_text(s), 'chunked body is reassembled')
+
+# g2) HTML pages: visible text, extracted <title>, entities, lists, tables, pre
+goto(s, '%s/html' % BASE)
+check(wait_for(s, lambda: 'Heading One' in page_text(s)), 'HTML page shows its visible text')
+ht = page_text(s)
+check('text/html' in s.g.text(2) and 'HTTP 200 OK' in s.g.text(2), 'HTML page keeps the HTTP status line with its content type')
+check('First paragraph with bold and \u00a9 entity.' in ht, 'inline tags are stripped and entities decoded')
+check('Second paragraph' in ht and 'with a break.' in ht, 'paragraph text and <br> break are shown')
+check('\u2022 alpha' in ht and '\u2022 beta' in ht, 'list items are marked with bullets')
+check('Name | Value' in ht and 'a | 1' in ht and 'b | 2' in ht, 'table rows are rendered as cell | cell')
+check('pre line' in ht and 'indented' in ht, 'preformatted text is shown')
+check('not text' not in ht and 'color: red' not in ht and 'a comment' not in ht, 'script, style and comment content is dropped')
+check('Local & HTML' in s.g.text(0), 'tab title comes from the <title> element')
+check('Local & HTML' not in ht, 'the title is not repeated in the page body')
+
+# meta charset decoding in the browser
+goto(s, '%s/html-latin1' % BASE)
+check(wait_for(s, lambda: 'caf\u00e9' in page_text(s)), 'windows-1252 page decodes through the meta charset')
+check('caf\u00e9 \u201cquoted\u201d' in page_text(s), 'C1 punctuation is decoded from windows-1252')
+check('Caf\u00e9 page' in s.g.text(0), 'tab title is decoded with the page charset')
+
+# control bytes in an HTML title and body are sanitized
+raw_mark = len(s.raw)
+goto(s, '%s/html-evil' % BASE)
+check(wait_for(s, lambda: 'RED' in page_text(s) and 'safe' in page_text(s)), 'HTML page with control bytes is displayed')
+check('end' in page_text(s), 'text after a control byte survives')
+check(b'\x1b[31m' not in s.raw[raw_mark:] and b'\x07' not in s.raw[raw_mark:], 'raw escape bytes in HTML title/body never reach the terminal')
+check('bad' in s.g.text(0), 'tab title containing an escape byte still renders as text')
 os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 
 # h) URL given on the command line loads at startup

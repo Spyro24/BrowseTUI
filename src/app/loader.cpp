@@ -15,6 +15,8 @@ std::shared_ptr<LoadJob> start_fetch(const std::string& url) {
     if (res) {
       fr.ok = true;
       fr.response = *res;
+      const std::string* ct = fr.response.header("content-type");
+      fr.page = html::parse_page(fr.response.body, ct != nullptr ? std::string_view(*ct) : std::string_view());
     } else {
       fr.error = res.error();
     }

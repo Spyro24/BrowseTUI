@@ -623,6 +623,10 @@ std::string Browser::page_title_from_url(const std::string& url) {
 }
 
 std::string Browser::tab_title(size_t idx) const {
+  const HistoryEntry& e = tabs_[idx].entry();
+  if (e.doc != nullptr && e.doc->ok && e.doc->page.is_html && !e.doc->page.title.empty()) {
+    return sanitize_page_line(e.doc->page.title);
+  }
   return page_title_from_url(tabs_[idx].url());
 }
 
@@ -1790,14 +1794,19 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
   }
   constexpr size_t kMaxDocLines = 20000;
   bool truncated = false;
-  const std::vector<std::string> body_lines = body_to_page_lines(r.body, layout_.page_tw, kMaxDocLines, truncated);
+  const std::string_view shown = d.page.is_html ? std::string_view(d.page.text) : std::string_view(r.body);
+  if (d.page.is_html && shown.empty()) {
+    add("The page has no visible text.", p.page_dim);
+    return;
+  }
+  const std::vector<std::string> body_lines = body_to_page_lines(shown, layout_.page_tw, kMaxDocLines, truncated);
   for (const std::string& ln : body_lines) {
     if (ln.empty()) blank();
     else add(ln, p.page);
   }
   if (truncated) {
     blank();
-    add("… (response truncated for display)", p.page_dim);
+    add(d.page.is_html ? "… (page truncated for display)" : "… (response truncated for display)", p.page_dim);
   }
 }
 

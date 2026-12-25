@@ -959,7 +959,7 @@ is the living definition of progress: each release updates it.
 | M0 | **Skeleton** — CMake/Ninja, sanitizer option, flags, `--version/--help/--dump` stubs, logging, git | 0.5 d · **done** | `cmake --build build` produces `btui` |
 | M1 | **Terminal layer** — termios guard, key decoding, resize, cell grid, diffed SGR, restore on panic/signal; demo screen | 1.5–2 d · **done** | resize, wide chars, Ctrl-C/kill leave the terminal clean |
 | M2 | **HTTP/1.1 client** — URL, plain GET, TLS, redirects, chunked, gzip, timeouts, caps, error taxonomy; `--dump` prints raw body | 2–3 d · **done** | 10 real HTTPS sites + local server cases pass |
-| M3 | **HTML → DOM → text** — charset, entities, tokenizer, simplified tree builder; `--dump` prints visible text | 2–3 d | sensible text for 10 real sites; fuzz clean under ASan |
+| M3 | **HTML → DOM → text** — charset, entities, tokenizer, simplified tree builder; `--dump` prints visible text | 2–3 d · **done** | sensible text for 10 real sites; fuzz clean under ASan |
 | M4 | **Layout + page view** — minimal style (UA sheet, inline declarations, presentational hints) behind the interface the CSS engine later implements | 2–3 d | fixtures + 5 real articles render/wrap; golden tests |
 | M5 | **Links, navigation, address bar** — focus/follow, relative URLs, back/forward/reload, fragments, editing, error pages | 2 d | a static docs site browsable start to finish |
 | M6 | **Tabs, history, find, config, themes** | 2 d | comfortable daily use on simple sites |
@@ -1320,13 +1320,15 @@ Platform code lives only under `src/platform/<os>/`; everything else includes
 ## 17. Immediate next steps
 1. Read §1.1 and answer §14.12 — especially decision 3 (accept the multi-year
    commitment, or set an earlier release as the planned stopping point).
-2. M1 and M2 are done: terminal layer and chrome, page-view groundwork, and
-   the HTTP/1.1 client (own URL parser, TCP/TLS with system trust and
-   hostname/IP verification, redirects, chunked, gzip/deflate, timeouts and
-   size caps, error taxonomy, `--dump`/`--timeout`). The browser now loads
-   http/https pages in the background and shows the fetched raw body as
-   wrapped, sanitized plain text with a status line, loading page, error page
-   and cached back/forward. Start M3 (HTML → DOM → text): charset, entities,
-   tokenizer, simplified tree builder; then make `--dump` print visible text.
+2. M1–M3 are done: terminal layer and chrome; the HTTP/1.1 client (own URL
+   parser, TCP/TLS with system trust and hostname/IP verification, redirects,
+   chunked, gzip/deflate, timeouts and size caps, error taxonomy,
+   `--dump`/`--timeout`); and the HTML pipeline (charset sniffing + legacy
+   decoders, entities, WHATWG tokenizer, simplified tree builder, text
+   extraction with structure). `--dump` and the page view now show visible
+   text, and the tab bar uses `<title>`. Start M4 (layout + page view): put a
+   minimal style engine behind the renderer interface — UA sheet, inline
+   declarations, presentational hints — so blocks, inline runs, lists, tables
+   and images get a laid-out page instead of plain wrapped text.
 3. Keep `docs/PARITY.md` (already created from the §1 table, rewritten for this target)
    updated in every release commit.

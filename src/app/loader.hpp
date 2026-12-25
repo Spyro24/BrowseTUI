@@ -4,6 +4,7 @@
 #include <mutex>
 #include <string>
 
+#include "html/page.hpp"
 #include "net/error.hpp"
 #include "net/http1.hpp"
 
@@ -14,6 +15,7 @@ struct FetchResult {
   bool ok = false;
   net::Response response;  // valid when ok
   net::Error error;        // valid when !ok
+  html::PageContent page;  // parsed HTML view of response.body when it is HTML
 };
 
 // One in-flight fetch, shared between the UI thread and the fetch thread.

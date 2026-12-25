@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "app/browser.hpp"
+#include "html/page.hpp"
 #include "log.hpp"
 #include "net/http1.hpp"
 #include "term/screen.hpp"
@@ -27,7 +28,8 @@ Usage:
 Options:
   -h, --help          Show this help and exit
   -V, --version       Show version and exit
-      --dump URL      Fetch URL and print the raw response body to stdout
+      --dump URL      Fetch URL and print the page to stdout: visible text for
+                      HTML, the raw body for anything else
                       (a bare host gets https://; localhost / 127.x get http://)
       --timeout SEC   Network timeout for --dump: connect, idle and total
                       (whole seconds, default 30)
@@ -159,7 +161,11 @@ int main(int argc, char** argv) {
     }
     btui::log::info("dump " + res->url.serialize() + " -> HTTP " + std::to_string(res->status) + " (" +
                     std::to_string(res->body.size()) + " bytes)");
-    if (!res->body.empty()) std::fwrite(res->body.data(), 1, res->body.size(), stdout);
+    const std::string* ct = res->header("content-type");
+    const btui::html::PageContent page =
+        btui::html::parse_page(res->body, ct != nullptr ? std::string_view(*ct) : std::string_view());
+    const std::string_view out = page.is_html ? std::string_view(page.text) : std::string_view(res->body);
+    if (!out.empty()) std::fwrite(out.data(), 1, out.size(), stdout);
     std::fflush(stdout);
     return 0;
   }
