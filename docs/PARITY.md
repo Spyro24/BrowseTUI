@@ -1,59 +1,81 @@
 # BTUI — feature parity matrix (living definition of done for v1.0)
 
-Every row is either **Done** or listed as an **exception** with a reason. Update this
-file in the same commit as the release that changes a row. Sources of truth for
-"done": the relevant milestone gate in `PLAN.md` §13 plus the spec-suite pass rates
-listed below the table.
+Every row is either **in target** (`todo` / `partial` / `done`) with the release that
+delivers it, or belongs to the **External boundary** at the bottom (things that are
+proprietary or live outside the browser). Update this file in the same commit as the
+release that changes a row. Sources of truth for "done": the relevant milestone gate in
+`PLAN.md` §13 plus the spec-suite pass rates listed below the table.
 
-Status values: `todo` · `partial` · `done` · `exception` · `n/a`
+Status values: `todo` · `partial` · `done`
 
-| Area | v1.0 target (PLAN.md) | Status | Release | Notes / exception |
-|------|-----------------------|--------|---------|-------------------|
+| Area | v1.0 target (PLAN.md) | Status | Release | Notes |
+|------|-----------------------|--------|---------|-------|
 | HTML tree construction & DOM | WHATWG HTML complete, DOM Living Standard | todo | v0.1 → v0.5 | simplified builder until v0.5 |
 | Shadow DOM, custom elements, templates | complete | todo | v0.5 / v0.7 | |
 | CSS core (selectors, cascade, box model, flex, tables, floats, positioning) | CSS 2024: layout-affecting subset | todo | v0.2 | |
 | CSS grid, multicol, bidi, logical props | complete | todo | v0.5 | subgrid tier 3 |
-| CSS animations, transitions, Web Animations | complete | todo | v0.2 → v0.5 | cell-affecting properties only (see PLAN 7.6) |
-| CSS media & container queries | complete | todo | v0.2 / v0.5 | features mapped per PLAN 7.2 |
-| CSS visual effects | mapping table | todo | v0.2+ | radius, shadows, gradients, filters, 3D transforms: approximated or ignored — documented |
+| CSS animations, transitions, Web Animations | complete | todo | v0.2 → v0.5 | cell-affecting properties only (PLAN §7.6) |
+| CSS media & container queries | complete | todo | v0.2 / v0.5 | features mapped per PLAN §7.2 |
+| CSS visual effects | mapping table | todo | v0.2+ | radius, shadows, gradients, filters, 3D transforms: approximated per §7.6 |
 | JavaScript language | ECMAScript 2024 complete | todo | v0.3 → v0.5 | core at v0.3, full at v0.5 |
 | JavaScript built-ins & Intl | ES2024 + ECMA-402 | todo | v0.3 → v0.5 | CLDR subset |
 | RegExp | ES2024 (v flag, lookbehind, \p) | todo | v0.3 → v0.5 | |
 | Modules & eval | import/export, import maps, eval/new Function | todo | v0.5 | CSP-gated |
-| WebAssembly | wasm 1.0 interpreter + proposals | todo | v0.8 | no JIT; SIMD tier 3; no threads |
+| WebAssembly | wasm 1.0 interpreter + proposals | todo | v0.9 | interpreter, no JIT; SIMD/threads tier 3 (post-v1.0) |
 | Web APIs: DOM/HTML/CSSOM/events | see PLAN §10 | todo | v0.4 → v0.5 | |
-| Web APIs: fetch, XHR, streams, WebSocket, SSE | complete | todo | v0.4 → v0.8 | |
+| Web APIs: fetch, XHR, streams, WebSocket, SSE, WebTransport | complete | todo | v0.4 → v0.9 | |
 | Web APIs: workers, service workers, IndexedDB, storage | complete | todo | v0.5 → v0.7 | SAB only under cross-origin isolation |
-| Web APIs: Canvas 2D, static SVG, Web Animations | complete | todo | v0.8 | bitmap-font canvas text |
-| Web APIs: WebGL/WebGPU | — | exception | — | no GPU in a terminal browser |
-| Web APIs: WebRTC, media capture | — | exception | — | no camera/microphone |
-| Web APIs: device APIs (BT, USB, Serial, HID, MIDI, sensors, geolocation) | — | exception | — | no hardware access |
-| Web APIs: payments, WebAuthn, credentials | — | exception | — | password manager instead |
-| Web APIs: Push, Notifications daemon | — | exception | — | in-session notifications only |
-| Media: `<audio>`/`<video>` | external player handoff | todo | v0.8 | no in-terminal decode, MSE, EME/DRM |
-| Graphics: images (PNG/JPEG/GIF/WebP/BMP/ICO) | own decoders + sixel/kitty/iTerm2/half-block | todo | v0.8 | AVIF tier 3 / exception |
-| SVG | static rendering subset | todo | v0.8 | no filters, no SMIL |
+| Web APIs: Canvas 2D, SVG, Web Animations | complete | todo | v0.8 | real font stack (TTF/OTF parser, rasterizer, shaper), not a bitmap font |
+| Graphics: images (PNG/JPEG/GIF/WebP/BMP/ICO/AVIF) | own decoders + pixel layers | todo | v0.8 | AV1/intra decoder for AVIF is own code |
+| Graphics: terminal output | kitty / sixel / iTerm2 / half-block | todo | v0.8 | resolution/fps bounded by the terminal link |
+| Graphics: WebGL 1/2 | own CPU software rasterizer | todo | v0.9 | GLSL ES compiler, shaders, textures, FBOs, extensions |
+| Graphics: WebGPU | own CPU software backend | todo | v0.9 | WGSL compiler, render + compute, adapters report CPU adapter |
+| Fonts & shaping | TrueType/OpenType, shaping, fallback, subsetting | todo | v0.8 | full stack; Indic tier 2 |
+| Media: `<audio>`/`<video>` | in-terminal playback by own media engine | todo | v0.8 | demuxers MP4/WebM/Ogg/WAV/FLAC/MP3/TS; own FLAC/Opus/Vorbis/PCM/VP8/VP9/AV1 |
+| Media: MSE, Web Audio API, WebCodecs | complete | todo | v0.8 | audio through OS sink (ALSA/PipeWire/WASAPI/CoreAudio) |
+| Media: H.264/AAC/HEVC/MP3 | optional system codec backend | todo | v0.8 | plug-in loaded at runtime; see External boundary |
+| EME / DRM | EME API + ClearKey + CDM plug-in ABI | todo | v0.8 | user-supplied licensed CDM; see External boundary |
+| WebRTC: PeerConnection, ICE/STUN/TURN, DTLS, SRTP, data channels | complete | todo | v0.10 | interop tested against a reference peer |
+| WebRTC: getUserMedia, getDisplayMedia, device enumeration, tracks | complete | todo | v0.10 | V4L2/ALSA, X11/xdg-desktop-portal, DXGI, AVFoundation |
+| Device APIs (Bluetooth, USB, Serial, HID, MIDI, Geolocation, sensors, Battery, Network Info, Idle/Wake Lock, Vibration, Contact Picker, File System Access, Speech) | complete | todo | v0.10 | real OS interfaces; permission prompts |
+| Payments (Payment Request, Payment Handler) & Credential Management | complete | todo | v0.10 | FedCM tier 2 |
+| WebAuthn / passkeys | complete | todo | v0.10 | CTAP2 USB HID/NFC/BLE, TPM 2.0 and platform authenticators, attestation |
+| Push & notifications | complete | todo | v0.10 | Push API + own push service tier 2; terminal OSC / desktop notifications |
 | MathML | linear text approximation | todo | v0.5 | documented approximation |
 | Download manager | complete | todo | v0.4 → v0.6 | |
 | History, bookmarks, find, zoom, reader mode | complete | todo | v0.4 | |
 | Tabs, session restore, crash recovery, tab search | complete | todo | v0.1 → v0.9 | tab groups tier 2 |
 | Private windows | complete | todo | v0.4 | |
-| Passwords & autofill | complete | todo | v0.7 | |
-| Extensions | own WebExtensions-shaped API | todo | v0.7 | Chrome/Firefox extensions not loadable — exception |
-| Devtools (elements, console, debugger, network, storage, perf) | complete | todo | v0.7 | |
-| Sync | self-hosted, E2EE | todo | v0.9 | no hosted service |
+| Passwords & autofill | complete | todo | v0.7 | encrypted vault |
+| Extensions: unmodified Chrome & Firefox WebExtensions | compatibility host (chrome.*/browser.*, MV2+MV3) | todo | v0.11 (host v0.7) | measured by corpus harness → docs/EXTENSIONS.md; unsupported APIs named |
+| PDF reader & AcroForm | complete (own PDF engine) | todo | v0.11 | pages as pixel layers + text layer |
+| PDF writer & printing | real paged layout, print preview, system printer | todo | v0.11 | lp/CUPS, Windows spooler, "Save as PDF" |
+| Devtools: elements, console, debugger, network, storage, perf | complete | todo | v0.7 → v0.11 | HTTP/2/3 + WS frames, workers, heap, animation inspector |
+| Sync | self-hosted, E2EE | todo | v0.13 | no hosted service |
 | Networking: HTTP/1.1, HTTP/2 | complete | todo | v0.1 / v0.6 | |
-| Networking: HTTP/3 + QUIC | complete | todo | v0.8 | requires OpenSSL ≥ 3.5 or own TLS 1.3 layer |
+| Networking: HTTP/3 + QUIC | complete | todo | v0.9 | requires OpenSSL ≥ 3.5 or own TLS 1.3 layer |
 | Networking: proxy (HTTP CONNECT, SOCKS5, PAC), DoH, cache | complete | todo | v0.5 → v0.8 | PAC evaluated with own JS engine |
 | Security: TLS, cert validation, HSTS | complete | todo | v0.2 → v0.7 | |
 | Security: SOP, CORS, CSP 3, mixed content, frame protections | complete | todo | v0.6 | |
-| Security: multi-process site isolation + seccomp sandbox | complete | todo | v0.6 → v0.7 | single-process before v0.6, documented |
+| Security: multi-process site isolation + sandbox | complete | todo | v0.6 → v0.7 | seccomp+namespaces on Linux, AppContainer+job objects on Windows |
 | Security: permissions, site-data manager, Clear-Site-Data | complete | todo | v0.6 / v0.7 | |
 | Privacy: tracking protection, 3rd-party cookie blocking, HTTPS-first, GPC/DNT | complete | todo | v0.7 | |
 | Shell: internal pages (btui://), settings, search engines, command palette, mouse | complete | todo | v0.4 | |
-| Printing | export text / Markdown / HTML | todo | v0.4 | no PDF layout engine — exception |
 | Accessibility: keyboard-only operation, themes, reduced motion | complete | todo | throughout | |
-| Windows / macOS native | — | exception | — | Linux primary; macOS later; Windows via WSL only |
+| Platforms: Linux | complete | todo | v0.1 → v0.12 | primary platform |
+| Platforms: macOS | complete | todo | v0.9 | platform backend, packaging, CI |
+| Platforms: Windows (native) | complete | todo | v0.12 | ConPTY, IOCP, WASAPI, WinUSB, AppContainer, TPM/Windows Hello, spooler |
+| Packaging & installers | complete | todo | v0.12 → v0.13 | deb/rpm/tarball/Homebrew/MSI/MSIX, man page |
+
+## External boundary (the only things not implemented here)
+
+| Item | Why | What BTUI provides |
+|------|-----|--------------------|
+| Commercial DRM CDM binaries (Widevine, PlayReady, FairPlay) | proprietary, licensed from their owners; cannot be written or redistributed in this repo | complete EME API + ClearKey CDM + CDM plug-in ABI/loader; the user supplies a licensed CDM at runtime |
+| H.264/AAC/HEVC/MP3 decoders | patent-encumbered formats | open codecs (VP8/VP9/AV1/Opus/Vorbis/FLAC/PCM) in-repo; optional runtime plug-in to a system codec backend (GStreamer/FFmpeg/Media Foundation) |
+| Native-messaging hosts | external binaries installed by the user, as in every browser | complete `nativeMessaging` API + host manifest + stdio protocol |
+| Remote servers (websites, STUN/TURN, push service, sync server, certificate authorities) | not part of the browser | clients for all of them; push service and sync server are self-hostable parts of this repo/plan |
+| Codec/DRM patent licences | legal, not technical | documented in README |
 
 ## Conformance reports (filled at each release)
 
@@ -62,12 +84,19 @@ Status values: `todo` · `partial` · `done` · `exception` · `n/a`
 | test262 | ES2024 manifest | not yet run |
 | test262 Intl | ECMA-402 manifest | not yet run |
 | html5lib-tests | tree construction | not yet run |
-| WPT subset | DOM, HTML, CSS, URL, encoding, fetch, streams, workers | not yet run |
+| WPT subset | DOM, HTML, CSS, URL, encoding, fetch, streams, workers, WebRTC, WebAuthn, payments | not yet run |
 | wasm spec tests | wasm 1.0 + supported proposals | not yet run |
+| WebGL conformance suite (subset) | v0.9 gate | not yet run |
+| WebGPU CTS (subset) | v0.9 gate | not yet run |
+| Media codec conformance vectors | v0.8 gate | not yet run |
+| PDF corpus (pdf.js test set subset) + text extraction F1 | v0.11 gate | not yet run |
+| Extension corpus harness | v0.11 gate → docs/EXTENSIONS.md | not yet run |
 
-## Exception policy
+## Policy
 
-An exception must state (1) why the feature is out of reach for a terminal browser
-built from scratch, (2) the substitute users get, if any, and (3) where the README
-mentions it. Exceptions are reviewed at v1.0 sign-off; nothing else may be silently
-omitted.
+Nothing is "not planned". Every row above is in target with a release. A row may be
+`partial` only while its release is in progress; at its release gate it is either
+`done` (conformance numbers published) or the gap is entered in the External boundary
+table with a stated reason. Nothing may be silently omitted, and an API that is absent
+from a build reports itself by name in the console/devtools. This file is reviewed at
+v1.0 sign-off.

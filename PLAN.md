@@ -5,58 +5,86 @@ in this repo. Only the OS, OpenSSL and zlib are linked from outside.
 
 ## 1. Target: modern-browser feature parity
 
-This revision raises the goal: **v1.0 is a browser whose feature set matches a modern
-browser** — the parity matrix below is the definition of done. "All features" is taken
-seriously and made concrete: every row is either implemented or listed as a deliberate,
-documented exception in the README.
+The goal is fixed: **v1.0 is a browser whose feature set matches a modern desktop
+browser — every feature, nothing waved off as "impossible in a terminal".** The parity
+matrix below is the definition of done. The terminal constrains *output fidelity*
+(characters, foreground/background colour, plus a pixel channel through terminal
+graphics protocols), never the platform surface: GPU-class rendering is done on the CPU,
+audio goes to the OS sound device, camera/microphone come from the OS devices, DRM is a
+licensed plug-in behind our own EME API. The only thing not written in this repo is the
+proprietary DRM CDM binary itself (and optionally patented codec implementations) —
+everything else is ours.
 
 | Area | v1.0 target | First usable | Terminal adaptation |
 |------|-------------|--------------|---------------------|
 | HTML & DOM | WHATWG HTML tree construction (complete), DOM Living Standard, shadow DOM, custom elements, templates, iframes | v0.1 simple → v0.5 full | none needed — DOM is abstract |
 | CSS | CSS 2024 snapshot: Selectors 4, Cascade 5 (layers, nesting, scope), grid, flex, floats, positioning, tables, multicol, variables, counters, media + container queries, transitions/animations, logical properties | v0.2 core → v0.5 full | cell-resolution layout; visual-only effects via mapping table (§7.6) |
-| JavaScript | ECMAScript 2024 complete: modules, classes with private members, generators, async/await, Proxy/Reflect, typed arrays, BigInt, WeakRef, RegExp incl. lookbehind/\p{…}, Intl (ECMA-402) | v0.3 core → v0.5 full | bytecode VM; optional baseline compiler in v1.x |
-| WebAssembly | Interpreter for wasm 1.0 + bulk memory/reference types; no JIT | v0.8 | pure interpreter, memory-safe |
-| Web APIs | DOM/HTML/CSSOM, events, fetch/XHR/WebSocket/EventSource, streams, workers, Service Workers, IndexedDB, storage, Canvas 2D, static SVG, Web Animations, observers, crypto.subtle, URL/Blob/File, history/navigation, clipboard, notifications, dialogs | v0.4 → v0.7 | see §10 |
-| Graphics | Own PNG/JPEG/GIF/WebP/BMP/ICO decoders, static SVG, sixel/kitty/iTerm2/half-block output, Canvas 2D software rasterizer | v0.8 | images shown via terminal graphics protocols, alt-text fallback |
-| Media | Image animation; audio/video element → external player handoff (mpv/ffplay if installed) | v0.8 | no in-terminal A/V decode; no MSE/EME/DRM |
-| Networking | HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, proxy (HTTP CONNECT, SOCKS5, PAC), DoH, HTTP cache | v0.1 → v0.8 | none |
-| Security & privacy | TLS + cert validation, SOP/CORS/CSP, mixed content, cookies 6265bis, storage partitioning, tracking protection, HTTPS-first, private windows, per-site renderer processes + seccomp sandbox, permissions | v0.6 → v0.7 | none |
-| Browser shell | tabs/session restore, history, bookmarks, downloads, find, reader mode, zoom, private window, password manager, autofill, extensions, devtools (inspector/console/debugger/network/storage), view-source, save/export, settings + about: pages, search engines, mouse | v0.4 → v0.9 | terminal-native UI |
+| JavaScript | ECMAScript 2024 complete: modules, classes with private members, generators, async/await, Proxy/Reflect, typed arrays, BigInt, WeakRef, RegExp incl. lookbehind/`\p{…}`, Intl (ECMA-402) | v0.3 core → v0.5 full | bytecode VM; optional baseline compiler in v1.x |
+| WebAssembly | Interpreter for wasm 1.0 + bulk memory/reference types/exception handling (JIT as post-v1.0 optimisation if benchmarks demand) | v0.9 | pure interpreter, memory-safe |
+| Web APIs | DOM/HTML/CSSOM, events, fetch/XHR/WebSocket/EventSource/WebTransport, streams, workers, Service Workers, IndexedDB, storage, Canvas 2D, SVG, Web Animations, observers, crypto.subtle, URL/Blob/File, history/navigation, clipboard, notifications, dialogs, WebCodecs | v0.4 → v0.9 | see §10 |
+| Graphics | Own PNG/JPEG/GIF/WebP/BMP/ICO/AVIF decoders, SVG rasterizer, sixel/kitty/iTerm2/half-block output, Canvas 2D, **WebGL 1/2 and WebGPU on own CPU software rasterizers** (GLSL ES + WGSL compilers, depth/stencil/blending, textures, compute on worker threads) | v0.8 → v0.9 | frames rendered to a pixel layer and shown via the terminal graphics protocol; resolution and frame rate limited by the terminal link (functional, not fast) |
+| Media | Own demuxers (MP4/WebM/Ogg/MP3/FLAC/WAV/TS), own decoders for FLAC/Opus/Vorbis/PCM and VP8/VP9/AV1, **in-terminal audio/video playback** (audio → OS sink, video → pixel layer), MSE, Web Audio API (full graph), WebCodecs; H.264/AAC/MP3/HEVC through an optional pluggable system-codec backend | v0.8 | no quality loss in the audio path (it's digital); video frame rate/resolution bounded by terminal image bandwidth |
+| DRM / EME | W3C EME API complete, own ClearKey CDM, **CDM plug-in ABI** so a user-supplied licensed CDM (e.g. Widevine) decrypts; CDM binaries are proprietary and loaded, not written | v0.8 | decrypted media plays through the normal media path |
+| Real-time media | WebRTC: ICE/STUN/TURN, DTLS-SRTP, SCTP data channels, PeerConnection, simulcast; `getUserMedia` (V4L2/ALSA/PipeWire), `getDisplayMedia` (X11/Wayland portal), remote audio → OS sink, remote video → pixel layer | v0.10 | remote video plays in a pixel layer; camera capture needs no display server |
+| Device APIs | Web Bluetooth (BlueZ D-Bus), WebUSB (usbfs), Web Serial (termios), WebHID (/dev/hidraw), Web MIDI (ALSA seq), Geolocation (GeoClue2 + network), sensors/IIO, Battery, Idle/Wake Lock (logind), Vibration, Network Information, Contact Picker, File System Access, Speech (speech-dispatcher backend) | v0.10 | all through real OS interfaces; permission prompts per origin |
+| Payments & auth | Payment Request API, basic-card sheet, service-worker payment handlers; WebAuthn CTAP2 (USB HID, NFC/PC-SC, BLE tier), platform authenticator via TPM 2.0, passkeys, attestation, conditional UI | v0.10 | in-page/status-line UI |
+| Extensions | **Unmodified Chrome/Firefox WebExtensions**: `chrome.*`/`browser.*` API host, Manifest V3 + common MV2, CRX3/XPI load + verify, Chrome Web Store / AMO update URLs, content scripts in isolated worlds, service-worker backing, popups/options pages as overlays/tabs, blocking `webRequest` + `declarativeNetRequest`, native messaging, identity loopback OAuth, devtools/omnibox/history/bookmarks/downloads/cookies APIs; measured compatibility harness with a published per-extension list | v0.11 | extension UI (popups, panels, notifications) rendered as TUI overlays |
+| PDF & printing | Own PDF reader (parser, xref/object streams, filters, encryption incl. AES, Type1/TrueType/CFF/CID fonts, images, shading, annotations, forms), PDF pages rendered to pixel layers + text extraction; own PDF writer and a **real paged print layout engine** (paged media, `@page`, page breaks, headers/footers, font subsetting); print via `lp`/CUPS and Windows print spooler | v0.11 | PDF pages shown as pixel layers with a text-mode outline/reader mode |
+| Networking | HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, WebTransport, proxy (HTTP CONNECT, SOCKS5, PAC), DoH, HTTP cache | v0.1 → v0.9 | none |
+| Security & privacy | TLS + cert validation, SOP/CORS/CSP, mixed content, cookies 6265bis, storage partitioning, tracking protection, HTTPS-first, private windows, per-site renderer processes + OS sandbox, permissions | v0.6 → v0.7 | none |
+| Browser shell | tabs/session restore, history, bookmarks, downloads, find, reader mode, zoom, private window, password manager, autofill, extensions, devtools (inspector/console/debugger/network/storage/perf), view-source, save/export, settings + about: pages, search engines, mouse | v0.4 → v0.11 | terminal-native UI |
+| Platform | **Linux and native Windows** (ConPTY + Win32 console, IOCP, AppContainer/restricted-token sandbox, WASAPI, WinUSB, WinRT BLE, Windows Hello/TPM, print spooler); macOS after that (Terminal/iTerm2, CoreAudio, IOKit, sandbox) | Linux v0.1 → Windows v0.12 | one platform abstraction layer; no POSIX-only shortcuts in shared code |
 | Accessibility | Full keyboard operation, themes, high contrast, NO_COLOR, reduced-motion respected, linear, screen-reader-friendly output | throughout | terminal is natively accessible |
-| **Not planned (exceptions)** | WebRTC, WebGL/WebGPU, Web Bluetooth/USB/Serial/HID/MIDI, Geolocation, Payment Request, WebAuthn, DRM/EME, Speech, Vibration, sensors, GPU rendering, persistent notifications daemon | — | no hardware access in a terminal browser; substitute listed where one exists (e.g. external player, OSC 52 clipboard) |
+| **External only (true boundary)** | Widevine/PlayReady/FairPlay **CDM binaries** (proprietary, licensed; our EME loads them through the CDM ABI); optional patented codec backends (H.264/AAC/HEVC) via system libraries or FFmpeg/GStreamer plug-in; third-party servers/services behind web APIs | — | everything else, including WebGL/WebGPU, WebRTC, DRM API, extensions and native Windows, is implemented in this repo |
 
 **What parity means in a terminal.** The browser model (DOM, CSS, JS, networking,
-storage, security, tabs, extensions, devtools) is complete; only the output device
-differs. Layout happens on a cell grid (1 cell = 8 px, 1 line = 16 px). Images are
-drawn through sixel / kitty graphics / iTerm2 inline images with a half-block fallback.
-Canvas is rasterized in software and shown as an image layer. Audio/video is handed to an
-external player. Text is always monospace; font sizes map to emphasis (§7.3). Animations
-run on a frame tick (20 fps default). There is no GPU, so WebGL/WebGPU are the one
-graphics exception.
+storage, security, tabs, extensions, devtools) is complete, and so is the hardware-
+facing surface: the OS gives a terminal browser everything a windowed one has — sockets,
+sound devices, cameras, USB/Bluetooth/HID, TPM, files, processes. Only the *display*
+is a character grid, so the rendering strategy is two-layered:
+
+1. **Text layer** — layout on a cell grid (1 cell = 8 px, 1 line = 16 px), characters
+   with foreground/background colour and attributes. Text is monospace, sizes map to
+   emphasis (§7.3).
+2. **Pixel layer** — any pixel-producing surface (images, `<canvas>`, WebGL/WebGPU
+   framebuffers, video frames, WebRTC remote video, PDF pages, SVG) is rasterized by
+   our own CPU renderers and placed in the cell grid through the best protocol the
+   terminal offers: kitty graphics, sixel, iTerm2 inline images, or half-block cells
+   (2 px per cell) as the universal fallback. Frame rate and resolution are bounded by
+   the terminal link, not by the browser: WebGL/WebGPU/video work and produce correct
+   frames, they are simply not 60 fps at 4K.
 
 ### 1.1 Reality check (read this before committing)
-Full parity is a browser-engine-sized project: Chromium, Firefox and WebKit are each
-millions of lines and thousands of person-years. From scratch, solo, this is a
-**multi-year** effort. The staging below is designed so every step is useful on its own
-and no phase has to be thrown away:
+Full parity is a browser-engine-sized project plus a software GPU stack, a media
+codec stack, a real-time communications stack, a PDF engine, an extension host and a
+Windows port: Chromium, Firefox and WebKit are each millions of lines and thousands of
+person-years. From scratch this is a **many-year** effort. Nothing below is
+"impossible" — the staging exists so every step is useful on its own and no phase has
+to be thrown away:
 
 | Release | Milestone state | Rough solo, full-time |
 |---------|-----------------|-----------------------|
 | v0.1 | static text browser (core) | 3–4 weeks |
 | v0.2 | CSS engine | + 4–6 weeks |
-| v0.3 | JavaScript runtime | + 10–16 weeks (≈ 4–6 months total) |
+| v0.3 | JavaScript runtime core | + 10–16 weeks (≈ 4–6 months total) |
 | v0.4 | Web APIs, events, live DOM, browser shell I | + 3–4 months |
 | v0.5 | standards completeness: full tree builder, CSS 2024, ES2024, Web Components, workers | + 10–16 months |
 | v0.6 | security architecture: multi-process, sandbox, SOP/CORS/CSP, HTTP/2, network service | + 4–6 months |
-| v0.7 | privacy, passwords, service workers, extensions, devtools | + 6–10 months |
-| v0.8 | graphics, media, HTTP/3, WebSocket, WebAssembly | + 6–10 months |
-| v0.9 | sync, polish, accessibility, packaging | + 4–6 months |
-| v1.0 | parity matrix complete or documented as exception | **≈ 4–6 years total** |
+| v0.7 | privacy, passwords, service workers, devtools I | + 6–10 months |
+| v0.8 | graphics pipeline, image/video/audio codecs + in-terminal A/V, Web Audio, WebCodecs, EME + CDM ABI | + 12–18 months |
+| v0.9 | HTTP/3, WebSocket/WebTransport, WebAssembly, WebGL + WebGPU software rasterizers, macOS | + 10–16 months |
+| v0.10 | WebRTC, capture, device APIs, payments, WebAuthn, speech | + 10–16 months |
+| v0.11 | unmodified WebExtensions compatibility, PDF reader/writer, print layout, devtools II | + 10–16 months |
+| v0.12 | native Windows port, platform hardening, packaging | + 8–12 months |
+| v0.13 | sync, session recovery, accessibility, performance polish, packaging | + 4–6 months |
+| v1.0 | parity audit, security review, conformance reports | + 2–3 months |
+| | **Total** | **≈ 7–11 years solo full-time; roughly 2–3.5 years with a small funded team (6–10 engineers) working in parallel on the seams below** |
 
-Those numbers are planning estimates, not promises. A small team compresses wall-clock
-for independent modules (CSS, JS built-ins, Web APIs, shell, devtools) because the seams
-— DOM, `Page` frames, IPC, network client — are fixed from day one. The parity matrix
-and milestone tables are how progress stays measurable.
+Those numbers are planning estimates, not promises. A team compresses wall-clock for
+independent modules (CSS, JS built-ins, Web APIs, shell, devtools, codecs, GPU
+rasterizers, platform ports) because the seams — DOM, `Page` frames, IPC, network
+client, platform abstraction — are fixed from day one. The parity matrix and milestone
+tables are how progress stays measurable.
 
 ## 2. Stack & ground rules
 
@@ -68,14 +96,21 @@ the only external code is system libraries that cannot sensibly be reimplemented
 |------|--------|----------|
 | Compiler | g++ 13 / clang++ 18, `-Wall -Wextra -Wpedantic -Wshadow -Wconversion` | — |
 | Build | CMake ≥ 3.20, Ninja, CTest | `CMakeLists.txt` |
-| OS | POSIX: `termios`, `poll`/`epoll`, sockets, `getaddrinfo`, `fcntl`, `memfd`/`mmap`, `fork`/`exec`, seccomp-bpf | RAII wrappers |
+| OS — Linux | POSIX (`termios`, `poll`/`epoll`, sockets, `getaddrinfo`, `fcntl`, `memfd`/`mmap`, `fork`/`exec`, seccomp-bpf) plus the hardware/service interfaces a full browser needs: ALSA/PipeWire (audio out), V4L2 (camera), evdev, `/dev/hidraw`, usbfs, BlueZ via D-Bus, GeoClue2, logind, TPM 2.0 via `/dev/tpmrm0`, X11 + Wayland/xdg-desktop-portal (screen capture), `lp`/CUPS (printing) | RAII wrappers + own protocol clients (D-Bus, V4L2, ALSA, HID reports, CTAP2/HID, TPM2 command marshalling) behind one platform abstraction |
+| OS — Windows (v0.12) | ConPTY + Win32 console API, IOCP/Winsock2, WASAPI, Media Foundation device enumeration, WinUSB, WinRT Bluetooth LE, Windows Hello / TPM 2.0 (TBS), DXGI desktop capture, Print Spooler, Credential/DPAPI, AppContainer + job objects for the sandbox | same modules, second platform backend; no POSIX calls outside `platform/linux` |
+| OS — macOS (v0.9) | Terminal/iTerm2, CoreAudio, AVFoundation capture, IOKit USB/HID, CoreBluetooth, Security framework / Secure Enclave, ScreenCaptureKit, CUPS | third platform backend |
 | TLS | OpenSSL `libssl`/`libcrypto` (HTTP/3 needs OpenSSL ≥ 3.5 QUIC API or an own QUIC-TLS layer — decision in 14.9) | non-blocking glue, verification setup |
 | Compression | zlib `libz` (gzip/deflate for HTTP, PNG, WebSocket `permessage-deflate`, Compression Streams) | framing + caps |
-| Everything else | **none** | terminal & graphics protocols, renderer, reactor, URL/IDNA, HTTP/1.1–3, cookies, HTML, **CSS engine**, layout, **JS runtime**, **Web APIs**, **image codecs**, **Canvas rasterizer**, **bidi**, **extensions**, **devtools**, UI |
+| Everything else | **none** | terminal & graphics protocols, renderer, reactor, URL/IDNA, HTTP/1.1–3, cookies, HTML, **CSS engine**, layout, **JS runtime**, **Web APIs**, **image/video/audio codecs**, **Canvas 2D**, **WebGL/WebGPU software rasterizers**, **font parser/rasterizer/shaper**, **WebRTC stack**, **device protocol clients**, **WebAuthn/CTAP2/TPM**, **PDF reader/writer + print layout**, **extension compatibility host**, **devtools**, UI |
 
 Explicitly **not** used: any browser engine or library (Chromium/Gecko/WebKit, Servo
 parts, QuickJS, V8, JSC, Duktape, mujs, libcss, lexbor, gumbo, libxml, libpng/libjpeg/
-libwebp, libsixel, ncurses, libcurl, ICU, HarfBuzz, Skia). Data files generated by our
+libwebp, libsixel, ncurses, libcurl, ICU, HarfBuzz, Skia, FreeType, FFmpeg, GStreamer,
+libvpx, dav1d, libopus, libwebp, usrsctp, libsrtp, OpenH264, pdfium, mupdf, archiver
+libraries). **Pluggable exception:** the media element may delegate decoding of
+patent-encumbered codecs (H.264/AAC/HEVC) to a system codec backend (GStreamer/FFmpeg
+shared libraries loaded at runtime) and EME loads a licensed CDM binary — both are
+optional plug-ins the user supplies, never build dependencies. Data files generated by our
 tools and committed: HTML entities, Unicode tables (ID_Start/Continue, case folding,
 bidi classes, line-break classes, normalization for `normalize()`), legacy encodings,
 IDNA mapping, public suffix list, HSTS preload, local timezone rules via libc.
@@ -112,7 +147,7 @@ invalidation interleave deterministically. Cancellation = close fd, free SSL.
                     ┌──────────────────┐  ┌──────────────────────────────┐
                     │ net: HTTP/1.1→3  │  │ js: bytecode VM + GC heap    │
                     │ TLS, cache,      │  │  ├ builtins (ES2024)         │
-                    │ cookies, proxy   │  │  ├ wasm interpreter (v0.8)   │
+                    │ cookies, proxy   │  │  ├ wasm interpreter (v0.9)   │
                     └────────┬─────────┘  │  └ web/ DOM·CSSOM·Web APIs   │
                              │ bytes      └──────────────┬───────────────┘
                              ▼                           │ create/parse/mutate
@@ -160,8 +195,9 @@ relayout → paint → UI); **JS never blocks the UI** (bounded slices + interru
  │ sandbox: seccomp-bpf  │  │ no fs, no sockets —   │  │                  │
  │ allowlist, namespaces │  │ ipc + broker only     │  │                  │
  └───────────────────────┘  └───────────────────────┘  └──────────────────┘
- utility processes: image/codec decode (v0.8), external media handoff (v0.8),
- extension processes (v0.7), PAC evaluator realm
+ utility processes: image/codec decode (v0.8), media decode/audio sink (v0.8), GPU
+ (WebGL/WebGPU software rasterizer) (v0.9), device broker for USB/HID/Bluetooth/serial
+ (v0.10), extension processes (v0.7 / v0.11), PAC evaluator realm
 ```
 
 - **Process model**: one renderer per *site instance* (origin scheme+eTLD+1), reused
@@ -202,14 +238,20 @@ relayout → paint → UI); **JS never blocks the UI** (bounded slices + interru
 | `layout/` | Box tree, block/inline/table/flex/grid/multicol/floats/positioning, bidi reorder, line breaking, → `Page` + image layers. |
 | `page/` | View model: cells, image layers, link spans, fields, anchors, overlays, hit-testing. |
 | `js/` | Values, UTF-16 strings, heap + GC, lexer, parser, bytecode, VM, baseline compiler (v1.x), RegExp, built-ins, Intl, `web/` bindings. |
-| `wasm/` | Wasm binary decoder, validator, interpreter (v0.8). |
-| `codecs/` | PNG, JPEG, GIF, WebP, BMP, ICO, SVG rasterizer, image pipeline (v0.8). |
-| `canvas/` | 2D rasterizer (v0.8). |
-| `shell/` | Tabs, history, bookmarks, downloads, find, reader mode, zoom, private windows, passwords, autofill, search engines, about: pages, settings, session restore. |
-| `ext/` | Extension manifest, API host, content scripts, storage, permissions, install/update (v0.7). |
-| `devtools/` | Inspector (DOM/CSS), console, debugger (breakpoints/step/watch), network panel, storage viewer, performance, layout overlay (v0.7). |
-| `ipc/` | IPC framing, shared memory, schema codegen, process launcher, sandbox setup (v0.6). |
-| `input/` `ui/` `app/` `main` | Keymap/modes; screens (page, tabs, address, status, find, console, dialogs, settings, devtools); app state machine and loader; CLI (`btui [URL]`, `--dump`, `--private`, `--no-js`, `--no-css`, `--profile`, `--config`, `--version`, `--help`), signals. |
+| `wasm/` | Wasm binary decoder, validator, interpreter (v0.9). |
+| `platform/` | Platform abstraction: event loop backend (poll/epoll/IOCP), terminal backend (termios/ConPTY), process/launch, sandbox (seccomp + namespaces / AppContainer + job objects), paths, clocks, `platform/linux`, `platform/win32`, `platform/macos`. |
+| `codecs/` | Image decoders (PNG, JPEG, GIF, WebP, BMP, ICO, AVIF), SVG rasterizer; media containers (MP4, WebM, Ogg, WAV, FLAC, MP3, TS) and codecs: FLAC, Opus, Vorbis, PCM, VP8, VP9, AV1 as own code; optional plug-in backend for H.264/AAC/HEVC; media pipeline (v0.8). |
+| `canvas/` | 2D rasterizer, own font stack: TrueType/OpenType parser, glyph rasterizer, hinting subset, OpenType shaping (GSUB/GPOS/ligatures/bidi joining), font fallback from system font dirs (v0.8). |
+| `gpu/` | WebGL 1/2 (GLSL ES compiler → bytecode → software vertex/fragment execution + rasterizer with depth/stencil/blending/textures/framebuffers/shaders) and WebGPU (WGSL compiler, software pipeline, compute on worker threads); GPU process/threads; output as pixel layers (v0.9). |
+| `media/` | `HTMLMediaElement` playback engine (audio sink via ALSA/PipeWire/WASAPI, video frames → pixel layer, A/V sync, seek, MSE, track selection), Web Audio graph, WebCodecs, capture graphs (V4L2/ALSA/AVFoundation/WASAPI, screen capture X11/Wayland portal/DXGI) (v0.8 → v0.10). |
+| `rtc/` | WebRTC: ICE/STUN/TURN, DTLS (OpenSSL) + SRTP (own), SCTP data channels, PeerConnection/Sender/Receiver, jitter buffer, simulcast, statistics (v0.10). |
+| `devices/` | Web Bluetooth (BlueZ D-Bus / WinRT BLE), WebUSB (usbfs / WinUSB), Web Serial, WebHID, Web MIDI, Geolocation (GeoClue2 + network), sensors, Battery, Idle/Wake Lock, Network Information, Contact Picker, Speech (speech-dispatcher / SAPI), Notifications (terminal OSC + desktop fallback) (v0.10). |
+| `auth/` | Password vault, Payment Request UI + payment handlers, WebAuthn: CTAP2 client (HID/NFC/BLE), TPM 2.0 platform authenticator, CBOR/COSE, attestation verification, passkeys (v0.10). |
+| `pdf/` | PDF reader (lexer, xref/object streams, filters, encryption incl. AES, Type1/TrueType/CFF/CID fonts via `canvas/` font stack, images via `codecs/`, shading, annotations, AcroForm fill) → pixel layers + text outline; PDF writer; paged print layout engine (paged media, `@page`, breaks, margins/headers/footers, font subsetting); print backends `lp`/CUPS and Windows spooler (v0.11). |
+| `ext/` | Extension host: manifests (MV2/MV3, browser/chrome namespace), CRX3/XPI unpack + signature verification, API implementations (tabs, windows, scripting, storage, runtime, alarms, webRequest blocking, declarativeNetRequest, permissions, action/browserAction, options pages, contextMenus, commands, i18n, notifications, omnibox, history, bookmarks, downloads, cookies, idle, sessions, offscreen, userScripts, nativeMessaging, identity loopback, management, privacy, devtools, debugger), content-script isolated worlds, service-worker backing, popup/panel surfaces in the TUI, store update URLs (v0.11; host introduced v0.7). |
+| `devtools/` | Inspector (DOM/CSS), console, debugger (breakpoints/step/watch/evaluate), network panel (with HTTP/2/3 and WS frames), storage viewer, performance, layout overlay, animation inspector (v0.7 → v0.11). |
+| `ipc/` | IPC framing, shared memory, schema codegen, process launcher, sandbox setup, crash reporter (v0.6). |
+| `input/` `ui/` `app/` `main` | Keymap/modes; screens (page, tabs, address, status, find, console, dialogs, settings, devtools, PDF viewer, permission prompts, payment sheet, WebAuthn prompts); app state machine and loader; CLI (`btui [URL]`, `--dump`, `--private`, `--no-js`, `--no-css`, `--profile`, `--config`, `--version`, `--help`), signals. |
 
 ### 3.4 Error-handling convention
 No exceptions across module boundaries; `Result<T>` or `bool` + out-param. JS exceptions
@@ -228,28 +270,57 @@ bidi algorithm, never passed raw) so untrusted HTML/CSS/JS cannot emit terminal 
   runs, one `write()` per frame inside synchronized-output markers (`\e[?2026h/l`).
   Colors: 16/256/truecolor detection (`COLORTERM`, terminfo), `NO_COLOR`, mono theme.
   Wide/combining/zero-width chars via `wcwidth`; bidi reordering done in layout.
+- **Pixel layer** (`gfx/`, v0.8): a `Page` carries any number of pixel layers
+  (images, `<canvas>`, WebGL/WebGPU framebuffers, video frames, WebRTC remote video,
+  rendered PDF pages, SVG). Each layer is RGBA pixels placed at a cell rectangle and
+  composited into the visible viewport; the cell grid stays on top for text/overlays.
 - **Graphics layer** (`gfx/`, v0.8): picks the best protocol the terminal supports —
-  kitty graphics (APC + placement + delete), sixel (DCS, palette quantized to ≤ 256
-  colors with Floyd–Steinberg dithering, shared registers), iTerm2 OSC 1337, and
-  half-block fallback (`▀` fg/bg = 2 vertical pixels per cell). Images are placed in
-  cell coordinates, scaled to the cell grid (cell pixel size queried via `CSI 14 t`/
-  `TIOCGWINSZ` `ws_xpixel`), clipped to the viewport, removed/redrawn on scroll with the
-  cell diff. Text drawn over images (if any) uses cell background approximation.
-- **Image pipeline**: own decoders (v0.8) — PNG (zlib inflate, unfilter, Adam7),
-  GIF (LZW, animation frames), JPEG (baseline + progressive Huffman), WebP (VP8 lossy
-  + VP8L lossless), BMP/ICO; AVIF/HEIF is tier 3 (AV1 decoder; otherwise exception).
-  Downscale to needed cell × pixel size before quantizing. Animated images advance on
-  the frame tick.
+  kitty graphics (APC + placement + delete, plus animation frames via image
+  replacement), sixel (DCS, palette quantized to ≤ 256 colors with Floyd–Steinberg
+  dithering, shared registers), iTerm2 OSC 1337, and half-block fallback (`▀` fg/bg =
+  2 vertical pixels per cell, colour approximating the average of the pixel pair).
+  Layers are placed in cell coordinates, scaled to the cell grid (cell pixel size from
+  `CSI 14 t`/`TIOCGWINSZ` `ws_xpixel`), clipped to the viewport, removed/redrawn on
+  scroll with the cell diff. A 5×8 font glyph table lets the half-block fallback show
+  small pixel text (canvas/PDF) readably.
+- **Image codecs** (v0.8, own): PNG (zlib inflate, unfilter, Adam7), GIF (LZW,
+  animation), JPEG (baseline + progressive Huffman), WebP (VP8 lossy + VP8L lossless),
+  BMP/ICO, AVIF/HEIF (AV1 intra frames via the `codecs/` AV1 decoder). Downscale to the
+  needed cell × pixel size before quantizing; animated images advance on the frame tick.
+- **Fonts** (`canvas/`, v0.8, own): TrueType/OpenType parser (cmap, glyf/CFF outlines,
+  metrics, kerning), rasterizer with anti-aliasing and a hinting subset, OpenType
+  shaping (GSUB/GPOS ligatures, mark positioning, Arabic joining forms), bidi already
+  from layout, system font discovery + fallback chain, font subsetting for PDF export.
+  Used by canvas, SVG, PDF viewer and print. Terminal page text itself stays monospace.
 - **Canvas 2D** (v0.8): own software rasterizer — paths (move/line/quad/cubic/arc/rect,
-  nonzero+evenodd fill, strokes with caps/joins/dashes), gradients, patterns,
-  clip, alpha compositing, transforms, text via a built-in 8×16 bitmap font (scaled;
-  declared limitation vs. full font rendering), `getImageData/putImageData`,
-  `toDataURL`, `drawImage`. Output is an image layer via `gfx/`. `getContext('webgl')`
-  returns `null` → sites fall back to 2D or text.
-- **Frame tick**: 20 fps default (config up to 60), one tick drives CSS
+  nonzero+evenodd fill, strokes with caps/joins/dashes), gradients, patterns, clip,
+  alpha compositing, transforms, shadows, filters subset, text via the font stack
+  above, `getImageData/putImageData`, `toDataURL/toBlob`, `drawImage`,
+  `OffscreenCanvas` (tier 2). Output is a pixel layer.
+- **WebGL 1/2 and WebGPU** (`gpu/`, v0.9): both run on own CPU rasterizers.
+  - WebGL: GLSL ES 1.00/3.00 compiler → bytecode; software vertex shader over own
+    vector/matrix routines; triangle setup + rasterizer with depth/stencil, blending,
+    culling, scissor, mipmaps, all texture formats, cube/3D/array textures, render-to-
+    texture, framebuffer objects, instancing, VAOs, `readPixels`, uniforms/samplers;
+    shader interpreter vectorized over 4/8/16 pixels (SSE2/AVX2, NEON); draw calls
+    tiled across worker threads. Extension list: standard WebGL 1/2 extensions where
+    implementable (instanced arrays, VAO, UINT index, anisotropic filtering no).
+  - WebGPU: WGSL compiler → bytecode; pipeline/shader module/bind group model on the
+    same rasterizer, compute shaders on worker threads (own workgroup scheduler),
+    storage buffers/textures, render bundles, timestamps; `requestAdapter` reports a
+    CPU adapter (fallback adapter semantics).
+  - Resolution is the layer's pixel size (default canvas size; up to terminal pixel
+    dimensions); frame time scales with pixels × shader cost — correct frames, low fps
+    on heavy scenes at large sizes. `navigator.gpu` / `getContext('webgl2'|'webgl'|'webgpu')`
+    all resolve; nothing returns `null` for lack of a GPU.
+- **Video, audio, realtime media**: decoded video frames (HTMLVideoElement, WebRTC
+  remote tracks, canvas draws) are pixel layers at the frame tick (default up to 30 fps,
+  config); audio is written to the OS sound device by the media process (ALSA/PipeWire
+  on Linux, WASAPI on Windows, CoreAudio on macOS) — no external player required.
+- **Frame tick**: 20 fps default for CSS/animations, up to 60; one tick drives CSS
   transitions/animations, Web Animations, `requestAnimationFrame`, animated images,
-  and re-paint. The reactor wakes on the next tick deadline only when something is
-  animating, so idle pages cost zero.
+  video frames and re-paint. The reactor wakes on the next tick deadline only when
+  something is animating, so idle pages cost zero.
 - **Sanitizing**: all page text goes through the same pipeline: control characters
   stripped, bidi algorithm applied (UAX #9), tabs expanded, replacement char for bad
   UTF-8. Never emit raw page bytes to the terminal.
@@ -262,11 +333,11 @@ Target: everything a modern browser does on the wire and at the trust boundary.
 |-------|-----------|-------|
 | URL / IDNA | WHATWG URL, full UTS #46 mapping + Punycode, percent-encoding, blob:/data:/about:/view-source:/file: | v0.1 / full v0.5 |
 | DNS | resolver + cache (TTL, negative), `/etc/hosts`, IPv4/IPv6 happy-eyeballs, DoH (RFC 8484, own) optional, proxy-side DNS | v0.1 → v0.8 |
-| HTTP/1.1 | requests, keep-alive pool, chunked, gzip/deflate/br? (brotli would be an own decoder — v0.6, else advertise gzip only), redirects, auth (Basic/Digest), ranges for media handoff, 100-continue, timeouts, caps | v0.1 |
+| HTTP/1.1 | requests, keep-alive pool, chunked, gzip/deflate + brotli (own decoder, v0.6) + zstd (own decoder, v0.9); advertise only what the build decodes, redirects, auth (Basic/Digest), byte ranges for media seeking, 100-continue, timeouts, caps | v0.1 |
 | HTTP/2 | own framing + HPACK + flow control + ALPN + server push (ignored/disabled), connection coalescing | v0.6 |
-| HTTP/3 + QUIC | own QUIC (UDP, loss recovery, flow control, 0-RTT later) + QPACK; TLS 1.3 handshake via OpenSSL QUIC API (≥ 3.5) or own TLS 1.3 layer — see 14.9 | v0.8 |
-| WebSocket | RFC 6455 client, `wss`, permessage-deflate (zlib), ping/pong/close, backpressure | v0.8 |
-| EventSource, WebTransport | SSE over fetch; WebTransport over HTTP/3 tier 2 | v0.8 |
+| HTTP/3 + QUIC | own QUIC (UDP, loss recovery, flow control, 0-RTT later) + QPACK; TLS 1.3 handshake via OpenSSL QUIC API (≥ 3.5) or own TLS 1.3 layer — see 14.9 | v0.9 |
+| WebSocket | RFC 6455 client, `wss`, permessage-deflate (zlib), ping/pong/close, backpressure | v0.9 |
+| EventSource, WebTransport | SSE over fetch; WebTransport over HTTP/3 tier 2 | v0.9 |
 | Fetch engine | Fetch Standard semantics: CORS modes, credentials, redirect modes, referrer, preflight, AbortController, streams, FormData, multipart, Blob/File, SRI (sha256/384/512) | v0.6 |
 | HTTP cache | memory + disk, fresh/stale, validators (ETag/Last-Modified), `Vary`, revalidation, immutable, no-store, back/forward cache (tier) | v0.5 |
 | Cookies | RFC 6265bis full: domain/path rules, prefixes (`__Host-`, `__Secure-`), SameSite (Lax default), Secure, HttpOnly, Max-Age/expires, partitioned cookies (CHIPS), third-party blocking, per-profile jar, file format documented | v0.1 → v0.7 |
@@ -367,8 +438,8 @@ mapping table in 7.6 or listed as exceptions.
   `:indeterminate`, `:disabled`, `:enabled`, `:required`, `:optional`,
   `:read-only`/`:read-write`, `:placeholder-shown`, `:default`, `:valid`,
   `:invalid`, `:in-range`, `:out-of-range`, `:user-valid`/`:user-invalid`,
-  `:autofill`, `:defined`, `:fullscreen` (never), `:modal`, `:popover-open`,
-  `:open`, `:playing`/`:paused` (media external), `:muted`, `:root` inside shadows.
+  `:autofill`, `:defined`, `:fullscreen` (full-screen overlay), `:modal`, `:popover-open`,
+  `:open`, `:playing`/`:paused` (media element state), `:muted`, `:root` inside shadows.
 - Pseudo-elements: `::before`, `::after`, `::marker`, `::first-line`,
   `::first-letter`, `::selection`, `::placeholder`, `::file-selector-button`,
   `::backdrop`, `::part()`, `::slotted()`, `::details-content`, `::target-text` (tier 3).
@@ -450,7 +521,7 @@ mapping table in 7.6 or listed as exceptions.
 | background-color, color, opacity | cells: bg/fg color; opacity ≥ .5 normal, < .5 dim, 0 hidden |
 | borders (all styles) | solid box-drawing `─ │ ┌ ┐ └ ┘ ├ ┤ ┬ ┴ ┼` in border color on each side; width > 0 → 1 cell, thicker → 1 cell (noted) |
 | border-radius, box-shadow, text-shadow | ignored (square corners, no shadows) |
-| background-image, gradients | gradient → average color as background; image → ignored when no graphics, or average color (documented), never breaks layout |
+| background-image, gradients | gradient → average color as background; image → pixel layer under the text via `gfx/` (average color in text-only mode), never breaks layout |
 | outline | drawn like a border outside the box when visible |
 | transforms: translate, scale (x/y) | approximated as cell offset / extra blank lines+indent; rotate/skew/3D ignored |
 | transitions, animations | fully modeled (timing functions, iteration, direction, fill, events) for properties that affect cells: color, bg, opacity, width/height/margin/padding, inset, border-width, font-weight, visibility, transform approximation; paints at tick rate |
@@ -678,15 +749,16 @@ quantifiers, flags `d g i m s u v y`; `lastIndex` semantics, `exec`, `test`,
 under `i`; full Unicode case folding in `u/v` mode; word boundaries per Unicode with
 `iu`. Step budget (default 10M/match, configurable) → abort error instead of freeze.
 
-### 9.6 WebAssembly (v0.8)
+### 9.6 WebAssembly (v0.9)
 Own decoder + validator + interpreter: wasm 1.0 MVP, bulk memory, sign extension,
 non-trapping float→int, reference types, multi-value, multi-memory (tier 2), tail
-calls (tier 2); JS API (`WebAssembly.Module/Instance/Memory/Table/Global/Tag`,
-`compile/instantiate(Streaming)`, `Memory.prototype.grow`, exported functions as JS
-callables, `WebAssembly.Function` tier 2, exception handling tier 2); WASI not
-supported; SIMD 128-bit tier 3; wasm threads not supported (no shared memory);
-CSP `wasm-unsafe-eval` respected. Pure interpreter: safe by construction, slow for
-compute-heavy code — documented as a parity exception vs JIT-backed engines.
+calls (tier 2), exception handling (tier 2); JS API (`WebAssembly.Module/Instance/
+Memory/Table/Global/Tag`, `compile/instantiate(Streaming)`, `Memory.prototype.grow`,
+exported functions as JS callables, `WebAssembly.Function` tier 2); WASI absent (like
+browsers); SIMD 128-bit tier 3; wasm threads + shared memory tier 3 (after v1.0);
+CSP `wasm-unsafe-eval` respected. Pure interpreter with a bounds-check-hoisting fast
+path: safe by construction; compute-heavy code is slower than JIT-backed engines — a
+performance note, not a missing feature.
 
 ### 9.7 Conformance & validation
 - **test262** (pinned checkout, manifest-driven; feature flags per proposal; expected
@@ -699,10 +771,11 @@ compute-heavy code — documented as a parity exception vs JIT-backed engines.
 
 ## 10. Web platform APIs
 
-Target: the DOM/HTML/CSSOM/Web API surface a modern site actually touches, in tiers by
-release. Everything is built on the own JS runtime + DOM + CSS engine; nothing is
-stubbed silently — unsupported members are absent or throw "not supported" with a
-console diagnostic, and every missing API is listed in the README.
+Target: the full DOM/HTML/CSSOM/Web API surface a modern site touches, delivered in
+release order per the Release column. Everything is built on the own JS runtime + DOM
++ CSS engine. Nothing is stubbed silently: until a row lands, its members are absent
+and a call logs a named "not implemented in this build" diagnostic to the console and
+devtools, and every open row is tracked in `docs/PARITY.md` and the README.
 
 | Area | APIs | Since |
 |------|------|-------|
@@ -711,15 +784,20 @@ console diagnostic, and every missing API is listed in the README.
 | Events | EventTarget, Event, CustomEvent, UIEvent, MouseEvent, PointerEvent (mouse only), KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, FormDataEvent, DragEvent (keyboard substitute), ClipboardEvent, AnimationEvent, TransitionEvent, ErrorEvent, PromiseRejectionEvent, HashChangeEvent, PopStateEvent, MessageEvent, StorageEvent, `AbortSignal`; capture/target/bubble, once/passive/signal, retargeting through shadow roots, `isTrusted`, inline handlers, default actions | v0.4 |
 | HTML | forms + constraint validation + submission (urlencoded, multipart, text/plain, FormData, submitter), `dialog`, `details/summary`, popover, contenteditable (keyboard caret/selection, `execCommand` subset), `iframe` (nested browsing context, srcdoc, sandbox), image maps, `base`, `meta refresh`, `document.write`, `document.open/close`, `currentScript`, `readyState`, `visibilityState`, `hidden`, `window.open/close/focus` (new tab), `window.opener`, `window.parent/top/frames`, `postMessage`, `atob/btoa`, `structuredClone` | v0.4–v0.5 |
 | Navigation & history | `location` (full, assignment navigates), `history.pushState/replaceState/back/forward/go` + `popstate`/`hashchange`, `scrollTo/scrollBy/scroll`, fragment navigation, `beforeunload` confirmation, navigation timing (`performance.timing` subset) | v0.4 → v0.6 |
-| Fetch & network | `fetch` (Request/Response/Headers, streaming bodies, AbortController, FormData, Blob/File, `keepalive`, redirect modes, credentials, CORS), XHR (async + sync? async only), `WebSocket`, `EventSource`, `navigator.sendBeacon`, `URL`/`URLSearchParams`/`URL.createObjectURL`, `TransformStream/ReadableStream/WritableStream` (Web Streams + BYOB basics, Compression Streams via zlib) | v0.4 → v0.8 |
+| Fetch & network | `fetch` (Request/Response/Headers, streaming bodies, AbortController, FormData, Blob/File, `keepalive`, redirect modes, credentials, CORS), XHR (async + sync? async only), `WebSocket`, `EventSource`, `navigator.sendBeacon`, `URL`/`URLSearchParams`/`URL.createObjectURL`, `TransformStream/ReadableStream/WritableStream` (Web Streams + BYOB basics, Compression Streams via zlib) | v0.4 → v0.9 |
 | Storage | localStorage, sessionStorage, IndexedDB (own ordered KV store with indexes, cursors, transactions, versionchange), Cache API, `navigator.storage.estimate()/persist()`, `document.cookie` (via jar), Storage Buckets tier 3, `BroadcastChannel`, `Web Locks` | v0.5 → v0.7 |
-| Workers | Dedicated workers (`new Worker`, classic + module, postMessage/structured clone/transfer, importScripts, terminate), Shared Workers, Service Workers (register, install/activate, fetch events, Cache API, navigation preload tier, push no, background sync tier 2), worker + main-thread `SharedArrayBuffer`/`Atomics` under COOP/COEP | v0.7 → v0.8 |
+| Workers | Dedicated workers (`new Worker`, classic + module, postMessage/structured clone/transfer, importScripts, terminate), Shared Workers, Service Workers (register, install/activate, fetch events, Cache API, navigation preload tier, Push API + `PushManager` tier 2 (v0.10, own push service), background sync tier 2), worker + main-thread `SharedArrayBuffer`/`Atomics` under COOP/COEP | v0.7 → v0.10 |
 | Observers | MutationObserver, ResizeObserver, IntersectionObserver (from layout), PerformanceObserver (basic), ReportingObserver (stub) | v0.5 |
-| Graphics | Canvas 2D (full 2D context surface, see §4), `toBlob/toDataURL`, `OffscreenCanvas` (tier 2), `ImageBitmap`, `createImageBitmap`, `HTMLImageElement` (`src`, `srcset`, `sizes`, `naturalWidth/Height`, `decode()`), `HTMLPictureElement`, SVG DOM (static), Web Animations API, `requestAnimationFrame`/`cancelAnimationFrame`, `getContext('webgl')` → `null` | v0.8 |
-| Media | `HTMLMediaElement` (play/pause/currentTime/duration/ended/events; decoding by external player handoff, `<source>` selection, `canPlayType` reports external support), `<track>` no, `MediaSource` no, EME no, Web Audio: `AudioContext` decode-only stub? → not supported (exception), `SpeechSynthesis` no | v0.8 |
-| Encoding, crypto, misc | TextEncoder/TextDecoder (all WHATWG labels), Compression Streams, `crypto.getRandomValues`, `crypto.subtle` (digest, HMAC, AES-GCM/CBC/CTR/KW, RSA-OAEP/PSS, ECDSA/ECDH, HKDF/PBKDF2, Ed25519 — via OpenSSL, on a worker thread pool), `performance.now()/mark/measure/getEntries*`, `navigator.userAgent/language/languages/platform/hardwareConcurrency/onLine`, `screen`, `innerWidth/innerHeight`, `devicePixelRatio`, `matchMedia`, `getComputedStyle`, `history`, `clipboard.writeText/readText` (OSC 52), `Notification` (status-bar notice), `alert/confirm/prompt` (in-page modal), `print()` → export text/HTML, `window.find()`, `scrollIntoView`, `focus()/blur()` | v0.4 → v0.8 |
+| Graphics | Canvas 2D (full 2D context surface, see §4), `toBlob/toDataURL`, `OffscreenCanvas`, `ImageBitmap`, `createImageBitmap`, `HTMLImageElement` (`src`, `srcset`, `sizes`, `naturalWidth/Height`, `decode()`), `HTMLPictureElement`, SVG DOM (static rendering), Web Animations API, `requestAnimationFrame`/`cancelAnimationFrame`; **WebGL 1/2** (`webgl`, `webgl2`, extensions, shaders, textures, FBOs, `readPixels`) and **WebGPU** (`navigator.gpu`, adapter/device/buffers/textures/pipelines/compute) on own software rasterizers | v0.8 → v0.9 |
+| Media | `HTMLMediaElement` with in-terminal playback (play/pause/seek/currentTime/duration/volume/muted/rate/ended/events, `<source>` selection, `canPlayType`, audio track selection), `<track>` WebVTT cues rendered as captions, `MediaSource` (MSE: appendBuffer, SourceBuffer, segments, live), `MediaStream` (srcObject), `WebCodecs` (VideoDecoder/Encoder, AudioDecoder/Encoder, VideoFrame, AudioData, EncodedVideoChunk), `Web Audio API` complete (AudioContext/OfflineAudioContext, nodes, filters, convolver, dynamics, panner, analyser, worklets? → AudioWorklet on worker threads, decoding to buffers, media element sources, suspend/resume) | v0.8 |
+| EME / DRM | `navigator.requestMediaKeySystemAccess`, `MediaKeys`, `MediaKeySession`, license requests/challenges, `encrypted` events, persistent sessions, `setMediaKeys`; own **ClearKey CDM**; **CDM plug-in ABI** (loads a user-supplied licensed CDM such as Widevine/PlayReady — the only external component in the project) | v0.8 |
+| Encoding, crypto, misc | TextEncoder/TextDecoder (all WHATWG labels), Compression Streams, `crypto.getRandomValues`, `crypto.subtle` (digest, HMAC, AES-GCM/CBC/CTR/KW, RSA-OAEP/PSS, ECDSA/ECDH, HKDF/PBKDF2, Ed25519 — via OpenSSL, on a worker thread pool), `performance.now()/mark/measure/getEntries*`, `navigator.userAgent/language/languages/platform/hardwareConcurrency/onLine`, `screen`, `innerWidth/innerHeight`, `devicePixelRatio`, `matchMedia`, `getComputedStyle`, `history`, `clipboard.writeText/readText` (OSC 52), `Notification` (status-bar notice), `alert/confirm/prompt` (in-page modal), `print()` → print dialog with PDF preview / system printer / export, `window.find()`, `scrollIntoView`, `focus()/blur()` | v0.4 → v0.8 |
 | Devtools & diagnostics | `console` (log/info/warn/error/debug/trace/assert/count/time/group/table/dir + live objects in console), `debugger` statement, source maps consumed by the debugger (own VLQ decoder), CSP violation reports to console, unhandled rejection events | v0.7 |
-| **Not supported (documented)** | WebRTC (RTCPeerConnection, getUserMedia, RTCDataChannel), WebGL/WebGPU, Web Bluetooth/USB/Serial/HID/MIDI, Geolocation, DeviceOrientation/Motion, AmbientLight, Vibration, Battery, Network Information, Payment Request, WebAuthn/PublicKeyCredential, Credential Management, File System Access (replaced by uploads/downloads), Web Share, Contact Picker, Idle Detection, Screen Wake Lock, Fullscreen (terminal), Screen Orientation, Speech, `<portal>`, Fenced Frames, Topics/FLEDGE, Prerender, WebAuthn, Push API (no persistent daemon), `<webview>` | — |
+| Real-time & capture | WebRTC: `RTCPeerConnection` (ICE/STUN/TURN, offer/answer, ICE restart, perfect negotiation), `RTCDataChannel` (SCTP), `RTCRtpSender/Receiver`, `RTCRtpTransceiver`, simulcast, stats, `getUserMedia` (camera, microphone), `getDisplayMedia` (X11/Wayland portal/DXGI screen capture), `enumerateDevices`, `MediaStream`/`MediaStreamTrack` (clone, stop, constraints, applyConstraints), `RTCRtpScriptTransform` tier 2 | v0.10 |
+| Devices & sensors | Web Bluetooth (`navigator.bluetooth`, GATT client, `requestDevice`, descriptors, notifications), WebUSB (`navigator.usb`, device/interface/endpoint transfers, isochronous tier 2), Web Serial (`navigator.serial`), WebHID (`navigator.hid`, reports), Web MIDI (`requestMIDIAccess`, messages, sysex), Geolocation (`watchPosition`), DeviceOrientation/Motion (IIO sensors), AmbientLight, Battery, Network Information, Vibration (bell/visual), Idle Detection, Screen Wake Lock, Contact Picker, File System Access (`showOpenFilePicker`/`showSaveFilePicker`/`showDirectoryPicker`, OPFS via IndexedDB-style sandbox), Web Share (clipboard fallback), SpeechSynthesis + SpeechRecognition (speech-dispatcher / SAPI / optional local model) | v0.10 |
+| Payments & auth | Payment Request API (`PaymentRequest`, basic-card, shipping options, `canMakePayment`, `hasEnrolledInstrument`), Payment Handler API (service-worker `paymentrequest` events, `PaymentManager`), `PaymentResponse`; WebAuthn (`navigator.credentials.create/get`, `PublicKeyCredential`, CTAP2 security keys over USB HID/NFC/PC-SC/BLE, platform authenticator via TPM 2.0 / Windows Hello / Secure Enclave, resident keys/passkeys, attestation (packed/fido-u2f/tpm/none), `getClientExtensionResults`, conditional mediation in autofill), Credential Management API, Federated Credential Management (FedCM) tier 2 | v0.10 |
+| PDF | `<embed>`/`<iframe>`/`<object>` PDF documents in the built-in viewer (PDF.js-style feature set: paging, zoom, text search, outline, forms fill, text layer for copy/reader mode, pixel rendering) | v0.11 |
+| Desktop-class extras | Fullscreen Element API (mapped to terminal/tmux zoom or full-screen overlay), Screen Orientation (locked to natural), Presentation API (no-op `NotSupportedError` where no cast target exists — as on desktop Linux browsers), Push API via extension/background service worker with our own push service tier 2, `<portal>`/`<fencedframe>`/`<webview>` (dead or Chrome-internal — absent like in Firefox), `window.print()` → print dialog with PDF preview / system printer / export | v0.10 → v0.11 |
 
 ## 11. Browser shell features (what the user sees)
 
@@ -761,14 +839,38 @@ console diagnostic, and every missing API is listed in the README.
   suggestions overlay on form fields, editable in settings.
 - **Search engines**: built-in list + user-defined, keyword shortcuts (`g word`),
   OpenSearch XML discovery on sites, default engine setting, "search with…" command.
-- **Extensions** (v0.7, own API modeled on WebExtensions/Manifest V3): manifest,
-  permissions prompt at install, background service worker, content scripts in
-  isolated worlds, `storage`, `tabs`, `runtime`, `scripting`, declarative +
-  blocking network rules via the browser process, commands (keyboard shortcuts),
-  options/popup pages as tabs, extension management page (`btui://extensions`), local
-  directory/zip install; a curated local gallery is out of scope; unmodified Chrome/
-  Firefox extensions are **not** loadable (documented exception — they depend on the
-  full Chrome API surface).
+- **Extensions** (host v0.7, compatibility target v0.11): **unmodified Chrome and
+  Firefox extensions run** — `chrome.*` and `browser.*` namespaces with MV3 and the
+  common MV2 surface, CRX3 and XPI unpack + signature verification, Chrome Web Store /
+  AMO update URLs, service-worker (and MV2 background page) backing, content scripts
+  in isolated worlds with `chrome.scripting`/`tabs.executeScript`, blocking
+  `webRequest` + `declarativeNetRequest` routed through the browser process, popups/
+  side panels/options pages rendered as TUI overlays or tabs, `action`/`browserAction`
+  state, `contextMenus`, `commands` (keyboard shortcuts with defaults from the
+  manifest), `i18n` (`_locales`), `notifications` (terminal OSC + desktop fallback),
+  `omnibox`, `history`, `bookmarks`, `downloads`, `cookies`, `idle`, `sessions`,
+  `offscreen`, `userScripts`, `nativeMessaging` (host manifests + stdio protocol),
+  `identity` (loopback OAuth), `management`, `privacy`, `devtools` panels/pages,
+  `debugger` (backed by our VM debug hooks), `alarms`, `webNavigation`, `storage`
+  (local/sync/session/managed), `permissions`, `webAccessibleResources`,
+  `declarativeContent` tier 2. Install from local directory/`.crx`/`.xpi`/URL, permission
+  prompts, management page (`btui://extensions`) with per-extension errors, update checks.
+  **Compatibility harness**: automated load + smoke-scenario runs over a pinned set of
+  popular Chrome/Firefox extensions, results published in `docs/EXTENSIONS.md`; APIs an
+  extension needs that are not yet implemented are reported by name (like a browser
+  console error), so compatibility grows measurably instead of being promised blindly.
+- **PDF viewer & printing** (v0.11): built-in viewer for PDF navigations, `<embed>`/
+  `<iframe>` PDFs — pages rendered by `pdf/` to pixel layers, text layer for selection/
+  find/reader mode, page thumbnails, zoom, continuous scroll, outline/bookmarks,
+  document properties, AcroForm filling, password prompt for encrypted PDFs; "print"
+  goes through the paged print layout engine → print preview / system printer
+  (`lp`/CUPS, Windows spooler) / export PDF; "Save as PDF" from any page works.
+- **Media, capture and device prompts** (v0.8 → v0.10): permission prompts for camera,
+  microphone, screen capture, USB/HID/Bluetooth/Serial/MIDI devices, location,
+  notifications; WebAuthn "touch your security key" / "verify with Windows Hello / TPM
+  / system PIN" modal; payment sheet; media controls bar (play/pause/seek/volume/
+  captions) bound to keyboard shortcuts; audio routes to the OS device and can be
+  muted per tab.
 - **Devtools** (v0.7, full-screen overlay or separate devtools window/tab):
   Elements (DOM tree, styles with matched rules/overridden markers, computed, box
   model, event listeners, breakpoints on DOM mutation), Console (REPL in page realm,
@@ -781,17 +883,23 @@ console diagnostic, and every missing API is listed in the README.
   overlay), Issues (CSP, mixed content, deprecations, missing APIs), Animations
   inspector (tier 2).
 - **Reader/save/print**: save page (complete HTML with `_files` assets, or single
-  file), save as text, export reader Markdown, "print" → text/Markdown/HTML export
-  (no PDF layout engine).
+  file/MHTML), save as text, export reader Markdown, "Save as PDF" and real printing
+  through the print layout engine (§11 PDF bullet), print preview in the TUI.
 - **Internal pages** (`btui://` scheme): newtab (speed dial + search), settings
   (search-engines, appearance/theme, privacy & content blocking, downloads dir, proxy,
   network/DoH, JS/CSS toggles, keymap editor, budgets, extensions, about), history,
   bookmarks, downloads, passwords, autofill, extensions, devtools, certificate
   viewer, `view-source:`, error pages, crash page, JS console.
 - **Permissions & site data**: per-origin permissions (JS, cookies, images, clipboard,
-  notifications), site-data manager (view/clear cookies, storage, cache per origin),
-  Clear-Site-Data handling, certificate exception manager (explicit, per-origin,
-  with warning).
+  notifications, camera, microphone, screen capture, location, MIDI/sysex, USB, HID,
+  Bluetooth, Serial, File System Access, persistent storage), site-data manager
+  (view/clear cookies, storage, cache per origin), Clear-Site-Data handling, certificate
+  exception manager (explicit, per-origin, with warning), blocked-permission log.
+- **Platform integration**: single-instance/profile handling, desktop notifications
+  through terminal OSC 9/777/99 with a fallback to `notify-send`/WinRT toasts, native
+  file dialogs optional (built-in TUI file picker by default), `mailto:`/`tel:`/`webcal:`
+  external protocol prompts, open/save files, full keyboard + mouse access to every UI
+  surface (popups, dialogs, devtools).
 - **Mouse**: click links/controls, wheel scroll (vertical/horizontal), middle-click
   new tab, back/forward buttons, context menu (keyboard-invoked too: open link in new
   tab, copy link/URL, save image, view source, inspect, block element? no).
@@ -921,45 +1029,90 @@ is the living definition of progress: each release updates it.
 | Q5 | **Devtools** — Elements, Console, Sources/Debugger (hooks in VM), Network, Application/Storage, Performance, Layout overlay, Issues | 8–12 wks | debug a script-driven page end to end using only the TUI devtools |
 | Q6 | **v0.7 release** | 1–2 wks | docs for extensions, devtools, privacy model |
 
-### Phase 8 — graphics, media, transport III, WebAssembly → v0.8 (≈ 6–10 months)
+### Phase 8 — graphics pipeline, media engine, DRM → v0.8 (≈ 12–18 months)
 | # | Milestone | Est. | Done when |
 |---|-----------|------|-----------|
-| G1 | **Image pipeline** — PNG, GIF, JPEG, WebP, BMP, ICO decoders; downscale/quantize/dither; `<img>`/`srcset`/`picture` | 6–8 wks | image gallery renders identically (cell layout) in sixel, kitty, and half-block modes; decoder fuzzing clean |
-| G2 | **`gfx/` protocols** — kitty, sixel, iTerm2, half-block; placement in scroll, clipping, cleanup on exit | 3–4 wks | manual matrix across 5 terminals; no leaked graphics after quit/crash |
-| G3 | **Canvas 2D + static SVG** — rasterizer, text via bitmap font, image layers, `toDataURL/toBlob`, `createImageBitmap` | 6–8 wks | canvas demo pages (charts, games) render with correct pixels; golden image hashes |
-| G4 | **Media handoff** — `HTMLMediaElement` API, external player (mpv/ffplay) control, source selection, events | 2–3 wks | a `<video>` page plays in an external window and reports time/duration/ended |
-| G5 | **WebSocket, EventSource, WebTransport (tier 2)** | 3–4 wks | echo/chat test server end to end |
-| G6 | **HTTP/3 + QUIC** — QUIC transport, QPACK, 0-RTT later; OpenSSL QUIC API or own TLS 1.3 layer (14.9) | 6–10 wks | h3 test server + real h3 sites; loss/reorder simulation tests |
-| G7 | **WebAssembly** — decoder, validator, interpreter, JS API, streaming compile | 4–6 wks | wasm spec tests (own runner) for supported proposals |
-| G8 | **v0.8 release** | 1–2 wks | PARITY.md rows updated |
+| G1 | **Image codecs & pipeline** — PNG, GIF, JPEG (baseline+progressive), WebP (VP8+VP8L), BMP, ICO; downscale/quantize/dither; `<img>`/`srcset`/`picture`; animated images on the tick | 2–3 mo | image gallery identical cell layout in sixel/kitty/half-block; decoders fuzz-clean |
+| G2 | **`gfx/` pixel layers** — kitty, sixel, iTerm2, half-block; multiple layers (images, canvas, video, PDF) placed/clipped in scroll; cleanup on exit/crash | 1.5–2 mo | manual matrix across 5 terminals + tmux/ssh; no leaked graphics after quit/crash |
+| G3 | **Font stack** — TrueType/OpenType parser, anti-aliased rasterizer, hinting subset, OpenType shaping (Latin/Greek/Cyrillic, Arabic joining, Hebrew; Indic tier 2), system font discovery + fallback, subsetting for PDF | 3–4 mo | font corpus renders; shaping fixtures; canvas/PDF text correct |
+| G4 | **Canvas 2D + SVG rasterizer** — full 2D context, gradients, shadows, filters subset, transforms, `toDataURL/toBlob`, `drawImage`; SVG paths/shapes/text/use/gradients | 3–4 mo | canvas and SVG demo pages match golden pixel hashes |
+| G5 | **Media core** — demuxers (MP4, WebM, Ogg, WAV, FLAC, MP3, TS), audio codecs FLAC/Opus/Vorbis/PCM, video codecs VP8/VP9, audio output to ALSA/PipeWire, playback engine (A/V sync, seek, buffering, rate), `<video>`/`<audio>` → pixel layer + sound, MSE (`appendBuffer`, live segments) | 4–6 mo | open-codec test vectors play in-terminal with sound; VP9/WebM video sites play; A/V sync within 40 ms |
+| G6 | **Media II** — AV1 decoder (all profiles, film grain ignored, AVIF on top), Web Audio API complete (graph, nodes, filters, analyser, offline render, AudioWorklet), WebCodecs, `<track>` WebVTT captions, pluggable codec backend (H.264/AAC/HEVC/MP3 through GStreamer/FFmpeg/Media Foundation loaded at runtime) | 4–6 mo | AV1 test vectors decode bit-exact on the conformance set; Web Audio demos produce golden PCM; H.264/AAC play when a system backend is present |
+| G7 | **EME / DRM** — `requestMediaKeySystemAccess`, MediaKeys/MediaKeySession, license exchange, `encrypted` events, persistent sessions, own ClearKey CDM, **CDM plug-in ABI + loader** for a user-supplied licensed CDM, encrypted media pipeline | 2–3 mo | ClearKey vectors pass; a user-supplied Widevine CDM decrypts an EME test stream (manual check; no CDM shipped) |
+| G8 | **v0.8 release** | 1–2 wks | PARITY.md rows updated; codec/DRM licensing notes in README |
 
-### Phase 9 — completeness & polish → v0.9 (≈ 4–6 months)
-- Sync (self-hosted, E2EE), full session restore/crash recovery across restarts,
-  tab groups/tab search, certificate viewer, autofill manager polish, extension
-  gallery (local), keymap editor UI, accessibility audit, performance pass on the
-  parse/restyle/layout hot paths, packaging (deb/rpm/tarball, man page), docs.
-- **Done when:** every non-exception row of the parity matrix is implemented and the
-  exception list is final.
+### Phase 9 — transport III, WebAssembly, GPU, macOS → v0.9 (≈ 10–16 months)
+| # | Milestone | Est. | Done when |
+|---|-----------|------|-----------|
+| H1 | **WebSocket, EventSource, WebTransport** — RFC 6455 (+ deflate), SSE over fetch, HTTP/3 WebTransport tier 2 | 1.5–2 mo | echo/chat/realtime test servers end to end |
+| H2 | **HTTP/3 + QUIC** — QUIC transport (loss recovery, flow control, migration tier 2, 0-RTT later), QPACK; OpenSSL QUIC API or own TLS 1.3 layer (14.9) | 3–4 mo | h3 test server + real h3 sites; loss/reorder simulation tests |
+| H3 | **WebAssembly** — binary decoder, validator, interpreter, JS API, `compileStreaming`, proposals per 9.6 | 2–3 mo | wasm spec tests (own runner) for supported proposals |
+| H4 | **WebGL 1/2 software rasterizer** — GLSL ES compiler, shader VM (SSE2/AVX2/NEON), rasterizer with depth/stencil/blend/culling/scissor, textures, mipmaps, FBOs, instancing/VAOs, extensions, `readPixels`, worker-tiled draw calls | 4–6 mo | WebGL conformance suite subset (own runner) pass rate published; three.js demo scenes render correct frames |
+| H5 | **WebGPU software backend** — WGSL compiler, adapter/device/pipelines/bind groups, render + compute on worker threads, storage buffers/textures, render bundles, limits/features reporting | 3–5 mo | WebGPU CTS subset pass rate published; compute demos produce correct buffers |
+| H6 | **macOS port** — platform backend (Terminal/iTerm2, CoreAudio, IOKit HID/USB, CoreBluetooth, ScreenCaptureKit, Secure Enclave, CUPS), sandbox, packaging | 2–3 mo | test matrix on macOS; CI job |
+| H7 | **v0.9 release** | 1–2 wks | conformance numbers in PARITY.md |
 
-### Phase 10 — v1.0 (≈ 2 months + buffer)
+### Phase 10 — real-time, devices, payments, WebAuthn → v0.10 (≈ 10–16 months)
+| # | Milestone | Est. | Done when |
+|---|-----------|------|-----------|
+| D1 | **WebRTC transport** — ICE/STUN/TURN (own, incl. TURN over TCP/TLS), DTLS via OpenSSL, own SRTP/SRTCP, SCTP data channels (own), jitter buffer, NACK/PLI/FIR, bandwidth estimation | 4–5 mo | interop tests against a reference WebRTC peer (browser or Pion test harness) on localhost and over NAT simulation |
+| D2 | **WebRTC API + capture** — PeerConnection, transceivers, sender/receiver, simulcast, stats; `getUserMedia` (V4L2, ALSA/PipeWire), `getDisplayMedia` (X11 + xdg-desktop-portal/PipeWire), `enumerateDevices`, tracks/constraints; remote audio → sink, remote video → pixel layer | 2–3 mo | video call demo works in-terminal (camera preview + remote video in pixel layers, audio through speakers) |
+| D3 | **Device APIs** — Web Bluetooth (BlueZ D-Bus: GATT client, advertisements, notifications), WebUSB (usbfs), Web Serial, WebHID, Web MIDI (ALSA seq, sysex), Geolocation (GeoClue2 + network fallback), sensors (IIO), Battery, Network Information, Idle/Wake Lock (logind), Vibration (bell/visual), Contact Picker, File System Access + OPFS, Web Share | 4–6 mo | per-API integration tests with virtual/real devices (BlueZ test peripheral, USB gadget, PTY serial, uhid, GeoClue mock) |
+| D4 | **Speech** — SpeechSynthesis via speech-dispatcher/SAPI, SpeechRecognition via optional local model backend | 0.5–1 mo | speak + recognize fixture audio |
+| D5 | **Payments & credentials** — Payment Request sheet (basic-card), Payment Handler API via service worker, shipping options, Credential Management, FedCM tier 2 | 1–1.5 mo | test merchant page completes a payment in the TUI sheet |
+| D6 | **WebAuthn** — CTAP2 client over USB HID (own hidraw), NFC/PC-SC tier 2, BLE tier 2; CBOR/COSE; attestation (packed, fido-u2f, tpm, none) verified against FIDO metadata; platform authenticator via TPM 2.0 (own TPM2 command client) and Windows Hello on Windows; resident keys/passkeys, conditional UI in autofill | 2–3 mo | WebAuthn test suite; register + sign in with a hardware key and with the TPM authenticator |
+| D7 | **v0.10 release** | 1–2 wks | PARITY.md rows updated |
+
+### Phase 11 — extension compatibility, PDF & printing, devtools II → v0.11 (≈ 10–16 months)
+| # | Milestone | Est. | Done when |
+|---|-----------|------|-----------|
+| X1 | **Extension host full** — CRX3/XPI unpack + signature verify, store update URLs, MV3 service-worker + MV2 background-page backing, content scripts + isolated worlds + `scripting`/`tabs.executeScript`, messaging, storage (local/sync/session/managed), tabs/windows, `webRequest` blocking + `declarativeNetRequest`, `action`/`browserAction` + popups, options pages, contextMenus, commands, i18n, notifications, omnibox, history, bookmarks, downloads, cookies, idle, sessions, offscreen, userScripts, nativeMessaging, identity loopback, management, privacy, devtools panels, debugger, alarms, webNavigation, permissions, webAccessibleResources | 5–7 mo | API conformance tests per namespace; extension host fuzzing (malformed CRX/manifests/messages) |
+| X2 | **Compatibility harness & hardening** — pinned corpus of ~200 popular Chrome extensions + ~100 Firefox extensions, automated install/load/smoke-scenario runs, failure triage, published `docs/EXTENSIONS.md` list | 2–3 mo | measured compatibility rate published and rising; no crashes from extension input |
+| X3 | **PDF reader** — lexer/parser, xref + object streams, filters (Flate, LZW, ASCII85/Hex, RunLength, DCT/JPX via image codecs), Standard/V2 encryption incl. AES, Type1/TrueType/CFF/CID fonts via `canvas/`, images, shadings, annotations, AcroForm fill, tagged-PDF text extraction, outline, links; viewer UI (continuous scroll, zoom, search, text layer, reader mode) | 4–6 mo | pdf.js corpus subset renders golden pages; text extraction F1 tracked; encrypted and form PDFs work |
+| X4 | **PDF writer + print layout** — paged media (`@page` size/margin, named pages), page breaks (`break-before/after/inside`, orphans/widows), headers/footers via margin boxes, font subsetting + embedding, images, links, tagged structure; print preview, "Save as PDF", print to `lp`/CUPS | 2–3 mo | printing a complex article produces a correct multi-page PDF; `window.print()` flows work on real sites |
+| X5 | **Devtools II** — debugger attach to workers/extension service workers, network WS/SSE frames, heap snapshot + diff, performance traces, layout/paint counters, animation inspector, extension devtools panels/pages | 1–2 mo | debugging a service-worker-driven site end to end in the TUI |
+| X6 | **v0.11 release** | 1–2 wks | PARITY.md rows updated |
+
+### Phase 12 — native Windows → v0.12 (≈ 8–12 months)
+| # | Milestone | Est. | Done when |
+|---|-----------|------|-----------|
+| Y1 | **`platform/win32`** — ConPTY + Win32 console (VT input/output, resize, kitty keyboard off, mouse), IOCP reactor replacing `poll`, handle-based process launch/pipe IPC, memfd → shared memory sections, paths/clocks/encoding, MSVC/clang-cl build | 2–3 mo | `btui --version`, `--dump`, rendering and tabs work on Windows Terminal |
+| Y2 | **Windows sandbox & process model** — AppContainer + restricted token + job objects, win32k lockdown, broker via ALPC/named pipes, crash reporter, single instance | 2–3 mo | sandbox escape test suite; renderer cannot open files/sockets |
+| Y3 | **Windows devices & media** — WASAPI audio, Media Foundation device enumeration + codec backend, WinUSB, WinRT BLE, HID, serial, TPM/Windows Hello platform authenticator, DXGI screen capture, print spooler, toast notifications | 2–3 mo | per-API tests pass on Windows CI; video call + WebAuthn + printing work |
+| Y4 | **Packaging & CI** — MSI/MSIX, Windows CI runner, POSIX-ism audit across shared code, docs | 1–2 mo | fresh Windows machine builds and runs from README |
+| Y5 | **v0.12 release** | 1–2 wks | PARITY.md platform rows updated |
+
+### Phase 13 — sync, polish, accessibility → v0.13 (≈ 4–6 months)
+Self-hosted E2EE sync (bookmarks, history, passwords, settings, extension list),
+full session restore/crash recovery across restarts, tab groups/tab search, certificate
+viewer, autofill manager polish, keymap editor UI, accessibility audit, performance
+pass on parse/restyle/layout/paint hot paths, packaging (deb/rpm/tarball/Homebrew/MSI,
+man page), documentation pass.
+- **Done when:** every row of the parity matrix is implemented and the external-boundary
+  list is final.
+
+### Phase 14 — v1.0 (≈ 2–3 months + buffer)
 Parity audit against §1 row by row → `docs/PARITY.md` signed off, external security
-review of IPC/sandbox/parsers, long fuzzing campaign, test262/WPT pass reports
-published, README rewritten around the supported standard set, tag v1.0.
+review of IPC/sandbox/parsers/codecs, long fuzzing campaign, test262/WPT/WebGL/WebGPU/
+wasm pass reports published, README rewritten around the supported standard set, tag v1.0.
 
-### Phase 11 — post-v1.0 (horizon)
-Baseline JIT (if benchmarks demand), Temporal, subgrid, AVIF, WebGPU/WebGL via
-software rasterizer (research), Floating-point anomalies, performance parity work,
-extension compatibility layer research, Windows (WSL) support.
+### Phase 15 — post-v1.0 (horizon)
+Baseline JIT (if benchmarks demand), Temporal, subgrid, performance parity work,
+Indic shaping completion, codec additions, further extension-compatibility coverage.
+
 
 ## 14. Risks & open decisions
 
 ### 14.1 Scope and schedule (the dominant risk)
-This is now a multi-year project at browser-engine scale. Mitigation: the release
-ladder (every tag is useful), the parity matrix as a fixed definition of done, strict
-"implement or document as exception" rule, and seams that let contributors own
-independent modules (CSS, JS built-ins, Web APIs, shell, devtools). Realistic success
-requires either years of sustained solo work or a small team; the plan is written so
-that both can follow it.
+This is now a browser engine plus a software GPU stack, media codec stack, real-time
+communications stack, PDF engine, extension-compatibility host and a Windows port:
+browser-engine scale and beyond (roughly 7–11 solo years by the estimates in 1.1).
+Mitigation: the release ladder (every tag is useful), the parity matrix as a fixed
+definition of done, a strict "implemented or externally supplied — nothing silently
+dropped" rule, and seams that let contributors own independent modules (CSS, JS
+built-ins, Web APIs, codecs, GPU rasterizers, device clients, PDF, shell, devtools,
+platform backends). Realistic success requires sustained funded team work; the plan is
+written so a team can follow it, and so can a solo developer over a long horizon.
 
 ### 14.2 Security architecture
 A hand-written browser with a hand-written sandbox and IPC is a security-critical
@@ -990,16 +1143,26 @@ publishes pass rates. Visual effects that a cell grid cannot show are mapped by 
 §7.6 table and are the project's explicit fidelity boundary.
 
 ### 14.6 Terminal graphics reality
-sixel/kitty/iTerm2 support varies by terminal and multiplexer; half-block is the
-universal fallback but low-resolution. Image placement across scroll is the hard part
-(redraw on every scroll step with cell diff). Canvas text uses a bitmap font, not real
-font shaping. All documented as visual fidelity limits, not missing features.
+The platform is complete (canvas, WebGL/WebGPU, video, PDF all produce correct frames);
+the display path is where the variance lives: sixel/kitty/iTerm2 support varies by
+terminal and multiplexer, half-block is the universal fallback at 2 px per cell, and
+large pixel layers must be redrawn incrementally while scrolling. Frame rate and
+effective resolution are therefore terminal-bound (a few fps for large WebGL scenes over
+a slow SSH link, smooth for normal use). This is an output-fidelity limit, not a
+missing feature, and every surface has a text-mode fallback (alt text, reader mode, PDF
+text outline, captions).
 
-### 14.7 Image/media codecs
+### 14.7 Image/media codecs, patents, DRM
 Own decoders are CVE-prone: fuzz every decoder, enforce dimension/size/allocation caps
-before decode (decompression bombs, huge dimensions), decode in a utility process
-(v0.6+). AV1/AVIF likely stays an exception; media decoding is delegated to an
-external player by design (no proprietary codecs, no DRM).
+before decode (decompression bombs, huge dimensions), decode in a utility process.
+Open codecs (PNG, GIF, WebP, JPEG, AV1, VP8/VP9, Opus, Vorbis, FLAC) are written in
+this repo. H.264/AAC/HEVC/MP3 are technically implementable from scratch but
+patent-encumbered, so the default path is an optional, user-supplied system codec
+backend (GStreamer/FFmpeg/Media Foundation; pluggable, never a build dependency).
+DRM: the EME API, ClearKey CDM and the CDM plug-in ABI are ours; the commercial CDM
+binary (Widevine/PlayReady/FairPlay) is proprietary, must be licensed from its owner,
+and is loaded, never written or shipped here. Everything else — including AV1, which
+most DRM-free streaming sites use — plays without any external component.
 
 ### 14.8 Network stack size
 HTTP/2, QUIC/HTTP/3 are large, testable specs: h2/h3 test servers in-repo, loss/reorder
@@ -1008,14 +1171,27 @@ HTTP/2 covers the web; HTTP/3 is marked in PARITY.md until done.
 
 ### 14.9 OpenSSL and QUIC (decision needed)
 Local OpenSSL is 3.0.13; QUIC APIs only exist in OpenSSL ≥ 3.5. Options: (a) require
-OpenSSL ≥ 3.5 by the time v0.8 lands, (b) write the TLS 1.3 handshake layer for QUIC
+OpenSSL ≥ 3.5 by the time v0.9 lands, (b) write the TLS 1.3 handshake layer for QUIC
 ourselves on top of libcrypto primitives, (c) ship HTTP/2-only and defer HTTP/3.
-Recommendation: (a) with (c) as the schedule fallback; decide before G6.
+Recommendation: (a) with (c) as the schedule fallback; decide before H2.
 
-### 14.10 Extensions & devtools surface
-Own WebExtensions-shaped API (not binary-compatible with Chrome/Firefox extensions),
-documented as an exception. Devtools need VM debug hooks designed in from J2 (source
-positions, pc maps) so Q5 is integration, not surgery.
+### 14.10b Platform portability
+Native Windows (ConPTY, IOCP, AppContainer, WASAPI, WinUSB, WinRT BLE, TPM/Windows
+Hello, DXGI, spooler) and macOS are full platform backends, not `#ifdef` sprinkles.
+Mitigation: one `platform/` interface over reactor, terminal, process, sandbox,
+devices, audio, print; CI builds and integration tests on all three systems from
+v0.12 on; no POSIX calls outside `platform/linux`; the sandbox and IPC test suites run
+on every platform.
+
+### 14.10 Extensions compatibility & devtools
+The target is unmodified WebExtensions running on a `chrome.*`/`browser.*` API host,
+covered by an automated corpus harness and a published per-extension compatibility
+list (X2). The risk is long-tail APIs: extensions touching exotic corners (Chrome
+internal pages, profile/enterprise APIs, `chrome.gpuBenchmarking`) get named
+"unsupported API" diagnostics rather than silent breakage, and compatibility grows by
+measured need. Native-messaging hosts are external binaries the user installs — as in
+real browsers. Devtools need VM debug hooks designed in from J2 (source positions, pc
+maps) so Q5/X5 are integration, not surgery.
 
 ### 14.11 Unicode, encodings, Intl data
 Everything is generated + committed: Unicode tables, legacy encodings (CJK decoders
@@ -1025,21 +1201,26 @@ files' own test vectors.
 
 ### 14.12 Open decisions (answer before the relevant phase)
 1. **Language**: C++20 (recommended) or pure C17?
-2. **Platform**: Linux-only first (termios, seccomp, memfd), macOS later, Windows out
-   of scope except WSL — confirm.
-3. **Time commitment**: this plan is 4–6 solo years; is that accepted, or should the
+2. **Platform order**: Linux first, native Windows at v0.12, macOS at v0.9 — confirm
+   (nothing is out of scope; only the order is a choice).
+3. **Time commitment**: this plan is ≈ 7–11 solo years; is that accepted, or should the
    parity target be narrowed to a smaller "modern-web-compatible" subset? (The plan
    supports stopping at any tag — v0.2, v0.3, v0.5 are all sensible endpoints.)
 4. **JS**: ES2024 complete target including `eval`/`new Function` (CSP-gated) —
    confirm; Temporal/ShadowRealm as post-v1.0 tier 2.
-5. **Extensions**: own WebExtensions-shaped API vs. unmodified Chrome/Firefox
-   extensions (recommend own; unmodified not planned).
+5. **Extensions**: unmodified Chrome/Firefox WebExtensions via the compat host (v0.11),
+   with compatibility measured by a corpus harness — confirm.
 6. **Sync**: self-hosted E2EE only, no hosted service — confirm.
 7. **Password vault**: own Argon2id vs OpenSSL scrypt/PBKDF2 — recommendation:
    Argon2id implemented in-repo if time allows, scrypt first.
 8. **Tracking-protection lists**: which default lists are shipped (license review).
 9. **OpenSSL ≥ 3.5 for QUIC** (14.9).
-10. **Name/binary**: `btui`.
+10. **DRM**: EME API + ClearKey + CDM plug-in ABI are in-repo; licensed CDMs
+    (Widevine/PlayReady) are supplied by the user at runtime, never written or shipped
+    here — confirm this is the intended reading of "DRM support".
+11. **Patented codecs**: open codecs in-repo; H.264/AAC/HEVC/MP3 via optional
+    user-supplied system backend — confirm.
+12. **Name/binary**: `btui`.
 
 ## 15. Repository layout
 
@@ -1065,57 +1246,81 @@ btui/
 │   ├── page/                # Page, Cell, ImageLayer, overlays, hit-testing
 │   ├── js/                  # value, heap, gc, lexer, parser, ast, bytecode, vm, regexp, intl, modules, wasm/ (decoder, validator, interp)
 │   │   └── builtins/  web/  # ES built-ins; DOM/CSSOM/Web API bindings
-│   ├── codecs/              # png, jpeg, gif, webp, bmp, ico, svg rasterizer
-│   ├── canvas/              # 2D rasterizer, bitmap font
-│   ├── shell/               # tabs, history, bookmarks, downloads, find, zoom, reader, private, passwords, autofill, search, sync
-│   ├── ext/                 # manifest, API host, content scripts, storage, permissions
-│   ├── devtools/            # inspector, console, debugger, network, storage, performance
-│   ├── ipc/  process/       # framing, shm frames, schema codegen, launcher, sandbox (seccomp), broker
-│   ├── session/             # profile, config, site data, permissions, cookies index
-│   ├── input/  ui/  app/    # keymap/modes, screens/overlays/internal pages, state machine, loader, settle
-├── tools/                   # gen_entities, gen_unicode, gen_encodings, gen_cldr, gen_tz, gen_hsts, gen_psl, gen_ca
+│   ├── platform/            # interfaces: reactor, terminal, process, sandbox, paths, audio, devices, print
+│   │   ├── linux/           # epoll, termios, seccomp+namespaces, ALSA/PipeWire, V4L2, HID/USB, BlueZ D-Bus, GeoClue2, logind, TPM, X11/portal, lp/CUPS
+│   │   ├── win32/           # IOCP, ConPTY, AppContainer+job objects, WASAPI, WinUSB, WinRT BLE, TBS/Windows Hello, DXGI, spooler
+│   │   └── macos/           # kqueue, Terminal/iTerm2, CoreAudio, AVFoundation, IOKit, CoreBluetooth, Secure Enclave, ScreenCaptureKit, CUPS
+│   ├── codecs/              # png, jpeg, gif, webp, bmp, ico, avif (AV1); containers mp4/webm/ogg/wav/flac/mp3/ts; flac, opus, vorbis, pcm, vp8, vp9, av1; optional codec plug-in backend
+│   ├── canvas/              # 2D rasterizer, font stack (TrueType/OpenType parser, rasterizer, shaper, subsetter)
+│   ├── gpu/                 # WebGL 1/2 + WebGPU: GLSL ES / WGSL compilers, shader VM, software rasterizer, compute scheduler
+│   ├── media/               # HTMLMediaElement engine, audio sink, A/V sync, MSE, Web Audio graph, WebCodecs, capture graphs
+│   ├── rtc/                 # ICE/STUN/TURN, SRTP/SRTCP, SCTP data channels, PeerConnection, jitter buffer, simulcast
+│   ├── devices/             # bluetooth, usb, serial, hid, midi, geolocation, sensors, battery, idle/wakelock, notifications, speech
+│   ├── auth/                # password vault, Payment Request + Payment Handler, WebAuthn (CTAP2, CBOR/COSE, TPM/platform authenticator, passkeys)
+│   ├── pdf/                 # PDF reader, PDF writer, paged print layout engine, print backends
+│   ├── shell/               # tabs, history, bookmarks, downloads, find, zoom, reader, private, passwords, autofill, search, sync, PDF viewer, print preview
+│   ├── ext/                 # host: manifest, API namespaces, content scripts, storage, permissions, service-worker backing
+│   │   └── compat/          # CRX3/XPI unpack + signature verify, chrome.*/browser.* shims, store update URLs, corpus harness runner
+│   ├── devtools/            # inspector, console, debugger, network (h2/h3/ws/sse), storage, performance, heap, animation
+│   ├── ipc/  process/       # framing, shm frames, schema codegen, launcher, sandbox (seccomp / AppContainer), broker, crash reporter
+│   ├── session/             # profile, config, site data, permissions, cookies index, sync (E2EE), session restore
+│   ├── input/  ui/  app/    # keymap/modes, screens/overlays/internal pages (PDF viewer, payment sheet, WebAuthn prompts, print preview), state machine, loader, settle
+├── tools/                   # gen_entities, gen_unicode, gen_encodings, gen_cldr, gen_tz, gen_hsts, gen_psl, gen_ca; approx/ (conformance corpora fetchers)
 └── tests/
-    ├── harness.hpp, http_server.hpp (h1/h2/h3/ws/wss test servers)
-    ├── fixtures/            # html/, css/, js/, dom/, gfx/ (golden images)
+    ├── harness.hpp, http_server.hpp (h1/h2/h3/ws/wss + STUN/TURN test servers)
+    ├── fixtures/            # html/, css/, js/, dom/, gfx/ (golden images), pdf/, media/, rtc/, extensions/
     ├── test_*.cpp           # unit + golden snapshots
     ├── test262/  wpt/       # pinned checkouts + manifests + runners (gitignored, fetched by scripts)
     ├── wasm/  html5lib/     # spec-test runners
-    ├── integration/         # process/sandbox/security/local-server tests
-    ├── bench/               # perf smoke (JS, layout, parse, frame)
-    └── fuzz/                # html, css, js, regexp, json, url, ipc, codecs, wasm
+    ├── webgl/  webgpu_cts/  # conformance suites + own runners (fetched)
+    ├── media/               # codec conformance vectors + golden PCM/frame hashes
+    ├── rtc/                 # interop tests vs reference peer, loss/reorder simulation
+    ├── extensions/          # pinned extension corpus + smoke scenarios -> docs/EXTENSIONS.md
+    ├── pdf/                 # pdf.js corpus subset + golden page renders + text-extraction F1
+    ├── integration/         # process/sandbox/security/local-server tests (Linux, Windows, macOS CI)
+    ├── bench/               # perf smoke (JS, layout, parse, frame, shader)
+    └── fuzz/                # html, css, js, regexp, json, url, ipc, image+media codecs, wasm, pdf, ext (CRX/XPI/manifests), shaders
 ```
+
+Platform code lives only under `src/platform/<os>/`; everything else includes
+`platform/platform.hpp` and never calls POSIX/Win32 APIs directly.
 
 ## 16. Testing strategy
 
 - **Unit** across every module: URL/IDNA, encodings, entities, whitespace/wrap, color,
   selectors/specificity/cascade, value parsing, compat conversions, number formatting,
-  UTF-16 ops, regexp, structured clone.
+  UTF-16 ops, regexp, structured clone, CBOR/COSE, PDF object/xref parsing.
 - **Golden snapshots**: HTML/CSS → cell `Page` at 40/80/120 cols; full UI frames at
-  80×24; canvas/image golden hashes.
-- **Spec suites via own runners**: test262 (ES2024 manifest + Intl), html5lib-tests
-  (tree construction), WPT subsets (DOM, HTML, CSS, encoding, URL, fetch, streams,
-  workers, storage, custom elements), wasm spec tests; pass rates published in
-  `docs/PARITY.md` and CI, never silently skipped.
-- **Integration**: in-repo servers for HTTP/1.1, h2, h3, WebSocket, CORS, CSP, cookies,
-  proxies, downloads/resume, SW offline; process/sandbox tests (renderer kill, seccomp
-  violations, IPC fuzzing); opt-in real-site suite (`BTUI_NET_TESTS=1`).
-- **Fuzzing**: every parser and IPC decoder under ASan/UBSan; codec fuzzing with seed
-  corpora; OSS-Fuzz-style continuous runs where available.
+  80×24; canvas/SVG/image golden pixel hashes; PDF page renders; PCM output hashes for
+  Web Audio; vertex/framebuffer hashes for WebGL/WebGPU test scenes.
+- **Spec suites via own runners** (pass rates published in `docs/PARITY.md` and CI, never
+  silently skipped): test262 (ES2024 manifest + Intl), html5lib-tests (tree construction),
+  WPT subsets (DOM, HTML, CSS, encoding, URL, fetch, streams, workers, storage, custom
+  elements, WebRTC, WebAuthn, payments, devices where testable), wasm spec tests, WebGL
+  conformance suite subset, WebGPU CTS subset, PDF corpus subset (pdf.js test set) with
+  text-extraction F1, media codec conformance vectors, extension corpus harness
+  (`docs/EXTENSIONS.md`).
+- **Integration**: in-repo servers for HTTP/1.1, h2, h3, WebSocket/SSE, WebTransport,
+  CORS, CSP, cookies, proxies, downloads/resume, SW offline; STUN/TURN + loss/reorder
+  simulation for WebRTC; mock/virtual devices (BlueZ test peripheral, USB gadget, PTY
+  serial, uhid, GeoClue mock, V4L2 loopback, virtual TPM) for device APIs and WebAuthn;
+  process/sandbox tests (renderer kill, seccomp violations, IPC fuzzing) on Linux; CI
+  builds and runs the same suites on Windows (v0.12) and macOS (v0.9).
+- **Fuzzing**: every parser, codec, PDF objects, CRX/XPI/manifest parser, shader
+  compiler, IPC decoder under ASan/UBSan with seed corpora; OSS-Fuzz-style continuous
+  runs where available. Decoders run in utility processes so fuzz crashes are contained.
 - **GC & leaks**: stress mode in the whole suite; heap-flat navigation tests; worker
   termination tests; ASan leak checks on shutdown paths.
-- **Performance**: bench scripts (JS ops, parse, restyle, layout, frame) with
+- **Performance**: bench scripts (JS ops, parse, restyle, layout, frame, shader fill) with
   regression thresholds; `--stats` prints settle timings.
 - **Manual**: `MANUAL_TESTS.md` real-site matrix per release (top sites by category),
-  terminal matrix for gfx (kitty, foot, wezterm, alacritty, xterm, tmux, screen, ssh).
+  terminal matrix for gfx (kitty, foot, wezterm, alacritty, xterm, tmux, screen, ssh),
+  A/V+DRM checks with a user-supplied CDM/codec backend, printing on a real printer.
 
 ## 17. Immediate next steps
 1. Read §1.1 and answer §14.12 — especially decision 3 (accept the multi-year
-   commitment, or narrow the parity target and stop at an earlier tag).
+   commitment, or set an earlier release as the planned stopping point).
 2. Start M1 (terminal guard, key decoding, cell grid, diff renderer, demo screen);
    it is unchanged by the larger scope.
-3. Keep `docs/PARITY.md` (already created from the §1 table) updated in every release commit.
-
-
-
-
-
+3. Keep `docs/PARITY.md` (already created from the §1 table, rewritten for this target)
+   updated in every release commit.
