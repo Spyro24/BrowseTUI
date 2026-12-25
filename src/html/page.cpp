@@ -5,6 +5,8 @@
 
 #include "html/parser.hpp"
 #include "html/text.hpp"
+#include "svg/svg.hpp"
+#include "xml/xml.hpp"
 
 namespace btui::html {
 
@@ -39,6 +41,45 @@ bool tag_boundary(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '>' || c == '/';
 }
 
+bool has_utf8_bom(std::string_view s) {
+  return s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF && static_cast<unsigned char>(s[1]) == 0xBB &&
+         static_cast<unsigned char>(s[2]) == 0xBF;
+}
+
+void append_collapsed_text(std::string_view s, std::string& out) {
+  size_t i = 0;
+  while (i < s.size()) {
+    if (is_ascii_space(s[i])) {
+      ++i;
+      continue;
+    }
+    size_t j = i;
+    while (j < s.size() && !is_ascii_space(s[j])) ++j;
+    if (!out.empty()) out.push_back(' ');
+    out.append(s.substr(i, j - i));
+    i = j;
+  }
+}
+
+void append_xml_text(const xml::Node* n, std::string& out) {
+  if (n == nullptr) return;
+  if (n->type == xml::NodeType::Text) {
+    append_collapsed_text(n->text, out);
+    return;
+  }
+  if (n->type != xml::NodeType::Element) return;
+  for (const auto& c : n->children) append_xml_text(c.get(), out);
+}
+
+const xml::Node* find_xml_title(const xml::Node* n) {
+  if (n == nullptr || n->type != xml::NodeType::Element) return nullptr;
+  if (n->name == "title") return n;
+  for (const auto& c : n->children) {
+    if (const xml::Node* t = find_xml_title(c.get())) return t;
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 bool looks_like_html(std::string_view body, std::string_view content_type) {
@@ -71,8 +112,67 @@ bool looks_like_html(std::string_view body, std::string_view content_type) {
   return false;
 }
 
+bool looks_like_svg(std::string_view body, std::string_view content_type) {
+  std::string_view ct = content_type;
+  const size_t semi = ct.find(';');
+  if (semi != std::string_view::npos) ct = ct.substr(0, semi);
+  const std::string mime = lower_trim(ct);
+  if (mime == "image/svg+xml") return true;
+  if (!mime.empty() && mime != "application/octet-stream") return false;
+
+  size_t i = 0;
+  if (has_utf8_bom(body)) i = 3;
+  for (;;) {
+    while (i < body.size() && is_ascii_space(body[i])) ++i;
+    if (starts_with_ci(body, i, "<?xml")) {
+      const size_t end = body.find("?>", i + 2);
+      if (end == std::string_view::npos) return false;
+      i = end + 2;
+    } else if (body.compare(i, 4, "<!--") == 0) {
+      const size_t end = body.find("-->", i + 4);
+      if (end == std::string_view::npos) return false;
+      i = end + 3;
+    } else if (starts_with_ci(body, i, "<!doctype")) {
+      // Skip the doctype, including an optional internal subset in [...].
+      size_t j = i + 2;
+      int bracket = 0;
+      while (j < body.size()) {
+        const char c = body[j];
+        if (c == '[') ++bracket;
+        else if (c == ']' && bracket > 0) --bracket;
+        else if (c == '>' && bracket == 0) break;
+        ++j;
+      }
+      if (j >= body.size()) return false;
+      i = j + 1;
+    } else {
+      break;
+    }
+  }
+  if (!starts_with_ci(body, i, "<svg")) return false;
+  const size_t after = i + 4;
+  return after == body.size() || tag_boundary(body[after]);
+}
+
 PageContent parse_page(std::string_view body, std::string_view content_type) {
   PageContent out;
+  if (looks_like_svg(body, content_type)) {
+    out.is_svg = true;
+    out.charset = "UTF-8";
+    std::string_view data = body;
+    if (has_utf8_bom(data)) data.remove_prefix(3);
+    const xml::Document xdoc = xml::parse(data);
+    if (xdoc.root != nullptr) {
+      out.title.clear();
+      if (const xml::Node* title_el = find_xml_title(xdoc.root.get()); title_el != nullptr) {
+        std::string t;
+        append_xml_text(title_el, t);
+        out.title = std::move(t);
+      }
+      out.text = svg::render_xml_document(xdoc.root.get(), 60);
+    }
+    return out;
+  }
   if (!looks_like_html(body, content_type)) return out;
   out.is_html = true;
 

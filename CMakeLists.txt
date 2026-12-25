@@ -31,6 +31,8 @@ add_executable(btui
   src/html/parser.cpp
   src/html/text.cpp
   src/html/page.cpp
+  src/xml/xml.cpp
+  src/svg/svg.cpp
   src/app/loader.cpp
   src/app/browser.cpp
 )
@@ -67,6 +69,8 @@ if(BUILD_TESTING)
     src/html/parser.cpp
     src/html/text.cpp
     src/html/page.cpp
+    src/xml/xml.cpp
+    src/svg/svg.cpp
   )
   target_include_directories(btui_html_test PRIVATE src)
   target_compile_options(btui_html_test PRIVATE
@@ -77,6 +81,29 @@ if(BUILD_TESTING)
     target_link_options(btui_html_test PRIVATE -fsanitize=address,undefined)
   endif()
   add_test(NAME unit_html COMMAND btui_html_test)
+
+  add_executable(btui_html5lib_test tests/html5lib_runner.cpp
+    src/html/dom.cpp
+    src/html/entities.cpp
+    src/html/charset.cpp
+    src/html/tokenizer.cpp
+    src/html/parser.cpp
+    src/html/text.cpp
+    src/html/page.cpp
+    src/xml/xml.cpp
+    src/svg/svg.cpp
+  )
+  target_include_directories(btui_html5lib_test PRIVATE src)
+  target_compile_definitions(btui_html5lib_test PRIVATE
+    BTUI_HTML5LIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/html5lib-tests/tree-construction")
+  target_compile_options(btui_html5lib_test PRIVATE
+    -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+  )
+  if(BTUI_SANITIZE)
+    target_compile_options(btui_html5lib_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(btui_html5lib_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME html5lib COMMAND btui_html5lib_test)
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)

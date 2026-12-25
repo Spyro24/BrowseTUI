@@ -27,21 +27,21 @@ bool is_html_space(char c) {
 
 // Tag names longer than this are truncated (resource cap against pathological
 // input; no real markup has tag names anywhere near this long).
-constexpr size_t kMaxNameLength = 256;
+constexpr size_t kMaxNameLength = 65536;
 constexpr size_t kMaxTextLength = 8u << 20;  // per Character token flush cap, see emit_text_or
 
 }  // namespace
 
 Tokenizer::Tokenizer(std::string input) {
-  // Input stream preprocessing: CRLF / CR -> LF, NUL -> U+FFFD.
+  // Input stream preprocessing: CRLF / CR -> LF. U+0000 is kept as-is: the
+  // tokenizer emits it in the data state and the tree builder decides whether
+  // to drop it (HTML) or replace it (foreign content / text modes).
   input_.reserve(input.size());
   for (size_t i = 0; i < input.size(); ++i) {
     const unsigned char c = static_cast<unsigned char>(input[i]);
     if (c == '\r') {
       input_.push_back('\n');
       if (i + 1 < input.size() && input[i + 1] == '\n') ++i;
-    } else if (c == 0) {
-      input_.append("\xEF\xBF\xBD");
     } else {
       input_.push_back(static_cast<char>(c));
     }
@@ -96,6 +96,8 @@ void Tokenizer::set_text_mode(TextMode mode, std::string end_tag) {
 // Attribute helpers -----------------------------------------------------------
 
 void Tokenizer::start_attr() {
+  // Commit any attribute that was left pending (e.g. "<p/x/y/z>").
+  if (attr_active_) finish_attr_value();
   attr_active_ = true;
   attr_dropped_ = false;
   attr_name_.clear();
@@ -214,6 +216,8 @@ Token Tokenizer::run() {
           run_char_ref(false, text_);
         } else if (c == '<') {
           state_ = State::RcdataLessThan;
+        } else if (c == 0) {
+          emit_cp(0xFFFD);
         } else {
           emit_char(c);
         }
@@ -228,6 +232,8 @@ Token Tokenizer::run() {
         const char c = take();
         if (c == '<') {
           state_ = State::RawtextLessThan;
+        } else if (c == 0) {
+          emit_cp(0xFFFD);
         } else {
           emit_char(c);
         }
@@ -242,6 +248,8 @@ Token Tokenizer::run() {
         const char c = take();
         if (c == '<') {
           state_ = State::ScriptDataLessThan;
+        } else if (c == 0) {
+          emit_cp(0xFFFD);
         } else {
           emit_char(c);
         }
@@ -253,7 +261,14 @@ Token Tokenizer::run() {
           state_ = State::Data;
           return finish(eof_token());
         }
-        emit_char(take());
+        {
+          const char c = take();
+          if (c == 0) {
+            emit_cp(0xFFFD);
+          } else {
+            emit_char(c);
+          }
+        }
         break;
       }
 
@@ -500,6 +515,7 @@ Token Tokenizer::run() {
           state_ = State::Data;
           return finish(std::move(tag_));
         }
+        if (attr_active_) finish_attr_value();
         pos_--;
         state_ = State::BeforeAttributeName;
         break;
@@ -849,8 +865,10 @@ Token Tokenizer::run() {
         if (is_html_space(c)) {
           state_ = State::BeforeDoctypePublicId;
         } else if (c == '"') {
+          tag_.has_public_id = true;
           state_ = State::DoubleQuotedPublicId;
         } else if (c == '\'') {
+          tag_.has_public_id = true;
           state_ = State::SingleQuotedPublicId;
         } else if (c == '>') {
           tag_.name = doctype_name_;
@@ -876,8 +894,10 @@ Token Tokenizer::run() {
         const char c = take();
         if (is_html_space(c)) break;
         if (c == '"') {
+          tag_.has_public_id = true;
           state_ = State::DoubleQuotedPublicId;
         } else if (c == '\'') {
+          tag_.has_public_id = true;
           state_ = State::SingleQuotedPublicId;
         } else if (c == '>') {
           tag_.name = doctype_name_;
@@ -938,8 +958,10 @@ Token Tokenizer::run() {
           state_ = State::Data;
           return finish(std::move(tag_));
         } else if (c == '"') {
+          tag_.has_system_id = true;
           state_ = State::DoubleQuotedSystemId;
         } else if (c == '\'') {
+          tag_.has_system_id = true;
           state_ = State::SingleQuotedSystemId;
         } else {
           tag_.name = doctype_name_;
@@ -968,8 +990,10 @@ Token Tokenizer::run() {
           return finish(std::move(tag_));
         }
         if (c == '"') {
+          tag_.has_system_id = true;
           state_ = State::DoubleQuotedSystemId;
         } else if (c == '\'') {
+          tag_.has_system_id = true;
           state_ = State::SingleQuotedSystemId;
         } else {
           tag_.name = doctype_name_;
@@ -991,8 +1015,10 @@ Token Tokenizer::run() {
         const char c = take();
         if (is_html_space(c)) break;
         if (c == '"') {
+          tag_.has_system_id = true;
           state_ = State::DoubleQuotedSystemId;
         } else if (c == '\'') {
+          tag_.has_system_id = true;
           state_ = State::SingleQuotedSystemId;
         } else if (c == '>') {
           tag_.name = doctype_name_;
@@ -1092,6 +1118,7 @@ Token Tokenizer::run() {
         if (!at_end() && peek() == '/') {
           take();
           temp_tag_.clear();
+          temp_raw_.clear();
           state_ = State::RcdataEndTagOpen;
         } else {
           emit_char('<');
@@ -1103,6 +1130,7 @@ Token Tokenizer::run() {
       case State::RcdataEndTagOpen: {
         if (!at_end() && is_ascii_alpha(peek())) {
           temp_tag_.clear();
+          temp_raw_.clear();
           state_ = State::RcdataEndTagName;
         } else {
           emit_str("</");
@@ -1114,7 +1142,7 @@ Token Tokenizer::run() {
       case State::RcdataEndTagName: {
         if (at_end()) {
           emit_str("</");
-          emit_str(temp_tag_);
+          emit_str(temp_raw_);
           state_ = State::Rcdata;
           break;
         }
@@ -1122,7 +1150,8 @@ Token Tokenizer::run() {
         if (is_ascii_alpha(c) && temp_tag_.size() < kMaxNameLength) {
           take();
           temp_tag_.push_back(ascii_lower(c));
-        } else if (temp_tag_ == end_tag_ && (is_html_space(c) || c == '/' || c == '>')) {
+          temp_raw_.push_back(c);
+        } else if (!end_tag_.empty() && temp_tag_ == end_tag_ && (is_html_space(c) || c == '/' || c == '>')) {
           // Real end tag: reset tag state and hand over to the tag states.
           tag_ = Token{};
           tag_is_end_ = true;
@@ -1142,11 +1171,14 @@ Token Tokenizer::run() {
         } else if (is_ascii_alnum(c)) {
           // Part of the name: consume it even though the tag does not match.
           take();
-          if (temp_tag_.size() < kMaxNameLength) temp_tag_.push_back(ascii_lower(c));
+          if (temp_tag_.size() < kMaxNameLength) {
+            temp_tag_.push_back(ascii_lower(c));
+            temp_raw_.push_back(c);
+          }
         } else {
           // Does not match: emit the characters consumed so far as text.
           emit_str("</");
-          emit_str(temp_tag_);
+          emit_str(temp_raw_);
           state_ = State::Rcdata;
         }
         break;
@@ -1156,6 +1188,7 @@ Token Tokenizer::run() {
         if (!at_end() && peek() == '/') {
           take();
           temp_tag_.clear();
+          temp_raw_.clear();
           state_ = State::RawtextEndTagOpen;
         } else {
           emit_char('<');
@@ -1167,6 +1200,7 @@ Token Tokenizer::run() {
       case State::RawtextEndTagOpen: {
         if (!at_end() && is_ascii_alpha(peek())) {
           temp_tag_.clear();
+          temp_raw_.clear();
           state_ = State::RawtextEndTagName;
         } else {
           emit_str("</");
@@ -1178,7 +1212,7 @@ Token Tokenizer::run() {
       case State::RawtextEndTagName: {
         if (at_end()) {
           emit_str("</");
-          emit_str(temp_tag_);
+          emit_str(temp_raw_);
           state_ = State::Rawtext;
           break;
         }
@@ -1186,7 +1220,8 @@ Token Tokenizer::run() {
         if (is_ascii_alpha(c) && temp_tag_.size() < kMaxNameLength) {
           take();
           temp_tag_.push_back(ascii_lower(c));
-        } else if (temp_tag_ == end_tag_ && (is_html_space(c) || c == '/' || c == '>')) {
+          temp_raw_.push_back(c);
+        } else if (!end_tag_.empty() && temp_tag_ == end_tag_ && (is_html_space(c) || c == '/' || c == '>')) {
           tag_ = Token{};
           tag_is_end_ = true;
           tag_.name = temp_tag_;
@@ -1204,10 +1239,13 @@ Token Tokenizer::run() {
           }
         } else if (is_ascii_alnum(c)) {
           take();
-          if (temp_tag_.size() < kMaxNameLength) temp_tag_.push_back(ascii_lower(c));
+          if (temp_tag_.size() < kMaxNameLength) {
+            temp_tag_.push_back(ascii_lower(c));
+            temp_raw_.push_back(c);
+          }
         } else {
           emit_str("</");
-          emit_str(temp_tag_);
+          emit_str(temp_raw_);
           state_ = State::Rawtext;
         }
         break;
@@ -1217,6 +1255,7 @@ Token Tokenizer::run() {
         if (!at_end() && peek() == '/') {
           take();
           temp_tag_.clear();
+          temp_raw_.clear();
           state_ = State::ScriptDataEndTagOpen;
         } else if (!at_end() && peek() == '!') {
           take();
@@ -1232,6 +1271,7 @@ Token Tokenizer::run() {
       case State::ScriptDataEndTagOpen: {
         if (!at_end() && is_ascii_alpha(peek())) {
           temp_tag_.clear();
+          temp_raw_.clear();
           state_ = State::ScriptDataEndTagName;
         } else {
           emit_str("</");
@@ -1243,7 +1283,7 @@ Token Tokenizer::run() {
       case State::ScriptDataEndTagName: {
         if (at_end()) {
           emit_str("</");
-          emit_str(temp_tag_);
+          emit_str(temp_raw_);
           state_ = State::ScriptData;
           break;
         }
@@ -1251,7 +1291,8 @@ Token Tokenizer::run() {
         if (is_ascii_alpha(c) && temp_tag_.size() < kMaxNameLength) {
           take();
           temp_tag_.push_back(ascii_lower(c));
-        } else if (temp_tag_ == end_tag_ && (is_html_space(c) || c == '/' || c == '>')) {
+          temp_raw_.push_back(c);
+        } else if (!end_tag_.empty() && temp_tag_ == end_tag_ && (is_html_space(c) || c == '/' || c == '>')) {
           tag_ = Token{};
           tag_is_end_ = true;
           tag_.name = temp_tag_;
@@ -1269,10 +1310,13 @@ Token Tokenizer::run() {
           }
         } else if (is_ascii_alnum(c)) {
           take();
-          if (temp_tag_.size() < kMaxNameLength) temp_tag_.push_back(ascii_lower(c));
+          if (temp_tag_.size() < kMaxNameLength) {
+            temp_tag_.push_back(ascii_lower(c));
+            temp_raw_.push_back(c);
+          }
         } else {
           emit_str("</");
-          emit_str(temp_tag_);
+          emit_str(temp_raw_);
           state_ = State::ScriptData;
         }
         break;
@@ -1370,6 +1414,7 @@ Token Tokenizer::run() {
         if (!at_end() && peek() == '/') {
           take();
           temp_tag_.clear();
+          temp_raw_.clear();
           state_ = State::ScriptDataEscapedEndTagOpen;
         } else if (!at_end() && is_ascii_alpha(peek())) {
           const char c = take();
@@ -1388,6 +1433,7 @@ Token Tokenizer::run() {
       case State::ScriptDataEscapedEndTagOpen: {
         if (!at_end() && is_ascii_alpha(peek())) {
           temp_tag_.clear();
+          temp_raw_.clear();
           state_ = State::ScriptDataEscapedEndTagName;
         } else {
           emit_str("</");
@@ -1399,7 +1445,7 @@ Token Tokenizer::run() {
       case State::ScriptDataEscapedEndTagName: {
         if (at_end()) {
           emit_str("</");
-          emit_str(temp_tag_);
+          emit_str(temp_raw_);
           state_ = State::ScriptDataEscaped;
           break;
         }
@@ -1407,7 +1453,8 @@ Token Tokenizer::run() {
         if (is_ascii_alpha(c) && temp_tag_.size() < kMaxNameLength) {
           take();
           temp_tag_.push_back(ascii_lower(c));
-        } else if (temp_tag_ == end_tag_ && (is_html_space(c) || c == '/' || c == '>')) {
+          temp_raw_.push_back(c);
+        } else if (!end_tag_.empty() && temp_tag_ == end_tag_ && (is_html_space(c) || c == '/' || c == '>')) {
           tag_ = Token{};
           tag_is_end_ = true;
           tag_.name = temp_tag_;
@@ -1425,10 +1472,13 @@ Token Tokenizer::run() {
           }
         } else if (is_ascii_alnum(c)) {
           take();
-          if (temp_tag_.size() < kMaxNameLength) temp_tag_.push_back(ascii_lower(c));
+          if (temp_tag_.size() < kMaxNameLength) {
+            temp_tag_.push_back(ascii_lower(c));
+            temp_raw_.push_back(c);
+          }
         } else {
           emit_str("</");
-          emit_str(temp_tag_);
+          emit_str(temp_raw_);
           state_ = State::ScriptDataEscaped;
         }
         break;

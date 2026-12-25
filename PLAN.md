@@ -362,20 +362,25 @@ Target: everything a modern browser does on the wire and at the trust boundary.
 - **Tokenizer**: every WHATWG state (data, RCDATA, RAWTEXT, script data with its
   escape states, PLAINTEXT, tag open/end/self-closing, all attribute states, comments,
   bogus comment, DOCTYPE, CDATA section, character reference).
-- **Tree construction (v0.5 complete)**: all insertion modes with the rules that make
-  real pages parse identically — active formatting elements + **adoption agency
-  algorithm**, **foster parenting** for table misnesting, reconstruction of active
-  formatting elements, implied end tags, template insertion modes, foreign content
-  (SVG/MathML) with integration points, `<form>` pointer, `<select>`, frameset-ok flag,
-  scripting flag, quirks / limited-quirks / no-quirks modes. Fragment parsing with a
-  context element (`innerHTML`, `outerHTML`, `insertAdjacentHTML`, `DOMParser`,
-  `Range.createContextualFragment`).
+- **Tree construction (implemented in M3, ahead of v0.5)**: all insertion modes with
+  the rules that make real pages parse identically — active formatting elements +
+  **adoption agency algorithm**, **foster parenting** for table misnesting,
+  reconstruction of active formatting elements, implied end tags, template insertion
+  modes + `<selectedcontent>` cloning, foreign content (SVG/MathML) with integration
+  points and tag/attribute case adjustment, `<form>` pointer, `<select>`, frameset-ok
+  flag, scripting flag, quirks / limited-quirks / no-quirks modes. Official
+  html5lib-tests tree-construction suite: 1792/1792 tests, 3549/3549 runs (3 scripted
+  files skipped). Fragment parsing with a context element (`innerHTML`, `outerHTML`,
+  `insertAdjacentHTML`, `DOMParser`, `Range.createContextualFragment`) is in the
+  parser; DOM APIs arrive with the JS/DOM milestones.
 - **Parsing lifecycle**: encoding chosen before tokenizer start, parser pause/resume
   for synchronous `<script>`, `document.write` feeds the tokenizer input stream,
   `defer`/`async`, `DOMContentLoaded`/`load` ordering, `document.readyState`,
   `document.currentScript`, `<base>`, `<meta http-equiv=refresh>`, `<meta name=color-scheme>`.
-- **XML/XHTML**: own namespace-aware XML parser (well-formedness, entities, CDATA)
-  for `application/xhtml+xml`, `image/svg+xml`, `application/xml`, XHR `responseXML`.
+- **XML/XHTML**: own namespace-aware XML parser (`src/xml`: elements/text/comments/PIs,
+  namespaces, entities, CDATA, tolerant of malformed input) — in M3 it backs
+  standalone `image/svg+xml` and sniffed `<svg>` documents; `application/xhtml+xml`
+  goes through the HTML parser for now; `application/xml` and XHR `responseXML` later.
 - **Document features**: nested browsing contexts (`<iframe>`, `srcdoc`, sandbox,
   allow, lazy loading ignored), image maps, templates + declarative shadow DOM,
   `<dialog>` (modal via in-page overlay/status prompt), popover, `<details>`,
@@ -388,7 +393,13 @@ Target: everything a modern browser does on the wire and at the trust boundary.
 - **SVG (static)**: XML → SVG DOM subset — `path`, basic shapes, `text`, `use`, `g`,
   transforms, viewBox, fills/strokes, gradients (solid/average), `<image>`; rendered by
   the own 2D rasterizer to an image layer (v0.8). CSS animations and SMIL in SVG: CSS
-  yes, SMIL no; no filters/clip paths beyond basic clip.
+  yes, SMIL no; no filters/clip paths beyond basic clip. **Already in M3**: a
+  text-symbol renderer (`src/svg`) turns standalone `image/svg+xml` and inline `<svg>`
+  subtrees into braille cells (2×4 dots per cell) and full blocks — paths, basic
+  shapes, `use`/`defs`/`symbol`, transforms, viewBox + preserveAspectRatio, fill /
+  stroke / fill-rule / opacity / visibility / style, `<text>` overlaid as literal
+  ASCII characters — so SVGs are readable in the terminal before the pixel rasterizer
+  exists.
 - **MathML**: parsed; rendered as linear text approximation (operators and numbers
   in reading order with script markers), noted as an exception vs. a math layout engine.
 
@@ -959,7 +970,7 @@ is the living definition of progress: each release updates it.
 | M0 | **Skeleton** — CMake/Ninja, sanitizer option, flags, `--version/--help/--dump` stubs, logging, git | 0.5 d · **done** | `cmake --build build` produces `btui` |
 | M1 | **Terminal layer** — termios guard, key decoding, resize, cell grid, diffed SGR, restore on panic/signal; demo screen | 1.5–2 d · **done** | resize, wide chars, Ctrl-C/kill leave the terminal clean |
 | M2 | **HTTP/1.1 client** — URL, plain GET, TLS, redirects, chunked, gzip, timeouts, caps, error taxonomy; `--dump` prints raw body | 2–3 d · **done** | 10 real HTTPS sites + local server cases pass |
-| M3 | **HTML → DOM → text** — charset, entities, tokenizer, simplified tree builder; `--dump` prints visible text | 2–3 d · **done** | sensible text for 10 real sites; fuzz clean under ASan |
+| M3 | **HTML → DOM → text** — charset, entities, tokenizer, full WHATWG tree builder, XML parser, text extraction, text-symbol SVG renderer; `--dump` prints visible text / SVG art | 2–3 d · **done** | html5lib tree-construction suite green (1792/1792 tests, 3549/3549 runs); sensible text for 10 real sites; fuzz clean under ASan |
 | M4 | **Layout + page view** — minimal style (UA sheet, inline declarations, presentational hints) behind the interface the CSS engine later implements | 2–3 d | fixtures + 5 real articles render/wrap; golden tests |
 | M5 | **Links, navigation, address bar** — focus/follow, relative URLs, back/forward/reload, fragments, editing, error pages | 2 d | a static docs site browsable start to finish |
 | M6 | **Tabs, history, find, config, themes** | 2 d | comfortable daily use on simple sites |
@@ -1003,7 +1014,7 @@ is the living definition of progress: each release updates it.
 ### Phase 5 — standards completeness → v0.5 (≈ 10–16 months)
 | # | Milestone | Est. | Done when |
 |---|-----------|------|-----------|
-| S1 | **HTML complete** — full tree builder (adoption agency, foster parenting, foreign content), document lifecycle, iframes/nested contexts, full forms + validation, dialog/popover/details, contenteditable, templates, XML/XHTML | 2–3 mo | html5lib-tests tree-construction suite (own runner) green; iframe forms work |
+| S1 | **HTML complete** — document lifecycle, iframes/nested contexts, full forms + validation, dialog/popover/details, contenteditable, XML/XHTML + XHR `responseXML` (full tree builder, templates, foreign content and XML parsing already done in M3; html5lib tree-construction suite green) | 2–3 mo | iframe forms work; WPT HTML subset pass rate published |
 | S2 | **CSS complete** — grid, floats, full positioning incl. fixed/sticky, bidi, multicol, logical props, `::first-line/letter`, hyphens, `@scope/@container`, `@property`, all 7.5 properties, CSSOM completion | 3–4 mo | CSS 2024 snapshot property checklist green or documented in 7.6 table; WPT CSS subset pass rate tracked |
 | S3 | **ES2024 complete** — modules + import maps, Proxy/Reflect, typed arrays/ArrayBuffer/SAB, BigInt, eval/Function, async generators, iterator helpers, `using`, full RegExp `v` mode, normalize(), Intl (ECMA-402) | 3–4 mo | test262 manifest (ES2024) 100%; Intl test262 manifest green |
 | S4 | **Web Components & observers** — shadow DOM full, custom elements, slots, ::part/::slotted, ResizeObserver, IntersectionObserver, IndexedDB, Web Streams full, crypto.subtle, dedicated workers | 2–3 mo | component-based demo site (custom elements + shadow DOM + workers) works |
@@ -1324,11 +1335,14 @@ Platform code lives only under `src/platform/<os>/`; everything else includes
    parser, TCP/TLS with system trust and hostname/IP verification, redirects,
    chunked, gzip/deflate, timeouts and size caps, error taxonomy,
    `--dump`/`--timeout`); and the HTML pipeline (charset sniffing + legacy
-   decoders, entities, WHATWG tokenizer, simplified tree builder, text
-   extraction with structure). `--dump` and the page view now show visible
-   text, and the tab bar uses `<title>`. Start M4 (layout + page view): put a
-   minimal style engine behind the renderer interface — UA sheet, inline
-   declarations, presentational hints — so blocks, inline runs, lists, tables
-   and images get a laid-out page instead of plain wrapped text.
+   decoders, entities, WHATWG tokenizer, full WHATWG tree builder passing the
+   official html5lib tree-construction suite at 1792/1792 tests and 3549/3549
+   runs, visible-text extraction with structure, own XML parser and
+   text-symbol SVG renderer for standalone and inline SVG). `--dump` and the
+   page view now show visible text and SVG art, and the tab bar uses
+   `<title>`. Start M4 (layout + page view): put a minimal style engine behind
+   the renderer interface — UA sheet, inline declarations, presentational
+   hints — so blocks, inline runs, lists, tables and images get a laid-out
+   page instead of plain wrapped text.
 3. Keep `docs/PARITY.md` (already created from the §1 table, rewritten for this target)
    updated in every release commit.

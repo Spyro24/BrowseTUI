@@ -155,6 +155,32 @@ route("/big-attr", '<p data-big="' + "z" * 100000 + '">after big attr</p>', "tex
 route("/deep", "<div>" * 5000 + "deep text" + "</div>" * 5000, "text/html")
 route("/long-text", "<p>" + "word " * 40000 + "</p>", "text/html")
 
+# SVG (standalone documents and inline <svg> are rendered as text-symbol art)
+route(
+    "/svg-doc",
+    '<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8" width="8" height="8">'
+    '<title>SVG Smoke</title><rect width="8" height="8" fill="black"/></svg>',
+    "image/svg+xml; charset=utf-8",
+)
+route(
+    "/svg-sniffed",
+    '<!-- c --><svg viewBox="0 0 8 8"><rect width="8" height="4"/></svg>',
+    None,
+)
+route(
+    "/svg-circle",
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">'
+    '<circle cx="20" cy="20" r="15" fill="none" stroke="black" stroke-width="0.3"/></svg>',
+    "image/svg+xml",
+)
+route(
+    "/svg-empty",
+    '<svg xmlns="http://www.w3.org/2000/svg"><defs><rect width="8" height="8"/></defs></svg>',
+    "image/svg+xml",
+)
+route("/inline-svg", '<p>before</p><svg viewBox="0 0 8 8"><rect width="8" height="8"/></svg><p>after</p>')
+route("/inline-svg-hidden", '<p>a</p><svg display="none"><rect width="8" height="8"/></svg><p>b</p>')
+
 
 # ---------------------------------------------------------------- runner
 
@@ -254,7 +280,7 @@ def main():
     code, out, err, _ = dump("/unterminated-comment")
     check("unterminated comment does not swallow earlier text", code == 0 and out == b"before\n", f"code={code} out={out[:80]!r}")
     code, out, err, _ = dump("/nul-crlf")
-    check("NUL becomes U+FFFD and CRLF collapses like other whitespace in a paragraph", code == 0 and out == "a b c\ufffdd\n".encode("utf-8"), f"code={code} out={out[:80]!r}")
+    check("NUL is ignored in body text and CRLF collapses like other whitespace in a paragraph", code == 0 and out == b"a b cd\n", f"code={code} out={out[:80]!r}")
     code, out, err, _ = dump("/whitespace")
     check("runs of whitespace collapse", code == 0 and out == b"spaced out\n", f"code={code} out={out[:80]!r}")
 
@@ -274,6 +300,26 @@ def main():
     check("5000 nested elements still produce text", code == 0 and out == b"deep text\n", f"code={code} out={out[:80]!r}")
     code, out, err, _ = dump("/long-text")
     check("long text is dumped completely", code == 0 and len(out) >= 200000 and out.startswith(b"word word") and out.endswith(b"word\n"), f"code={code} len={len(out)}")
+
+    # ---- SVG rendered as text-symbol art
+    full60 = "\u2588" * 60
+    code, out, err, _ = dump("/svg-doc")
+    st = out.decode("utf-8", "replace")
+    check("image/svg+xml dumps text art", code == 0 and err.strip() == "" and st != "", f"code={code} err={err.strip()!r}")
+    check("full-viewBox SVG is 60x30 full blocks", st == (full60 + "\n") * 30, repr(st[:70]))
+    check("SVG art uses only text symbols and newlines", set(st) <= {"\u2588", "\n"}, repr(set(st)))
+    code, out, err, _ = dump("/svg-sniffed")
+    check("SVG without a Content-Type is sniffed and rendered", code == 0 and out == (b"\xe2\x96\x88" * 60 + b"\n") * 15, f"code={code} len={len(out)}")
+    code, out, err, _ = dump("/svg-circle")
+    st = out.decode("utf-8", "replace")
+    check("stroked SVG circle is drawn with braille cells", code == 0 and any(0x2800 <= ord(c) <= 0x28FF for c in st) and "\u2588" not in st and st.endswith("\n"), repr(st[:80]))
+    code, out, err, _ = dump("/svg-empty")
+    check("SVG with nothing to draw dumps nothing", code == 0 and out == b"", f"code={code} out={out[:80]!r}")
+    code, out, err, _ = dump("/inline-svg")
+    it = out.decode("utf-8", "replace")
+    check("inline SVG in HTML is rendered as an art block between text", code == 0 and it.startswith("before\n\n") and "\n\nafter\n" in it and "\u2588" in it, repr(it[:80]))
+    code, out, err, _ = dump("/inline-svg-hidden")
+    check("display:none inline SVG is skipped", code == 0 and out == b"a\n\nb\n", f"code={code} out={out[:80]!r}")
 
     srv.shutdown()
     print(f"{passed} passed, {failed} failed")

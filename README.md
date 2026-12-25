@@ -9,11 +9,14 @@ background (HTTP/1.1 over TCP or TLS with certificate and hostname
 verification, redirects, chunked transfer, gzip/deflate, timeouts and size
 caps) and turns HTML into readable visible text: charset detection (HTTP
 header, BOM, `<meta charset>`, windows-1252 fallback), HTML entities, a
-WHATWG-style tokenizer and a simplified tree builder, then text extraction
-with structure (headings, paragraphs, lists, tables, preformatted text;
-scripts, styles, templates and comments hidden). Non-HTML responses are
-shown raw. M4 will add CSS and layout, so links, forms and scripts do not
-work yet. The tab bar, toolbar
+WHATWG tokenizer and full WHATWG tree construction (the html5lib
+tree-construction suite passes: 1792/1792 tests, 3549/3549 runs), then text
+extraction with structure (headings, paragraphs, lists, tables, preformatted
+text; scripts, styles, templates and comments hidden). SVGs (standalone
+`image/svg+xml` pages and inline `<svg>`) are rendered as text-symbol art:
+braille cells and full blocks for shapes, with `<text>` overlaid as literal
+characters. Other non-HTML responses are shown raw. M4 will add CSS and
+layout, so links, forms and scripts do not work yet. The tab bar, toolbar
 (back / forward / reload), address + search bar, settings menu, keyboard/mouse
 page cursor with text selection and clipboard copy, wheel scrolling and the
 page input-capture model (Shift+Esc releases it) all work. Target and roadmap:
@@ -42,7 +45,8 @@ A sanitizer build (ASan + UBSan) is available with `-DBTUI_SANITIZE=ON`.
 ```
 
 `--dump URL` fetches a URL and writes the page to stdout: visible text for
-HTML/XHTML (decoded, entities expanded, hidden elements dropped), and the raw
+HTML/XHTML (decoded, entities expanded, hidden elements dropped), text-symbol
+art for SVG (braille cells / full blocks, `<text>` overlaid), and the raw
 response bytes for anything else. A bare host gets `https://`; `localhost`,
 `127.x` and `[::1]` get `http://`. It exits 0 for any HTTP response (including
 4xx/5xx) and 1 for network or URL errors, printing `btui: <message>` to stderr.
@@ -89,8 +93,10 @@ by the client). HTML responses are decoded (HTTP charset, BOM, `<meta
 charset>`, windows-1252 fallback), parsed and shown as visible text: headings,
 paragraphs, lists, tables and preformatted text keep their structure while
 scripts, styles, templates, comments and attributes are dropped; the tab
-title comes from `<title>`. Non-HTML responses (such as `text/plain`) are
-shown raw. Control characters and invalid UTF-8 are replaced before anything
+title comes from `<title>`. SVG documents and inline `<svg>` become blocks of
+braille / full-block characters (with `<text>` shown as plain characters)
+inside the page text; standalone SVG keeps its `<title>` as the tab title.
+Other non-HTML responses (such as `text/plain`) are shown raw. Control characters and invalid UTF-8 are replaced before anything
 reaches the terminal, lines are word-wrapped to the page width, and very long
 responses are cut off with a truncation note. HTTP error statuses (4xx/5xx) appear as
 pages with their body; network failures (DNS, connection, TLS, timeout,
@@ -138,7 +144,7 @@ enabling it in their settings.
 ## Tests
 
 ```sh
-ctest --test-dir build --output-on-failure        # unit_url, unit_html, tui_smoke, http_smoke, html_smoke
+ctest --test-dir build --output-on-failure        # unit_url, unit_html, html5lib, tui_smoke, http_smoke, html_smoke
 # or directly, optionally against another build:
 python3 tests/tui_smoke.py ./build/btui
 BTUI_BIN=./build-asan/btui python3 tests/tui_smoke.py
@@ -150,8 +156,12 @@ python3 tests/http_real.py ./build/btui           # 13 public HTTPS sites, needs
 - `tests/unit_url.cpp` — URL parser unit checks.
 - `tests/unit_html.cpp` — HTML engine unit and fuzz checks: entities, charset
 decoding (UTF-8, UTF-16, 26 single-byte encodings), charset sniffing,
-tokenizer states, tree builder, text extraction, page sniffing and random
-malformed-input fuzzing with invariants.
+tokenizer states, tree builder, text extraction, XML parser, SVG
+text-symbol renderer, page sniffing and random malformed-input fuzzing with
+invariants.
+- `tests/html5lib_runner.cpp` runs the vendored official html5lib
+  tree-construction corpus (`tests/html5lib-tests/`) through btui's parser:
+  1792/1792 tests, 3549/3549 runs pass (the 3 scripted files are skipped).
 - `tests/tui_smoke.py` drives the real binary on a pseudo-terminal, parses its
   ANSI output into a cell grid with text, reverse-video and background
   attributes, and checks the rendered screen: chrome, keys, mouse, cursor,
@@ -167,6 +177,7 @@ malformed-input fuzzing with invariants.
 - `tests/html_smoke.py` runs `--dump` against a local server and checks the
   HTML pipeline end to end: visible text and structure, script/style/template/
   comment hiding, MIME sniffing, transport/BOM/meta/fallback charsets, entity
-  decoding, malformed markup, deep nesting and large inputs.
+  decoding, malformed markup, deep nesting and large inputs, plus SVG
+  rendering (standalone, sniffed, braille circle, empty, inline and hidden).
 - `tests/http_real.py` fetches public HTTPS sites over the real internet and
   requires HTTP 2xx with sensible extracted text; it is not part of CTest.

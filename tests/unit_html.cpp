@@ -15,6 +15,8 @@
 #include "html/parser.hpp"
 #include "html/text.hpp"
 #include "html/tokenizer.hpp"
+#include "svg/svg.hpp"
+#include "xml/xml.hpp"
 
 using namespace btui::html;
 
@@ -480,7 +482,8 @@ void test_tokenizer_tags() {
     CHECK(d.size() == 1);
     if (d.size() == 1) {
       CHECK(d[0].type == TokenType::Character);
-      EXPECT_STR(d[0].data, std::string("a\nb\nc") + bytes({0xEF, 0xBF, 0xBD}) + "d");
+      // The tokenizer passes U+0000 through; tree construction replaces it.
+      EXPECT_STR(d[0].data, std::string("a\nb\nc") + std::string(1, '\0') + "d");
     }
   }
 
@@ -1110,8 +1113,11 @@ void test_parser_raw_text() {
     const Node* tpl = find_in(r.doc.root.get(), "template");
     CHECK(tpl != nullptr);
     if (tpl != nullptr) {
-      CHECK(tpl->children.size() == 1);
-      if (tpl->children.size() == 1) CHECK(tpl->children[0]->is_html("p"));
+      CHECK(tpl->content() != nullptr);
+      if (tpl->content() != nullptr) {
+        CHECK(tpl->content()->children.size() == 1);
+        if (tpl->content()->children.size() == 1) CHECK(tpl->content()->children[0]->is_html("p"));
+      }
       CHECK(tpl->parent != nullptr && tpl->parent->is_html("body"));
     }
     CHECK_TEXT("<body><template><p>hidden</p></template><p>shown", "shown\n");
@@ -1131,8 +1137,7 @@ void test_parser_foreign() {
     CHECK(svg != nullptr);
     if (svg != nullptr) {
       CHECK(svg->ns == Namespace::Svg);
-      // Attribute names are lowercased; SVG case adjustment is not done yet.
-      CHECK(svg->attr("viewbox") != nullptr);
+      CHECK(svg->attr("viewBox") != nullptr);
       CHECK(svg->children.size() == 2);
       if (svg->children.size() == 2) {
         CHECK(svg->children[0]->name == "circle");
@@ -1168,8 +1173,18 @@ void test_parser_foreign() {
     CHECK_TEXT("<math><mi>x</mi><mo>+</mo><mn>1</mn></math>", "x+1\n");
   }
   {
-    // CDATA is text inside foreign content.
-    CHECK_TEXT("<svg><![CDATA[x < y &amp; z]]></svg>", "x < y &amp; z\n");
+    // CDATA is text inside foreign content (and inline SVG contributes no
+    // flattened text: it is rendered as its own block of art).
+    ParseResult r = parse_html("<svg><![CDATA[x < y &amp; z]]></svg>");
+    const Node* svg = find_any(r.doc.root.get(), "svg");
+    CHECK(svg != nullptr);
+    if (svg != nullptr) {
+      CHECK(svg->children.size() == 1);
+      if (svg->children.size() == 1) {
+        CHECK(svg->children[0]->type == NodeType::Text);
+        EXPECT_STR(svg->children[0]->text, "x < y &amp; z");
+      }
+    }
   }
 }
 
@@ -1506,6 +1521,359 @@ void test_fuzz() {
   }
 }
 
+std::string repeat_str(std::string_view unit, size_t n) {
+  std::string out;
+  out.reserve(unit.size() * n);
+  for (size_t i = 0; i < n; ++i) out.append(unit);
+  return out;
+}
+
+bool has_braille(std::string_view s) {
+  for (size_t i = 0; i + 2 < s.size(); ++i) {
+    const unsigned char b0 = static_cast<unsigned char>(s[i]);
+    const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+    if (b0 == 0xE2 && b1 >= 0xA0 && b1 <= 0xA3) return true;
+  }
+  return false;
+}
+
+void test_xml_parser() {
+  using btui::xml::Document;
+  using btui::xml::NodeType;
+  {
+    const Document doc = btui::xml::parse(
+        "<?xml version=\"1.0\"?><!-- lead -->"
+        "<root a=\"1\" xmlns=\"urn:x\" xmlns:p=\"urn:p\" p:b=\"2\">"
+        "<child>tex&amp;t<![CDATA[<raw>]]></child><!-- c --><?pi data?>"
+        "</root>");
+    CHECK(doc.root != nullptr);
+    if (doc.root != nullptr) {
+      const btui::xml::Node* root = doc.root.get();
+      CHECK(root->type == NodeType::Element);
+      EXPECT_STR(root->name, "root");
+      EXPECT_STR(root->ns, "urn:x");
+      CHECK(root->attr("a") != nullptr && *root->attr("a") == "1");
+      CHECK(root->attr("xmlns") == nullptr);  // declarations are not attributes
+      CHECK(root->attr("b") != nullptr && *root->attr("b") == "2");
+      CHECK(root->attrs.size() == 2);
+      for (const auto& a : root->attrs) {
+        if (a.name == "b") {
+          EXPECT_STR(a.prefix, "p");
+          EXPECT_STR(a.ns, "urn:p");
+        }
+      }
+      CHECK(root->children.size() == 3);
+      if (root->children.size() == 3) {
+        const btui::xml::Node* child = root->children[0].get();
+        EXPECT_STR(child->name, "child");
+        EXPECT_STR(child->ns, "urn:x");
+        // Adjacent character data (text + CDATA) merges into one text node.
+        CHECK(child->children.size() == 1);
+        if (child->children.size() == 1) {
+          CHECK(child->children[0]->type == NodeType::Text);
+          EXPECT_STR(child->children[0]->text, "tex&t<raw>");
+        }
+        CHECK(root->children[1]->type == NodeType::Comment);
+        EXPECT_STR(root->children[1]->text, " c ");
+        CHECK(root->children[2]->type == NodeType::ProcessingInstruction);
+        EXPECT_STR(root->children[2]->name, "pi");
+        EXPECT_STR(root->children[2]->text, "data");
+      }
+    }
+  }
+  {
+    // Predefined and numeric entities decode in attributes and text.
+    const Document doc = btui::xml::parse("<a t=\"&lt;&#65;&#x42;&quot;\">&#65;&#x42;&amp;&apos;</a>");
+    CHECK(doc.root != nullptr);
+    if (doc.root != nullptr) {
+      CHECK(doc.root->attr("t") != nullptr && *doc.root->attr("t") == "<AB\"");
+      CHECK(doc.root->children.size() == 1);
+      if (doc.root->children.size() == 1) EXPECT_STR(doc.root->children[0]->text, "AB&'");
+    }
+  }
+  {
+    // DOCTYPE with an internal subset is skipped.
+    const Document doc = btui::xml::parse(
+        "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"x\" [<!ENTITY e \"v\">]><svg/>");
+    CHECK(doc.root != nullptr);
+    if (doc.root != nullptr) EXPECT_STR(doc.root->name, "svg");
+  }
+  {
+    // Prefixed elements resolve their namespace.
+    const Document doc = btui::xml::parse("<s:svg xmlns:s=\"http://www.w3.org/2000/svg\"><s:rect/></s:svg>");
+    CHECK(doc.root != nullptr);
+    if (doc.root != nullptr) {
+      EXPECT_STR(doc.root->name, "svg");
+      EXPECT_STR(doc.root->prefix, "s");
+      EXPECT_STR(doc.root->ns, "http://www.w3.org/2000/svg");
+      CHECK(doc.root->children.size() == 1);
+      if (doc.root->children.size() == 1) EXPECT_STR(doc.root->children[0]->ns, "http://www.w3.org/2000/svg");
+    }
+  }
+  {
+    // No root element yields an empty document; malformed input keeps what
+    // was built so far and stays safe for the renderer.
+    CHECK(btui::xml::parse("").root == nullptr);
+    CHECK(btui::xml::parse("<?xml version=\"1.0\"?>\n<!-- only a comment -->\n").root == nullptr);
+    const Document bad = btui::xml::parse("<a><b>text</a>");
+    CHECK(bad.root != nullptr);
+    if (bad.root != nullptr) {
+      CHECK(bad.root->children.size() == 1);
+      if (bad.root->children.size() == 1) {
+        EXPECT_STR(bad.root->children[0]->name, "b");
+        CHECK(bad.root->children[0]->children.size() == 1);
+      }
+    }
+    // A deeply nested document is bounded by the parser depth limit.
+    std::string deep;
+    for (int i = 0; i < 400; ++i) deep += "<a>";
+    for (int i = 0; i < 400; ++i) deep += "</a>";
+    const Document d = btui::xml::parse(deep);
+    CHECK(d.root != nullptr);
+  }
+}
+
+void test_svg_render() {
+  using btui::svg::render_html;
+  using btui::svg::render_xml;
+  using btui::svg::render_xml_document;
+  auto render = [](std::string_view s, int cols) {
+    const btui::xml::Document doc = btui::xml::parse(s);
+    if (doc.root == nullptr) return std::string();
+    return render_xml(*doc.root, cols);
+  };
+  const std::string block = "\xE2\x96\x88";  // U+2588 FULL BLOCK (UTF-8)
+  const std::string full40 = repeat_str(block, 40);
+
+  {
+    // A full-viewBox rectangle: 40x20 viewBox at 40 columns → 10 rows of
+    // 40 full blocks, touching only Unicode text symbols.
+    const std::string art = render(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 40 20\">"
+        "<rect x=\"0\" y=\"0\" width=\"40\" height=\"20\" fill=\"black\"/></svg>",
+        40);
+    std::string want;
+    for (int i = 0; i < 10; ++i) want += full40 + "\n";
+    EXPECT_STR(art, want);
+    CHECK(art.find("\xE2\x96\x88") != std::string::npos);
+    CHECK(utf8_valid(art));
+  }
+  {
+    // A quarter rect at 8 columns → 4 rows; empty trailing cells are trimmed
+    // from each line, empty trailing rows from the whole drawing.
+    EXPECT_STR(render("<svg viewBox=\"0 0 8 8\"><rect width=\"4\" height=\"4\"/></svg>", 8),
+               "████\n████\n");
+    // Columns are clamped to 8..120; 0 selects the default of 60, so the same
+    // 8x8 viewBox gives 4 rows at 8 columns but 30 rows at 60 columns.
+    EXPECT_STR(render("<svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\"/></svg>", 1),
+               "████████\n████████\n████████\n████████\n");
+    EXPECT_STR(render("<svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"4\"/></svg>", 0),
+               repeat_str(repeat_str(block, 60) + "\n", 15));
+  }
+  {
+    // Stroked circle: drawn with braille cells (2x4 dots per cell).
+    const std::string art = render(
+        "<svg viewBox=\"0 0 8 8\"><circle cx=\"4\" cy=\"4\" r=\"3\" fill=\"none\" stroke=\"black\"/></svg>", 8);
+    CHECK(!art.empty());
+    CHECK(has_braille(art));
+    CHECK(art.find(block) == std::string::npos);
+    CHECK(utf8_valid(art));
+    // A filled circle uses full blocks in its interior.
+    const std::string filled =
+        render("<svg viewBox=\"0 0 8 8\"><circle cx=\"4\" cy=\"4\" r=\"3\"/></svg>", 8);
+    CHECK(filled.find(block) != std::string::npos);
+  }
+  {
+    // Paths: absolute and relative spellings of the same square match.
+    const std::string abs =
+        render("<svg viewBox=\"0 0 8 8\"><path d=\"M0 0 H8 V8 H0 Z\" fill=\"black\"/></svg>", 8);
+    const std::string rel =
+        render("<svg viewBox=\"0 0 8 8\"><path d=\"m0 0 h8 v8 h-8 z\" fill=\"black\"/></svg>", 8);
+    EXPECT_STR(abs, "████████\n████████\n████████\n████████\n");
+    EXPECT_STR(rel, abs);
+  }
+  {
+    // Even-odd fill rule leaves a hole in a frame.
+    const std::string art = render(
+        "<svg viewBox=\"0 0 16 16\"><path fill-rule=\"evenodd\" "
+        "d=\"M0 0 H16 V16 H0 Z M4 4 H12 V12 H4 Z\"/></svg>",
+        16);
+    EXPECT_STR(art, "████████████████\n████████████████\n████        ████\n████        ████\n"
+                    "████        ████\n████        ████\n████████████████\n████████████████\n");
+  }
+  {
+    // Transforms move geometry; style attribute and CSS properties apply.
+    const std::string moved = render(
+        "<svg viewBox=\"0 0 8 8\"><rect width=\"2\" height=\"2\" transform=\"translate(4 4)\"/></svg>", 8);
+    EXPECT_STR(moved, "\n\n    ██\n");
+    const std::string styled = render(
+        "<svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\" style=\"fill: none; stroke: black; stroke-width: 1\"/>"
+        "</svg>",
+        8);
+    CHECK(!styled.empty());
+    CHECK(styled.find(block) == std::string::npos);
+    // Gradient / paint-server fills still count as paint.
+    const std::string grad = render(
+        "<svg viewBox=\"0 0 8 8\"><linearGradient id=\"g\"/><rect width=\"8\" height=\"8\" fill=\"url(#g)\"/></svg>", 8);
+    EXPECT_STR(grad, "████████\n████████\n████████\n████████\n");
+  }
+  {
+    // Hidden content contributes nothing.
+    CHECK(render("<svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\" display=\"none\"/></svg>", 8).empty());
+    CHECK(render("<svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\" style=\"display:none\"/></svg>", 8).empty());
+    CHECK(render("<svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\" opacity=\"0\"/></svg>", 8).empty());
+    CHECK(render("<svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\" visibility=\"hidden\"/></svg>", 8).empty());
+    CHECK(render("<svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\" fill=\"none\"/></svg>", 8).empty());
+    CHECK(render("<svg viewBox=\"0 0 8 8\"><g display=\"none\"><rect width=\"8\" height=\"8\"/></g></svg>", 8).empty());
+    CHECK(render("<svg viewBox=\"0 0 8 8\"><defs><rect id=\"r\" width=\"8\" height=\"8\"/></defs></svg>", 8).empty());
+    // A child may override inherited visibility.
+    EXPECT_STR(render("<svg viewBox=\"0 0 8 8\"><g visibility=\"hidden\"><rect width=\"8\" height=\"8\" "
+                      "visibility=\"visible\"/></g></svg>",
+                      8),
+               "████████\n████████\n████████\n████████\n");
+    // <title>/<desc>/<script> text is metadata, never drawn.
+    CHECK(render("<svg viewBox=\"0 0 8 8\"><title>hi</title><desc>x</desc></svg>", 8).empty());
+  }
+  {
+    // <defs> + <use href="#id"> with x/y offset.
+    const std::string art = render(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 8 8\">"
+        "<defs><rect id=\"r\" width=\"2\" height=\"2\"/></defs>"
+        "<use xlink:href=\"#r\" x=\"4\" y=\"4\"/></svg>",
+        8);
+    EXPECT_STR(art, "\n\n    ██\n");
+    // A missing reference draws nothing.
+    CHECK(render("<svg viewBox=\"0 0 8 8\"><use href=\"#nope\"/></svg>", 8).empty());
+    // A <symbol> is only drawn through <use>.
+    const std::string sym = render(
+        "<svg viewBox=\"0 0 8 8\"><symbol id=\"s\"><rect width=\"8\" height=\"8\"/></symbol>"
+        "<use href=\"#s\"/></svg>",
+        8);
+    EXPECT_STR(sym, "████████\n████████\n████████\n████████\n");
+  }
+  {
+    // <text> is overlaid as literal ASCII characters at its mapped position
+    // (baseline y, font-size ascent), with text-anchor alignment.
+    const std::string left = render("<svg viewBox=\"0 0 80 40\"><text x=\"8\" y=\"20\" font-size=\"10\">Hi</text></svg>", 40);
+    EXPECT_STR(left, "\n\n\n    Hi\n");
+    const std::string mid = render(
+        "<svg viewBox=\"0 0 80 40\"><text x=\"40\" y=\"20\" font-size=\"10\" text-anchor=\"middle\">Mid</text>"
+        "<text x=\"80\" y=\"36\" font-size=\"10\" text-anchor=\"end\">End</text></svg>",
+        40);
+    EXPECT_STR(mid, "\n\n\n                   Mid\n\n\n\n                                     End\n");
+    // tspans concatenate into the same run; non-ASCII characters are skipped.
+    const std::string tspan = render(
+        "<svg viewBox=\"0 0 80 40\"><text x=\"0\" y=\"20\" font-size=\"10\">A<tspan>B</tspan>\xC3\xA9</text></svg>", 40);
+    EXPECT_STR(tspan, "\n\n\nAB\n");
+    // Invisible text draws nothing; text outside the grid is clipped.
+    CHECK(render("<svg viewBox=\"0 0 80 40\"><text x=\"8\" y=\"20\" visibility=\"hidden\">Hi</text></svg>", 40).empty());
+    CHECK(render("<svg viewBox=\"0 0 80 40\"><text x=\"200\" y=\"20\">off</text></svg>", 40).empty());
+  }
+  {
+    // Root x/y do not offset a standalone SVG; nested <svg> x/y do.
+    const std::string root_xy = render("<svg viewBox=\"0 0 8 8\" x=\"4\" y=\"4\"><rect width=\"8\" height=\"8\"/></svg>", 8);
+    EXPECT_STR(root_xy, "████████\n████████\n████████\n████████\n");
+    const std::string nested = render(
+        "<svg viewBox=\"0 0 8 8\"><svg x=\"4\" y=\"4\"><rect width=\"2\" height=\"2\"/></svg></svg>", 8);
+    EXPECT_STR(nested, "\n\n    ██\n");
+  }
+  {
+    // Renderer entry points: document lookup, HTML subtrees, and non-SVG
+    // roots (all return empty when there is nothing to render).
+    const btui::xml::Document doc = btui::xml::parse("<root><svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\"/></svg></root>");
+    // The <svg> is nested inside <root>, not the document root: still found.
+    EXPECT_STR(render_xml_document(doc.root.get(), 8), "████████\n████████\n████████\n████████\n");
+    CHECK(render_xml_document(nullptr, 8).empty());
+    CHECK(render("<root><rect width=\"8\" height=\"8\"/></root>", 8).empty());
+    CHECK(render("not xml at all", 8).empty());
+
+    ParseResult pr = parse_html("<svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\"/></svg>");
+    const Node* svg = find_any(pr.doc.root.get(), "svg");
+    CHECK(svg != nullptr);
+    if (svg != nullptr) {
+      EXPECT_STR(render_html(*svg, 8), "████████\n████████\n████████\n████████\n");
+    }
+    ParseResult pr2 = parse_html("<div><p>not svg</p></div>");
+    const Node* div = find_in(pr2.doc.root.get(), "div");
+    CHECK(div != nullptr);
+    if (div != nullptr) CHECK(render_html(*div, 8).empty());
+    // Inline SVG inside HTML keeps surrounding text and becomes an art block.
+    ParseResult pr3 = parse_html(
+        "<p>before</p><svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"4\"/></svg><p>after</p>");
+    const Node* svg3 = find_any(pr3.doc.root.get(), "svg");
+    CHECK(svg3 != nullptr);
+    const std::string art = svg3 != nullptr ? render_html(*svg3, 60) : std::string();
+    CHECK(!art.empty());
+    EXPECT_STR(extract_text(pr3.doc), "before\n\n" + art + "\nafter\n");
+    // A hidden inline SVG disappears completely.
+    ParseResult pr4 = parse_html("<p>a</p><svg display=\"none\"><rect width=\"8\" height=\"8\"/></svg><p>b</p>");
+    EXPECT_STR(extract_text(pr4.doc), "a\n\nb\n");
+    // Inline SVG text is not flattened into surrounding text.
+    ParseResult pr5 = parse_html("<p>x</p><svg><text>hi</text></svg><p>y</p>");
+    const Node* svg5 = find_any(pr5.doc.root.get(), "svg");
+    const std::string art5 = svg5 != nullptr ? render_html(*svg5, 60) : std::string();
+    EXPECT_STR(art5, "hi\n");
+    EXPECT_STR(extract_text(pr5.doc), "x\n\nhi\n\ny\n");
+  }
+}
+
+void test_page_svg() {
+  const std::string doc =
+      "<?xml version=\"1.0\"?>\n"
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\" width=\"8\" height=\"8\">"
+      "<title>  Art &amp;  Title </title>"
+      "<rect x=\"0\" y=\"0\" width=\"8\" height=\"8\" fill=\"black\"/></svg>";
+  CHECK(looks_like_svg(doc, "image/svg+xml"));
+  CHECK(looks_like_svg(doc, "IMAGE/SVG+XML; charset=utf-8"));
+  CHECK(looks_like_svg(doc, ""));
+  CHECK(looks_like_svg(doc, "application/octet-stream"));
+  CHECK(!looks_like_svg("<svgfoo></svgfoo>", ""));
+  CHECK(!looks_like_svg("<html><body><svg></svg></body></html>", "text/html"));
+  CHECK(!looks_like_html(doc, ""));
+  CHECK(looks_like_svg("<!-- c --><!DOCTYPE svg><svg></svg>", ""));
+
+  const PageContent pc = parse_page(doc, "image/svg+xml; charset=utf-8");
+  CHECK(pc.is_svg);
+  CHECK(!pc.is_html);
+  EXPECT_STR(pc.title, "Art & Title");
+  EXPECT_STR(pc.charset, "UTF-8");
+  // 60 columns, square viewBox → 30 rows of 60 full blocks.
+  const std::string block = "\xE2\x96\x88";
+  EXPECT_STR(pc.text, repeat_str(repeat_str(block, 60) + "\n", 30));
+  CHECK(utf8_valid(pc.text));
+
+  // Sniffed without Content-Type; there is no title.
+  const PageContent sniffed =
+      parse_page("<!-- x --><svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\"/></svg>", "");
+  CHECK(sniffed.is_svg);
+  CHECK(sniffed.title.empty());
+  CHECK(!sniffed.text.empty());
+
+  // A UTF-8 BOM is accepted.
+  const PageContent bom = parse_page("\xEF\xBB\xBF<svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\"/></svg>",
+                                     "image/svg+xml");
+  CHECK(bom.is_svg);
+  CHECK(!bom.text.empty());
+
+  // Empty / non-drawing SVG: flagged as SVG, no art.
+  const PageContent empty = parse_page("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>", "image/svg+xml");
+  CHECK(empty.is_svg);
+  CHECK(empty.text.empty());
+
+  // A non-markup Content-Type keeps raw bytes.
+  const PageContent png = parse_page(doc, "image/png");
+  CHECK(!png.is_svg && !png.is_html && png.text.empty());
+
+  // SVG served as text/html goes through the HTML parser and is drawn inline.
+  const PageContent served_html = parse_page(
+      "<html><body><p>before</p><svg viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"4\"/></svg><p>after</p></body></html>",
+      "text/html");
+  CHECK(served_html.is_html && !served_html.is_svg);
+  CHECK(served_html.text.rfind("before\n\n", 0) == 0);
+  CHECK(served_html.text.find("\n\nafter\n") != std::string::npos);
+  CHECK(served_html.text.find(block) != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -1526,6 +1894,9 @@ int main() {
   test_text_lists_tables();
   test_page_sniffing();
   test_page_parse();
+  test_xml_parser();
+  test_svg_render();
+  test_page_svg();
   test_fuzz();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

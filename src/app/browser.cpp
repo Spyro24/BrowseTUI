@@ -624,7 +624,8 @@ std::string Browser::page_title_from_url(const std::string& url) {
 
 std::string Browser::tab_title(size_t idx) const {
   const HistoryEntry& e = tabs_[idx].entry();
-  if (e.doc != nullptr && e.doc->ok && e.doc->page.is_html && !e.doc->page.title.empty()) {
+  if (e.doc != nullptr && e.doc->ok && (e.doc->page.is_html || e.doc->page.is_svg) &&
+      !e.doc->page.title.empty()) {
     return sanitize_page_line(e.doc->page.title);
   }
   return page_title_from_url(tabs_[idx].url());
@@ -1794,8 +1795,9 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
   }
   constexpr size_t kMaxDocLines = 20000;
   bool truncated = false;
-  const std::string_view shown = d.page.is_html ? std::string_view(d.page.text) : std::string_view(r.body);
-  if (d.page.is_html && shown.empty()) {
+  const bool page_content = d.page.is_html || d.page.is_svg;
+  const std::string_view shown = page_content ? std::string_view(d.page.text) : std::string_view(r.body);
+  if (page_content && shown.empty()) {
     add("The page has no visible text.", p.page_dim);
     return;
   }
@@ -1806,7 +1808,7 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
   }
   if (truncated) {
     blank();
-    add(d.page.is_html ? "… (page truncated for display)" : "… (response truncated for display)", p.page_dim);
+    add(page_content ? "… (page truncated for display)" : "… (response truncated for display)", p.page_dim);
   }
 }
 

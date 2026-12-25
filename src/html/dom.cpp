@@ -26,7 +26,7 @@ Node::~Node() {
 
 const std::string* Node::attr(std::string_view n) const {
   for (const auto& a : attrs) {
-    if (a.first == n) return &a.second;
+    if (a.name == n) return &a.value;
   }
   return nullptr;
 }

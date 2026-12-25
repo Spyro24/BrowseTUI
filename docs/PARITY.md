@@ -10,7 +10,7 @@ Status values: `todo` · `partial` · `done`
 
 | Area | v1.0 target (PLAN.md) | Status | Release | Notes |
 |------|-----------------------|--------|---------|-------|
-| HTML tree construction & DOM | WHATWG HTML complete, DOM Living Standard | partial | v0.1 → v0.5 | v0.1 (M3): charset sniffing (HTTP/BOM/meta/windows-1252 fallback, 26 single-byte encodings, UTF-8/UTF-16), full entity set, WHATWG tokenizer, simplified tree builder (implied end tags, tables + foster parenting, RCDATA/RAWTEXT/script data, SVG/MathML foreign content, template/noscript hiding), visible-text extraction; no adoption agency or active-formatting reconstruction, no SVG attribute case adjustment, no XML parser, no CSS/layout yet |
+| HTML tree construction & DOM | WHATWG HTML complete, DOM Living Standard | partial | v0.1 → v0.5 | v0.1 (M3+): charset sniffing (HTTP/BOM/meta/windows-1252 fallback, 26 single-byte encodings, UTF-8/UTF-16), full entity set, WHATWG tokenizer and full tree construction (active formatting + adoption agency, foster parenting, templates + selectedcontent, SVG/MathML foreign content with tag/attribute case adjustment, fragment parsing, quirks modes) — official html5lib tree-construction suite 1792/1792 tests, 3549/3549 runs (3 scripted files skipped); visible-text extraction, own XML parser, text-symbol SVG renderer (braille / full blocks + overlaid `<text>`); DOM APIs, scripting, shadow DOM and CSS/layout still open |
 | Shadow DOM, custom elements, templates | complete | todo | v0.5 / v0.7 | |
 | CSS core (selectors, cascade, box model, flex, tables, floats, positioning) | CSS 2024: layout-affecting subset | todo | v0.2 | |
 | CSS grid, multicol, bidi, logical props | complete | todo | v0.5 | subgrid tier 3 |
@@ -25,7 +25,7 @@ Status values: `todo` · `partial` · `done`
 | Web APIs: DOM/HTML/CSSOM/events | see PLAN §10 | todo | v0.4 → v0.5 | |
 | Web APIs: fetch, XHR, streams, WebSocket, SSE, WebTransport | complete | todo | v0.4 → v0.9 | |
 | Web APIs: workers, service workers, IndexedDB, storage | complete | todo | v0.5 → v0.7 | SAB only under cross-origin isolation |
-| Web APIs: Canvas 2D, SVG, Web Animations | complete | todo | v0.8 | real font stack (TTF/OTF parser, rasterizer, shaper), not a bitmap font |
+| Web APIs: Canvas 2D, SVG, Web Animations | complete | partial | v0.8 | text-symbol SVG renderer already in M3 (shapes, paths, transforms, `use`, viewBox, fill/stroke, overlaid `<text>`; standalone `image/svg+xml` and inline `<svg>` rendered as braille / full-block character art); SVG DOM, gradients as colours, real font stack (TTF/OTF parser, rasterizer, shaper), Canvas 2D and Web Animations at v0.8 |
 | Graphics: images (PNG/JPEG/GIF/WebP/BMP/ICO/AVIF) | own decoders + pixel layers | todo | v0.8 | AV1/intra decoder for AVIF is own code |
 | Graphics: terminal output | kitty / sixel / iTerm2 / half-block | todo | v0.8 | resolution/fps bounded by the terminal link |
 | Graphics: WebGL 1/2 | own CPU software rasterizer | todo | v0.9 | GLSL ES compiler, shaders, textures, FBOs, extensions |
@@ -83,7 +83,7 @@ Status values: `todo` · `partial` · `done`
 |-------|-------|--------|
 | test262 | ES2024 manifest | not yet run |
 | test262 Intl | ECMA-402 manifest | not yet run |
-| html5lib-tests | tree construction | not yet run |
+| html5lib-tests | tree construction | passed at v0.1/M3+: 1792/1792 tests, 3549/3549 runs (3 scripted files skipped) via `btui_html5lib_test` |
 | WPT subset | DOM, HTML, CSS, URL, encoding, fetch, streams, workers, WebRTC, WebAuthn, payments | not yet run |
 | wasm spec tests | wasm 1.0 + supported proposals | not yet run |
 | WebGL conformance suite (subset) | v0.9 gate | not yet run |

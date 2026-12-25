@@ -164,7 +164,8 @@ int main(int argc, char** argv) {
     const std::string* ct = res->header("content-type");
     const btui::html::PageContent page =
         btui::html::parse_page(res->body, ct != nullptr ? std::string_view(*ct) : std::string_view());
-    const std::string_view out = page.is_html ? std::string_view(page.text) : std::string_view(res->body);
+    const std::string_view out =
+        (page.is_html || page.is_svg) ? std::string_view(page.text) : std::string_view(res->body);
     if (!out.empty()) std::fwrite(out.data(), 1, out.size(), stdout);
     std::fflush(stdout);
     return 0;

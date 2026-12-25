@@ -4,11 +4,14 @@
 #include <string_view>
 #include <vector>
 
+#include "svg/svg.hpp"
+
 namespace btui::html {
 
 namespace {
 
-constexpr int kMaxRenderDepth = 600;
+constexpr int kMaxRenderDepth = 20000;
+constexpr int kSvgMaxCols = 60;
 
 bool is_space(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
@@ -79,6 +82,8 @@ void collect_line(const Node* node, std::string& out, int depth) {
       return;
     case NodeType::Element: {
       if (node->ns == Namespace::Html && is_hidden(node->name)) return;
+      // Inline SVG contributes no text (it is rendered as its own art block).
+      if (node->ns == Namespace::Svg) return;
       if (node->ns == Namespace::Html && (node->name == "br" || node->name == "hr")) {
         sep();
         return;
@@ -165,9 +170,90 @@ class Renderer {
     ensure_newline();
   }
 
+  // Appends pre-rendered multi-line art (already containing its own newlines)
+  // as a block.
+  void append_block_raw(std::string_view s) {
+    pending_space_ = false;
+    out_.append(s.data(), s.size());
+    block_started_ = true;
+    if (out_.empty() || out_.back() != '\n') out_.push_back('\n');
+  }
+
+  // Work item for the iterative tree walk. Rendering deeply nested documents
+  // must not depend on the C++ stack size (ASan builds use much larger frames).
+  struct Task {
+    enum class Kind {
+      Node,              // render node at depth
+      ListItem,          // render one child of ul/ol at depth
+      EndBlock,          // end_block()
+      FinishListItem,    // restore in_list_item_ and close the item line
+      FinishDefinition,  // close a dt/dd line
+      FinishPre,         // restore preserve_, close the pre line and block
+      PopList,           // pop lists_
+    };
+    Kind kind = Kind::Node;
+    const Node* node = nullptr;
+    int depth = 0;
+    bool flag = false;
+  };
+
+  void push_node(const Node* n, int depth) {
+    if (n == nullptr) return;
+    work_.push_back(Task{Task::Kind::Node, n, depth, false});
+  }
+
+  // Schedules the children of n (in document order) on top of the work stack.
+  void push_children(const Node* n, int depth) {
+    if (n == nullptr) return;
+    for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) {
+      push_node(it->get(), depth + 1);
+    }
+  }
+
+  void push_task(Task::Kind kind, bool flag = false) {
+    work_.push_back(Task{kind, nullptr, 0, flag});
+  }
+
   void render_children(const Node* n, int depth) {
     if (n == nullptr) return;
-    for (const auto& c : n->children) render_node(c.get(), depth + 1);
+    push_children(n, depth);
+    drain();
+  }
+
+  void drain() {
+    while (!work_.empty()) {
+      const Task t = work_.back();
+      work_.pop_back();
+      switch (t.kind) {
+        case Task::Kind::Node:
+          render_node(t.node, t.depth);
+          break;
+        case Task::Kind::ListItem:
+          render_list_item(t.node, t.depth);
+          break;
+        case Task::Kind::EndBlock:
+          end_block();
+          break;
+        case Task::Kind::FinishListItem:
+          in_list_item_ = t.flag;
+          pending_space_ = false;
+          ensure_newline();
+          break;
+        case Task::Kind::FinishDefinition:
+          pending_space_ = false;
+          ensure_newline();
+          break;
+        case Task::Kind::FinishPre:
+          preserve_ = t.flag;
+          pending_space_ = false;
+          if (!at_line_start()) out_.push_back('\n');
+          end_block();
+          break;
+        case Task::Kind::PopList:
+          if (!lists_.empty()) lists_.pop_back();
+          break;
+      }
+    }
   }
 
   void render_node(const Node* n, int depth) {
@@ -182,6 +268,19 @@ class Renderer {
 
     const std::string& tag = n->name;
     const bool html = n->ns == Namespace::Html;
+
+    if (n->ns == Namespace::Svg) {
+      // Inline <svg> becomes its own block of braille / full-block characters
+      // (with <text> overlaid literally). Only the outermost SVG element is
+      // rendered; its subtree is consumed by the SVG renderer.
+      if (tag != "svg") return;
+      const std::string art = svg::render_html(*n, kSvgMaxCols);
+      if (art.empty()) return;
+      begin_block();
+      append_block_raw(art);
+      end_block();
+      return;
+    }
 
     if (html && tag == "br") {
       line_break();
@@ -216,16 +315,18 @@ class Renderer {
         begin_block();
       }
       lists_.push_back(ListCtx{tag == "ol", 0});
-      for (const auto& c : n->children) render_list_item(c.get(), depth + 1);
-      lists_.pop_back();
-      end_block();
+      push_task(Task::Kind::EndBlock);
+      push_task(Task::Kind::PopList);
+      for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) {
+        work_.push_back(Task{Task::Kind::ListItem, it->get(), depth + 1, false});
+      }
       return;
     }
     if (html && tag == "li") {
       // A list item outside an explicit list still gets a bullet.
       begin_block();
+      push_task(Task::Kind::EndBlock);
       render_list_item(n, depth);
-      end_block();
       return;
     }
     if (html && (tag == "dt" || tag == "dd")) {
@@ -236,21 +337,18 @@ class Renderer {
       begin_block();
       const bool outer_preserve = preserve_;
       preserve_ = true;
-      render_children(n, depth);
-      preserve_ = outer_preserve;
-      pending_space_ = false;
-      if (!at_line_start()) out_.push_back('\n');
-      end_block();
+      push_task(Task::Kind::FinishPre, outer_preserve);
+      push_children(n, depth);
       return;
     }
     if (html && is_block(tag)) {
       begin_block();
-      render_children(n, depth);
-      end_block();
+      push_task(Task::Kind::EndBlock);
+      push_children(n, depth);
       return;
     }
     // Inline element (span, a, b, em, img, svg, math, custom elements, ...).
-    render_children(n, depth);
+    push_children(n, depth);
   }
 
   void render_form_control(const Node* n, const std::string& tag, int depth) {
@@ -291,14 +389,14 @@ class Renderer {
       return;
     }
     // button: render its content inline.
-    render_children(n, depth);
+    push_children(n, depth);
   }
 
   void render_list_item(const Node* li, int depth) {
     if (li == nullptr) return;
     if (li->type != NodeType::Element || !li->is_html("li")) {
       // Non-li content directly inside ul/ol (common with sloppy markup).
-      render_node(li, depth);
+      push_node(li, depth);
       return;
     }
     pending_space_ = false;
@@ -316,10 +414,8 @@ class Renderer {
     pending_space_ = false;
     const bool outer_in_item = in_list_item_;
     in_list_item_ = true;
-    render_children(li, depth);
-    in_list_item_ = outer_in_item;
-    pending_space_ = false;
-    ensure_newline();
+    work_.push_back(Task{Task::Kind::FinishListItem, nullptr, 0, outer_in_item});
+    push_children(li, depth);
   }
 
   void append_raw(std::string_view s) {
@@ -335,9 +431,8 @@ class Renderer {
     ensure_newline();
     if (dd) out_ += "  ";
     block_started_ = true;
-    render_children(n, depth);
-    pending_space_ = false;
-    ensure_newline();
+    push_task(Task::Kind::FinishDefinition);
+    push_children(n, depth);
   }
 
   void render_table(const Node* table, int depth) {
@@ -360,8 +455,8 @@ class Renderer {
     if (rows.empty()) {
       // Layout table or malformed table content: render children normally.
       begin_block();
-      render_children(table, depth);
-      end_block();
+      push_task(Task::Kind::EndBlock);
+      push_children(table, depth);
       return;
     }
     begin_block();
@@ -408,6 +503,7 @@ class Renderer {
   bool preserve_ = false;
   bool in_list_item_ = false;
   std::vector<ListCtx> lists_;
+  std::vector<Task> work_;
 };
 
 }  // namespace

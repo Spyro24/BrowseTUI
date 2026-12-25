@@ -15,6 +15,8 @@ struct Token {
   std::string name;      // tag name (ASCII-lowercased) or doctype name
   std::string public_id;  // doctype
   std::string system_id;  // doctype
+  bool has_public_id = false;  // doctype: a public identifier was present (even if empty)
+  bool has_system_id = false;  // doctype: a system identifier was present (even if empty)
   bool force_quirks = false;
   bool self_closing = false;
   std::vector<std::pair<std::string, std::string>> attrs;
@@ -146,7 +148,8 @@ class Tokenizer {
 
   TextMode text_mode_ = TextMode::Data;
   std::string end_tag_;            // tag that closes RCDATA/RAWTEXT/script
-  std::string temp_tag_;           // end-tag name being matched
+  std::string temp_tag_;   // ASCII-lowercased temporary tag buffer (raw text end tags)
+  std::string temp_raw_;   // original-case characters for the same buffer           // end-tag name being matched
   std::string temp_buf_;           // script double-escape temp buffer
   bool temp_ok_ = false;
 
