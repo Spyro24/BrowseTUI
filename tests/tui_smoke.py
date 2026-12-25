@@ -350,46 +350,46 @@ s.close()
 
 # ---------------------------------------------------------------- page cursor, selection, wheel, input capture
 s = Session(); s.read(0.6)
-check(s.g.rev_cells(2) == [2], 'page cursor starts at the top-left of the page (row 2, col 2)')
+check(s.g.rev_cells(2) == [0], 'page cursor starts at page cell 0x0 (row 2, col 0)')
 check(sum(len(s.g.rev_cells(y)) for y in range(2, 23)) == 1, 'exactly one page cursor cell is drawn')
 s.send('\x1b[27;2;27~', 0.2)                # Shift+Esc with nothing locked
-check(s.g.rev_cells(2) == [2] and 'LOCKED' not in s.g.text(23), 'Shift+Esc is harmless when nothing is locked')
+check(s.g.rev_cells(2) == [0] and 'LOCKED' not in s.g.text(23), 'Shift+Esc is harmless when nothing is locked')
 s.send('\x1b[C' * 3, 0.15)                  # Right x3
-check(s.g.rev_cells(2) == [5], 'Right moves the page cursor')
+check(s.g.rev_cells(2) == [3], 'Right moves the page cursor')
 s.send('\x1b[B' * 2, 0.15)                  # Down x2 onto a blank line
-check(s.g.rev_cells(4) == [5], 'Down moves the page cursor (also onto blank lines)')
+check(s.g.rev_cells(4) == [3], 'Down moves the page cursor (also onto blank lines)')
 s.send('\x1b[B', 0.12)                      # to the "New Tab" line
 s.send('\x1b[H', 0.12)
-check(s.g.rev_cells(5) == [2], 'Home jumps to the start of the line')
+check(s.g.rev_cells(5) == [0], 'Home jumps to the start of the line')
 s.send('\x1b[F', 0.12)
-check(s.g.rev_cells(5) == [9] and s.g.text(5) == '  New Tab', 'End jumps to the end of the line text')
+check(s.g.rev_cells(5) == [7] and s.g.text(5) == 'New Tab', 'End jumps to the end of the line text')
 s.send('\x1b[1;2C' * 3, 0.2)                # Shift+Right x3 (CSI 1;2C)
-check(s.g.sel_cells(5) == [9, 10, 11] and s.g.rev_cells(5) == [12], 'Shift+Right selects text from the cursor')
+check(s.g.sel_cells(5) == [7, 8, 9] and s.g.rev_cells(5) == [10], 'Shift+Right selects text from the cursor')
 s.send('\x1b[C', 0.15)
-check(s.g.sel_cells(5) == [] and s.g.rev_cells(5) == [13], 'a plain arrow key clears the selection')
+check(s.g.sel_cells(5) == [] and s.g.rev_cells(5) == [11], 'a plain arrow key clears the selection')
 s.send('\x1b[5~', 0.15)                     # PgUp: from line 3 to the top
-check(s.g.rev_cells(2) == [13], 'PgUp moves the cursor a screen up')
+check(s.g.rev_cells(2) == [11], 'PgUp moves the cursor a screen up')
 s.send('\x1b[6~', 0.15)                     # PgDn: to the last line, scrolling it into view
-check(s.g.rev_cells(22) == [13] and 'Chrome only' in s.g.text(22), 'PgDn moves the cursor a screen down and scrolls')
+check(s.g.rev_cells(22) == [11] and 'Chrome only' in s.g.text(22), 'PgDn moves the cursor a screen down and scrolls')
 s.send('\x1b[5~', 0.15)                     # PgUp: back to the top
-check(s.g.rev_cells(2) == [13] and 'btui' in s.g.text(2), 'PgUp scrolls back up')
+check(s.g.rev_cells(2) == [11] and 'btui' in s.g.text(2), 'PgUp scrolls back up')
 s.send('\x0c', 0.2)                         # Ctrl-L
 check(all(s.g.rev_cells(y) == [] for y in range(2, 23)), 'page cursor is hidden while the address bar is focused')
 s.send('\x1b', 0.25)
-check(s.g.rev_cells(2) == [13], 'Esc returns to the page and shows the cursor again')
+check(s.g.rev_cells(2) == [11], 'Esc returns to the page and shows the cursor again')
 
 # mouse: click places the cursor, drag selects, release copies via OSC 52
-s.send('\x1b[<0;3;6M', 0.15)                # press on "New Tab" (row 5 0-based, col 2)
-check(s.g.rev_cells(5) == [2] and s.g.sel_cells(5) == [], 'clicking the page places the cursor at the clicked cell')
-s.send('\x1b[<32;10;6M', 0.2)               # drag motion to col 9 (0-based 9 = after "New Tab")
-check(s.g.sel_cells(5) == list(range(2, 9)) and s.g.rev_cells(5) == [9], 'dragging highlights the selected cells')
-s.send('\x1b[<0;10;6m', 0.3)                # release
-check(s.g.sel_cells(5) == list(range(2, 9)), 'the selection stays highlighted after release')
+s.send('\x1b[<0;1;6M', 0.15)                # press on "New Tab" (row 5 0-based, col 0)
+check(s.g.rev_cells(5) == [0] and s.g.sel_cells(5) == [], 'clicking the page places the cursor at the clicked cell')
+s.send('\x1b[<32;8;6M', 0.2)                # drag motion to col 7 (0-based 7 = after "New Tab")
+check(s.g.sel_cells(5) == list(range(0, 7)) and s.g.rev_cells(5) == [7], 'dragging highlights the selected cells')
+s.send('\x1b[<0;8;6m', 0.3)                 # release
+check(s.g.sel_cells(5) == list(range(0, 7)), 'the selection stays highlighted after release')
 check(b'\x1b]52;c;' + base64.b64encode(b'New Tab') + b'\x07' in s.raw, 'releasing a drag copies the selection (OSC 52)')
 check('Copied 7 characters' in s.g.text(23), 'status row reports the copy')
 n_osc = s.raw.count(b'\x1b]52;c;')
-s.send('\x1b[<0;21;8M\x1b[<0;21;8m', 0.25)  # plain click on a blank line (0-based row 7, col 20)
-check(s.g.sel_cells(5) == [] and s.g.rev_cells(7) == [20], 'a plain click moves the cursor and drops the selection')
+s.send('\x1b[<0;20;8M\x1b[<0;20;8m', 0.25)  # plain click on a blank line (0-based row 7, col 19)
+check(s.g.sel_cells(5) == [] and s.g.rev_cells(7) == [19], 'a plain click moves the cursor and drops the selection')
 check(s.raw.count(b'\x1b]52;c;') == n_osc, 'a click without a drag copies nothing')
 
 # wheel scrolling (the New Tab page is taller than the 21-row viewport)
@@ -426,7 +426,7 @@ s.send('\x1b[27;2;27~', 0.3)                 # Shift+Esc (xterm modifyOtherKeys 
 check('Input capture demo — released' in s.g.dump(rows=range(2, 16)), 'Shift+Esc releases the page lock')
 check('LOCKED' not in s.g.text(23) and 'Released page lock on keys and mouse' in s.g.text(23), 'status row confirms the release')
 s.send('\x1b[C' * 4, 0.2)
-check(s.g.rev_cells(2) == [6], 'after the release the arrows move the cursor again')
+check(s.g.rev_cells(2) == [4], 'after the release the arrows move the cursor again')
 s.send('\x1b[<0;35;12M\x1b[<0;35;12m', 0.25)
 check(s.g.rev_cells(11) == [34], 'after the release mouse clicks place the cursor again')
 s.send('r', 0.3)                             # reload re-locks the capture page
@@ -749,7 +749,8 @@ s.send('\r', 0.3)
 check(wait_for(s, lambda: 'posted application/x-www-form-urlencoded msg=yo&h=1' in page_text(s)), 'POST form submission sends the urlencoded body including hidden fields')
 check(hits.get('/echo-post POST', 0) == 1, 'the server saw exactly one POST request for the form')
 
-# g2c) centred content lands on the terminal's centre line at different widths
+# g2c) the page viewport is the whole page area: cell 0x0 is at (row 2, col 0),
+# text is laid out at the full terminal width and alignment centres in it
 def centre_offset(s, needle):
     for y in range(2, s.g.h - 1):
         row = ''.join(s.g.cells[y])
@@ -767,18 +768,20 @@ def page_row(s, needle):
     return None
 goto(s, '%s/centered' % BASE)
 check(wait_for(s, lambda: 'CENTERED LINE' in page_text(s)), 'centred page is shown')
+status = page_row(s, 'HTTP 200 OK')
+check(status is not None and status.startswith('HTTP 200 OK'), 'page cell 0x0 is at the left edge (row 2, col 0)')
 c = centre_offset(s, 'CENTERED LINE')
 check(c is not None and c[0] <= 1, 'align=center text is centred in an 80-column terminal')
 c2 = centre_offset(s, 'centre via tag')
 check(c2 is not None and c2[0] <= 1, '<center> text is centred in an 80-column terminal')
 lt = page_row(s, 'left aligned paragraph')
-check(lt is not None and lt.startswith('  left aligned paragraph'), 'normal text starts at the left margin of the centred column')
+check(lt is not None and lt.startswith('left aligned paragraph'), 'left-aligned text starts at column 0 of the page')
 s.resize(120, 30)
 reflowed = wait_for(s, lambda: (centre_offset(s, 'CENTERED LINE') or (99, 0, 0))[1] > 40)
 c3 = centre_offset(s, 'CENTERED LINE')
 check(reflowed and c3 is not None and c3[0] <= 1 and c3[1] > 40, 'centred text stays centred after widening the terminal to 120 columns')
 lt2 = page_row(s, 'left aligned paragraph')
-check(lt2 is not None and lt2.startswith('          left aligned paragraph'), 'the page column stays centred at 120 columns (10-cell margins)')
+check(lt2 is not None and lt2.startswith('left aligned paragraph'), 'left-aligned text still starts at column 0 at 120 columns')
 s.resize(80, 24)
 wait_for(s, lambda: 'CENTERED LINE' in page_text(s))
 

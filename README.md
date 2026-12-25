@@ -46,6 +46,20 @@ cmake --build build
 
 A sanitizer build (ASan + UBSan) is available with `-DBTUI_SANITIZE=ON`.
 
+`tools/build.sh` wraps the common builds:
+
+```sh
+tools/build.sh --fast        # quick dev build: ./build-fast/btui, Debug, browser only, no test targets
+tools/build.sh               # full build in ./build (browser + tests)
+tools/build.sh --test        # build in ./build, then run the whole ctest suite
+tools/build.sh --asan --test # sanitizer build + tests in ./build-asan
+```
+
+`--fast` passes `-DBTUI_BUILD_TESTS=OFF` (no unit tests or html5lib runner are
+compiled) and uses `-O0`, so only `btui` is built; the test targets and the
+smoke-test prerequisites are left out. Without the script, the equivalent is
+`cmake -S . -B build-fast -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBTUI_BUILD_TESTS=OFF && cmake --build build-fast --target btui`.
+
 ## Command line
 
 ```sh

@@ -2045,18 +2045,14 @@ void Browser::render_toolbar(term::Screen& s, const Palette& p) {
   }
 }
 
-// The page is laid out in a centred column of at most kMaxPageCols cells, so
-// centred text lands on the terminal's centre line. Narrow terminals use the
-// full width with a 2-cell margin on each side.
+// The page viewport is the whole page area of the terminal: page cell (0,0)
+// is the top-left cell of the page (row 2, column 0) and the layout width is
+// the full terminal width, as on the web where the initial containing block
+// is the viewport. Aligned text is centred by the layout itself, so it lands
+// on the terminal's centre line.
 void page_geometry(int w, int& x_left, int& tw) {
-  constexpr int kMaxPageCols = 100;
-  if (w < 4) {
-    x_left = 0;
-    tw = std::max(0, w);
-    return;
-  }
-  tw = std::min(w - 4, kMaxPageCols);
-  x_left = (w - tw) / 2;
+  x_left = 0;
+  tw = std::max(0, w);
 }
 
 void Browser::render_page(term::Screen& s, const Palette& p) {

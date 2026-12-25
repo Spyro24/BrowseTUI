@@ -11,6 +11,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(BTUI_SANITIZE "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+option(BTUI_BUILD_TESTS "Build the test executables (OFF = browser only, fast compile)" ON)
 
 # Only system libraries are linked; everything else is written in this repo.
 find_package(OpenSSL 3.0 REQUIRED)
@@ -51,7 +52,7 @@ if(BTUI_SANITIZE)
 endif()
 
 include(CTest)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND BTUI_BUILD_TESTS)
   add_executable(btui_url_test tests/unit_url.cpp src/net/url.cpp)
   target_include_directories(btui_url_test PRIVATE src)
   target_compile_options(btui_url_test PRIVATE
