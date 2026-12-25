@@ -957,7 +957,7 @@ is the living definition of progress: each release updates it.
 | # | Milestone | Est. | Done when |
 |---|-----------|------|-----------|
 | M0 | **Skeleton** — CMake/Ninja, sanitizer option, flags, `--version/--help/--dump` stubs, logging, git | 0.5 d · **done** | `cmake --build build` produces `btui` |
-| M1 | **Terminal layer** — termios guard, key decoding, resize, cell grid, diffed SGR, restore on panic/signal; demo screen | 1.5–2 d | resize, wide chars, Ctrl-C/kill leave the terminal clean |
+| M1 | **Terminal layer** — termios guard, key decoding, resize, cell grid, diffed SGR, restore on panic/signal; demo screen | 1.5–2 d · **done** | resize, wide chars, Ctrl-C/kill leave the terminal clean |
 | M2 | **HTTP/1.1 client** — URL, plain GET, TLS, redirects, chunked, gzip, timeouts, caps, error taxonomy; `--dump` prints raw body | 2–3 d | 10 real HTTPS sites + local server cases pass |
 | M3 | **HTML → DOM → text** — charset, entities, tokenizer, simplified tree builder; `--dump` prints visible text | 2–3 d | sensible text for 10 real sites; fuzz clean under ASan |
 | M4 | **Layout + page view** — minimal style (UA sheet, inline declarations, presentational hints) behind the interface the CSS engine later implements | 2–3 d | fixtures + 5 real articles render/wrap; golden tests |
@@ -1320,7 +1320,7 @@ Platform code lives only under `src/platform/<os>/`; everything else includes
 ## 17. Immediate next steps
 1. Read §1.1 and answer §14.12 — especially decision 3 (accept the multi-year
    commitment, or set an earlier release as the planned stopping point).
-2. Start M1 (terminal guard, key decoding, cell grid, diff renderer, demo screen);
-   it is unchanged by the larger scope.
+2. M1 is done (terminal guard, key decoding, cell grid, diff renderer, tab bar,
+   toolbar, address/search bar, settings menu). Start M2 (HTTP/1.1 client).
 3. Keep `docs/PARITY.md` (already created from the §1 table, rewritten for this target)
    updated in every release commit.

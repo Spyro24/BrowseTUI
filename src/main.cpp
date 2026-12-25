@@ -1,10 +1,17 @@
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include <unistd.h>
+
+#include "app/browser.hpp"
 #include "log.hpp"
+#include "term/screen.hpp"
+#include "term/term.hpp"
 #include "version.hpp"
 
 namespace {
@@ -19,6 +26,13 @@ Options:
   -V, --version       Show version and exit
       --dump URL      Fetch URL and print its text to stdout (lands in M3)
       --config PATH   Use PATH instead of ~/.config/btui/config.toml
+
+Interactive keys:
+  Ctrl-L / g / :  focus address bar     Enter  navigate        Esc  cancel
+  Alt-← / H       back                  Alt-→ / L  forward     r  reload
+  t               new tab               x  close tab           T  reopen closed tab
+  1–9             switch tab            ?  / F1  settings menu
+  q               quit
 )";
 
 struct Options {
@@ -105,7 +119,41 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  // M1 replaces this with the terminal event loop.
-  std::fprintf(stderr, "btui: interactive UI is not implemented yet (next: M1, terminal layer)\n");
-  return 2;
+  std::setlocale(LC_ALL, "");
+
+  btui::term::Terminal term;
+  std::string terr;
+  if (!term.enter(terr)) {
+    std::fprintf(stderr, "btui: %s\n", terr.c_str());
+    return 2;
+  }
+
+  btui::app::Browser browser(opts->start_url);
+  const btui::term::WinSize sz = term.size();
+  btui::term::Screen screen(sz.cols, sz.rows);
+
+  bool quit = false;
+  std::vector<btui::term::Event> events;
+  while (!quit) {
+    const btui::term::WinSize cur = term.size();
+    if (cur.cols != screen.width() || cur.rows != screen.height()) screen.resize(cur.cols, cur.rows);
+
+    browser.render(screen);
+    screen.flush(STDOUT_FILENO);
+
+    events.clear();
+    term.poll(events, -1);
+    for (const btui::term::Event& ev : events) {
+      if (ev.type == btui::term::EventType::Resize) {
+        const btui::term::WinSize s2 = term.size();
+        screen.resize(s2.cols, s2.rows);
+      }
+      browser.handle(ev, quit);
+      if (quit) break;
+    }
+  }
+
+  term.leave();
+  btui::log::info("btui exited");
+  return 0;
 }

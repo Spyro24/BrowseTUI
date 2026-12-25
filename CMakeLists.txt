@@ -19,6 +19,9 @@ find_package(ZLIB REQUIRED)
 add_executable(btui
   src/main.cpp
   src/log.cpp
+  src/term/screen.cpp
+  src/term/term.cpp
+  src/app/browser.cpp
 )
 
 target_include_directories(btui PRIVATE src)
@@ -33,3 +36,10 @@ if(BTUI_SANITIZE)
 endif()
 
 include(CTest)
+if(BUILD_TESTING)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME tui_smoke
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tui_smoke.py $<TARGET_FILE:btui>)
+  endif()
+endif()
