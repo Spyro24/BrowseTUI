@@ -44,7 +44,8 @@ struct KeyEvent {
 };
 
 struct MouseEvent {
-  enum class Kind { Press, Release, WheelUp, WheelDown };
+  // Move is motion with a button held (drag); button says which one.
+  enum class Kind { Press, Release, Move, WheelUp, WheelDown };
   Kind kind = Kind::Press;
   int button = 0;  // 0 left, 1 middle, 2 right
   int x = 0;       // 0-based cell

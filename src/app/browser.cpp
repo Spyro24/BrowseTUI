@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -133,6 +136,120 @@ std::string display_url(const std::string& url) {
   return url;
 }
 
+// Substring of s covering display columns [c0, c1).
+std::string slice_cols(std::string_view s, int c0, int c1) {
+  std::string out;
+  int col = 0;
+  size_t i = 0;
+  while (i < s.size()) {
+    const size_t before = i;
+    const char32_t cp = term::next_cp(s, i);
+    const int cw = term::char_width(cp);
+    if (cw <= 0) continue;
+    if (col >= c1) break;
+    if (col >= c0) out.append(s.substr(before, i - before));
+    col += cw;
+  }
+  return out;
+}
+
+int count_cps(std::string_view s) {
+  int n = 0;
+  size_t i = 0;
+  while (i < s.size()) {
+    (void)term::next_cp(s, i);
+    ++n;
+  }
+  return n;
+}
+
+std::string base64(std::string_view in) {
+  static constexpr char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve((in.size() + 2) / 3 * 4);
+  size_t i = 0;
+  while (i + 2 < in.size()) {
+    const uint32_t v = (static_cast<uint32_t>(static_cast<unsigned char>(in[i])) << 16) |
+                       (static_cast<uint32_t>(static_cast<unsigned char>(in[i + 1])) << 8) |
+                       static_cast<uint32_t>(static_cast<unsigned char>(in[i + 2]));
+    out.push_back(kTable[(v >> 18) & 63]);
+    out.push_back(kTable[(v >> 12) & 63]);
+    out.push_back(kTable[(v >> 6) & 63]);
+    out.push_back(kTable[v & 63]);
+    i += 3;
+  }
+  const size_t rest = in.size() - i;
+  if (rest == 1) {
+    const uint32_t v = static_cast<uint32_t>(static_cast<unsigned char>(in[i])) << 16;
+    out.push_back(kTable[(v >> 18) & 63]);
+    out.push_back(kTable[(v >> 12) & 63]);
+    out += "==";
+  } else if (rest == 2) {
+    const uint32_t v = (static_cast<uint32_t>(static_cast<unsigned char>(in[i])) << 16) |
+                       (static_cast<uint32_t>(static_cast<unsigned char>(in[i + 1])) << 8);
+    out.push_back(kTable[(v >> 18) & 63]);
+    out.push_back(kTable[(v >> 12) & 63]);
+    out.push_back(kTable[(v >> 6) & 63]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+void write_stdout_all(std::string_view s) {
+  size_t off = 0;
+  while (off < s.size()) {
+    const ssize_t n = ::write(STDOUT_FILENO, s.data() + off, s.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    off += static_cast<size_t>(n);
+  }
+}
+
+// Put text on the terminal clipboard with OSC 52 (supported by most modern
+// terminals: kitty, foot, wezterm, alacritty, iTerm2, Windows Terminal).
+void copy_to_clipboard(const std::string& text) {
+  std::string seq = "\x1b]52;c;";
+  seq += base64(text);
+  seq.push_back('\x07');
+  write_stdout_all(seq);
+}
+
+// Draw one page row: the text, then any selection cells [hl0, hl1) and the
+// cursor cell (cur_col < 0 means no cursor). Columns are relative to the row.
+void draw_page_row(term::Screen& s, const Palette& p, int x, int y, int tw, std::string_view text,
+                   const Style& base, int hl0, int hl1, int cur_col) {
+  int col = 0;
+  size_t i = 0;
+  while (i < text.size()) {
+    const char32_t cp = term::next_cp(text, i);
+    const int cw = term::char_width(cp);
+    if (cw <= 0) continue;
+    if (col + cw > tw) break;
+    Style st = base;
+    if (hl1 > hl0 && col >= hl0 && col < hl1) st = p.page_selection;
+    if (cur_col >= col && cur_col < col + cw) {
+      st = base;
+      st.reverse = !st.reverse;
+    }
+    s.set(x + col, y, cp, st);
+    if (cw == 2) s.set(x + col + 1, y, 0, st);
+    col += cw;
+  }
+  for (; col < tw; ++col) {
+    const bool cur = col == cur_col;
+    const bool hl = hl1 > hl0 && col >= hl0 && col < hl1;
+    if (!cur && !hl) {
+      if (cur_col < 0 || col > cur_col) break;  // nothing left to draw
+      continue;
+    }
+    Style st = cur ? base : p.page_selection;
+    if (cur) st.reverse = !st.reverse;
+    s.set(x + col, y, U' ', st);
+  }
+}
+
 }  // namespace
 
 const Palette& Browser::palette() const {
@@ -154,6 +271,8 @@ const Palette& Browser::palette() const {
     p.page_strong = S(255, -1, true);
     p.page_dim = S(245, -1);
     p.page_accent = S(39, -1, true);
+    p.page_selection = S(16, 153);
+    p.status_lock = S(231, 160, true);
     p.menu_border = S(39, 237);
     p.menu_bg = S(252, 237);
     p.menu_title = S(45, 237, true);
@@ -182,6 +301,8 @@ const Palette& Browser::palette() const {
     p.page_strong = S(231, 16, true);
     p.page_dim = S(250, 16);
     p.page_accent = S(226, 16, true);
+    p.page_selection = S(16, 226);
+    p.status_lock = S(16, 226, true);
     p.menu_border = S(231, 16);
     p.menu_bg = S(231, 16);
     p.menu_title = S(226, 16, true);
@@ -210,6 +331,8 @@ const Palette& Browser::palette() const {
     p.page_strong = S(-1, -1, true);
     p.page_dim = S(-1, -1, false, true);
     p.page_accent = S(-1, -1, true, false, true);
+    p.page_selection = S(-1, -1, false, false, false, true);
+    p.status_lock = S(-1, -1, true, false, false, true);
     p.menu_border = S(-1, -1, true);
     p.menu_bg = S(-1, -1);
     p.menu_title = S(-1, -1, true, false, true);
@@ -281,17 +404,33 @@ void Browser::navigate_input(const std::string& text) {
   if (t.history.empty()) {
     t.history.push_back(url);
     t.hist = 0;
-    return;
+    t.views.assign(1, PageView{});
+  } else {
+    if (t.url() == url) return;
+    if (t.hist + 1 < t.history.size()) {
+      t.history.resize(t.hist + 1);
+      t.views.resize(t.hist + 1);
+    }
+    t.history.push_back(url);
+    t.hist = t.history.size() - 1;
+    t.views.push_back(PageView{});
   }
-  if (t.url() == url) return;
-  if (t.hist + 1 < t.history.size()) t.history.resize(t.hist + 1);
-  t.history.push_back(url);
-  t.hist = t.history.size() - 1;
+  // A new document starts with no scroll, cursor or selection, and any input
+  // the previous page had locked is released.
+  t.lock_keys = false;
+  t.lock_mouse = false;
+  dragging_ = false;
+  if (url == "btui://capture") {
+    t.lock_keys = true;
+    t.lock_mouse = true;
+    notice_ = "Page locked input — Shift+Esc releases";
+  }
 }
 
 std::string Browser::page_title_from_url(const std::string& url) {
   if (url.empty() || url == "btui://newtab") return "New Tab";
   if (url == "btui://about") return "About btui";
+  if (url == "btui://capture") return "Capture demo";
   if (url.rfind("btui://", 0) == 0) return url.substr(7);
   std::string rest = url;
   const size_t scheme = rest.find("://");
@@ -321,6 +460,7 @@ Browser::Browser(std::optional<std::string> start_url) {
   Tab t;
   t.history.push_back(home_);
   t.hist = 0;
+  t.views.emplace_back();
   tabs_.push_back(std::move(t));
 
   if (start_url.has_value() && !start_url->empty()) navigate_input(*start_url);
@@ -333,21 +473,40 @@ void Browser::go_history(int delta) {
   const int n = static_cast<int>(t.hist) + delta;
   if (n < 0 || n >= static_cast<int>(t.history.size())) return;
   t.hist = static_cast<size_t>(n);
+  // Each history entry keeps its own scroll/cursor/selection.
+  if (t.views.size() < t.history.size()) t.views.resize(t.history.size());
+  t.lock_keys = false;
+  t.lock_mouse = false;
+  dragging_ = false;
+}
+
+void Browser::reload() {
+  Tab& t = tabs_[cur_];
+  dragging_ = false;
+  if (t.url() == "btui://capture") {
+    t.lock_keys = true;
+    t.lock_mouse = true;
+    t.view() = PageView{};
+    notice_ = "Page locked input — Shift+Esc releases";
+  }
 }
 
 void Browser::new_tab() {
   Tab t;
   t.history.push_back(home_);
   t.hist = 0;
+  t.views.emplace_back();
   const size_t pos = cur_ + 1;
   tabs_.insert(tabs_.begin() + static_cast<std::ptrdiff_t>(pos), std::move(t));
   cur_ = pos;
   editing_ = false;
   menu_open_ = false;
+  dragging_ = false;
 }
 
 void Browser::close_tab(size_t idx) {
   if (idx >= tabs_.size()) return;
+  dragging_ = false;
   if (tabs_.size() <= 1) {
     pending_quit_ = true;
     return;
@@ -371,11 +530,13 @@ void Browser::reopen_tab() {
   if (t.history.empty()) {
     t.history.push_back(home_);
     t.hist = 0;
+    t.views.assign(1, PageView{});
   }
   const size_t pos = std::min(cur_ + 1, tabs_.size());
   tabs_.insert(tabs_.begin() + static_cast<std::ptrdiff_t>(pos), std::move(t));
   cur_ = pos;
   editing_ = false;
+  dragging_ = false;
 }
 
 void Browser::switch_tab(size_t idx) {
@@ -383,6 +544,7 @@ void Browser::switch_tab(size_t idx) {
   cur_ = idx;
   editing_ = false;
   addr_select_all_ = false;
+  dragging_ = false;
 }
 
 void Browser::step_tab(int delta) {
@@ -392,6 +554,7 @@ void Browser::step_tab(int delta) {
   cur_ = static_cast<size_t>((c + delta % n + n) % n);
   editing_ = false;
   addr_select_all_ = false;
+  dragging_ = false;
 }
 
 void Browser::set_home_to_current() {
@@ -420,10 +583,181 @@ void Browser::focus_address() {
   menu_open_ = false;
 }
 
+// ------------------------------------------------------------------ page view
+
+void Browser::page_clamp(PageView& v) const {
+  const Layout& l = layout_;
+  const int n = l.page_nlines;
+  const int vh = std::max(1, l.page_rows);
+  const int max_line = std::max(0, n - 1);
+  const int max_col = std::max(0, l.page_tw - 1);
+  v.cur_line = std::clamp(v.cur_line, 0, max_line);
+  v.cur_col = std::clamp(v.cur_col, 0, max_col);
+  v.anchor_line = std::clamp(v.anchor_line, 0, max_line);
+  v.anchor_col = std::clamp(v.anchor_col, 0, max_col);
+  // Keep the cursor inside the viewport, scrolling the page just enough.
+  const int max_scroll = std::max(0, n - vh);
+  v.scroll = std::clamp(v.scroll, 0, max_scroll);
+  if (v.cur_line < v.scroll) v.scroll = v.cur_line;
+  if (v.cur_line >= v.scroll + vh) v.scroll = v.cur_line - vh + 1;
+  v.scroll = std::clamp(v.scroll, 0, max_scroll);
+}
+
+void Browser::page_move_cursor(int dline, int dcol, bool extend) {
+  PageView& v = tabs_[cur_].view();
+  page_clamp(v);
+  if (extend) {
+    if (!v.sel) {
+      v.sel = true;
+      v.anchor_line = v.cur_line;
+      v.anchor_col = v.cur_col;
+    }
+  } else {
+    v.sel = false;
+  }
+  const int max_line = std::max(0, layout_.page_nlines - 1);
+  const int max_col = std::max(0, layout_.page_tw - 1);
+  v.cur_line = std::clamp(v.cur_line + dline, 0, max_line);
+  v.cur_col = std::clamp(v.cur_col + dcol, 0, max_col);
+  page_clamp(v);
+}
+
+void Browser::page_move_line_edge(bool to_end, bool extend) {
+  PageView& v = tabs_[cur_].view();
+  page_clamp(v);
+  if (extend) {
+    if (!v.sel) {
+      v.sel = true;
+      v.anchor_line = v.cur_line;
+      v.anchor_col = v.cur_col;
+    }
+  } else {
+    v.sel = false;
+  }
+  const int max_col = std::max(0, layout_.page_tw - 1);
+  int target = 0;
+  if (to_end) {
+    const size_t li = static_cast<size_t>(v.cur_line);
+    if (li < layout_.page_line_w.size()) target = std::min(layout_.page_line_w[li], max_col);
+  }
+  v.cur_col = target;
+  page_clamp(v);
+}
+
+void Browser::page_scroll_by(int delta) {
+  PageView& v = tabs_[cur_].view();
+  v.scroll += delta;
+  page_clamp(v);
+}
+
+void Browser::page_wheel(int delta) {
+  Tab& t = tabs_[cur_];
+  if (t.lock_mouse) {
+    notice_ = "Mouse locked by page — Shift+Esc releases";
+    return;
+  }
+  dragging_ = false;
+  page_scroll_by(delta);
+}
+
+PagePos Browser::page_hit(int mx, int my) const {
+  const Layout& l = layout_;
+  const Tab& t = tabs_[cur_];
+  const int n = std::max(1, l.page_nlines);
+  const int vh = std::max(1, l.page_rows);
+  const int row = std::clamp(my - l.page_y0, 0, vh - 1);
+  PagePos pt;
+  pt.line = std::clamp(t.view().scroll + row, 0, n - 1);
+  pt.col = std::clamp(mx - l.page_x0, 0, std::max(0, l.page_tw - 1));
+  return pt;
+}
+
+void Browser::page_click(int mx, int my) {
+  PageView& v = tabs_[cur_].view();
+  const PagePos pt = page_hit(mx, my);
+  v.cur_line = pt.line;
+  v.cur_col = pt.col;
+  v.sel = true;  // anchor for a drag; a click without dragging leaves it empty
+  v.anchor_line = pt.line;
+  v.anchor_col = pt.col;
+  dragging_ = true;
+}
+
+void Browser::page_drag_to(int mx, int my) {
+  PageView& v = tabs_[cur_].view();
+  if (!v.sel) {
+    v.sel = true;
+    v.anchor_line = v.cur_line;
+    v.anchor_col = v.cur_col;
+  }
+  const PagePos pt = page_hit(mx, my);
+  v.cur_line = pt.line;
+  v.cur_col = pt.col;
+}
+
+void Browser::page_finish_drag() {
+  dragging_ = false;
+  Tab& t = tabs_[cur_];
+  PageView& v = t.view();
+  if (!v.sel || v.cursor() == v.anchor()) {
+    v.sel = false;
+    return;
+  }
+  const std::string text = page_selection_text(t);
+  if (text.empty()) {
+    v.sel = false;
+    return;
+  }
+  constexpr size_t kMaxCopy = 1u << 17;
+  if (text.size() > kMaxCopy) {
+    notice_ = "Selection too large to copy";
+    return;
+  }
+  copy_to_clipboard(text);
+  const int n = count_cps(text);
+  notice_ = "Copied " + std::to_string(n) + (n == 1 ? " character" : " characters");
+}
+
+std::string Browser::page_selection_text(const Tab& tab) const {
+  const PageView& v = tab.view();
+  if (!v.sel) return {};
+  PagePos a = v.anchor();
+  PagePos b = v.cursor();
+  if (a == b) return {};
+  if (b.line < a.line || (b.line == a.line && b.col < a.col)) std::swap(a, b);
+
+  const Palette& p = palette();
+  const std::vector<PageLine> lines = build_page(p, tab, layout_.w);
+  const int tw = std::max(0, layout_.page_tw);
+  std::string out;
+  for (int li = a.line; li <= b.line && li < static_cast<int>(lines.size()); ++li) {
+    const std::string fitted = term::fit_text(lines[static_cast<size_t>(li)].text, tw);
+    const int c0 = (li == a.line) ? a.col : 0;
+    const int c1 = (li == b.line) ? b.col : tw;
+    std::string part = slice_cols(fitted, std::min(c0, c1), c1);
+    while (!part.empty() && part.back() == ' ') part.pop_back();
+    if (li > a.line) out.push_back('\n');
+    out += part;
+  }
+  return out;
+}
+
+void Browser::release_page_lock() {
+  Tab& t = tabs_[cur_];
+  if (!t.lock_keys && !t.lock_mouse) return;
+  std::string what;
+  if (t.lock_keys && t.lock_mouse) what = "keys and mouse";
+  else if (t.lock_keys) what = "keys";
+  else what = "mouse";
+  t.lock_keys = false;
+  t.lock_mouse = false;
+  dragging_ = false;
+  notice_ = "Released page lock on " + what;
+}
+
 // -------------------------------------------------------------------- events
 
 bool Browser::handle(const term::Event& ev, bool& quit) {
-  notice_.clear();
   switch (ev.type) {
     case term::EventType::Resize:
       return true;
@@ -431,9 +765,15 @@ bool Browser::handle(const term::Event& ev, bool& quit) {
       quit = true;
       return true;
     case term::EventType::Mouse:
+      // Release/motion must not swallow the notice a drag or locked click set.
+      if (ev.mouse.kind == term::MouseEvent::Kind::Press || ev.mouse.kind == term::MouseEvent::Kind::WheelUp ||
+          ev.mouse.kind == term::MouseEvent::Kind::WheelDown) {
+        notice_.clear();
+      }
       on_mouse(ev.mouse);
       break;
     case term::EventType::Key:
+      notice_.clear();
       on_key(ev.key, quit);
       break;
   }
@@ -466,6 +806,18 @@ void Browser::on_page_key(const term::KeyEvent& k, bool& quit) {
   using term::KeyKind;
   const size_t n = tabs_.size();
 
+  // Shift+Esc takes input back from a page that locked keys or mouse.
+  if (k.kind == KeyKind::Esc) {
+    if (k.shift) {
+      release_page_lock();
+    } else if (page_locked(tabs_[cur_])) {
+      notice_ = "Page holds keys/mouse — Shift+Esc releases";
+    } else if (tabs_[cur_].view().sel) {
+      tabs_[cur_].view().sel = false;
+    }
+    return;
+  }
+
   if (k.kind == KeyKind::Char) {
     const char32_t ch = k.ch;
     if (k.ctrl) {
@@ -490,6 +842,16 @@ void Browser::on_page_key(const term::KeyEvent& k, bool& quit) {
       }
       return;
     }
+    if (ch == ' ') {
+      // Space scrolls the page down by a screen; a page holding the keys keeps it.
+      if (tabs_[cur_].lock_keys) {
+        notice_ = "Keys locked by page — Shift+Esc releases";
+        return;
+      }
+      const int page = std::max(1, layout_.page_rows);
+      page_scroll_by(page);
+      return;
+    }
     switch (ch) {
       case 'q': quit = true; break;
       case 't': new_tab(); break;
@@ -510,6 +872,30 @@ void Browser::on_page_key(const term::KeyEvent& k, bool& quit) {
           if (idx < n) switch_tab(idx);
         }
         break;
+    }
+    return;
+  }
+
+  // Arrow and page keys move the page cursor, unless the page holds the keys.
+  const bool nav = k.kind == KeyKind::Left || k.kind == KeyKind::Right || k.kind == KeyKind::Up ||
+                   k.kind == KeyKind::Down || k.kind == KeyKind::Home || k.kind == KeyKind::End ||
+                   k.kind == KeyKind::PgUp || k.kind == KeyKind::PgDn;
+  if (nav && !k.ctrl && !k.alt) {
+    if (tabs_[cur_].lock_keys) {
+      notice_ = "Keys locked by page — Shift+Esc releases";
+      return;
+    }
+    const int page = std::max(1, layout_.page_rows);
+    switch (k.kind) {
+      case KeyKind::Left: page_move_cursor(0, -1, k.shift); break;
+      case KeyKind::Right: page_move_cursor(0, +1, k.shift); break;
+      case KeyKind::Up: page_move_cursor(-1, 0, k.shift); break;
+      case KeyKind::Down: page_move_cursor(+1, 0, k.shift); break;
+      case KeyKind::Home: page_move_line_edge(false, k.shift); break;
+      case KeyKind::End: page_move_line_edge(true, k.shift); break;
+      case KeyKind::PgUp: page_move_cursor(-page, 0, k.shift); break;
+      case KeyKind::PgDn: page_move_cursor(+page, 0, k.shift); break;
+      default: break;
     }
     return;
   }
@@ -719,13 +1105,34 @@ void Browser::on_menu_key(const term::KeyEvent& k) {
 }
 
 void Browser::on_mouse(const term::MouseEvent& m) {
-  if (m.kind != term::MouseEvent::Kind::Press) return;
-  if (about_open_) {
-    about_open_ = false;
-    return;
-  }
+  using Kind = term::MouseEvent::Kind;
   const int mx = m.x;
   const int my = m.y;
+
+  if (about_open_) {
+    if (m.kind == Kind::Press) about_open_ = false;
+    return;
+  }
+
+  // Dragging inside the page: motion moves the cursor, release finishes it.
+  if (dragging_) {
+    if (m.kind == Kind::Move) {
+      if (tabs_[cur_].lock_mouse) return;
+      if (my >= layout_.page_y0) page_drag_to(mx, my);
+      return;
+    }
+    if (m.kind == Kind::Release) {
+      page_finish_drag();
+      return;
+    }
+  }
+
+  if (m.kind == Kind::WheelUp || m.kind == Kind::WheelDown) {
+    if (menu_open_ || my < layout_.page_y0) return;
+    page_wheel(m.kind == Kind::WheelUp ? -3 : +3);
+    return;
+  }
+  if (m.kind != Kind::Press) return;
 
   if (my == 0) {
     for (size_t slot = 0; slot < layout_.tab_index.size(); ++slot) {
@@ -767,11 +1174,17 @@ void Browser::on_mouse(const term::MouseEvent& m) {
     menu_open_ = false;
     return;
   }
-  // Click in the page area leaves address editing.
+
+  // A press in the page area leaves address editing and goes to the page.
   editing_ = false;
   addr_select_all_ = false;
+  if (tabs_[cur_].lock_mouse) {
+    notice_ = "Mouse locked by page — Shift+Esc releases";
+    return;
+  }
+  if (m.button != 0) return;
+  page_click(mx, my);
 }
-
 
 // ----------------------------------------------------------------- rendering
 
@@ -953,73 +1366,170 @@ void Browser::render_page(term::Screen& s, const Palette& p) {
   if (h <= y0) return;
   s.fill(0, y0, w, h - y0, U' ', p.page);
 
-  const int max_y = h - 1;
+  const int vh = std::max(0, h - y0 - 1);  // the bottom row is the status row
   const std::string url = tabs_[cur_].url();
   const int x_left = w >= 64 ? (w - 58) / 2 : 2;
   const int tw = w - x_left - 2;
-  if (tw < 4) return;
+  layout_.page_x0 = x_left;
+  layout_.page_y0 = y0;
+  layout_.page_tw = std::max(0, tw);
+  layout_.page_rows = vh;
+  layout_.page_nlines = 0;
+  layout_.page_line_w.clear();
 
-  int y = y0 + 1;
-  auto line = [&](const std::string& text, const Style& st, int indent = 0) {
-    if (y > max_y) return;
-    s.put(x_left + indent, y, term::fit_text(text, tw - indent), st, tw - indent);
-    ++y;
-  };
-  auto blank = [&]() { ++y; };
+  Tab& tab = tabs_[cur_];
+  PageView& v = tab.view();
 
-  if (url.empty() || url == "btui://newtab") {
-    if (w >= 30) {
-      line("btui", p.page_heading);
-      line("a terminal web browser — from scratch", p.page_dim);
-      blank();
+  if (tw >= 4 && vh > 0) {
+    const std::vector<PageLine> lines = build_page(p, tab, w);
+    const int n = static_cast<int>(lines.size());
+    layout_.page_nlines = n;
+    layout_.page_line_w.resize(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      const std::string fitted = term::fit_text(lines[static_cast<size_t>(i)].text, tw);
+      layout_.page_line_w[static_cast<size_t>(i)] = std::min(tw, disp_width(fitted));
     }
-    line("New Tab", p.page_strong);
-    line("Address bar (Ctrl-L / g): enter a URL or search the web.", p.page);
-    blank();
-    if (y <= max_y) {
-      s.put(x_left, y, "Shortcuts", p.page_heading, tw);
-      ++y;
-    }
-    line("t        new tab                 x        close tab", p.page);
-    line("T        reopen closed tab       r        reload", p.page);
-    line("Ctrl-L   focus address bar       g or :   focus address bar", p.page);
-    line("Alt-←    back                    Alt-→    forward", p.page);
-    line("H / L    back / forward          1–9      switch tab", p.page);
-    line("Ctrl-PgUp/PgDn  switch tab       ? or F1  settings menu", p.page);
-    line("q        quit", p.page);
-    blank();
-    line("Also clickable: tabs, the + button, ← → ⟳, the address field and ⚙.", p.page_dim);
-    line("Chrome only (M1): page fetching and rendering land in M2–M4.", p.page_dim);
-  } else if (url == "btui://about") {
-    line("About btui", p.page_heading);
-    blank();
-    line(std::string(btui::kName) + " " + btui::kVersion + " — a terminal web browser written from scratch.", p.page_strong);
-    line("C++20; links only OpenSSL + zlib, everything else is own code.", p.page);
-    line("Plan: PLAN.md  ·  Parity checklist: docs/PARITY.md", p.page_dim);
-    blank();
-    line("This build: tab bar, toolbar (← → ⟳), address/search bar, settings menu.", p.page);
-    line("Next milestones: HTTP client (M2), HTML → text (M3), layout + page view (M4).", p.page_dim);
-  } else {
-    line(page_title_from_url(url), p.page_heading);
-    line(url, p.page_dim);
-    blank();
-    if (url.rfind("btui://", 0) == 0) {
-      line("Unknown internal page.", p.page);
-      line("Try btui://newtab or btui://about.", p.page_dim);
-    } else {
-      line("Page rendering arrives in M2–M4 (HTTP client, HTML, layout).", p.page);
-      blank();
-      line("Working now: tabs, history, reload, address/search bar, settings.", p.page);
-      line("Use Alt-← / Alt-→ (or H / L) to move through this tab's history.", p.page_dim);
+    // Clamp scroll/cursor/selection to the current document and viewport.
+    page_clamp(v);
+
+    const bool focus = !editing_ && !menu_open_ && !about_open_;
+    const bool has_sel = v.sel && v.cursor() != v.anchor();
+    PagePos a = v.anchor();
+    PagePos b = v.cursor();
+    if (b.line < a.line || (b.line == a.line && b.col < a.col)) std::swap(a, b);
+
+    for (int r = 0; r < vh; ++r) {
+      const int li = v.scroll + r;
+      if (li >= n) break;
+      const PageLine& ln = lines[static_cast<size_t>(li)];
+      const std::string fitted = term::fit_text(ln.text, tw);
+      int hl0 = 0;
+      int hl1 = 0;
+      if (has_sel && li >= a.line && li <= b.line) {
+        hl0 = std::clamp((li == a.line) ? a.col : 0, 0, tw);
+        hl1 = std::clamp((li == b.line) ? b.col : tw, 0, tw);
+        if (hl1 < hl0) std::swap(hl0, hl1);
+      }
+      const int cur_col = (focus && li == v.cur_line) ? v.cur_col : -1;
+      draw_page_row(s, p, x_left, y0 + r, tw, fitted, ln.style, hl0, hl1, cur_col);
     }
   }
 
-  if (!notice_.empty() && h >= 4) {
+  render_status(s, p, tab);
+}
+
+void Browser::render_status(term::Screen& s, const Palette& p, const Tab& tab) {
+  const int w = layout_.w;
+  const int h = layout_.h;
+  if (h <= 0 || w <= 0) return;
+  const int y = h - 1;
+
+  // Right: the transient notice toast.
+  int notice_x0 = w;
+  if (!notice_.empty()) {
     const std::string msg = " " + notice_ + " ";
     const int mw = disp_width(msg);
     const int nx = std::max(0, w - mw - 1);
-    s.put(nx, h - 1, msg, p.menu_sel, w - nx);
+    s.put(nx, y, term::fit_text(msg, w - nx), p.menu_sel, w - nx);
+    notice_x0 = nx;
   }
+
+  // Left: input-capture badge while the page holds keys or mouse.
+  if (page_locked(tab)) {
+    std::string badge = " LOCKED ";
+    if (tab.lock_keys && tab.lock_mouse) badge += "keys + mouse";
+    else if (tab.lock_keys) badge += "keys";
+    else badge += "mouse";
+    badge += " · Shift+Esc ";
+    const int max_w = std::min(w, notice_x0);
+    if (max_w >= 8) s.put(0, y, term::fit_text(badge, max_w), p.status_lock, max_w);
+  }
+}
+
+std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& tab, int w) const {
+  std::vector<PageLine> lines;
+  auto add = [&](std::string text, const Style& st) { lines.push_back(PageLine{std::move(text), st}); };
+  auto blank = [&]() { lines.push_back(PageLine{std::string(), p.page}); };
+
+  const std::string url = tab.url();
+  if (url.empty() || url == "btui://newtab") {
+    if (w >= 30) {
+      add("btui", p.page_heading);
+      add("a terminal web browser — from scratch", p.page_dim);
+      blank();
+    }
+    add("New Tab", p.page_strong);
+    add("Address bar (Ctrl-L / g): enter a URL or search the web.", p.page);
+    blank();
+    add("Shortcuts", p.page_heading);
+    add("t        new tab                 x        close tab", p.page);
+    add("T        reopen closed tab       r        reload", p.page);
+    add("Ctrl-L   focus address bar       g or :   focus address bar", p.page);
+    add("Alt-←    back                    Alt-→    forward", p.page);
+    add("H / L    back / forward          1–9      switch tab", p.page);
+    add("Ctrl-PgUp/PgDn  switch tab       ? or F1  settings menu", p.page);
+    add("q        quit", p.page);
+    blank();
+    add("Cursor, selection and mouse", p.page_heading);
+    add("Arrows move the cursor · Shift+arrows select · Home/End · PgUp/PgDn", p.page);
+    add("Mouse: click places the cursor, drag selects, wheel scrolls.", p.page);
+    add("Space scrolls down a screen; PgUp/PgDn move the cursor by a screen.", p.page);
+    add("A page holding keys/mouse (btui://capture): Shift+Esc takes back.", p.page_dim);
+    blank();
+    add("Chrome only (M1): page fetching and rendering land in M2–M4.", p.page_dim);
+  } else if (url == "btui://about") {
+    add("About btui", p.page_heading);
+    blank();
+    add(std::string(btui::kName) + " " + btui::kVersion + " — a terminal web browser written from scratch.", p.page_strong);
+    add("C++20; links only OpenSSL + zlib, everything else is own code.", p.page);
+    add("Plan: PLAN.md  ·  Parity checklist: docs/PARITY.md", p.page_dim);
+    blank();
+    add("This build: tabs, toolbar (← → ⟳), address/search bar, settings,", p.page);
+    add("page cursor, mouse selection + copy, page input capture.", p.page);
+    add("Next milestones: HTTP client (M2), HTML → text (M3), layout (M4).", p.page_dim);
+  } else if (url == "btui://capture") {
+    if (tab.lock_keys || tab.lock_mouse) {
+      add("Input capture demo — locked", p.page_heading);
+      add("btui://capture", p.page_dim);
+      blank();
+      add("This page has locked the keyboard and the mouse, the way a game", p.page);
+      add("page does with the Keyboard Lock and Pointer Lock APIs.", p.page);
+      blank();
+      add("Arrow keys, Home/End, PgUp/PgDn and Space now go to the page:", p.page_strong);
+      add("the page cursor stays put and the page does not scroll.", p.page);
+      add("Clicks, drags and the wheel are captured by the page as well.", p.page);
+      blank();
+      add("Press Shift+Esc to take keys and mouse back.", p.page_accent);
+      add("Press r to lock the page again after releasing it.", p.page_dim);
+    } else {
+      add("Input capture demo — released", p.page_heading);
+      add("btui://capture", p.page_dim);
+      blank();
+      add("The page holds neither the keyboard nor the mouse any more.", p.page_strong);
+      blank();
+      add("Arrows / Shift+arrows  move the cursor / select text", p.page);
+      add("Mouse                  click = cursor, drag copies, wheel scrolls", p.page);
+      add("Space                  scroll a screen down", p.page);
+      blank();
+      add("Press r to lock the page again.", p.page_accent);
+    }
+  } else {
+    add(page_title_from_url(url), p.page_heading);
+    add(url, p.page_dim);
+    blank();
+    if (url.rfind("btui://", 0) == 0) {
+      add("Unknown internal page.", p.page);
+      add("Try btui://newtab, btui://about or btui://capture.", p.page_dim);
+    } else {
+      add("Page rendering arrives in M2–M4 (HTTP client, HTML, layout).", p.page);
+      blank();
+      add("Working now: tabs, history, reload, address/search bar, settings.", p.page);
+      add("Arrows move the page cursor; click places it, drag selects and", p.page);
+      add("copies, the wheel scrolls.", p.page);
+      add("Use Alt-← / Alt-→ (or H / L) to move through this tab's history.", p.page_dim);
+    }
+  }
+  return lines;
 }
 
 void Browser::compute_menu_rect(Layout& l) {

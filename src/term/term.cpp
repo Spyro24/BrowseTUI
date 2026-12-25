@@ -18,8 +18,12 @@ bool g_has_orig = false;
 int g_pipe[2] = {-1, -1};
 volatile sig_atomic_t g_winch = 0;
 
-constexpr char kEnterSeq[] = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h";
-constexpr char kLeaveSeq[] = "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l";
+// Mouse: clicks and release (1000), drag motion while a button is held (1002),
+// SGR coordinates (1006). modifyOtherKeys level 1 (xterm >4;1m, also honoured
+// by kitty, foot, wezterm, vte) makes Shift+Esc and other modified special
+// keys distinguishable from their unmodified forms.
+constexpr char kEnterSeq[] = "\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1000h\x1b[?1006h\x1b[>4;1m";
+constexpr char kLeaveSeq[] = "\x1b[>4;0m\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?25h\x1b[?1049l";
 
 void write_raw(int fd, const char* s, size_t n) {
   size_t off = 0;
@@ -191,12 +195,14 @@ void Terminal::parse_buffer() {
 
     if (priv && (fin == 'M' || fin == 'm') && nums.size() >= 3) {
       const int b = nums[0];
-      if ((b & 32) != 0) return;  // motion: ignored
       Event e;
       e.type = EventType::Mouse;
       if ((b & 64) != 0) {
         e.mouse.kind = (b & 1) != 0 ? MouseEvent::Kind::WheelDown : MouseEvent::Kind::WheelUp;
         e.mouse.button = 0;
+      } else if ((b & 32) != 0) {
+        e.mouse.kind = MouseEvent::Kind::Move;
+        e.mouse.button = b & 3;
       } else if (fin == 'm' || (b & 3) == 3) {
         e.mouse.kind = MouseEvent::Kind::Release;
         e.mouse.button = b & 3;
@@ -223,7 +229,12 @@ void Terminal::parse_buffer() {
       case 'R': push_special(KeyKind::F3); break;
       case 'S': push_special(KeyKind::F4); break;
       case 'u':
-        if (p0 > 0 && p0 <= 0x10ffff) push_char(static_cast<char32_t>(p0), ctrl, alt, shift);
+        // CSI u (kitty keyboard protocol): the code is the unicode key code.
+        if (p0 == 27) push_special(KeyKind::Esc, ctrl, alt, shift);
+        else if (p0 == 13) push_special(KeyKind::Enter, ctrl, alt, shift);
+        else if (p0 == 9) push_special(KeyKind::Tab, ctrl, alt, shift);
+        else if (p0 == 127) push_special(KeyKind::Back, ctrl, alt, shift);
+        else if (p0 > 0 && p0 <= 0x10ffff) push_char(static_cast<char32_t>(p0), ctrl, alt, shift);
         break;
       case '~':
         switch (p0) {
@@ -240,6 +251,7 @@ void Terminal::parse_buffer() {
           case 13: push_special(KeyKind::F3); break;
           case 14: push_special(KeyKind::F4); break;
           case 15: push_special(KeyKind::F5); break;
+          case 27: push_special(KeyKind::Esc, ctrl, alt, shift); break;  // modifyOtherKeys
           default: break;
         }
         break;

@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "term/screen.hpp"
@@ -30,6 +31,8 @@ struct Palette {
   term::Style page_strong;
   term::Style page_dim;
   term::Style page_accent;
+  term::Style page_selection;
+  term::Style status_lock;
   term::Style menu_border;
   term::Style menu_bg;
   term::Style menu_title;
@@ -40,19 +43,54 @@ struct Palette {
   term::Style modal_title;
 };
 
+// A position in the page text: line index in the document, column in display cells.
+struct PagePos {
+  int line = 0;
+  int col = 0;
+  bool operator==(const PagePos&) const = default;
+};
+
+// What the user is doing inside one page: scroll offset, the page cursor and
+// an optional text selection running from the anchor to the cursor.
+struct PageView {
+  int scroll = 0;
+  int cur_line = 0;
+  int cur_col = 0;
+  bool sel = false;  // selection anchor active; the range is anchor..cursor
+  int anchor_line = 0;
+  int anchor_col = 0;
+
+  PagePos cursor() const { return PagePos{cur_line, cur_col}; }
+  PagePos anchor() const { return PagePos{anchor_line, anchor_col}; }
+};
+
 struct Tab {
   std::vector<std::string> history;
   size_t hist = 0;
+  std::vector<PageView> views;  // parallel to history
+  // Input grabbed by the page (Keyboard Lock / Pointer Lock). Arrow keys, page
+  // keys and the mouse then belong to the page until Shift+Esc releases them.
+  bool lock_keys = false;
+  bool lock_mouse = false;
 
   bool empty() const { return history.empty(); }
   std::string url() const { return history.empty() ? std::string() : history[hist]; }
   bool can_back() const { return !history.empty() && hist > 0; }
   bool can_forward() const { return !history.empty() && hist + 1 < history.size(); }
+  PageView& view() {
+    if (views.size() != history.size()) views.resize(history.size());
+    return views[hist];
+  }
+  const PageView& view() const {
+    static const PageView kEmpty;
+    return hist < views.size() ? views[hist] : kEmpty;
+  }
 };
 
 // The interactive browser: chrome rows, tabs, navigation history, address/search
-// bar and the settings menu. Page content rendering is a later milestone; the
-// internal pages (btui://newtab, btui://about) are rendered here.
+// bar, the settings menu and the page view (cursor, selection, scrolling, and
+// page input capture). Real page fetching/rendering is M2–M4; the internal
+// pages (btui://newtab, btui://about, btui://capture) are built here.
 class Browser {
  public:
   explicit Browser(std::optional<std::string> start_url);
@@ -65,6 +103,11 @@ class Browser {
   const char* theme_name() const;
 
  private:
+  struct PageLine {
+    std::string text;
+    term::Style style;
+  };
+
   struct Layout {
     int w = 80;
     int h = 24;
@@ -90,6 +133,13 @@ class Browser {
     int menu_y = -1;
     int menu_w = 0;
     int menu_h = 0;
+    // Page viewport geometry, filled by render_page and used for hit testing.
+    int page_x0 = 0;        // x of the first text column
+    int page_y0 = 2;        // first page row
+    int page_tw = 0;        // text width in cells
+    int page_rows = 0;      // visible rows (excludes the status row)
+    int page_nlines = 0;    // document line count
+    std::vector<int> page_line_w;  // visible text width per document line
   };
 
   // Navigation
@@ -97,7 +147,7 @@ class Browser {
   std::string normalize_input(const std::string& text) const;
   std::string search_url(const std::string& query) const;
   void go_history(int delta);
-  void reload() {}
+  void reload();
   void new_tab();
   void close_tab(size_t idx);
   void reopen_tab();
@@ -106,6 +156,22 @@ class Browser {
   void set_home_to_current();
   void toggle_menu();
   void open_about();
+
+  // Page view: cursor, selection, scrolling, input capture.
+  void page_clamp(PageView& v) const;
+  void page_ensure_cursor_visible(PageView& v) const;
+  void page_move_cursor(int dline, int dcol, bool extend);
+  void page_move_line_edge(bool to_end, bool extend);
+  void page_scroll_by(int delta);
+  void page_wheel(int delta);
+  void page_click(int mx, int my);
+  void page_drag_to(int mx, int my);
+  void page_finish_drag();
+  void release_page_lock();
+  bool page_locked(const Tab& t) const { return t.lock_keys || t.lock_mouse; }
+  PagePos page_hit(int mx, int my) const;
+  std::string page_selection_text(const Tab& tab) const;
+  std::vector<PageLine> build_page(const Palette& p, const Tab& tab, int w) const;
 
   // Events
   void on_key(const term::KeyEvent& k, bool& quit);
@@ -122,6 +188,7 @@ class Browser {
   void render_tabbar(term::Screen& s, const Palette& p);
   void render_toolbar(term::Screen& s, const Palette& p);
   void render_page(term::Screen& s, const Palette& p);
+  void render_status(term::Screen& s, const Palette& p, const Tab& tab);
   void render_menu(term::Screen& s, const Palette& p);
   void render_about(term::Screen& s, const Palette& p);
   void compute_menu_rect(Layout& l);
@@ -149,6 +216,7 @@ class Browser {
   int menu_sel_ = 0;
   bool about_open_ = false;
   bool pending_quit_ = false;
+  bool dragging_ = false;  // left button held with the cursor in the page
   std::string notice_;
 
   Layout layout_;

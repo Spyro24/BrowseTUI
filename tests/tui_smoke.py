@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""PTY-driven smoke test for the btui chrome (tab bar, toolbar, address bar, settings).
+"""PTY-driven smoke test for btui: chrome (tabs, toolbar, address bar, settings),
+page cursor, mouse selection/copy, wheel scrolling and page input capture.
 
 Usage: python3 tests/tui_smoke.py [path-to-btui]
 Spawns btui on a pseudo-terminal, feeds keys/mouse sequences and interprets the
-ANSI output into a cell grid so assertions can look at the rendered screen.
+ANSI output into a cell grid (text, reverse and background attributes) so
+assertions can look at the rendered screen.
 """
-import fcntl, os, pty, select, signal, struct, sys, termios, time, unicodedata
+import base64, fcntl, os, pty, select, signal, struct, sys, termios, time, unicodedata
 
 W, H = 80, 24
 BTUI = (sys.argv[1] if len(sys.argv) > 1 else None) or os.environ.get('BTUI_BIN') or './build/btui'
@@ -17,16 +19,26 @@ class Grid:
         self.cx = self.cy = 0
     def clear(self):
         self.cells = [[' '] * self.w for _ in range(self.h)]
-    def put(self, ch):
+        self.rev = [[False] * self.w for _ in range(self.h)]
+        self.bg = [[None] * self.w for _ in range(self.h)]
+    def put(self, ch, rev=False, bg=None):
         if self.cy < 0 or self.cy >= self.h or self.cx < 0 or self.cx >= self.w:
             self.cx += 1
             return
         self.cells[self.cy][self.cx] = ch
+        self.rev[self.cy][self.cx] = rev
+        self.bg[self.cy][self.cx] = bg
         self.cx += 1
     def text(self, row):
         return ''.join(self.cells[row]).rstrip()
     def dump(self, rows=None):
         return '\n'.join(f'{i:2d}|' + self.text(i) for i in (rows if rows is not None else range(self.h)))
+    def rev_cells(self, row):
+        """Columns of reverse-video cells (the page cursor is drawn reversed)."""
+        return [x for x in range(self.w) if self.rev[row][x]]
+    def sel_cells(self, row):
+        """Columns of selected cells (default theme selection background = 153)."""
+        return [x for x in range(self.w) if self.bg[row][x] == 153]
 
 class Ansi:
     def __init__(self, g):
@@ -34,6 +46,8 @@ class Ansi:
         self.buf = b''
         self.state = 0
         self.csi = b''
+        self.rev = False
+        self.bg = None
     def feed(self, data):
         b = self.buf + data
         i = 0
@@ -61,9 +75,9 @@ class Ansi:
                     except Exception:
                         ch = '?'; ln = 1
                     wide = unicodedata.east_asian_width(ch[0]) in ('W', 'F')
-                    self.g.put(ch)
+                    self.g.put(ch, self.rev, self.bg)
                     if wide:
-                        self.g.put('')
+                        self.g.put('', self.rev, self.bg)
                     i += ln
             elif self.state == 1:
                 if c == ord('['):
@@ -98,6 +112,21 @@ class Ansi:
             g.cy, g.cx = r - 1, c - 1
         elif fin == 'J':
             g.clear()
+        elif fin == 'm' and params[:1] not in ('?', '>', '<', '='):
+            ps = [int(q) if q else 0 for q in params.split(';')] if params else [0]
+            k = 0
+            while k < len(ps):
+                q = ps[k]
+                if q == 0:
+                    self.rev = False; self.bg = None
+                elif q == 7:
+                    self.rev = True
+                elif q == 27:
+                    self.rev = False
+                elif q in (38, 48) and k + 2 < len(ps) and ps[k + 1] == 5:
+                    if q == 48: self.bg = ps[k + 2]
+                    k += 2
+                k += 1
 
 class Session:
     def __init__(self, extra_env=None):
@@ -313,6 +342,97 @@ pid, st = s.wait_exit(2.0)
 check(pid == s.pid and os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, 'q exits cleanly with status 0')
 check(b'\x1b[?1049l' in s.raw[-200:] and b'\x1b[?25h' in s.raw[-200:], 'alt screen and cursor restored on exit')
 s.close()
+
+# ---------------------------------------------------------------- page cursor, selection, wheel, input capture
+s = Session(); s.read(0.6)
+check(s.g.rev_cells(2) == [11], 'page cursor starts at the top-left of the page (row 2, col 11)')
+check(sum(len(s.g.rev_cells(y)) for y in range(2, 23)) == 1, 'exactly one page cursor cell is drawn')
+s.send('\x1b[27;2;27~', 0.2)                # Shift+Esc with nothing locked
+check(s.g.rev_cells(2) == [11] and 'LOCKED' not in s.g.text(23), 'Shift+Esc is harmless when nothing is locked')
+s.send('\x1b[C' * 3, 0.15)                  # Right x3
+check(s.g.rev_cells(2) == [14], 'Right moves the page cursor')
+s.send('\x1b[B' * 2, 0.15)                  # Down x2 onto a blank line
+check(s.g.rev_cells(4) == [14], 'Down moves the page cursor (also onto blank lines)')
+s.send('\x1b[B', 0.12)                      # to the "New Tab" line
+s.send('\x1b[H', 0.12)
+check(s.g.rev_cells(5) == [11], 'Home jumps to the start of the line')
+s.send('\x1b[F', 0.12)
+check(s.g.rev_cells(5) == [18] and s.g.text(5) == '           New Tab', 'End jumps to the end of the line text')
+s.send('\x1b[1;2C' * 3, 0.2)                # Shift+Right x3 (CSI 1;2C)
+check(s.g.sel_cells(5) == [18, 19, 20] and s.g.rev_cells(5) == [21], 'Shift+Right selects text from the cursor')
+s.send('\x1b[C', 0.15)
+check(s.g.sel_cells(5) == [] and s.g.rev_cells(5) == [22], 'a plain arrow key clears the selection')
+s.send('\x1b[5~', 0.15)                     # PgUp: from line 3 to the top
+check(s.g.rev_cells(2) == [22], 'PgUp moves the cursor a screen up')
+s.send('\x1b[6~', 0.15)                     # PgDn: to the last line, scrolling it into view
+check(s.g.rev_cells(22) == [22] and 'Chrome only' in s.g.text(22), 'PgDn moves the cursor a screen down and scrolls')
+s.send('\x1b[5~', 0.15)                     # PgUp: back to the top
+check(s.g.rev_cells(2) == [22] and 'btui' in s.g.text(2), 'PgUp scrolls back up')
+s.send('\x0c', 0.2)                         # Ctrl-L
+check(all(s.g.rev_cells(y) == [] for y in range(2, 23)), 'page cursor is hidden while the address bar is focused')
+s.send('\x1b', 0.25)
+check(s.g.rev_cells(2) == [22], 'Esc returns to the page and shows the cursor again')
+
+# mouse: click places the cursor, drag selects, release copies via OSC 52
+s.send('\x1b[<0;12;6M', 0.15)               # press on "New Tab" (row 5 0-based, col 11)
+check(s.g.rev_cells(5) == [11] and s.g.sel_cells(5) == [], 'clicking the page places the cursor at the clicked cell')
+s.send('\x1b[<32;19;6M', 0.2)               # drag motion to col 18 (0-based 18 = after "New Tab")
+check(s.g.sel_cells(5) == list(range(11, 18)) and s.g.rev_cells(5) == [18], 'dragging highlights the selected cells')
+s.send('\x1b[<0;19;6m', 0.3)                # release
+check(s.g.sel_cells(5) == list(range(11, 18)), 'the selection stays highlighted after release')
+check(b'\x1b]52;c;' + base64.b64encode(b'New Tab') + b'\x07' in s.raw, 'releasing a drag copies the selection (OSC 52)')
+check('Copied 7 characters' in s.g.text(23), 'status row reports the copy')
+n_osc = s.raw.count(b'\x1b]52;c;')
+s.send('\x1b[<0;20;8M\x1b[<0;20;8m', 0.25)  # plain click on a blank line (0-based row 7, col 19)
+check(s.g.sel_cells(5) == [] and s.g.rev_cells(7) == [19], 'a plain click moves the cursor and drops the selection')
+check(s.raw.count(b'\x1b]52;c;') == n_osc, 'a click without a drag copies nothing')
+
+# wheel scrolling (the New Tab page is taller than the 21-row viewport)
+check('btui' in s.g.text(2) and 'Chrome only' not in s.g.text(22), 'New Tab page starts at the top')
+s.send('\x1b[<65;40;10M' * 2, 0.25)          # wheel down x2
+check('a terminal web browser' in s.g.text(2) and 'Chrome only' in s.g.text(22), 'wheel down scrolls the page to the end')
+s.send('\x1b[<64;40;10M' * 2, 0.25)          # wheel up x2
+check('btui' in s.g.text(2) and 'Chrome only' not in s.g.text(22), 'wheel up scrolls back to the top')
+s.send(' ', 0.25)                            # Space scrolls a screen down
+check('a terminal web browser' in s.g.text(2), 'Space scrolls the page down')
+
+# btui://capture: the page locks keys + mouse; Shift+Esc takes input back
+s.send('g', 0.15); s.send('btui://capture', 0.1); s.send('\r', 0.3)
+check('Capture demo' in s.g.text(0) and 'btui://capture' in s.g.text(1), 'btui://capture loads and names the tab')
+check('Input capture demo — locked' in s.g.dump(rows=range(2, 16)), 'capture page reports that input is locked')
+check('LOCKED keys + mouse' in s.g.text(23) and 'Shift+Esc' in s.g.text(23), 'status row shows the lock badge')
+locked_page = s.g.dump(rows=range(2, 23))
+locked_cur = [s.g.rev_cells(y) for y in range(2, 23)]
+s.send('\x1b[C' * 3 + '\x1b[B' * 2, 0.2)    # arrows while locked
+check(s.g.dump(rows=range(2, 23)) == locked_page, 'locked page: arrows neither move the cursor nor change the page')
+check([s.g.rev_cells(y) for y in range(2, 23)] == locked_cur, 'locked page: the page cursor stays put on arrows')
+check('Keys locked by page' in s.g.text(23), 'a locked arrow press explains how to release')
+s.send('\x1b[<0;30;10M\x1b[<0;30;10m', 0.25) # click while locked
+check([s.g.rev_cells(y) for y in range(2, 23)] == locked_cur, 'locked page: clicks do not move the page cursor')
+check('Mouse locked by page' in s.g.text(23), 'a locked click explains how to release')
+s.send('\x1b[<65;40;10M', 0.2)               # wheel while locked
+check('Mouse locked by page' in s.g.text(23), 'a locked wheel is refused too')
+n_osc = s.raw.count(b'\x1b]52;c;')
+s.send('\x1b[<0;15;4M\x1b[<32;30;4M\x1b[<0;30;4m', 0.3)  # drag while locked
+check(s.raw.count(b'\x1b]52;c;') == n_osc, 'locked page: dragging does not select or copy')
+s.send('\x1b', 0.3)                          # plain Esc (what Shift+Esc looks like without modifyOtherKeys)
+check('Page holds keys/mouse' in s.g.text(23) and 'LOCKED' in s.g.text(23), 'plain Esc only shows a hint while the page is locked')
+s.send('\x1b[27;2;27~', 0.3)                 # Shift+Esc (xterm modifyOtherKeys form)
+check('Input capture demo — released' in s.g.dump(rows=range(2, 16)), 'Shift+Esc releases the page lock')
+check('LOCKED' not in s.g.text(23) and 'Released page lock on keys and mouse' in s.g.text(23), 'status row confirms the release')
+s.send('\x1b[C' * 4, 0.2)
+check(s.g.rev_cells(2) == [15], 'after the release the arrows move the cursor again')
+s.send('\x1b[<0;35;12M\x1b[<0;35;12m', 0.25)
+check(s.g.rev_cells(11) == [34], 'after the release mouse clicks place the cursor again')
+s.send('r', 0.3)                             # reload re-locks the capture page
+check('Input capture demo — locked' in s.g.dump(rows=range(2, 16)) and 'LOCKED keys + mouse' in s.g.text(23), 'reload locks the capture page again')
+s.send('t', 0.25)                            # a new tab is not affected by the other tab's lock
+check('btui://newtab' in s.g.text(1) and 'LOCKED' not in s.g.text(23) and s.g.text(0).count('×') == 2, 'a new tab is not locked')
+s.send('1', 0.2)                             # back to the capture tab: it kept its own lock
+check('LOCKED keys + mouse' in s.g.text(23) and 'btui://capture' in s.g.text(1), 'locks are per tab')
+s.send('x', 0.25)                            # close the locked tab -> New Tab active, no lock
+check('btui://newtab' in s.g.text(1) and 'LOCKED' not in s.g.text(23), 'closing the locked tab leaves an unlocked tab')
+os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
 
 # ---------------------------------------------------------------- closing the last tab quits
 s = Session(); s.read(0.5)

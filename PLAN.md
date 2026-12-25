@@ -1321,6 +1321,8 @@ Platform code lives only under `src/platform/<os>/`; everything else includes
 1. Read §1.1 and answer §14.12 — especially decision 3 (accept the multi-year
    commitment, or set an earlier release as the planned stopping point).
 2. M1 is done (terminal guard, key decoding, cell grid, diff renderer, tab bar,
-   toolbar, address/search bar, settings menu). Start M2 (HTTP/1.1 client).
+   toolbar, address/search bar, settings menu, plus the page-view groundwork:
+   page cursor, mouse selection/copy, wheel scroll and the page input-capture
+   model released with Shift+Esc). Start M2 (HTTP/1.1 client).
 3. Keep `docs/PARITY.md` (already created from the §1 table, rewritten for this target)
    updated in every release commit.

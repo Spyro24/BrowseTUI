@@ -33,6 +33,11 @@ Interactive keys:
   t               new tab               x  close tab           T  reopen closed tab
   1–9             switch tab            ?  / F1  settings menu
   q               quit
+  Arrows / PgUp / PgDn / Home / End  move the page cursor; Shift+arrows select
+  Space           scroll the page down  Esc  clear the page selection
+  Mouse           click places the cursor, drag selects + copies, wheel scrolls
+  Shift+Esc       take keys and mouse back from a page that locked them
+                  (see btui://capture)
 )";
 
 struct Options {
