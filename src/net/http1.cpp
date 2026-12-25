@@ -1,0 +1,1053 @@
+#include "net/http1.hpp"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#include <zlib.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace btui::net {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+Error make_err(ErrorCode code, std::string message) { return Error{code, std::move(message)}; }
+
+#if defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(__USE_GNU))
+std::string sys_err(int e) {
+  char buf[160];
+  const char* s = ::strerror_r(e, buf, sizeof buf);
+  return s != nullptr ? std::string(s) : "errno " + std::to_string(e);
+}
+#else
+std::string sys_err(int e) {
+  char buf[160];
+  if (::strerror_r(e, buf, sizeof buf) != 0) return "errno " + std::to_string(e);
+  return std::string(buf);
+}
+#endif
+
+enum class Limit { None, Idle, Total };
+
+// Tracks the two network deadlines: the idle timeout (reset on every
+// successful read/write) and the total timeout for the whole fetch.
+struct Deadline {
+  Clock::time_point start;
+  Clock::time_point last;
+  int total_ms = 0;
+  int idle_ms = 0;
+
+  Deadline() : start(Clock::now()), last(start) {}
+  void touch() { last = Clock::now(); }
+
+  // Milliseconds until the next deadline (rounded up, capped at 60 s so
+  // signals stay responsive). When already expired, returns 0 and sets *which.
+  int wait_ms(Limit* which) const {
+    const Clock::time_point now = Clock::now();
+    const Clock::time_point t_total = start + std::chrono::milliseconds(total_ms);
+    const Clock::time_point t_idle = last + std::chrono::milliseconds(idle_ms);
+    const bool total_first = t_total <= t_idle;
+    const Clock::time_point when = total_first ? t_total : t_idle;
+    if (now >= when) {
+      if (which != nullptr) *which = total_first ? Limit::Total : Limit::Idle;
+      return 0;
+    }
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(when - now).count();
+    long long ms = (us + 999) / 1000;
+    if (ms < 1) ms = 1;
+    if (ms > 60000) ms = 60000;
+    return static_cast<int>(ms);
+  }
+};
+
+Error timeout_error(Limit which, int ms, const std::string& host) {
+  if (which == Limit::Total) {
+    return make_err(ErrorCode::Timeout, "timed out after " + std::to_string(ms) + " ms waiting for " + host);
+  }
+  return make_err(ErrorCode::Timeout, "timed out: no data from " + host + " for " + std::to_string(ms) + " ms");
+}
+
+// One TCP (optionally TLS) connection.
+class Conn {
+ public:
+  Conn() = default;
+  ~Conn() { close(); }
+  Conn(const Conn&) = delete;
+  Conn& operator=(const Conn&) = delete;
+
+  // Resolves and connects. For https/wss a verified TLS session is set up.
+  Error open(const Url& url, const RequestOptions& o, Deadline& dl);
+  void close();
+
+  // >0 bytes read, 0 on EOF, -1 on error (e filled).
+  long read_some(char* out, size_t cap, Deadline& dl, const RequestOptions& o, Error& e);
+  bool write_all(std::string_view data, Deadline& dl, const RequestOptions& o, Error& e);
+
+ private:
+  Error run_tls(Deadline& dl, const RequestOptions& o);
+  bool wait(short events, Deadline& dl, const RequestOptions& o, Error& e);
+
+  int fd_ = -1;
+  SSL_CTX* ctx_ = nullptr;
+  SSL* ssl_ = nullptr;
+  std::string host_;
+};
+
+void Conn::close() {
+  if (ssl_ != nullptr) {
+    SSL_free(ssl_);
+    ssl_ = nullptr;
+  }
+  if (ctx_ != nullptr) {
+    SSL_CTX_free(ctx_);
+    ctx_ = nullptr;
+  }
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+}
+
+bool Conn::wait(short events, Deadline& dl, const RequestOptions& o, Error& e) {
+  for (;;) {
+    Limit lim = Limit::None;
+    const int ms = dl.wait_ms(&lim);
+    if (lim != Limit::None) {
+      e = timeout_error(lim, lim == Limit::Total ? o.total_timeout_ms : o.idle_timeout_ms, host_);
+      return false;
+    }
+    pollfd p{fd_, events, 0};
+    const int r = ::poll(&p, 1, ms);
+    if (r > 0) return true;
+    if (r == 0) continue;
+    if (errno == EINTR) continue;
+    e = make_err(ErrorCode::Io, "waiting for " + host_ + " failed: " + sys_err(errno));
+    return false;
+  }
+}
+
+Error Conn::run_tls(Deadline& dl, const RequestOptions& o) {
+  ctx_ = SSL_CTX_new(TLS_client_method());
+  if (ctx_ == nullptr) return make_err(ErrorCode::TlsHandshake, "TLS: could not create a context");
+  SSL_CTX_set_min_proto_version(ctx_, TLS1_2_VERSION);
+  SSL_CTX_set_verify(ctx_, SSL_VERIFY_PEER, nullptr);
+  // System trust store, or SSL_CERT_FILE / SSL_CERT_DIR when set.
+  SSL_CTX_set_default_verify_paths(ctx_);
+  SSL_CTX_set_options(ctx_, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
+
+  ssl_ = SSL_new(ctx_);
+  if (ssl_ == nullptr) return make_err(ErrorCode::TlsHandshake, "TLS: could not create a connection");
+  SSL_set_fd(ssl_, fd_);
+  if (host_is_ip(host_)) {
+    X509_VERIFY_PARAM* param = SSL_get0_param(ssl_);
+    X509_VERIFY_PARAM_set1_ip_asc(param, host_.c_str());
+  } else {
+    SSL_set_tlsext_host_name(ssl_, host_.c_str());
+    SSL_set1_host(ssl_, host_.c_str());
+  }
+
+  for (;;) {
+    ERR_clear_error();
+    const int r = SSL_connect(ssl_);
+    if (r == 1) {
+      dl.touch();
+      const long vr = SSL_get_verify_result(ssl_);
+      if (vr != X509_V_OK) {
+        return make_err(ErrorCode::TlsCertificate, std::string("certificate verify failed: ") + X509_verify_cert_error_string(vr));
+      }
+      return Error{};
+    }
+    const int se = SSL_get_error(ssl_, r);
+    if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
+      Error we;
+      if (!wait(se == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, dl, o, we)) {
+        if (we.code == ErrorCode::Timeout) we.message += " during the TLS handshake";
+        return we;
+      }
+      continue;
+    }
+    const long vr = SSL_get_verify_result(ssl_);
+    if (vr != X509_V_OK) {
+      return make_err(ErrorCode::TlsCertificate, std::string("certificate verify failed: ") + X509_verify_cert_error_string(vr));
+    }
+    std::string detail = "TLS handshake with " + host_ + " failed";
+    const unsigned long ec = ERR_get_error();
+    if (ec != 0) {
+      char buf[256];
+      ERR_error_string_n(ec, buf, sizeof buf);
+      detail += ": ";
+      detail += buf;
+    }
+    return make_err(ErrorCode::TlsHandshake, detail);
+  }
+}
+
+Error Conn::open(const Url& url, const RequestOptions& o, Deadline& dl) {
+  close();
+  host_ = url.host;
+  if (host_.empty()) return make_err(ErrorCode::BadUrl, "URL has no host name");
+  const bool tls = url.scheme == "https" || url.scheme == "wss";
+  const int port = static_cast<int>(url.effective_port());
+  if (port <= 0) return make_err(ErrorCode::BadUrl, "URL has no usable port");
+  const std::string port_s = std::to_string(port);
+
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  const int gai = ::getaddrinfo(host_.c_str(), port_s.c_str(), &hints, &res);
+  if (gai != 0 || res == nullptr) {
+    return make_err(ErrorCode::Dns, "could not resolve host '" + host_ + "': " + ::gai_strerror(gai));
+  }
+
+  Error last = make_err(ErrorCode::Connect, "could not connect to " + host_ + ":" + port_s);
+  bool timed_out = false;
+  for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+    const int fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
+    if (fd < 0) {
+      last = make_err(ErrorCode::Connect, "socket failed: " + sys_err(errno));
+      continue;
+    }
+    int rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+    Error this_err;
+    if (rc != 0 && errno != EINPROGRESS) {
+      this_err = make_err(ErrorCode::Connect, "could not connect to " + host_ + ":" + port_s + ": " + sys_err(errno));
+    } else if (rc != 0) {
+      // Wait for the non-blocking connect to finish or fail.
+      bool ready = false;
+      for (;;) {
+        Limit lim = Limit::None;
+        const int ms = dl.wait_ms(&lim);
+        if (lim != Limit::None) {
+          this_err = timeout_error(lim, lim == Limit::Total ? o.total_timeout_ms : o.idle_timeout_ms, host_);
+          this_err.message += " (connecting)";
+          timed_out = true;
+          break;
+        }
+        pollfd p{fd, POLLOUT, 0};
+        const int pr = ::poll(&p, 1, ms);
+        if (pr > 0) {
+          ready = true;
+          break;
+        }
+        if (pr == 0) continue;
+        if (errno == EINTR) continue;
+        this_err = make_err(ErrorCode::Connect, "could not connect to " + host_ + ":" + port_s + ": " + sys_err(errno));
+        break;
+      }
+      if (ready) {
+        int so_err = 0;
+        socklen_t len = sizeof so_err;
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0) so_err = errno;
+        if (so_err != 0) {
+          this_err = make_err(ErrorCode::Connect, "could not connect to " + host_ + ":" + port_s + ": " + sys_err(so_err));
+        }
+      }
+    }
+    if (!this_err.ok()) {
+      ::close(fd);
+      last = std::move(this_err);
+      if (timed_out) break;
+      continue;
+    }
+    fd_ = fd;
+    dl.touch();
+    last = Error{};
+    break;
+  }
+  ::freeaddrinfo(res);
+  if (fd_ < 0) return last;
+
+  if (tls) {
+    const Error te = run_tls(dl, o);
+    if (!te.ok()) {
+      close();
+      return te;
+    }
+  }
+  return Error{};
+}
+
+long Conn::read_some(char* out, size_t cap, Deadline& dl, const RequestOptions& o, Error& e) {
+  for (;;) {
+    if (ssl_ == nullptr) {
+      const ssize_t n = ::recv(fd_, out, cap, 0);
+      if (n > 0) {
+        dl.touch();
+        return static_cast<long>(n);
+      }
+      if (n == 0) return 0;
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (!wait(POLLIN, dl, o, e)) return -1;
+        continue;
+      }
+      e = make_err(ErrorCode::Io, "read from " + host_ + " failed: " + sys_err(errno));
+      return -1;
+    }
+    errno = 0;
+    const int n = SSL_read(ssl_, out, static_cast<int>(std::min<size_t>(cap, static_cast<size_t>(INT_MAX))));
+    if (n > 0) {
+      dl.touch();
+      return n;
+    }
+    const int se = SSL_get_error(ssl_, n);
+    if (se == SSL_ERROR_ZERO_RETURN) return 0;
+    if (se == SSL_ERROR_WANT_READ) {
+      if (!wait(POLLIN, dl, o, e)) return -1;
+      continue;
+    }
+    if (se == SSL_ERROR_WANT_WRITE) {
+      if (!wait(POLLOUT, dl, o, e)) return -1;
+      continue;
+    }
+    if (se == SSL_ERROR_SYSCALL) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (!wait(POLLIN, dl, o, e)) return -1;
+        continue;
+      }
+      if (n == 0 && errno == 0) return 0;  // peer closed without close_notify
+      e = make_err(ErrorCode::Io, "read from " + host_ + " failed: " + sys_err(errno));
+      return -1;
+    }
+    const unsigned long ec = ERR_get_error();
+    std::string detail = "TLS read from " + host_ + " failed";
+    if (ec != 0) {
+      char buf[256];
+      ERR_error_string_n(ec, buf, sizeof buf);
+      detail += ": ";
+      detail += buf;
+    }
+    e = make_err(ErrorCode::Io, detail);
+    return -1;
+  }
+}
+
+bool Conn::write_all(std::string_view data, Deadline& dl, const RequestOptions& o, Error& e) {
+  size_t off = 0;
+  while (off < data.size()) {
+    if (ssl_ == nullptr) {
+      const ssize_t n = ::send(fd_, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+      if (n > 0) {
+        off += static_cast<size_t>(n);
+        dl.touch();
+        continue;
+      }
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (!wait(POLLOUT, dl, o, e)) return false;
+        continue;
+      }
+      e = make_err(ErrorCode::Io, "send to " + host_ + " failed: " + sys_err(errno));
+      return false;
+    }
+    const size_t chunk = std::min<size_t>(data.size() - off, static_cast<size_t>(INT_MAX));
+    const int n = SSL_write(ssl_, data.data() + off, static_cast<int>(chunk));
+    if (n > 0) {
+      off += static_cast<size_t>(n);
+      dl.touch();
+      continue;
+    }
+    const int se = SSL_get_error(ssl_, n);
+    if (se == SSL_ERROR_WANT_WRITE) {
+      if (!wait(POLLOUT, dl, o, e)) return false;
+      continue;
+    }
+    if (se == SSL_ERROR_WANT_READ) {
+      if (!wait(POLLIN, dl, o, e)) return false;
+      continue;
+    }
+    const unsigned long ec = ERR_get_error();
+    std::string detail = "TLS write to " + host_ + " failed";
+    if (ec != 0) {
+      char buf[256];
+      ERR_error_string_n(ec, buf, sizeof buf);
+      detail += ": ";
+      detail += buf;
+    }
+    e = make_err(ErrorCode::Io, detail);
+    return false;
+  }
+  return true;
+}
+
+// Buffered reader over a Conn.
+class Reader {
+ public:
+  enum class LineStatus { Ok, Eof, TooLong, Error };
+
+  Reader(Conn& conn, Deadline& dl, const RequestOptions& o) : conn_(conn), dl_(dl), opts_(o) {}
+
+  LineStatus read_line(std::string& line, size_t max_len, Error& e) {
+    for (;;) {
+      const size_t nl = buf_.find('\n', pos_);
+      if (nl != std::string::npos) {
+        if (nl - pos_ > max_len) return too_long(max_len, e);
+        line.assign(buf_, pos_, nl - pos_);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        pos_ = nl + 1;
+        return LineStatus::Ok;
+      }
+      if (buf_.size() - pos_ > max_len + 1) return too_long(max_len, e);
+      if (eof_) return LineStatus::Eof;
+      const long r = fill(e);
+      if (r < 0) return LineStatus::Error;
+      if (r == 0) eof_ = true;
+    }
+  }
+
+  // Reads exactly n bytes into out, appending them. Fails with ConnectionClosed
+  // when the peer closes early.
+  bool read_exact(size_t n, std::string& out, Error& e) {
+    while (n > 0) {
+      if (pos_ < buf_.size()) {
+        const size_t take = std::min(n, buf_.size() - pos_);
+        out.append(buf_, pos_, take);
+        pos_ += take;
+        n -= take;
+        continue;
+      }
+      const long r = fill(e);
+      if (r < 0) return false;
+      if (r == 0) {
+        e = make_err(ErrorCode::ConnectionClosed, "connection closed before the response body was complete");
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Reads until EOF, enforcing the cap.
+  bool read_to_eof(std::string& out, size_t cap, Error& e) {
+    for (;;) {
+      const size_t avail = buf_.size() - pos_;
+      if (avail > 0) {
+        if (out.size() + avail > cap) return body_too_large(cap, e);
+        out.append(buf_, pos_, avail);
+        pos_ = buf_.size();
+      }
+      const long r = fill(e);
+      if (r < 0) return false;
+      if (r == 0) return true;
+    }
+  }
+
+ private:
+  LineStatus too_long(size_t max_len, Error& e) {
+    e = make_err(ErrorCode::TooLarge, "HTTP line exceeds " + std::to_string(max_len) + " bytes");
+    return LineStatus::TooLong;
+  }
+  static bool body_too_large(size_t cap, Error& e) {
+    e = make_err(ErrorCode::TooLarge, "response body exceeds " + std::to_string(cap) + " bytes");
+    return false;
+  }
+
+  // 1+ bytes appended, 0 at EOF, -1 on error.
+  long fill(Error& e) {
+    if (pos_ == buf_.size()) {
+      buf_.clear();
+      pos_ = 0;
+    } else if (pos_ > 65536) {
+      buf_.erase(0, pos_);
+      pos_ = 0;
+    }
+    const long n = conn_.read_some(tmp_, sizeof tmp_, dl_, opts_, e);
+    if (n > 0) buf_.append(tmp_, static_cast<size_t>(n));
+    return n;
+  }
+
+  Conn& conn_;
+  Deadline& dl_;
+  const RequestOptions& opts_;
+  std::string buf_;
+  size_t pos_ = 0;
+  bool eof_ = false;
+  char tmp_[16384];
+};
+
+std::string trim_ows(std::string_view v) {
+  size_t b = 0;
+  size_t e = v.size();
+  while (b < e && (v[b] == ' ' || v[b] == '\t')) ++b;
+  while (e > b && (v[e - 1] == ' ' || v[e - 1] == '\t')) --e;
+  return std::string(v.substr(b, e - b));
+}
+
+std::string lower_ascii_str(std::string s) {
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+  }
+  return s;
+}
+
+bool is_tchar(unsigned char c) {
+  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return true;
+  switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*': case '+':
+    case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+      return true;
+    default:
+      return false;
+  }
+}
+
+int hex_digit_value(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+struct Head {
+  std::string version;
+  int status = 0;
+  std::string reason;
+  std::vector<std::pair<std::string, std::string>> headers;
+};
+
+bool read_head(Reader& r, const RequestOptions& o, Head& h, Error& e) {
+  h = Head{};
+  std::string line;
+  size_t total = 0;
+  for (;;) {
+    const Reader::LineStatus st = r.read_line(line, 16 * 1024, e);
+    if (st == Reader::LineStatus::Eof) {
+      e = make_err(ErrorCode::ConnectionClosed, "server closed the connection without sending a response");
+      return false;
+    }
+    if (st != Reader::LineStatus::Ok) return false;
+    total += line.size() + 2;
+    if (total > o.max_header_bytes) {
+      e = make_err(ErrorCode::TooLarge, "response headers exceed " + std::to_string(o.max_header_bytes) + " bytes");
+      return false;
+    }
+    if (line.rfind("HTTP/", 0) != 0) {
+      e = make_err(ErrorCode::Protocol, "malformed HTTP status line");
+      return false;
+    }
+    const size_t sp1 = line.find(' ', 5);
+    if (sp1 == std::string::npos) {
+      e = make_err(ErrorCode::Protocol, "malformed HTTP status line");
+      return false;
+    }
+    h.version = line.substr(5, sp1 - 5);
+    if (h.version != "1.1" && h.version != "1.0") {
+      e = make_err(ErrorCode::Protocol, "unsupported HTTP version '" + h.version + "'");
+      return false;
+    }
+    size_t i = sp1 + 1;
+    while (i < line.size() && line[i] == ' ') ++i;
+    if (i + 3 > line.size()) {
+      e = make_err(ErrorCode::Protocol, "malformed HTTP status line");
+      return false;
+    }
+    int status = 0;
+    for (int k = 0; k < 3; ++k) {
+      const char c = line[i + static_cast<size_t>(k)];
+      if (c < '0' || c > '9') {
+        e = make_err(ErrorCode::Protocol, "malformed HTTP status code");
+        return false;
+      }
+      status = status * 10 + (c - '0');
+    }
+    if (status < 100) {
+      e = make_err(ErrorCode::Protocol, "malformed HTTP status code");
+      return false;
+    }
+    i += 3;
+    h.status = status;
+    if (i < line.size()) {
+      if (line[i] != ' ') {
+        e = make_err(ErrorCode::Protocol, "malformed HTTP status line");
+        return false;
+      }
+      h.reason = line.substr(i + 1);
+    }
+    break;
+  }
+
+  for (;;) {
+    const Reader::LineStatus st = r.read_line(line, 32 * 1024, e);
+    if (st == Reader::LineStatus::Eof) {
+      e = make_err(ErrorCode::ConnectionClosed, "connection closed while reading the response headers");
+      return false;
+    }
+    if (st != Reader::LineStatus::Ok) return false;
+    total += line.size() + 2;
+    if (total > o.max_header_bytes) {
+      e = make_err(ErrorCode::TooLarge, "response headers exceed " + std::to_string(o.max_header_bytes) + " bytes");
+      return false;
+    }
+    if (line.empty()) break;
+    if (line[0] == ' ' || line[0] == '\t') {
+      e = make_err(ErrorCode::Protocol, "obsolete folded HTTP header");
+      return false;
+    }
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos || colon == 0) {
+      e = make_err(ErrorCode::Protocol, "malformed HTTP header line");
+      return false;
+    }
+    std::string name = line.substr(0, colon);
+    for (const char ch : name) {
+      if (!is_tchar(static_cast<unsigned char>(ch))) {
+        e = make_err(ErrorCode::Protocol, "invalid character in an HTTP header name");
+        return false;
+      }
+    }
+    std::string value = trim_ows(std::string_view(line).substr(colon + 1));
+    for (const char ch : value) {
+      const unsigned char c = static_cast<unsigned char>(ch);
+      if ((c < 0x20 && c != '\t') || c == 0x7F) {
+        e = make_err(ErrorCode::Protocol, "control character in an HTTP header value");
+        return false;
+      }
+    }
+    h.headers.emplace_back(lower_ascii_str(std::move(name)), std::move(value));
+    if (h.headers.size() > 512) {
+      e = make_err(ErrorCode::TooLarge, "too many response headers");
+      return false;
+    }
+  }
+  return true;
+}
+
+bool is_redirect_status(int s) { return s == 301 || s == 302 || s == 303 || s == 307 || s == 308; }
+
+using HeaderList = std::vector<std::pair<std::string, std::string>>;
+
+bool parse_content_length(const HeaderList& headers, bool& present, uint64_t& value, Error& e) {
+  present = false;
+  value = 0;
+  for (const auto& kv : headers) {
+    if (kv.first != "content-length") continue;
+    // A header may hold a comma-separated list; all values must agree.
+    size_t start = 0;
+    for (;;) {
+      const size_t comma = kv.second.find(',', start);
+      const std::string part = trim_ows(std::string_view(kv.second).substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+      if (part.empty()) {
+        e = make_err(ErrorCode::Protocol, "invalid Content-Length header");
+        return false;
+      }
+      uint64_t v = 0;
+      for (const char c : part) {
+        if (c < '0' || c > '9' || v > (UINT64_MAX - 9) / 10) {
+          e = make_err(ErrorCode::Protocol, "invalid Content-Length header");
+          return false;
+        }
+        v = v * 10 + static_cast<uint64_t>(c - '0');
+      }
+      if (present && v != value) {
+        e = make_err(ErrorCode::Protocol, "conflicting Content-Length headers");
+        return false;
+      }
+      present = true;
+      value = v;
+      if (comma == std::string::npos) break;
+      start = comma + 1;
+    }
+  }
+  return true;
+}
+
+struct TransferEncoding {
+  bool present = false;
+  bool chunked = false;       // final coding is chunked
+  bool other_coding = false;  // a coding besides chunked/identity that we cannot undo
+};
+
+bool parse_transfer_encoding(const HeaderList& headers, TransferEncoding& te, Error& e) {
+  std::vector<std::string> codings;
+  for (const auto& kv : headers) {
+    if (kv.first != "transfer-encoding") continue;
+    te.present = true;
+    size_t start = 0;
+    for (;;) {
+      const size_t comma = kv.second.find(',', start);
+      const std::string part = lower_ascii_str(trim_ows(std::string_view(kv.second).substr(start, comma == std::string::npos ? std::string::npos : comma - start)));
+      if (!part.empty()) codings.push_back(part);
+      if (comma == std::string::npos) break;
+      start = comma + 1;
+    }
+  }
+  if (codings.empty()) {
+    if (te.present) {
+      e = make_err(ErrorCode::Protocol, "invalid Transfer-Encoding header");
+      return false;
+    }
+    return true;
+  }
+  te.chunked = codings.back() == "chunked";
+  for (size_t i = 0; i + 1 < codings.size(); ++i) {
+    if (codings[i] == "chunked") {
+      e = make_err(ErrorCode::Protocol, "chunked must be the final transfer coding");
+      return false;
+    }
+  }
+  for (size_t i = 0; i + 1 < codings.size(); ++i) {
+    if (codings[i] != "identity") te.other_coding = true;
+  }
+  if (!te.chunked && codings.back() != "identity") te.other_coding = true;
+  return true;
+}
+
+bool read_chunked(Reader& r, std::string& out, size_t cap, Error& e) {
+  for (;;) {
+    std::string line;
+    Reader::LineStatus st = r.read_line(line, 4096, e);
+    if (st == Reader::LineStatus::Eof) {
+      e = make_err(ErrorCode::ConnectionClosed, "connection closed before the last chunk");
+      return false;
+    }
+    if (st != Reader::LineStatus::Ok) return false;
+    const size_t semi = line.find(';');
+    if (semi != std::string::npos) line.resize(semi);
+    line = trim_ows(line);
+    if (line.empty()) {
+      e = make_err(ErrorCode::Protocol, "missing chunk size");
+      return false;
+    }
+    uint64_t size = 0;
+    int digits = 0;
+    for (const char c : line) {
+      const int hv = hex_digit_value(c);
+      if (hv < 0 || ++digits > 16) {
+        e = make_err(ErrorCode::Protocol, "invalid chunk size");
+        return false;
+      }
+      size = size * 16 + static_cast<uint64_t>(hv);
+    }
+    if (size == 0) {
+      // Trailer section: header lines up to an empty line.
+      for (;;) {
+        st = r.read_line(line, 8192, e);
+        if (st == Reader::LineStatus::Eof) {
+          e = make_err(ErrorCode::ConnectionClosed, "connection closed inside the chunk trailers");
+          return false;
+        }
+        if (st != Reader::LineStatus::Ok) return false;
+        if (line.empty()) return true;
+      }
+    }
+    if (out.size() + size > cap) {
+      e = make_err(ErrorCode::TooLarge, "response body exceeds " + std::to_string(cap) + " bytes");
+      return false;
+    }
+    if (!r.read_exact(static_cast<size_t>(size), out, e)) return false;
+    // Each chunk's data is followed by CRLF.
+    std::string crlf;
+    st = r.read_line(crlf, 16, e);
+    if (st == Reader::LineStatus::Eof) {
+      e = make_err(ErrorCode::ConnectionClosed, "connection closed inside a chunk");
+      return false;
+    }
+    if (st != Reader::LineStatus::Ok) return false;
+    if (!crlf.empty()) {
+      e = make_err(ErrorCode::Protocol, "missing CRLF after chunk data");
+      return false;
+    }
+  }
+}
+
+// Inflates one stream. window_bits: 15+16 = gzip only, 15 = zlib, -15 = raw deflate.
+bool inflate_stream(std::string_view in, int window_bits, size_t cap, std::string& out, Error& e) {
+  z_stream zs{};
+  if (inflateInit2(&zs, window_bits) != Z_OK) {
+    e = make_err(ErrorCode::Decompress, "could not start decompression");
+    return false;
+  }
+  size_t in_pos = 0;  // bytes of `in` handed to zlib so far
+  auto feed = [&]() {
+    if (zs.avail_in == 0 && in_pos < in.size()) {
+      const size_t chunk = std::min<size_t>(in.size() - in_pos, static_cast<size_t>(UINT_MAX));
+      zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data() + in_pos));
+      zs.avail_in = static_cast<uInt>(chunk);
+      in_pos += chunk;
+    }
+  };
+
+  unsigned char buf[32768];
+  for (;;) {
+    feed();
+    zs.next_out = buf;
+    zs.avail_out = sizeof buf;
+    const int ret = inflate(&zs, Z_NO_FLUSH);
+    const size_t produced = sizeof buf - zs.avail_out;
+    if (produced > 0) {
+      if (out.size() + produced > cap) {
+        inflateEnd(&zs);
+        e = make_err(ErrorCode::TooLarge, "decoded response body exceeds " + std::to_string(cap) + " bytes");
+        return false;
+      }
+      out.append(reinterpret_cast<const char*>(buf), produced);
+    }
+    if (ret == Z_STREAM_END) {
+      // Concatenated gzip members: if more input follows, reset and continue.
+      if (window_bits == 15 + 16) {
+        const size_t rest_off = in_pos - zs.avail_in;
+        size_t rest = in.size() - rest_off;
+        // Trailing zero padding is sometimes appended by encoders.
+        bool only_zeros = true;
+        for (size_t k = rest_off; k < in.size(); ++k) {
+          if (in[k] != 0) {
+            only_zeros = false;
+            break;
+          }
+        }
+        if (rest > 0 && !only_zeros) {
+          if (inflateReset(&zs) != Z_OK) {
+            inflateEnd(&zs);
+            e = make_err(ErrorCode::Decompress, "could not reset gzip decompression");
+            return false;
+          }
+          zs.avail_in = 0;
+          zs.next_in = nullptr;
+          in_pos = rest_off;
+          continue;
+        }
+      }
+      inflateEnd(&zs);
+      return true;
+    }
+    if (ret == Z_OK) continue;
+    if (ret == Z_BUF_ERROR) {
+      const size_t rest_off = in_pos - zs.avail_in;
+      const bool no_more_input = rest_off >= in.size();
+      if (no_more_input) {
+        inflateEnd(&zs);
+        e = make_err(ErrorCode::Decompress, "compressed data is truncated");
+        return false;
+      }
+      continue;
+    }
+    const std::string detail = zs.msg != nullptr ? std::string(zs.msg) : std::string("corrupt data");
+    inflateEnd(&zs);
+    e = make_err(ErrorCode::Decompress, "compressed data is corrupt: " + detail);
+    return false;
+  }
+}
+
+bool gunzip(std::string_view in, size_t cap, std::string& out, Error& e) {
+  return inflate_stream(in, 15 + 16, cap, out, e);
+}
+
+bool inflate_deflate(std::string_view in, size_t cap, std::string& out, Error& e) {
+  Error first;
+  if (inflate_stream(in, 15, cap, out, first)) return true;
+  // Fall back to raw deflate (some servers omit the zlib wrapper).
+  Error second;
+  if (inflate_stream(in, -15, cap, out, second)) return true;
+  e = std::move(first);
+  if (e.code == ErrorCode::TooLarge) return false;
+  e = std::move(second);
+  return false;
+}
+
+// Decodes the Content-Encoding chain (applied in reverse order).
+bool decode_content(std::string_view encoded, const Head& h, size_t cap, std::string& out, Error& e) {
+  std::vector<std::string> codings;
+  for (const auto& kv : h.headers) {
+    if (kv.first != "content-encoding") continue;
+    size_t start = 0;
+    for (;;) {
+      const size_t comma = kv.second.find(',', start);
+      const std::string part = lower_ascii_str(trim_ows(std::string_view(kv.second).substr(start, comma == std::string::npos ? std::string::npos : comma - start)));
+      if (!part.empty()) codings.push_back(part);
+      if (comma == std::string::npos) break;
+      start = comma + 1;
+    }
+  }
+  std::string cur(encoded);
+  for (auto it = codings.rbegin(); it != codings.rend(); ++it) {
+    const std::string& coding = *it;
+    if (coding == "identity" || coding == "none") continue;
+    std::string decoded;
+    bool ok = false;
+    if (coding == "gzip" || coding == "x-gzip") {
+      ok = gunzip(cur, cap, decoded, e);
+    } else if (coding == "deflate") {
+      ok = inflate_deflate(cur, cap, decoded, e);
+    } else {
+      e = make_err(ErrorCode::UnsupportedEncoding, "unsupported content encoding '" + coding + "'");
+      return false;
+    }
+    if (!ok) return false;
+    cur = std::move(decoded);
+  }
+  out = std::move(cur);
+  return true;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- Response
+
+const std::string* Response::header(std::string_view name) const {
+  const std::string key = lower_ascii_str(std::string(name));
+  for (const auto& kv : headers) {
+    if (kv.first == key) return &kv.second;
+  }
+  return nullptr;
+}
+
+std::string Response::header_or(std::string_view name, std::string_view fallback) const {
+  const std::string* v = header(name);
+  return v != nullptr ? *v : std::string(fallback);
+}
+
+// ---------------------------------------------------------------- HttpClient
+
+Result<Response> HttpClient::get(std::string_view url, const RequestOptions& opts) {
+  std::string perr;
+  const auto parsed = parse_url(url, nullptr, &perr);
+  if (!parsed) return make_err(ErrorCode::BadUrl, perr.empty() ? "invalid URL" : perr);
+  return fetch(*parsed, opts);
+}
+
+Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts) {
+  Url cur = start;
+  cur.fragment.clear();
+  cur.has_fragment = false;
+
+  Deadline dl;
+  dl.total_ms = opts.total_timeout_ms;
+  dl.idle_ms = opts.idle_timeout_ms;
+  std::vector<std::pair<int, std::string>> redirects;
+
+  for (int hop = 0;; ++hop) {
+    if (cur.scheme != "http" && cur.scheme != "https") {
+      if (redirects.empty()) {
+        return make_err(ErrorCode::UnsupportedScheme, "unsupported URL scheme '" + cur.scheme + "' (only http and https can be fetched)");
+      }
+      return make_err(ErrorCode::UnsupportedScheme, "redirect to unsupported scheme '" + cur.scheme + "'");
+    }
+    if (cur.host.empty()) return make_err(ErrorCode::BadUrl, "URL has no host name");
+
+    Conn conn;
+    Error e = conn.open(cur, opts, dl);
+    if (!e.ok()) return e;
+
+    // Request.
+    std::string req;
+    req.reserve(256 + cur.path_query().size());
+    req += "GET ";
+    req += cur.path_query();
+    req += " HTTP/1.1\r\n";
+    req += "Host: " + cur.host_header() + "\r\n";
+    req += "User-Agent: " + opts.user_agent + "\r\n";
+    req += "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n";
+    req += "Accept-Encoding: gzip, deflate\r\n";
+    req += "Connection: close\r\n";
+    req += "\r\n";
+    if (!conn.write_all(req, dl, opts, e)) return e;
+
+    Reader reader(conn, dl, opts);
+
+    // Response head, skipping interim 1xx responses.
+    Head head;
+    for (int interim = 0;; ++interim) {
+      if (!read_head(reader, opts, head, e)) return e;
+      if (head.status == 101) return make_err(ErrorCode::Protocol, "unexpected 101 Switching Protocols");
+      if (head.status >= 200) break;
+      if (interim >= 8) return make_err(ErrorCode::Protocol, "too many interim 1xx responses");
+    }
+
+    // Redirects: follow before reading the body.
+    if (opts.follow_redirects && is_redirect_status(head.status)) {
+      const std::string* loc = nullptr;
+      for (const auto& kv : head.headers) {
+        if (kv.first == "location") {
+          loc = &kv.second;
+          break;
+        }
+      }
+      if (loc != nullptr && !loc->empty()) {
+        if (static_cast<int>(redirects.size()) >= opts.max_redirects) {
+          return make_err(ErrorCode::TooManyRedirects, "too many redirects (limit is " + std::to_string(opts.max_redirects) + ")");
+        }
+        std::string lerr;
+        const auto target = parse_url(*loc, &cur, &lerr);
+        if (!target) return make_err(ErrorCode::BadUrl, "invalid redirect location '" + *loc + "': " + lerr);
+        redirects.emplace_back(head.status, target->serialize());
+        cur = *target;
+        cur.fragment.clear();
+        cur.has_fragment = false;
+        continue;
+      }
+    }
+
+    Response resp;
+    resp.status = head.status;
+    resp.reason = std::move(head.reason);
+    resp.http_version = std::move(head.version);
+    resp.headers = std::move(head.headers);
+    resp.url = cur;
+
+    const bool bodyless = (head.status >= 100 && head.status < 200) || head.status == 204 || head.status == 304;
+    if (!bodyless) {
+      TransferEncoding te;
+      if (!parse_transfer_encoding(resp.headers, te, e)) return e;
+      bool has_cl = false;
+      uint64_t cl = 0;
+      if (!parse_content_length(resp.headers, has_cl, cl, e)) return e;
+      if (te.present && te.chunked) {
+        if (!read_chunked(reader, resp.body, opts.max_body_bytes, e)) return e;
+      } else if (te.present) {
+        if (te.other_coding) {
+          return make_err(ErrorCode::UnsupportedEncoding, "unsupported transfer encoding");
+        }
+        // Transfer-Encoding without chunked: body runs until the connection closes.
+        if (!reader.read_to_eof(resp.body, opts.max_body_bytes, e)) return e;
+      } else if (has_cl) {
+        if (cl > opts.max_body_bytes) {
+          return make_err(ErrorCode::TooLarge, "response body of " + std::to_string(cl) + " bytes exceeds the limit of " +
+                                                   std::to_string(opts.max_body_bytes) + " bytes");
+        }
+        resp.body.reserve(static_cast<size_t>(cl));
+        if (!reader.read_exact(static_cast<size_t>(cl), resp.body, e)) return e;
+      } else {
+        if (!reader.read_to_eof(resp.body, opts.max_body_bytes, e)) return e;
+      }
+    }
+
+    resp.wire_bytes = resp.body.size();
+    if (!resp.body.empty()) {
+      const bool has_encoding = [&]() {
+        for (const auto& kv : resp.headers) {
+          if (kv.first == "content-encoding" && !trim_ows(kv.second).empty()) return true;
+        }
+        return false;
+      }();
+      if (has_encoding) {
+        Head hh;
+        hh.headers = resp.headers;
+        std::string decoded;
+        if (!decode_content(resp.body, hh, opts.max_body_bytes, decoded, e)) return e;
+        resp.body = std::move(decoded);
+      }
+    }
+    resp.redirects = std::move(redirects);
+    return resp;
+  }
+}
+
+}  // namespace btui::net

@@ -21,6 +21,8 @@ add_executable(btui
   src/log.cpp
   src/term/screen.cpp
   src/term/term.cpp
+  src/net/url.cpp
+  src/net/http1.cpp
   src/app/browser.cpp
 )
 
@@ -37,9 +39,22 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(btui_url_test tests/unit_url.cpp src/net/url.cpp)
+  target_include_directories(btui_url_test PRIVATE src)
+  target_compile_options(btui_url_test PRIVATE
+    -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+  )
+  if(BTUI_SANITIZE)
+    target_compile_options(btui_url_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(btui_url_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME unit_url COMMAND btui_url_test)
+
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     add_test(NAME tui_smoke
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tui_smoke.py $<TARGET_FILE:btui>)
+    add_test(NAME http_smoke
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/http_smoke.py $<TARGET_FILE:btui>)
   endif()
 endif()

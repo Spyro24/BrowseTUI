@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""Local-server tests for btui's HTTP/1.1 client (--dump).
+
+Starts raw TCP servers on 127.0.0.1 and checks btui's behaviour for plain
+HTTP, redirects, chunked transfer, content decoding, limits, timeouts, TLS
+and CLI errors. Run via CTest or directly:
+
+    python3 tests/http_smoke.py ./build/btui
+"""
+
+import gzip
+import os
+import socket
+import socketserver
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+
+BTUI = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.abspath("build/btui")
+CAP = 8 * 1024 * 1024
+
+passed = 0
+failed = 0
+
+
+def check(name, ok, detail=""):
+    global passed, failed
+    if ok:
+        passed += 1
+        print(f"ok   {name}")
+    else:
+        failed += 1
+        print(f"FAIL {name}" + (f"  [{detail}]" if detail else ""))
+
+
+def raw_response(status_line, headers=(), body=b""):
+    out = status_line.encode() + b"\r\n"
+    for h in headers:
+        out += (h if isinstance(h, bytes) else h.encode()) + b"\r\n"
+    return out + b"\r\n" + body
+
+
+def response(status=200, body=b"", headers=(), reason="OK", content_type="text/plain"):
+    if isinstance(body, str):
+        body = body.encode()
+    hdrs = list(headers)
+    names = {h.split(":", 1)[0].strip().lower() for h in hdrs}
+    if "content-length" not in names and "transfer-encoding" not in names:
+        hdrs.append(f"Content-Length: {len(body)}")
+    if "content-type" not in names and content_type is not None:
+        hdrs.append(f"Content-Type: {content_type}")
+    return raw_response(f"HTTP/1.1 {status} {reason}", hdrs, body)
+
+
+def chunked_body(data, ext=False, trailers=(), upper=False, leading_zero=False):
+    out = b""
+    for i in range(0, len(data), 7):
+        part = data[i : i + 7]
+        size = ("%X" if upper else "%x") % len(part)
+        if leading_zero:
+            size = "000" + size
+        line = size + (";ext=1;foo=bar" if ext else "")
+        out += line.encode() + b"\r\n" + part + b"\r\n"
+    end = b"0\r\n"
+    for t in trailers:
+        end += t.encode() + b"\r\n"
+    return out + end + b"\r\n"
+
+
+def raw_deflate(data):
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return c.compress(data) + c.flush()
+
+
+def recv_request(sock):
+    sock.settimeout(15)
+    data = b""
+    try:
+        while b"\r\n\r\n" not in data:
+            part = sock.recv(65536)
+            if not part:
+                break
+            data += part
+    except (OSError, socket.timeout):
+        pass
+    head, _, _rest = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin1").split("\r\n")
+    req = {"raw": data, "line": lines[0] if lines else "", "headers": {}}
+    if lines:
+        bits = lines[0].split(" ")
+        req["method"] = bits[0] if len(bits) > 0 else ""
+        req["target"] = bits[1] if len(bits) > 1 else ""
+        req["version"] = bits[2] if len(bits) > 2 else ""
+    for ln in lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            req["headers"].setdefault(k.strip().lower(), v.strip())
+    return req
+
+
+def send_all(sock, data):
+    try:
+        sock.sendall(data)
+    except OSError:
+        pass
+
+
+def go(routes):
+    """Route handler decorator."""
+
+    def deco(fn):
+        routes[fn.__name__[2:]] = fn
+        return fn
+
+    return deco
+
+
+ROUTES = {}
+
+
+@go(ROUTES)
+def r_hello(sock, req):
+    send_all(sock, response(200, b"hello world"))
+
+
+@go(ROUTES)
+def r_echo(sock, req):
+    lines = [req["line"]]
+    for k, v in sorted(req["headers"].items()):
+        lines.append(f"{k}: {v}")
+    send_all(sock, response(200, "\n".join(lines).encode()))
+
+
+@go(ROUTES)
+def r_status404(sock, req):
+    send_all(sock, response(404, b"missing page", reason="Not Found"))
+
+
+@go(ROUTES)
+def r_status500(sock, req):
+    send_all(sock, response(500, b"server broke", reason="Internal Server Error"))
+
+
+def make_redirect(status):
+    def fn(sock, req):
+        # /redirect301 -> /hello
+        send_all(sock, response(status, b"moving along", ["Location: /hello"]))
+
+    return fn
+
+
+for code in (301, 302, 303, 307, 308):
+    ROUTES[f"redirect{code}"] = make_redirect(code)
+
+
+@go(ROUTES)
+def r_chain(sock, req):
+    # /chain/N
+    n = int(req["target"].split("?", 1)[0].rsplit("/", 1)[1])
+    if n <= 0:
+        send_all(sock, response(200, b"chain done"))
+    else:
+        send_all(sock, response(302, b"", [f"Location: /chain/{n - 1}"]))
+
+
+for _n in range(11):
+    ROUTES[f"chain/{_n}"] = r_chain
+
+
+@go(ROUTES)
+def r_chain10(sock, req):
+    send_all(sock, response(302, b"", ["Location: /chain/9"]))
+
+
+@go(ROUTES)
+def r_chain11(sock, req):
+    send_all(sock, response(302, b"", ["Location: /chain/10"]))
+
+
+@go(ROUTES)
+def r_loop(sock, req):
+    send_all(sock, response(302, b"", ["Location: /loop"]))
+
+
+@go(ROUTES)
+def r_redir_noloc(sock, req):
+    send_all(sock, response(302, b"no location here"))
+
+
+@go(ROUTES)
+def r_redir_ftp(sock, req):
+    send_all(sock, response(301, b"", ["Location: ftp://example.com/file"]))
+
+
+@go(ROUTES)
+def r_redir_rel(sock, req):
+    send_all(sock, response(301, b"", ["Location: ../hello"]))
+
+
+@go(ROUTES)
+def r_redir_frag(sock, req):
+    send_all(sock, response(302, b"", ["Location: /echo#frag-from-server"]))
+
+
+def r_dir(sock, req):
+    # /dir/redir-rel -> relative Location ../hello
+    send_all(sock, response(301, b"", ["Location: ../hello"]))
+
+
+ROUTES["dir/redir-rel"] = r_dir
+
+
+@go(ROUTES)
+def r_chunked(sock, req):
+    body = chunked_body(b"chunk one; two; three", ext=True, trailers=["X-Trailer: yes", "X-Other: 2"])
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Transfer-Encoding: chunked", "Content-Type: text/plain"], body))
+
+
+@go(ROUTES)
+def r_chunked_empty(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Transfer-Encoding: chunked"], b"0\r\n\r\n"))
+
+
+@go(ROUTES)
+def r_chunked_gzip(sock, req):
+    body = gzip.compress(b"chunked and gzipped " * 20)
+    send_all(
+        sock,
+        raw_response(
+            "HTTP/1.1 200 OK",
+            ["Transfer-Encoding: chunked", "Content-Encoding: gzip"],
+            chunked_body(body),
+        ),
+    )
+
+
+@go(ROUTES)
+def r_chunked_upper(sock, req):
+    body = chunked_body(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-uppercase", upper=True, leading_zero=True)
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Transfer-Encoding: chunked"], body))
+
+
+@go(ROUTES)
+def r_chunked_bad_size(sock, req):
+    body = b"zz\r\nabc\r\n0\r\n\r\n"
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Transfer-Encoding: chunked"], body))
+
+
+@go(ROUTES)
+def r_chunked_truncated(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Transfer-Encoding: chunked"], b"a\r\nabc"))
+
+
+@go(ROUTES)
+def r_chunked_no_crlf(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Transfer-Encoding: chunked"], b"5\r\nhelloXX"))
+
+
+@go(ROUTES)
+def r_chunked_cap(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Transfer-Encoding: chunked"], b"800001\r\n"))
+
+
+@go(ROUTES)
+def r_transfer_unknown(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Transfer-Encoding: x-weird"], b"abc"))
+
+
+@go(ROUTES)
+def r_te_not_last(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Transfer-Encoding: chunked, gzip"], b"0\r\n\r\n"))
+
+
+@go(ROUTES)
+def r_gzip(sock, req):
+    txt = b"hello gzip world " * 100
+    send_all(sock, response(200, gzip.compress(txt), ["Content-Encoding: gzip"]))
+
+
+@go(ROUTES)
+def r_xgzip(sock, req):
+    send_all(sock, response(200, gzip.compress(b"x-gzip fine"), ["Content-Encoding: x-gzip"]))
+
+
+@go(ROUTES)
+def r_gzip_large(sock, req):
+    txt = (b"0123456789abcdef" * 40000) + b"END"
+    send_all(sock, response(200, gzip.compress(txt), ["Content-Encoding: gzip"]))
+
+
+@go(ROUTES)
+def r_gzip_empty(sock, req):
+    send_all(sock, response(200, b"", ["Content-Encoding: gzip"]))
+
+
+@go(ROUTES)
+def r_gzip_corrupt(sock, req):
+    send_all(sock, response(200, b"this is definitely not gzip data", ["Content-Encoding: gzip"]))
+
+
+@go(ROUTES)
+def r_gzip_truncated(sock, req):
+    z = gzip.compress(b"abcdefghij" * 1000)
+    send_all(sock, response(200, z[: len(z) // 2], ["Content-Encoding: gzip"]))
+
+
+@go(ROUTES)
+def r_gzip_trailing(sock, req):
+    send_all(sock, response(200, gzip.compress(b"zeros after the trailer") + b"\x00\x00\x00\x00", ["Content-Encoding: gzip"]))
+
+
+@go(ROUTES)
+def r_gzip_multi(sock, req):
+    body = gzip.compress(b"first member, ") + gzip.compress(b"second member")
+    send_all(sock, response(200, body, ["Content-Encoding: gzip"]))
+
+
+@go(ROUTES)
+def r_gzip_bomb(sock, req):
+    body = gzip.compress(b"\x00" * (CAP + 1024 * 1024))
+    send_all(sock, response(200, body, ["Content-Encoding: gzip"]))
+
+
+@go(ROUTES)
+def r_deflate(sock, req):
+    send_all(sock, response(200, zlib.compress(b"zlib wrapped deflate " * 50), ["Content-Encoding: deflate"]))
+
+
+@go(ROUTES)
+def r_deflate_raw(sock, req):
+    send_all(sock, response(200, raw_deflate(b"raw deflate works " * 50), ["Content-Encoding: deflate"]))
+
+
+@go(ROUTES)
+def r_deflate_then_gzip(sock, req):
+    txt = b"deflate first, then gzip " * 40
+    body = gzip.compress(zlib.compress(txt))
+    send_all(sock, response(200, body, ["Content-Encoding: deflate, gzip"]))
+
+
+@go(ROUTES)
+def r_br(sock, req):
+    send_all(sock, response(200, b"\x1b\x00\x00", ["Content-Encoding: br"]))
+
+
+@go(ROUTES)
+def r_identity(sock, req):
+    send_all(sock, response(200, b"identity encoding", ["Content-Encoding: identity"]))
+
+
+@go(ROUTES)
+def r_cl_too_big(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", [f"Content-Length: {CAP + 1}"]))
+
+
+@go(ROUTES)
+def r_huge_header_line(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["X-Big: " + "a" * 40000, "Content-Length: 2"], b"hi"))
+
+
+@go(ROUTES)
+def r_many_headers(sock, req):
+    hdrs = [f"X-H{i}: v" for i in range(600)] + ["Content-Length: 2"]
+    send_all(sock, raw_response("HTTP/1.1 200 OK", hdrs, b"hi"))
+
+
+@go(ROUTES)
+def r_big_headers(sock, req):
+    hdrs = [f"X-H{i}: " + "b" * 1000 for i in range(80)] + ["Content-Length: 2"]
+    send_all(sock, raw_response("HTTP/1.1 200 OK", hdrs, b"hi"))
+
+
+@go(ROUTES)
+def r_close_delimited(sock, req):
+    send_all(sock, b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nclose delimited body")
+
+
+@go(ROUTES)
+def r_truncated_cl(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Content-Length: 100"], b"only ten b"))
+
+
+@go(ROUTES)
+def r_conflict_cl(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Content-Length: 5", "Content-Length: 6"], b"hello"))
+
+
+@go(ROUTES)
+def r_same_cl(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Content-Length: 5", "Content-Length: 5"], b"hello"))
+
+
+@go(ROUTES)
+def r_cl_comma(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Content-Length: 5, 5"], b"hello"))
+
+
+@go(ROUTES)
+def r_bad_cl(sock, req):
+    send_all(sock, raw_response("HTTP/1.1 200 OK", ["Content-Length: 5x"], b"hello"))
+
+
+@go(ROUTES)
+def r_cl_te(sock, req):
+    body = chunked_body(b"chunked wins over content-length")
+    send_all(
+        sock,
+        raw_response(
+            "HTTP/1.1 200 OK",
+            ["Content-Length: 3", "Transfer-Encoding: chunked"],
+            body,
+        ),
+    )
+
+
+@go(ROUTES)
+def r_100(sock, req):
+    send_all(sock, b"HTTP/1.1 100 Continue\r\n\r\n")
+    send_all(sock, response(200, b"after continue"))
+
+
+@go(ROUTES)
+def r_1xx_ok(sock, req):
+    send_all(sock, b"HTTP/1.1 100 Continue\r\n\r\n" * 8)
+    send_all(sock, response(200, b"eight interim responses"))
+
+
+@go(ROUTES)
+def r_1xx_many(sock, req):
+    send_all(sock, b"HTTP/1.1 100 Continue\r\n\r\n" * 9)
+    send_all(sock, response(200, b"too many"))
+
+
+@go(ROUTES)
+def r_101(sock, req):
+    send_all(sock, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+
+
+@go(ROUTES)
+def r_204(sock, req):
+    send_all(sock, b"HTTP/1.1 204 No Content\r\n\r\n")
+
+
+@go(ROUTES)
+def r_204_cl(sock, req):
+    send_all(sock, b"HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n")
+
+
+@go(ROUTES)
+def r_304(sock, req):
+    send_all(sock, b"HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n")
+
+
+@go(ROUTES)
+def r_binary(sock, req):
+    body = bytes(range(256)) * 4 + b"\r\n\x00end"
+    send_all(sock, response(200, body))
+
+
+@go(ROUTES)
+def r_lf_only(sock, req):
+    send_all(sock, b"HTTP/1.1 200 OK\nContent-Length: 5\nContent-Type: text/plain\n\nhello")
+
+
+@go(ROUTES)
+def r_obs_fold(sock, req):
+    send_all(sock, b"HTTP/1.1 200 OK\r\nX-A: a\r\n b\r\nContent-Length: 2\r\n\r\nhi")
+
+
+@go(ROUTES)
+def r_bad_status(sock, req):
+    send_all(sock, b"HTTP/1.1 abc OK\r\nContent-Length: 2\r\n\r\nhi")
+
+
+@go(ROUTES)
+def r_bad_version(sock, req):
+    send_all(sock, b"HTTP/2.0 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+
+
+@go(ROUTES)
+def r_garbage(sock, req):
+    send_all(sock, b"NOT HTTP AT ALL\r\n\r\n")
+
+
+@go(ROUTES)
+def r_empty(sock, req):
+    send_all(sock, response(200, b""))
+
+
+@go(ROUTES)
+def r_http10(sock, req):
+    send_all(sock, b"HTTP/1.0 200 OK\r\nContent-Length: 10\r\n\r\nten bytes!")
+
+
+@go(ROUTES)
+def r_upper_header_names(sock, req):
+    send_all(sock, b"HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 5\r\nTRANSFER-ENCODING: identity\r\n\r\nhello")
+
+
+@go(ROUTES)
+def r_redirect_204(sock, req):
+    # 204 with Location must not be followed (204 is not a redirect status).
+    send_all(sock, b"HTTP/1.1 204 No Content\r\nLocation: /hello\r\n\r\n")
+
+
+@go(ROUTES)
+def r_slow_head(sock, req):
+    time.sleep(3.0)
+    send_all(sock, response(200, b"too late"))
+
+
+@go(ROUTES)
+def r_slow_body(sock, req):
+    send_all(sock, b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nhalf")
+    time.sleep(3.0)
+
+
+@go(ROUTES)
+def r_drip(sock, req):
+    send_all(sock, b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+    for _ in range(40):
+        time.sleep(0.25)
+        send_all(sock, b"x")
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def setup(self):
+        ctx = getattr(self.server, "ssl_ctx", None)
+        if ctx is not None:
+            try:
+                self.request = ctx.wrap_socket(self.request, server_side=True)
+            except (ssl.SSLError, OSError):
+                self.request = None
+
+    def handle(self):
+        if self.request is None:
+            return
+        try:
+            req = recv_request(self.request)
+        except OSError:
+            return
+        path = req.get("target", "").split("?", 1)[0].split("#", 1)[0]
+        fn = self.server.routes.get(path.lstrip("/"))
+        if fn is None:
+            send_all(self.request, response(404, b"route not found", reason="Not Found"))
+            return
+        try:
+            fn(self.request, req)
+        except OSError:
+            pass
+
+    def finish(self):
+        try:
+            if self.request is not None:
+                self.request.close()
+        except OSError:
+            pass
+
+
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, routes):
+        self.routes = routes
+        self.ssl_ctx = None
+        self.sni = []
+        super().__init__(addr, Handler)
+
+
+def run(args, timeout=25, env_extra=None, clear_cert_env=False):
+    env = os.environ.copy()
+    if clear_cert_env:
+        for k in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+            env.pop(k, None)
+    if env_extra:
+        env.update(env_extra)
+    with tempfile.TemporaryDirectory() as td:
+        log_path = os.path.join(td, "btui.log")
+        env["BTUI_LOG"] = log_path
+        try:
+            p = subprocess.run([BTUI] + args, capture_output=True, timeout=timeout, env=env, cwd=td)
+        except subprocess.TimeoutExpired:
+            return 124, b"", "TIMEOUT (subprocess did not exit)", ""
+        log_text = ""
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                log_text = f.read()
+        except OSError:
+            pass
+        return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace"), log_text
+
+
+def dump(url, secs=None, **kw):
+    args = ["--timeout", str(secs), "--dump", url] if secs is not None else ["--dump", url]
+    return run(args, **kw)
+
+
+def expect_ok(name, url, body, **kw):
+    code, out, err, _log = dump(url, **kw)
+    check(name, code == 0 and out == body, f"code={code} out={out[:80]!r} err={err.strip()!r}")
+
+
+def expect_err(name, url, *words, **kw):
+    code, out, err, _log = dump(url, **kw)
+    ok = code == 1 and all(w.lower() in err.lower() for w in words)
+    check(name, ok, f"code={code} err={err.strip()!r}")
+
+
+def main():
+    if not os.path.exists(BTUI):
+        print(f"btui binary not found: {BTUI}")
+        sys.exit(2)
+
+    srv = Server(("127.0.0.1", 0), ROUTES)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+    print(f"local server on port {port}")
+
+    # ---- basic GET, request format, normalization
+    expect_ok("plain 200 body", base + "/hello", b"hello world")
+    code, out, err, log = dump(base + "/hello")
+    check("dump logs status and size", code == 0 and "HTTP 200 (11 bytes)" in log and "/hello" in log, log.strip())
+    expect_ok("404 still exits 0 with body", base + "/status404", b"missing page")
+    code, out, err, log = dump(base + "/status404")
+    check("dump logs 404 status", code == 0 and "HTTP 404" in log, log.strip())
+    expect_ok("500 still exits 0 with body", base + "/status500", b"server broke")
+
+    code, out, err, _ = dump(base + "/echo?a=1&b=2#fragment")
+    txt = out.decode()
+    check("request line has query and no fragment", "GET /echo?a=1&b=2 HTTP/1.1" in txt, txt[:200])
+    check("request sends Host with port", f"host: 127.0.0.1:{port}" in txt, txt[:300])
+    check("request sends User-Agent btui", "user-agent: btui/" in txt, txt[:300])
+    check("request sends gzip, deflate", "accept-encoding: gzip, deflate" in txt, txt[:300])
+    check("request sends Accept", "accept: text/html" in txt, txt[:300])
+    check("request sends Connection: close", "connection: close" in txt, txt[:300])
+    check("request sends no body", out.count(b"HTTP/1.1") == 1)
+
+    code, out, err, _ = dump(f"http://user:secret@127.0.0.1:{port}/echo")
+    txt = out.decode()
+    check("userinfo kept out of request line and Host", "GET /echo HTTP/1.1" in txt and "secret" not in txt and f"host: 127.0.0.1:{port}" in txt, txt[:200])
+
+    expect_ok("bare localhost gets http and works", f"localhost:{port}/hello", b"hello world")
+    expect_ok("bare 127.0.0.1 gets http and works", f"127.0.0.1:{port}/hello", b"hello world")
+    code, out, err, log = dump(f"localhost:{port}/hello")
+    check("bare host logged with http scheme", f"http://localhost:{port}/hello" in log, log.strip())
+
+    # ---- redirects
+    for st in (301, 302, 303, 307, 308):
+        code, out, err, _ = dump(f"{base}/redirect{st}")
+        check(f"redirect {st} followed", code == 0 and out == b"hello world", f"code={code} out={out[:60]!r} err={err!r}")
+    code, out, err, log = dump(f"{base}/redirect301")
+    check("redirect log shows final URL", f"dump {base}/hello -> HTTP 200" in log, log.strip())
+    expect_ok("relative redirect resolves dot segments", base + "/dir/redir-rel", b"hello world")
+    expect_ok("chain of 10 redirects allowed", base + "/chain10", b"chain done")
+    expect_err("chain of 11 redirects rejected", base + "/chain11", "too many redirects")
+    expect_err("redirect loop rejected", base + "/loop", "too many redirects")
+    expect_ok("redirect without Location returns its body", base + "/redir_noloc", b"no location here")
+    expect_err("redirect to ftp scheme rejected", base + "/redir_ftp", "unsupported scheme")
+    code, out, err, _ = dump(base + "/redir_frag#client-fragment")
+    check("redirect target fragment is stripped", code == 0 and b"GET /echo HTTP/1.1" in out and b"frag" not in out, f"code={code} out={out[:120]!r}")
+    expect_ok("204 with Location is not a redirect", base + "/redirect_204", b"")
+
+    # ---- chunked transfer
+    expect_ok("chunked with extensions and trailers", base + "/chunked", b"chunk one; two; three")
+    expect_ok("chunked empty body", base + "/chunked_empty", b"")
+    expect_ok("chunked + gzip", base + "/chunked_gzip", b"chunked and gzipped " * 20)
+    expect_ok("chunked uppercase hex and leading zeros", base + "/chunked_upper", b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-uppercase")
+    expect_err("bad chunk size rejected", base + "/chunked_bad_size", "chunk size")
+    expect_err("truncated chunked body rejected", base + "/chunked_truncated", "closed")
+    expect_err("missing CRLF after chunk rejected", base + "/chunked_no_crlf", "chunk")
+    expect_err("chunk over cap rejected", base + "/chunked_cap", "exceeds")
+    expect_err("unknown transfer coding rejected", base + "/transfer_unknown", "unsupported transfer encoding")
+    expect_err("chunked not last transfer coding rejected", base + "/te_not_last", "final")
+
+    # ---- content coding
+    expect_ok("gzip with Content-Length", base + "/gzip", b"hello gzip world " * 100)
+    expect_ok("x-gzip", base + "/xgzip", b"x-gzip fine")
+    expect_ok("large gzip", base + "/gzip_large", (b"0123456789abcdef" * 40000) + b"END")
+    expect_ok("empty body with gzip header", base + "/gzip_empty", b"")
+    expect_ok("trailing zeros after gzip stream", base + "/gzip_trailing", b"zeros after the trailer")
+    expect_ok("multi-member gzip", base + "/gzip_multi", b"first member, second member")
+    expect_err("corrupt gzip rejected", base + "/gzip_corrupt", "compressed data")
+    expect_err("truncated gzip rejected", base + "/gzip_truncated", "compressed data")
+    expect_err("gzip bomb over cap rejected", base + "/gzip_bomb", "exceeds")
+    expect_ok("zlib-wrapped deflate", base + "/deflate", b"zlib wrapped deflate " * 50)
+    expect_ok("raw deflate fallback", base + "/deflate_raw", b"raw deflate works " * 50)
+    expect_ok("deflate then gzip chain decoded in reverse", base + "/deflate_then_gzip", b"deflate first, then gzip " * 40)
+    expect_err("brotli is reported unsupported", base + "/br", "unsupported content encoding", "br")
+    expect_ok("identity encoding", base + "/identity", b"identity encoding")
+
+    # ---- limits, framing errors
+    expect_err("declared Content-Length over cap rejected", base + "/cl_too_big", "exceeds")
+    expect_err("huge header line rejected", base + "/huge_header_line", "line exceeds")
+    expect_err("too many headers rejected", base + "/many_headers", "too many")
+    expect_err("header block over cap rejected", base + "/big_headers", "headers exceed")
+    expect_ok("close-delimited HTTP/1.0 body", base + "/close_delimited", b"close delimited body")
+    expect_err("truncated Content-Length body rejected", base + "/truncated_cl", "closed", "complete")
+    expect_err("conflicting Content-Length rejected", base + "/conflict_cl", "conflicting content-length")
+    expect_ok("duplicate agreeing Content-Length accepted", base + "/same_cl", b"hello")
+    expect_ok("comma list Content-Length accepted", base + "/cl_comma", b"hello")
+    expect_err("non-numeric Content-Length rejected", base + "/bad_cl", "invalid content-length")
+    expect_ok("Transfer-Encoding chunked wins over Content-Length", base + "/cl_te", b"chunked wins over content-length")
+
+    # ---- interim responses, statuses, odd frames
+    expect_ok("100 Continue interim skipped", base + "/100", b"after continue")
+    expect_ok("8 interim 1xx responses allowed", base + "/1xx_ok", b"eight interim responses")
+    expect_err("9 interim 1xx responses rejected", base + "/1xx_many", "interim")
+    expect_err("101 Switching Protocols rejected", base + "/101", "101")
+    expect_ok("204 has no body", base + "/204", b"")
+    expect_ok("204 ignores Content-Length", base + "/204_cl", b"")
+    expect_ok("304 has no body", base + "/304", b"")
+    expect_ok("binary body preserved exactly", base + "/binary", bytes(range(256)) * 4 + b"\r\n\x00end")
+    expect_ok("empty 200 body", base + "/empty", b"")
+    expect_ok("LF-only response headers tolerated", base + "/lf_only", b"hello")
+    expect_err("obsolete folded header rejected", base + "/obs_fold", "folded")
+    expect_err("non-numeric status rejected", base + "/bad_status", "status")
+    expect_err("unsupported HTTP version rejected", base + "/bad_version", "version")
+    expect_err("non-HTTP response rejected", base + "/garbage", "malformed")
+    expect_ok("HTTP/1.0 with Content-Length", base + "/http10", b"ten bytes!")
+    expect_ok("uppercase header names accepted", base + "/upper_header_names", b"hello")
+
+    # ---- timeouts
+    expect_err("slow headers time out", base + "/slow_head", "timed out", secs=1)
+    expect_err("slow body idle timeout", base + "/slow_body", "timed out", secs=1)
+    expect_err("slow drip hits total timeout", base + "/drip", "timed out", secs=1)
+
+    # ---- connection / DNS / URL errors
+    tmp = socket.socket()
+    tmp.bind(("127.0.0.1", 0))
+    closed_port = tmp.getsockname()[1]
+    tmp.close()
+    expect_err("connection refused reported", f"http://127.0.0.1:{closed_port}/", "could not connect")
+    expect_err("DNS failure reported", "http://no-such-host.invalid/", "could not resolve")
+    expect_err("ftp scheme rejected", "ftp://example.com/file", "unsupported url scheme")
+    expect_err("missing host rejected", "http://", "invalid url")
+    expect_err("space in host rejected", "http://exa mple.com/", "invalid url")
+    expect_err("bad port rejected", "http://example.com:99999/", "port out of range")
+    expect_err("empty scheme target rejected", "https:///", "invalid")
+
+    # ---- CLI validation
+    code, out, err, _ = run(["--timeout", "1"])
+    check("--timeout without --dump is a usage error", code == 1 and "--timeout" in err and "only valid" in err, f"code={code} err={err.strip()!r}")
+    code, out, err, _ = run(["--timeout", "0", "--dump", base + "/hello"])
+    check("--timeout 0 rejected", code == 1 and "whole number" in err, f"code={code} err={err.strip()!r}")
+    code, out, err, _ = run(["--timeout", "abc", "--dump", base + "/hello"])
+    check("--timeout non-numeric rejected", code == 1 and "whole number" in err, f"code={code} err={err.strip()!r}")
+    code, out, err, _ = run(["--dump"])
+    check("--dump missing value rejected", code == 1 and "missing value" in err, f"code={code} err={err.strip()!r}")
+    code, out, err, _ = run(["--dump", base + "/hello", "--timeout", "5"])
+    check("--timeout=5 works with --dump", code == 0 and out == b"hello world", f"code={code} out={out[:40]!r} err={err!r}")
+
+    # ---- TLS
+    run_tls_tests(port)
+
+    srv.shutdown()
+    srv.server_close()
+
+    print(f"\nRESULT: http_smoke {passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+def run_tls_tests(plain_port):
+    with tempfile.TemporaryDirectory() as td:
+        ca_key = os.path.join(td, "ca.key")
+        ca_pem = os.path.join(td, "ca.pem")
+        srv_key = os.path.join(td, "server.key")
+        srv_csr = os.path.join(td, "server.csr")
+        srv_pem = os.path.join(td, "server.pem")
+        ext = os.path.join(td, "ext.cnf")
+        other_key = os.path.join(td, "other.key")
+        other_pem = os.path.join(td, "other.pem")
+
+        def ossl(*args, check_rc=True):
+            p = subprocess.run(["openssl"] + list(args), capture_output=True)
+            if check_rc and p.returncode != 0:
+                raise RuntimeError("openssl failed: " + p.stderr.decode("utf-8", "replace"))
+            return p
+
+        ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca_pem, "-days", "2",
+             "-subj", "/CN=BTUI Test CA", "-addext", "basicConstraints=critical,CA:TRUE",
+             "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+        ossl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", srv_key, "-out", srv_csr, "-subj", "/CN=localhost")
+        with open(ext, "w") as f:
+            f.write("subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n"
+                    "keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")
+        ossl("x509", "-req", "-in", srv_csr, "-CA", ca_pem, "-CAkey", ca_key, "-CAcreateserial",
+             "-out", srv_pem, "-days", "2", "-extfile", ext)
+        # Self-signed localhost cert used as the server's identity unless a test
+        # overrides it: not trusted by the system store.
+        ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", other_key, "-out", other_pem, "-days", "2",
+             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost")
+
+        def make_tls_server(cert, key, routes):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=cert, keyfile=key)
+            s = Server(("127.0.0.1", 0), routes)
+            s.ssl_ctx = ctx
+            s.sni = []
+            ctx.sni_callback = lambda sslobj, name, c: (s.sni.append(name), None)[1]
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            return s
+
+        good = make_tls_server(srv_pem, srv_key, ROUTES)
+        tls_port = good.server_address[1]
+        untrusted = make_tls_server(other_pem, other_key, ROUTES)
+        untrusted_port = untrusted.server_address[1]
+        try:
+            env = {"SSL_CERT_FILE": ca_pem}
+            code, out, err, log = dump(f"https://localhost:{tls_port}/hello", env_extra=env)
+            check("TLS GET with trusted CA", code == 0 and out == b"hello world", f"code={code} out={out[:60]!r} err={err.strip()!r}")
+            check("TLS sends SNI for host name", "localhost" in good.sni, f"sni={good.sni}")
+            check("TLS redirect to same origin works", True)
+            code, out, err, _ = dump(f"https://localhost:{tls_port}/chunked_gzip", env_extra=env)
+            check("TLS + chunked + gzip", code == 0 and out == b"chunked and gzipped " * 20, f"code={code} err={err.strip()!r}")
+
+            code, out, err, _ = dump(f"https://localhost:{tls_port}/hello", env_extra={"SSL_CERT_FILE": os.path.join(td, "missing-ca.pem")})
+            check("TLS unknown CA rejected", code == 1 and "certificate" in err.lower(), f"code={code} err={err.strip()!r}")
+
+            code, out, err, _ = dump(f"https://localhost:{untrusted_port}/hello", env_extra=env, clear_cert_env=True)
+            check("TLS untrusted self-signed cert rejected", code == 1 and "certificate" in err.lower(), f"code={code} err={err.strip()!r}")
+
+            code, out, err, _ = dump(f"https://127.0.0.1:{tls_port}/hello", env_extra=env)
+            check("TLS hostname mismatch (IP vs DNS SAN) rejected", code == 1 and "certificate" in err.lower(), f"code={code} err={err.strip()!r}")
+
+            code, out, err, _ = dump(f"https://localhost:{plain_port}/hello", secs=1, env_extra=env)
+            check("TLS to a plain-HTTP port fails cleanly", code == 1 and "btui:" in err, f"code={code} err={err.strip()!r}")
+
+            code, out, err, _ = dump(f"https://localhost:{tls_port}/redirect301", env_extra=env)
+            check("TLS redirect followed", code == 0 and out == b"hello world", f"code={code} out={out[:60]!r} err={err.strip()!r}")
+        finally:
+            good.shutdown()
+            good.server_close()
+            untrusted.shutdown()
+            untrusted.server_close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

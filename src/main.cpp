@@ -1,4 +1,6 @@
+#include <cerrno>
 #include <clocale>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -10,6 +12,7 @@
 
 #include "app/browser.hpp"
 #include "log.hpp"
+#include "net/http1.hpp"
 #include "term/screen.hpp"
 #include "term/term.hpp"
 #include "version.hpp"
@@ -24,7 +27,10 @@ Usage:
 Options:
   -h, --help          Show this help and exit
   -V, --version       Show version and exit
-      --dump URL      Fetch URL and print its text to stdout (lands in M3)
+      --dump URL      Fetch URL and print the raw response body to stdout
+                      (a bare host gets https://; localhost / 127.x get http://)
+      --timeout SEC   Network timeout for --dump: connect, idle and total
+                      (whole seconds, default 30)
       --config PATH   Use PATH instead of ~/.config/btui/config.toml
 
 Interactive keys:
@@ -44,6 +50,7 @@ struct Options {
   bool help = false;
   bool version = false;
   std::optional<std::string> dump_url;
+  std::optional<int> timeout_s;
   std::optional<std::string> config_path;
   std::optional<std::string> start_url;
 };
@@ -68,16 +75,25 @@ std::optional<Options> parse_args(int argc, char** argv, std::string& err) {
       opts.version = true;
       continue;
     }
-    if (!positional_only && (arg == "--dump" || arg == "--config")) {
+    if (!positional_only && (arg == "--dump" || arg == "--config" || arg == "--timeout")) {
       if (i + 1 >= argc) {
         err = "missing value for " + std::string(arg);
         return std::nullopt;
       }
-      std::string value = argv[++i];
+      const std::string value = argv[++i];
       if (arg == "--dump") {
-        opts.dump_url = std::move(value);
+        opts.dump_url = value;
+      } else if (arg == "--config") {
+        opts.config_path = value;
       } else {
-        opts.config_path = std::move(value);
+        char* end = nullptr;
+        errno = 0;
+        const long secs = std::strtol(value.c_str(), &end, 10);
+        if (errno != 0 || end == value.c_str() || *end != '\0' || secs < 1 || secs > 3600) {
+          err = "--timeout needs a whole number of seconds (1..3600), got '" + value + "'";
+          return std::nullopt;
+        }
+        opts.timeout_s = static_cast<int>(secs);
       }
       continue;
     }
@@ -97,6 +113,9 @@ std::optional<Options> parse_args(int argc, char** argv, std::string& err) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // A peer closing the socket while we write must not kill the process.
+  std::signal(SIGPIPE, SIG_IGN);
+
   std::string err;
   const std::optional<Options> opts = parse_args(argc, argv, err);
 
@@ -119,9 +138,34 @@ int main(int argc, char** argv) {
   btui::log::info("btui started");
 
   if (opts->dump_url.has_value()) {
-    // M2 wires this to the HTTP client, M3 to the HTML text extractor.
-    std::fprintf(stderr, "btui: --dump is not implemented yet: %s\n", opts->dump_url->c_str());
-    return 2;
+    btui::net::RequestOptions ro;
+    if (opts->timeout_s.has_value()) {
+      const int ms = *opts->timeout_s * 1000;
+      ro.connect_timeout_ms = ms;
+      ro.idle_timeout_ms = ms;
+      ro.total_timeout_ms = ms;
+    }
+    // Accept what the address bar accepts: a bare host gets a scheme.
+    std::string input = *opts->dump_url;
+    if (input.find("://") == std::string::npos) {
+      const bool local = input.rfind("localhost", 0) == 0 || input.rfind("127.", 0) == 0 || input.rfind("[::1]", 0) == 0;
+      input = (local ? "http://" : "https://") + input;
+    }
+    btui::net::HttpClient client;
+    const auto res = client.get(input, ro);
+    if (!res) {
+      std::fprintf(stderr, "btui: %s\n", res.error().message.c_str());
+      return 1;
+    }
+    btui::log::info("dump " + res->url.serialize() + " -> HTTP " + std::to_string(res->status) + " (" +
+                    std::to_string(res->body.size()) + " bytes)");
+    if (!res->body.empty()) std::fwrite(res->body.data(), 1, res->body.size(), stdout);
+    std::fflush(stdout);
+    return 0;
+  }
+  if (opts->timeout_s.has_value()) {
+    std::fprintf(stderr, "btui: --timeout is only valid together with --dump\n\nTry 'btui --help'.\n");
+    return 1;
   }
 
   std::setlocale(LC_ALL, "");
