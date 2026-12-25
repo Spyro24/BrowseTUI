@@ -1,12 +1,14 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "app/loader.hpp"
 #include "term/screen.hpp"
 #include "term/term.hpp"
 
@@ -64,27 +66,35 @@ struct PageView {
   PagePos anchor() const { return PagePos{anchor_line, anchor_col}; }
 };
 
+// One entry in a tab's session history: the URL, the user's cursor and
+// selection in that document, and the loaded document (or in-flight fetch).
+struct HistoryEntry {
+  std::string url;  // what the address bar was given
+  PageView view;
+  std::shared_ptr<LoadJob> job;            // the fetch in flight while loading
+  std::shared_ptr<const FetchResult> doc;  // finished load, kept for back/forward
+  bool loading = false;
+};
+
 struct Tab {
-  std::vector<std::string> history;
+  std::vector<HistoryEntry> entries;
   size_t hist = 0;
-  std::vector<PageView> views;  // parallel to history
   // Input grabbed by the page (Keyboard Lock / Pointer Lock). Arrow keys, page
   // keys and the mouse then belong to the page until Shift+Esc releases them.
   bool lock_keys = false;
   bool lock_mouse = false;
 
-  bool empty() const { return history.empty(); }
-  std::string url() const { return history.empty() ? std::string() : history[hist]; }
-  bool can_back() const { return !history.empty() && hist > 0; }
-  bool can_forward() const { return !history.empty() && hist + 1 < history.size(); }
-  PageView& view() {
-    if (views.size() != history.size()) views.resize(history.size());
-    return views[hist];
+  bool empty() const { return entries.empty(); }
+  std::string url() const { return entries.empty() ? std::string() : entries[hist].url; }
+  HistoryEntry& entry() { return entries[hist]; }
+  const HistoryEntry& entry() const {
+    static const HistoryEntry kEmpty;
+    return hist < entries.size() ? entries[hist] : kEmpty;
   }
-  const PageView& view() const {
-    static const PageView kEmpty;
-    return hist < views.size() ? views[hist] : kEmpty;
-  }
+  bool can_back() const { return !entries.empty() && hist > 0; }
+  bool can_forward() const { return !entries.empty() && hist + 1 < entries.size(); }
+  PageView& view() { return entries[hist].view; }
+  const PageView& view() const { return entry().view; }
 };
 
 // The interactive browser: chrome rows, tabs, navigation history, address/search
@@ -98,6 +108,13 @@ class Browser {
   // Handle one event. Always returns true (the caller redraws).
   bool handle(const term::Event& ev, bool& quit);
   void render(term::Screen& s);
+
+  // Collect finished background fetches. Call once per loop iteration before
+  // render; sets a notice when the current page finishes loading.
+  void tick();
+  // Max time (ms) the caller should wait for input before calling tick()
+  // again: 25 ms while any fetch is in flight, -1 (wait forever) otherwise.
+  int poll_timeout_ms() const;
 
   ThemeKind theme_kind() const { return theme_; }
   const char* theme_name() const;
@@ -144,6 +161,8 @@ class Browser {
 
   // Navigation
   void navigate_input(const std::string& text);
+  void start_entry_load(HistoryEntry& e);
+  static bool is_network_url(const std::string& url);
   std::string normalize_input(const std::string& text) const;
   std::string search_url(const std::string& query) const;
   void go_history(int delta);
@@ -172,6 +191,7 @@ class Browser {
   PagePos page_hit(int mx, int my) const;
   std::string page_selection_text(const Tab& tab) const;
   std::vector<PageLine> build_page(const Palette& p, const Tab& tab, int w) const;
+  void append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e) const;
 
   // Events
   void on_key(const term::KeyEvent& k, bool& quit);

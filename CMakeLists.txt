@@ -15,6 +15,7 @@ option(BTUI_SANITIZE "Build with AddressSanitizer + UndefinedBehaviorSanitizer" 
 # Only system libraries are linked; everything else is written in this repo.
 find_package(OpenSSL 3.0 REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(Threads REQUIRED)
 
 add_executable(btui
   src/main.cpp
@@ -23,11 +24,12 @@ add_executable(btui
   src/term/term.cpp
   src/net/url.cpp
   src/net/http1.cpp
+  src/app/loader.cpp
   src/app/browser.cpp
 )
 
 target_include_directories(btui PRIVATE src)
-target_link_libraries(btui PRIVATE OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
+target_link_libraries(btui PRIVATE OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Threads::Threads)
 target_compile_options(btui PRIVATE
   -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
 )

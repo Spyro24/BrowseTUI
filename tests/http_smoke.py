@@ -624,6 +624,9 @@ def main():
 
     # ---- basic GET, request format, normalization
     expect_ok("plain 200 body", base + "/hello", b"hello world")
+    # localhost resolves to several addresses (often ::1 first) while the test
+    # server only listens on 127.0.0.1: the client must fall through to IPv4.
+    expect_ok("multi-address host falls back to a working address", f"http://localhost:{port}/hello", b"hello world")
     code, out, err, log = dump(base + "/hello")
     check("dump logs status and size", code == 0 and "HTTP 200 (11 bytes)" in log and "/hello" in log, log.strip())
     expect_ok("404 still exits 0 with body", base + "/status404", b"missing page")

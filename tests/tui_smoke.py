@@ -7,7 +7,7 @@ Spawns btui on a pseudo-terminal, feeds keys/mouse sequences and interprets the
 ANSI output into a cell grid (text, reverse and background attributes) so
 assertions can look at the rendered screen.
 """
-import base64, fcntl, os, pty, select, signal, struct, sys, termios, time, unicodedata
+import base64, fcntl, http.server, os, pty, select, signal, socket, struct, sys, termios, threading, time, unicodedata
 
 W, H = 80, 24
 BTUI = (sys.argv[1] if len(sys.argv) > 1 else None) or os.environ.get('BTUI_BIN') or './build/btui'
@@ -129,7 +129,7 @@ class Ansi:
                 k += 1
 
 class Session:
-    def __init__(self, extra_env=None):
+    def __init__(self, extra_env=None, args=None):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             env = dict(os.environ)
@@ -138,7 +138,7 @@ class Session:
             env.pop('NO_COLOR', None)
             if extra_env:
                 env.update(extra_env)
-            os.execve(BTUI, [BTUI], env)
+            os.execve(BTUI, [BTUI] + list(args or []), env)
         self.set_size(W, H)
         self.g = Grid(W, H)
         self.ansi = Ansi(self.g)
@@ -433,6 +433,164 @@ check('LOCKED keys + mouse' in s.g.text(23) and 'btui://capture' in s.g.text(1),
 s.send('x', 0.25)                            # close the locked tab -> New Tab active, no lock
 check('btui://newtab' in s.g.text(1) and 'LOCKED' not in s.g.text(23), 'closing the locked tab leaves an unlocked tab')
 os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
+
+# ---------------------------------------------------------------- network page loading (local HTTP server)
+import urllib.parse
+
+hits = {}
+class PageHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a):
+        pass
+    def reply(self, status, body, ctype='text/plain; charset=utf-8', extra=()):
+        self.send_response(status)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        it = urllib.parse.urlsplit(self.path)
+        path, qs = it.path, urllib.parse.parse_qs(it.query)
+        hits[path] = hits.get(path, 0) + 1
+        if path == '/page':
+            body = b'Hello from the local test server.\nSecond line of the page body.'
+            if 'x' in qs:
+                body += b' query=' + qs['x'][0].encode()
+            self.reply(200, body)
+        elif path == '/page2':
+            self.reply(200, b'Another local page entirely.')
+        elif path == '/missing':
+            self.reply(404, b'this page is missing')
+        elif path == '/count':
+            self.reply(200, ('visit %d' % hits[path]).encode())
+        elif path == '/slow':
+            time.sleep(1.0)
+            self.reply(200, b'late arrival')
+        elif path == '/evil':
+            body = b'evil \x1b[31mRED\x1b[0m \x07 end\ninvalid \xff\xfe bytes\nwide \xe4\xb8\xad\xe6\x96\x87 ok\n'
+            self.reply(200, body)
+        elif path == '/chunked':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            for part in (b'chunk one ', b'chunk two ', b'chunk three'):
+                self.wfile.write(b'%x\r\n' % len(part) + part + b'\r\n')
+            self.wfile.write(b'0\r\n\r\n')
+        else:
+            self.reply(404, b'no such route')
+
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), PageHandler)
+srv.daemon_threads = True
+srv.block_on_close = False
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+PORT = srv.server_address[1]
+BASE = 'http://127.0.0.1:%d' % PORT
+
+def wait_for(s, pred, timeout=6.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        s.read(0.1)
+        if pred():
+            return True
+    return False
+
+def page_text(s):
+    return '\n'.join(s.g.text(y) for y in range(2, 23))
+
+def goto(s, url):
+    s.send('\x0c', 0.2)
+    s.send(url, 0.15)
+    s.send('\r', 0.1)
+
+# a) load a plain page; header line, body text, title, address, notice
+s = Session(); s.read(0.6)
+goto(s, '%s/page' % BASE)
+check(wait_for(s, lambda: 'Hello from the local test server.' in page_text(s)), 'navigating to a local URL loads and shows the response body')
+check('HTTP 200 OK' in s.g.text(2) and 'text/plain' in s.g.text(2) and 'bytes' in s.g.text(2), 'page starts with HTTP status, content type and size line')
+check('Second line of the page body.' in page_text(s), 'multi-line response body is displayed line by line')
+check('%s/page' % BASE in s.g.text(1), 'address bar keeps the fetched URL')
+check('127.0.0.1' in s.g.text(0).split('×')[0], 'tab title shows the host')
+check(wait_for(s, lambda: 'Loaded HTTP 200' in s.g.text(23), 1.5), 'status row reports the finished load')
+check('Loading' not in page_text(s), 'loading page is replaced by the response')
+check(hits.get('/page', 0) == 1, 'exactly one request was made for the page')
+
+# cached back/forward: no refetch
+s.send('\x1b[1;3D', 0.35)                  # Alt-Left -> New Tab
+check('New Tab' in s.g.text(0) and 'btui://newtab' in s.g.text(1), 'Alt-Left returns to the previous entry')
+s.send('\x1b[1;3C', 0.4)                   # Alt-Right -> cached page
+check('Hello from the local test server.' in page_text(s) and 'HTTP 200 OK' in s.g.text(2), 'Alt-Right shows the page again from cache')
+check(hits.get('/page', 0) == 1, 'back/forward does not refetch the page')
+check('Loading' not in page_text(s), 'cached page appears immediately without a loading state')
+
+# b) http 404 is shown as a page, not an error page
+goto(s, '%s/missing' % BASE)
+check(wait_for(s, lambda: 'this page is missing' in page_text(s)), 'HTTP 404 body is displayed')
+check('HTTP 404 Not Found' in s.g.text(2), '404 page header shows the status and reason')
+check(wait_for(s, lambda: 'Loaded HTTP 404' in s.g.text(23), 1.5), 'status row reports HTTP 404 as a finished load')
+check("couldn't be loaded" not in page_text(s), 'HTTP 404 is not treated as a network error')
+
+# c) reload refetches; content changes
+goto(s, '%s/count' % BASE)
+check(wait_for(s, lambda: 'visit 1' in page_text(s)), 'counter page first load shows visit 1')
+s.send('r', 0.1)
+check(wait_for(s, lambda: 'visit 2' in page_text(s)), 'r reloads the page and shows new content (visit 2)')
+check(hits.get('/count', 0) == 2, 'reload made a second request')
+s.send('H', 0.4)                            # back to the 404 page
+check('this page is missing' in page_text(s) and 'HTTP 404' in s.g.text(2), 'back after reload still shows the cached 404 entry')
+
+# d) connection refused -> error page
+tmp = socket.socket(); tmp.bind(('127.0.0.1', 0)); closed_port = tmp.getsockname()[1]; tmp.close()
+goto(s, 'http://127.0.0.1:%d/' % closed_port)
+check(wait_for(s, lambda: "couldn't be loaded" in page_text(s)), 'connection refused shows an error page')
+check('could not connect' in page_text(s), 'error page explains the connection failure')
+check(wait_for(s, lambda: 'Load failed' in s.g.text(23), 1.5), 'status row reports the failed load')
+check('%s/' % ('http://127.0.0.1:%d' % closed_port) in s.g.text(1), 'address bar keeps the failed URL')
+
+# e) slow page: loading state, navigate away, background completion of old entry
+goto(s, '%s/slow' % BASE)
+s.read(0.25)
+check('Loading' in s.g.text(2) and 'Fetching' in page_text(s), 'slow page shows a loading state while the fetch is in flight')
+goto(s, '%s/page2' % BASE)
+check(wait_for(s, lambda: 'Another local page entirely.' in page_text(s)), 'navigating away from a slow page loads the new page immediately')
+time.sleep(1.3)
+s.read(0.3)
+check('Another local page entirely.' in page_text(s) and 'late arrival' not in page_text(s), 'late completion of the old page does not replace the current page')
+check(hits.get('/slow', 0) == 1, 'slow page was requested once')
+s.send('\x1b[1;3D', 0.4)                   # Alt-Left -> the slow entry, now finished in the background
+check('late arrival' in page_text(s) and 'HTTP 200 OK' in s.g.text(2), 'back to the slow entry shows its finished response')
+check(hits.get('/slow', 0) == 1, 'background-finished entry is served from cache')
+
+# f) control characters and invalid UTF-8 are sanitized before reaching the terminal
+goto(s, '%s/evil' % BASE)
+check(wait_for(s, lambda: 'RED' in page_text(s)), 'page with control bytes is displayed')
+ev = page_text(s)
+check('evil' in ev and ' end' in ev and 'wide' in ev, 'visible text around the control bytes survives')
+check('\ufffd' in ev, 'control characters and invalid UTF-8 become replacement characters')
+check(b'\x1b[31m' not in s.raw and b'\x07' not in s.raw, 'raw escape/control bytes from the response never reach the terminal')
+check('\u4e2d\u6587' in ev, 'valid UTF-8 text in the body is kept')
+
+# g) chunked response through the browser path
+goto(s, '%s/chunked' % BASE)
+check(wait_for(s, lambda: 'chunk three' in page_text(s)), 'chunked response body is displayed')
+check('chunk one chunk two chunk three' in page_text(s), 'chunked body is reassembled')
+os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
+
+# h) URL given on the command line loads at startup
+s = Session(args=['--no-such-flag'])
+pid, st = s.wait_exit(2.0)
+check(pid == s.pid and os.WIFEXITED(st) and os.WEXITSTATUS(st) != 0, 'unknown option exits with an error status')
+s.close()
+
+s = Session(args=['127.0.0.1:%d/page?x=cli' % PORT]); s.read(0.5)
+check(wait_for(s, lambda: 'Hello from the local test server.' in page_text(s)), 'URL given on the command line loads at startup')
+check('query=cli' in page_text(s) and '?x=cli' in s.g.text(1), 'startup URL keeps its query string')
+os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
+
+srv.shutdown()
+srv.server_close()
 
 # ---------------------------------------------------------------- closing the last tab quits
 s = Session(); s.read(0.5)

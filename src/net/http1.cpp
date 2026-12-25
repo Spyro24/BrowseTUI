@@ -217,63 +217,136 @@ Error Conn::open(const Url& url, const RequestOptions& o, Deadline& dl) {
     return make_err(ErrorCode::Dns, "could not resolve host '" + host_ + "': " + ::gai_strerror(gai));
   }
 
+  struct Attempt {
+    int fd = -1;
+    Clock::time_point started;
+  };
+  std::vector<addrinfo*> queue;
+  for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) queue.push_back(ai);
+  std::vector<Attempt> pending;
+  size_t next_idx = 0;
+
   Error last = make_err(ErrorCode::Connect, "could not connect to " + host_ + ":" + port_s);
-  bool timed_out = false;
-  for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
-    const int fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
-    if (fd < 0) {
-      last = make_err(ErrorCode::Connect, "socket failed: " + sys_err(errno));
+  // Tries the next resolved address without blocking. Returns 1 when connected
+  // immediately, 0 when a non-blocking connect is in flight, -1 when the list
+  // is exhausted.
+  auto launch_one = [&]() -> int {
+    while (next_idx < queue.size()) {
+      addrinfo* ai = queue[next_idx++];
+      const int fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
+      if (fd < 0) {
+        last = make_err(ErrorCode::Connect, "socket failed: " + sys_err(errno));
+        continue;
+      }
+      if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+        fd_ = fd;
+        return 1;
+      }
+      if (errno == EINPROGRESS) {
+        pending.push_back(Attempt{fd, Clock::now()});
+        return 0;
+      }
+      last = make_err(ErrorCode::Connect, "could not connect to " + host_ + ":" + port_s + ": " + sys_err(errno));
+      ::close(fd);
+    }
+    return -1;
+  };
+
+  bool connected = false;
+  int lr = launch_one();
+  if (lr == 1) connected = true;
+  // Happy-eyeballs style: a non-blocking connect is hedged with the next
+  // address after 300 ms, so an unreachable address family cannot eat the
+  // whole time budget while another address would have worked.
+  constexpr auto kHedge = std::chrono::milliseconds(300);
+  const auto connect_budget = std::chrono::milliseconds(std::max(1, o.connect_timeout_ms));
+  Clock::time_point last_launch = Clock::now();
+  while (!connected && lr != -1) {
+    if (pending.empty()) {
+      lr = launch_one();
+      if (lr == 1) connected = true;
+      else if (lr == 0) last_launch = Clock::now();
       continue;
     }
-    int rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
-    Error this_err;
-    if (rc != 0 && errno != EINPROGRESS) {
-      this_err = make_err(ErrorCode::Connect, "could not connect to " + host_ + ":" + port_s + ": " + sys_err(errno));
-    } else if (rc != 0) {
-      // Wait for the non-blocking connect to finish or fail.
-      bool ready = false;
-      for (;;) {
-        Limit lim = Limit::None;
-        const int ms = dl.wait_ms(&lim);
-        if (lim != Limit::None) {
-          this_err = timeout_error(lim, lim == Limit::Total ? o.total_timeout_ms : o.idle_timeout_ms, host_);
-          this_err.message += " (connecting)";
-          timed_out = true;
-          break;
-        }
-        pollfd p{fd, POLLOUT, 0};
-        const int pr = ::poll(&p, 1, ms);
-        if (pr > 0) {
-          ready = true;
-          break;
-        }
-        if (pr == 0) continue;
-        if (errno == EINTR) continue;
-        this_err = make_err(ErrorCode::Connect, "could not connect to " + host_ + ":" + port_s + ": " + sys_err(errno));
+    const Clock::time_point now = Clock::now();
+    // Drop attempts that used up their own connect timeout.
+    for (auto it = pending.begin(); it != pending.end();) {
+      if (now - it->started >= connect_budget) {
+        ::close(it->fd);
+        last = make_err(ErrorCode::Timeout, "timed out after " + std::to_string(o.connect_timeout_ms) +
+                                               " ms connecting to " + host_ + ":" + port_s);
+        it = pending.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (pending.empty()) continue;
+
+    Limit lim = Limit::None;
+    int ms = dl.wait_ms(&lim);
+    if (lim != Limit::None) {
+      last = timeout_error(lim, lim == Limit::Total ? o.total_timeout_ms : o.idle_timeout_ms, host_);
+      last.message += " (connecting)";
+      break;
+    }
+    for (const Attempt& a : pending) {
+      const auto left = std::chrono::duration_cast<std::chrono::microseconds>(a.started + connect_budget - now).count();
+      long long lms = (left + 999) / 1000;
+      if (lms < 1) lms = 1;
+      if (lms < ms) ms = static_cast<int>(lms);
+    }
+    if (next_idx < queue.size()) {
+      const auto left = std::chrono::duration_cast<std::chrono::microseconds>(now - last_launch - kHedge).count();
+      long long hms = left >= 0 ? 0 : (-left + 999) / 1000;
+      if (hms < ms) ms = static_cast<int>(hms);
+    }
+
+    std::vector<pollfd> fds;
+    fds.reserve(pending.size());
+    for (const Attempt& a : pending) fds.push_back(pollfd{a.fd, POLLOUT, 0});
+    const int pr = ::poll(fds.data(), fds.size(), ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      last = make_err(ErrorCode::Io, "waiting for " + host_ + ": " + sys_err(errno));
+      break;
+    }
+    if (pr == 0) {
+      // Time to hedge (launch the next address) or a deadline expired; both
+      // are handled at the top of the loop.
+      if (next_idx < queue.size() && Clock::now() - last_launch >= kHedge) {
+        lr = launch_one();
+        if (lr == 1) connected = true;
+        else if (lr == 0) last_launch = Clock::now();
+      }
+      continue;
+    }
+    for (const pollfd& p : fds) {
+      if (p.revents == 0) continue;
+      auto it = std::find_if(pending.begin(), pending.end(), [&](const Attempt& a) { return a.fd == p.fd; });
+      if (it == pending.end()) continue;
+      int so_err = 0;
+      socklen_t len = sizeof so_err;
+      if (::getsockopt(p.fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0) so_err = errno;
+      if (so_err == 0) {
+        fd_ = p.fd;
+        connected = true;
+        pending.erase(it);
         break;
       }
-      if (ready) {
-        int so_err = 0;
-        socklen_t len = sizeof so_err;
-        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0) so_err = errno;
-        if (so_err != 0) {
-          this_err = make_err(ErrorCode::Connect, "could not connect to " + host_ + ":" + port_s + ": " + sys_err(so_err));
-        }
-      }
+      last = make_err(ErrorCode::Connect, "could not connect to " + host_ + ":" + port_s + ": " + sys_err(so_err));
+      ::close(p.fd);
+      pending.erase(it);
     }
-    if (!this_err.ok()) {
-      ::close(fd);
-      last = std::move(this_err);
-      if (timed_out) break;
-      continue;
+    if (!connected && pending.empty()) {
+      lr = launch_one();
+      if (lr == 1) connected = true;
+      else if (lr == 0) last_launch = Clock::now();
     }
-    fd_ = fd;
-    dl.touch();
-    last = Error{};
-    break;
   }
+  for (const Attempt& a : pending) ::close(a.fd);
   ::freeaddrinfo(res);
-  if (fd_ < 0) return last;
+  if (!connected) return last;
+  dl.touch();
 
   if (tls) {
     const Error te = run_tls(dl, o);

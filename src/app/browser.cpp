@@ -250,6 +250,172 @@ void draw_page_row(term::Screen& s, const Palette& p, int x, int y, int tw, std:
   }
 }
 
+// ---- response body to display lines -------------------------------------
+
+// Makes one logical line of response bytes safe for the terminal: valid UTF-8
+// is kept, invalid bytes and control characters become U+FFFD, tabs expand to
+// the next 8-column stop.
+std::string sanitize_page_line(std::string_view raw) {
+  std::string clean;
+  clean.reserve(raw.size());
+  int cells = 0;
+  size_t i = 0;
+  while (i < raw.size()) {
+    const unsigned char c = static_cast<unsigned char>(raw[i]);
+    if (c < 0x20 || c == 0x7f) {
+      if (c == '\t') {
+        const int spaces = 8 - (cells % 8);
+        clean.append(static_cast<size_t>(spaces), ' ');
+        cells += spaces;
+      } else {
+        term::append_utf8(clean, 0xFFFD);
+        cells += 1;
+      }
+      ++i;
+      continue;
+    }
+    if (c < 0x80) {
+      clean.push_back(static_cast<char>(c));
+      cells += 1;
+      ++i;
+      continue;
+    }
+    size_t len = 0;
+    char32_t cp = 0;
+    if ((c & 0xE0) == 0xC0) {
+      len = 2;
+      cp = c & 0x1F;
+    } else if ((c & 0xF0) == 0xE0) {
+      len = 3;
+      cp = c & 0x0F;
+    } else if ((c & 0xF8) == 0xF0) {
+      len = 4;
+      cp = c & 0x07;
+    }
+    bool ok = len != 0 && i + len <= raw.size();
+    for (size_t k = 1; ok && k < len; ++k) {
+      const unsigned char cc = static_cast<unsigned char>(raw[i + k]);
+      if ((cc & 0xC0) != 0x80) ok = false;
+      else cp = (cp << 6) | (cc & 0x3F);
+    }
+    if (ok) {
+      const bool overlong = (len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000);
+      if (overlong || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) ok = false;
+    }
+    if (!ok) {
+      term::append_utf8(clean, 0xFFFD);
+      cells += 1;
+      ++i;
+      continue;
+    }
+    if (cp >= 0x80 && cp <= 0x9F) {
+      // C1 control characters have no business reaching the terminal.
+      term::append_utf8(clean, 0xFFFD);
+      cells += 1;
+    } else {
+      const int cw = term::char_width(cp);
+      clean.append(raw.substr(i, len));
+      cells += std::max(0, cw);
+    }
+    i += len;
+  }
+  return clean;
+}
+
+// Word-wraps clean text to width cells, appending lines to out. Returns false
+// when the output hit max_lines before all text was placed.
+bool wrap_page_line(const std::string& clean, int width, size_t max_lines, std::vector<std::string>& out) {
+  if (clean.empty()) {
+    if (out.size() >= max_lines) return false;
+    out.emplace_back();
+    return true;
+  }
+  const size_t start_lines = out.size();
+  const size_t n = clean.size();
+  size_t i = 0;
+  while (i < n) {
+    size_t j = i;
+    int col = 0;
+    size_t last_space = std::string::npos;
+    while (j < n) {
+      const size_t k = j;
+      const char32_t cp = term::next_cp(clean, j);
+      const int cw = term::char_width(cp);
+      if (col + cw > width) {
+        j = k;
+        break;
+      }
+      col += cw;
+      if (cp == U' ') last_space = j;
+    }
+    if (j >= n) {
+      if (out.size() >= max_lines) return false;
+      out.push_back(clean.substr(i));
+      i = n;
+      break;
+    }
+    if (j == i) {
+      // A single code point wider than the line: emit it alone to make progress.
+      size_t k = i;
+      term::next_cp(clean, k);
+      if (out.size() >= max_lines) return false;
+      out.push_back(clean.substr(i, k - i));
+      i = k;
+      continue;
+    }
+    size_t cut = j;
+    size_t next = j;
+    if (last_space != std::string::npos && last_space > i) {
+      cut = last_space;
+      next = last_space;
+      while (cut > i && clean[cut - 1] == ' ') --cut;
+    }
+    while (next < n && clean[next] == ' ') ++next;
+    if (cut > i) {
+      if (out.size() >= max_lines) return false;
+      out.push_back(clean.substr(i, cut - i));
+    }
+    i = next;
+    if (i < n && out.size() >= max_lines) return false;
+  }
+  if (out.size() == start_lines) {
+    // Only spaces: keep the blank line so the shape of the body survives.
+    if (out.size() >= max_lines) return false;
+    out.emplace_back();
+  }
+  return true;
+}
+
+// Splits a response body into wrapped, display-safe lines, at most max_lines.
+std::vector<std::string> body_to_page_lines(std::string_view body, int width, size_t max_lines, bool& truncated) {
+  truncated = false;
+  std::vector<std::string> out;
+  if (width < 1) width = 1;
+  const size_t n = body.size();
+  size_t i = 0;
+  while (i < n) {
+    size_t e = i;
+    while (e < n && body[e] != '\n' && body[e] != '\r') ++e;
+    const std::string clean = sanitize_page_line(body.substr(i, e - i));
+    if (!wrap_page_line(clean, width, max_lines, out)) {
+      truncated = true;
+      return out;
+    }
+    if (e >= n) break;
+    if (body[e] == '\r' && e + 1 < n && body[e + 1] == '\n') {
+      i = e + 2;
+    } else {
+      i = e + 1;
+    }
+    if (i >= n) break;  // a final newline does not add a blank line
+    if (out.size() >= max_lines) {
+      truncated = true;
+      return out;
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 const Palette& Browser::palette() const {
@@ -398,28 +564,40 @@ std::string Browser::normalize_input(const std::string& raw) const {
   return search_url(s);
 }
 
+bool Browser::is_network_url(const std::string& url) {
+  return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
+}
+
+void Browser::start_entry_load(HistoryEntry& e) {
+  e.doc.reset();
+  e.job.reset();
+  e.loading = false;
+  if (is_network_url(e.url)) {
+    e.loading = true;
+    e.job = start_fetch(e.url);
+  }
+}
+
 void Browser::navigate_input(const std::string& text) {
   const std::string url = normalize_input(text);
   Tab& t = tabs_[cur_];
-  if (t.history.empty()) {
-    t.history.push_back(url);
+  if (t.entries.empty()) {
+    t.entries.push_back(HistoryEntry{});
+    t.entries.back().url = home_;
     t.hist = 0;
-    t.views.assign(1, PageView{});
-  } else {
-    if (t.url() == url) return;
-    if (t.hist + 1 < t.history.size()) {
-      t.history.resize(t.hist + 1);
-      t.views.resize(t.hist + 1);
-    }
-    t.history.push_back(url);
-    t.hist = t.history.size() - 1;
-    t.views.push_back(PageView{});
   }
+  if (t.url() == url) return;
+  if (t.hist + 1 < t.entries.size()) t.entries.resize(t.hist + 1);
+  HistoryEntry e;
+  e.url = url;
+  t.entries.push_back(std::move(e));
+  t.hist = t.entries.size() - 1;
   // A new document starts with no scroll, cursor or selection, and any input
   // the previous page had locked is released.
   t.lock_keys = false;
   t.lock_mouse = false;
   dragging_ = false;
+  start_entry_load(t.entry());
   if (url == "btui://capture") {
     t.lock_keys = true;
     t.lock_mouse = true;
@@ -458,9 +636,9 @@ Browser::Browser(std::optional<std::string> start_url) {
   if (std::getenv("NO_COLOR") != nullptr) theme_ = ThemeKind::Mono;
 
   Tab t;
-  t.history.push_back(home_);
+  t.entries.emplace_back();
+  t.entries.back().url = home_;
   t.hist = 0;
-  t.views.emplace_back();
   tabs_.push_back(std::move(t));
 
   if (start_url.has_value() && !start_url->empty()) navigate_input(*start_url);
@@ -471,10 +649,10 @@ Browser::Browser(std::optional<std::string> start_url) {
 void Browser::go_history(int delta) {
   Tab& t = tabs_[cur_];
   const int n = static_cast<int>(t.hist) + delta;
-  if (n < 0 || n >= static_cast<int>(t.history.size())) return;
+  if (n < 0 || n >= static_cast<int>(t.entries.size())) return;
   t.hist = static_cast<size_t>(n);
-  // Each history entry keeps its own scroll/cursor/selection.
-  if (t.views.size() < t.history.size()) t.views.resize(t.history.size());
+  // Each history entry keeps its own scroll/cursor/selection and document;
+  // going back or forward never refetches.
   t.lock_keys = false;
   t.lock_mouse = false;
   dragging_ = false;
@@ -488,14 +666,53 @@ void Browser::reload() {
     t.lock_mouse = true;
     t.view() = PageView{};
     notice_ = "Page locked input — Shift+Esc releases";
+    return;
   }
+  if (!is_network_url(t.url())) return;
+  HistoryEntry& e = t.entry();
+  e.view = PageView{};
+  start_entry_load(e);
+  notice_ = "Reloading " + e.url;
+}
+
+void Browser::tick() {
+  for (size_t ti = 0; ti < tabs_.size(); ++ti) {
+    Tab& tab = tabs_[ti];
+    for (size_t ei = 0; ei < tab.entries.size(); ++ei) {
+      HistoryEntry& e = tab.entries[ei];
+      if (!e.loading || e.job == nullptr) continue;
+      FetchResult fr;
+      if (!take_fetch(*e.job, fr)) continue;
+      e.job.reset();
+      e.loading = false;
+      e.doc = std::make_shared<const FetchResult>(std::move(fr));
+      e.view = PageView{};
+      if (ti != cur_ || ei != tab.hist) continue;  // background tab or old entry
+      const FetchResult& d = *e.doc;
+      if (d.ok) {
+        notice_ = "Loaded HTTP " + std::to_string(d.response.status) + " · " + std::to_string(d.response.body.size()) +
+                  " bytes";
+      } else {
+        notice_ = "Load failed: " + d.error.message;
+      }
+    }
+  }
+}
+
+int Browser::poll_timeout_ms() const {
+  for (const Tab& tab : tabs_) {
+    for (const HistoryEntry& e : tab.entries) {
+      if (e.loading && e.job != nullptr) return 25;
+    }
+  }
+  return -1;
 }
 
 void Browser::new_tab() {
   Tab t;
-  t.history.push_back(home_);
+  t.entries.emplace_back();
+  t.entries.back().url = home_;
   t.hist = 0;
-  t.views.emplace_back();
   const size_t pos = cur_ + 1;
   tabs_.insert(tabs_.begin() + static_cast<std::ptrdiff_t>(pos), std::move(t));
   cur_ = pos;
@@ -527,10 +744,10 @@ void Browser::reopen_tab() {
   if (closed_.empty()) return;
   Tab t = closed_.back();
   closed_.pop_back();
-  if (t.history.empty()) {
-    t.history.push_back(home_);
+  if (t.entries.empty()) {
+    t.entries.emplace_back();
+    t.entries.back().url = home_;
     t.hist = 0;
-    t.views.assign(1, PageView{});
   }
   const size_t pos = std::min(cur_ + 1, tabs_.size());
   tabs_.insert(tabs_.begin() + static_cast<std::ptrdiff_t>(pos), std::move(t));
@@ -1513,23 +1730,75 @@ std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& 
       blank();
       add("Press r to lock the page again.", p.page_accent);
     }
-  } else {
-    add(page_title_from_url(url), p.page_heading);
+  } else if (url.rfind("btui://", 0) == 0) {
+    add("Unknown internal page", p.page_heading);
     add(url, p.page_dim);
     blank();
-    if (url.rfind("btui://", 0) == 0) {
-      add("Unknown internal page.", p.page);
-      add("Try btui://newtab, btui://about or btui://capture.", p.page_dim);
-    } else {
-      add("Page rendering arrives in M2–M4 (HTTP client, HTML, layout).", p.page);
-      blank();
-      add("Working now: tabs, history, reload, address/search bar, settings.", p.page);
-      add("Arrows move the page cursor; click places it, drag selects and", p.page);
-      add("copies, the wheel scrolls.", p.page);
-      add("Use Alt-← / Alt-→ (or H / L) to move through this tab's history.", p.page_dim);
-    }
+    add("Try btui://newtab, btui://about or btui://capture.", p.page);
+  } else if (is_network_url(url)) {
+    append_loaded_page(lines, p, tab.entry());
+  } else {
+    add("This page can't be shown", p.page_heading);
+    add(url, p.page_dim);
+    blank();
+    add("btui opens http, https and btui:// addresses.", p.page);
   }
   return lines;
+}
+
+void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e) const {
+  auto add = [&](std::string text, const Style& st) { lines.push_back(PageLine{std::move(text), st}); };
+  auto blank = [&]() { lines.push_back(PageLine{std::string(), p.page}); };
+
+  if (e.doc == nullptr) {
+    // Still loading (or the load never started): show progress instead of a
+    // blank page. tick() swaps in the document as soon as it arrives.
+    add("Loading…", p.page_heading);
+    add(e.url, p.page_dim);
+    blank();
+    add("Fetching " + e.url, p.page);
+    add("The page fills in when the response arrives. Alt-← goes back.", p.page_dim);
+    return;
+  }
+
+  const FetchResult& d = *e.doc;
+  if (!d.ok) {
+    add("This page couldn't be loaded", p.page_heading);
+    add(e.url, p.page_dim);
+    blank();
+    add(d.error.message, p.page_strong);
+    blank();
+    add("Check the address and your connection, then press r to try again.", p.page_dim);
+    add("Alt-← / Alt-→ (or H / L) move through this tab's history.", p.page_dim);
+    return;
+  }
+
+  const net::Response& r = d.response;
+  const std::string final_url = r.url.serialize();
+  std::string head = "HTTP " + std::to_string(r.status);
+  if (!r.reason.empty()) head += " " + r.reason;
+  if (const std::string* ct = r.header("content-type"); ct != nullptr && !ct->empty()) head += " · " + *ct;
+  head += " · " + std::to_string(r.body.size()) + (r.body.size() == 1 ? " byte" : " bytes");
+  add(std::move(head), p.page_dim);
+  add(final_url, p.page_dim);
+  if (!e.url.empty() && final_url != e.url) add("requested: " + e.url, p.page_dim);
+  blank();
+
+  if (r.body.empty()) {
+    add("The server returned an empty body.", p.page_dim);
+    return;
+  }
+  constexpr size_t kMaxDocLines = 20000;
+  bool truncated = false;
+  const std::vector<std::string> body_lines = body_to_page_lines(r.body, layout_.page_tw, kMaxDocLines, truncated);
+  for (const std::string& ln : body_lines) {
+    if (ln.empty()) blank();
+    else add(ln, p.page);
+  }
+  if (truncated) {
+    blank();
+    add("… (response truncated for display)", p.page_dim);
+  }
 }
 
 void Browser::compute_menu_rect(Layout& l) {

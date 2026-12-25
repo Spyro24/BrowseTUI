@@ -1,0 +1,39 @@
+#pragma once
+
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include "net/error.hpp"
+#include "net/http1.hpp"
+
+namespace btui::app {
+
+// Outcome of one background fetch: either a full response or a network error.
+struct FetchResult {
+  bool ok = false;
+  net::Response response;  // valid when ok
+  net::Error error;        // valid when !ok
+};
+
+// One in-flight fetch, shared between the UI thread and the fetch thread.
+// The fetch thread fills result under mu and then sets done; the UI polls
+// done (never blocks) and takes the result once.
+struct LoadJob {
+  std::mutex mu;
+  bool done = false;
+  FetchResult result;
+};
+
+// Starts fetching url (http/https) on a detached background thread and returns
+// immediately. The job keeps itself alive until it finishes.
+std::shared_ptr<LoadJob> start_fetch(const std::string& url);
+
+// Non-blocking check for completion.
+bool fetch_done(LoadJob& job);
+
+// Moves the finished result into out. Returns false (and leaves out untouched)
+// while the fetch is still running.
+bool take_fetch(LoadJob& job, FetchResult& out);
+
+}  // namespace btui::app

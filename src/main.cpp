@@ -187,11 +187,12 @@ int main(int argc, char** argv) {
     const btui::term::WinSize cur = term.size();
     if (cur.cols != screen.width() || cur.rows != screen.height()) screen.resize(cur.cols, cur.rows);
 
+    browser.tick();
     browser.render(screen);
     screen.flush(STDOUT_FILENO);
 
     events.clear();
-    term.poll(events, -1);
+    term.poll(events, browser.poll_timeout_ms());
     for (const btui::term::Event& ev : events) {
       if (ev.type == btui::term::EventType::Resize) {
         const btui::term::WinSize s2 = term.size();

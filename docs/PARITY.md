@@ -44,7 +44,7 @@ Status values: `todo` · `partial` · `done`
 | MathML | linear text approximation | todo | v0.5 | documented approximation |
 | Download manager | complete | todo | v0.4 → v0.6 | |
 | History, bookmarks, find, zoom, reader mode | complete | todo | v0.4 | |
-| Tabs, session restore, crash recovery, tab search | complete | todo | v0.1 → v0.9 | tab groups tier 2 |
+| Tabs, session restore, crash recovery, tab search | complete | partial | v0.1 → v0.9 | tab bar, per-tab history, new/close/reopen tab work; session restore, crash recovery, tab search and tab groups later |
 | Private windows | complete | todo | v0.4 | |
 | Passwords & autofill | complete | todo | v0.7 | encrypted vault |
 | Extensions: unmodified Chrome & Firefox WebExtensions | compatibility host (chrome.*/browser.*, MV2+MV3) | todo | v0.11 (host v0.7) | measured by corpus harness → docs/EXTENSIONS.md; unsupported APIs named |
@@ -52,15 +52,15 @@ Status values: `todo` · `partial` · `done`
 | PDF writer & printing | real paged layout, print preview, system printer | todo | v0.11 | lp/CUPS, Windows spooler, "Save as PDF" |
 | Devtools: elements, console, debugger, network, storage, perf | complete | todo | v0.7 → v0.11 | HTTP/2/3 + WS frames, workers, heap, animation inspector |
 | Sync | self-hosted, E2EE | todo | v0.13 | no hosted service |
-| Networking: HTTP/1.1, HTTP/2 | complete | todo | v0.1 / v0.6 | |
+| Networking: HTTP/1.1, HTTP/2 | complete | partial | v0.1 / v0.6 | HTTP/1.1 GET client done (TLS + cert/hostname check, redirects, chunked, gzip/deflate, timeouts, caps, `--dump`); keep-alive pool, auth, ranges, brotli/zstd and HTTP/2 (v0.6) still open |
 | Networking: HTTP/3 + QUIC | complete | todo | v0.9 | requires OpenSSL ≥ 3.5 or own TLS 1.3 layer |
 | Networking: proxy (HTTP CONNECT, SOCKS5, PAC), DoH, cache | complete | todo | v0.5 → v0.8 | PAC evaluated with own JS engine |
-| Security: TLS, cert validation, HSTS | complete | todo | v0.2 → v0.7 | |
+| Security: TLS, cert validation, HSTS | complete | partial | v0.2 → v0.7 | TLS 1.2/1.3 with system roots (or `SSL_CERT_FILE`) and hostname/IP verification in the HTTP client; cert-error pages, HSTS/HTTPS-first and revocation later |
 | Security: SOP, CORS, CSP 3, mixed content, frame protections | complete | todo | v0.6 | |
 | Security: multi-process site isolation + sandbox | complete | todo | v0.6 → v0.7 | seccomp+namespaces on Linux, AppContainer+job objects on Windows |
 | Security: permissions, site-data manager, Clear-Site-Data | complete | todo | v0.6 / v0.7 | |
 | Privacy: tracking protection, 3rd-party cookie blocking, HTTPS-first, GPC/DNT | complete | todo | v0.7 | |
-| Shell: internal pages (btui://), settings, search engines, command palette, mouse | complete | todo | v0.4 | |
+| Shell: internal pages (btui://), settings, search engines, command palette, mouse | complete | partial | v0.4 | btui://newtab, about, capture; address/search bar; settings menu (search engine, theme, home, about); page cursor, mouse selection/copy, wheel, input-capture model; command palette and persistent settings later |
 | Accessibility: keyboard-only operation, themes, reduced motion | complete | todo | throughout | |
 | Platforms: Linux | complete | todo | v0.1 → v0.12 | primary platform |
 | Platforms: macOS | complete | todo | v0.9 | platform backend, packaging, CI |
