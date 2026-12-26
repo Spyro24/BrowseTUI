@@ -179,6 +179,8 @@ int main(int argc, char** argv) {
   }
 
   std::setlocale(LC_ALL, "");
+  // Keep numeric parsing/formatting locale-independent (UTF-8 text stays active).
+  std::setlocale(LC_NUMERIC, "C");
 
   btui::term::Terminal term;
   std::string terr;

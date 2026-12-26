@@ -44,6 +44,7 @@ add_executable(btui
   src/svg/svg.cpp
   src/image/png.cpp
   src/image/gif.cpp
+  src/image/jpeg.cpp
   src/image/decode.cpp
   src/image/art.cpp
   src/app/loader.cpp
@@ -96,6 +97,7 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
     src/svg/svg.cpp
     src/image/png.cpp
     src/image/gif.cpp
+  src/image/jpeg.cpp
     src/image/decode.cpp
     src/image/art.cpp
   )
@@ -130,6 +132,7 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
     src/svg/svg.cpp
     src/image/png.cpp
     src/image/gif.cpp
+  src/image/jpeg.cpp
     src/image/decode.cpp
     src/image/art.cpp
     src/term/screen.cpp

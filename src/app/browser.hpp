@@ -219,6 +219,7 @@ class Browser {
 
   // Page view: cursor, selection, scrolling, input capture.
   void page_clamp(PageView& v) const;
+  void page_keep_cursor_visible(PageView& v) const;
   void page_ensure_cursor_visible(PageView& v) const;
   void page_move_cursor(int dline, int dcol, bool extend);
   void page_move_line_edge(bool to_end, bool extend);

@@ -819,14 +819,21 @@ class Engine {
   }
 
   // ---------------------------------------------------------------- styles
-  ComputedStyle compute_style(const Node& el, const ComputedStyle& parent) const {
+  // cb_cols / cb_rows are the containing block dimensions for percentage
+  // values. cb_rows == -1 means the containing block height is indefinite
+  // (percentage heights then behave as auto). A negative default keeps the
+  // viewport fallback for callers without layout context.
+  ComputedStyle compute_style(const Node& el, const ComputedStyle& parent, int cb_cols = 0,
+                              int cb_rows = -2) const {
     ComputedStyle st = ua_style(el, parent);
     apply_presentational_hints(el, st, width_, viewport_rows_);
     CascadeContext ctx;
     ctx.parent = &parent;
     ctx.state = &match_state_;
-    ctx.percent_base_cols = std::max(1, width_);
-    ctx.percent_base_rows = std::max(1, viewport_rows_);
+    ctx.percent_base_cols = std::max(1, cb_cols > 0 ? cb_cols : width_);
+    ctx.percent_base_rows = cb_rows == -2 ? std::max(1, viewport_rows_) : cb_rows;
+    ctx.viewport_cols = std::max(1, width_);
+    ctx.viewport_rows = std::max(1, viewport_rows_);
     ctx.prefers_dark = media_.prefers_dark;
     const std::string* style_attr = el.attr("style");
     sheet_.apply_cascade(el, st, ctx, style_attr != nullptr ? std::string_view(*style_attr) : std::string_view());
@@ -901,6 +908,7 @@ class Engine {
   // ---------------------------------------------------- inline item helpers
   void push_text(std::string text, const term::Style& st, int link, int control, bool widget, bool field) {
     if (text.empty()) return;
+    if (link < 0 && control < 0) link = cur_link_;
     InlineItem it;
     it.kind = InlineItem::Kind::Text;
     it.text = std::move(text);
@@ -914,6 +922,7 @@ class Engine {
 
   void push_atom(std::string text, const term::Style& st, int link, int control, bool widget, bool field, bool caret = false) {
     if (text.empty()) return;
+    if (link < 0 && control < 0) link = cur_link_;
     InlineItem it;
     it.kind = InlineItem::Kind::Atom;
     it.text = std::move(text);
@@ -1492,6 +1501,8 @@ class Engine {
     ctx.state = &match_state_;
     ctx.percent_base_cols = std::max(1, width_);
     ctx.percent_base_rows = std::max(1, viewport_rows_);
+    ctx.viewport_cols = std::max(1, width_);
+    ctx.viewport_rows = std::max(1, viewport_rows_);
     ctx.prefers_dark = media_.prefers_dark;
     sheet_.apply_pseudo(el, gst, pe, ctx);
     return gst;
@@ -1519,14 +1530,40 @@ class Engine {
         std::string s;
         while (i < c.size() && c[i] != q) {
           if (c[i] == '\\' && i + 1 < c.size()) {
-            const char e = c[i + 1];
-            if (e == 'A' || e == 'a') {
-              s.push_back(' ');
-              i += 2;
+            ++i;
+            const char e = c[i];
+            if (e == '\n' || e == '\f' || e == '\r') {
+              // Escaped newline: line continuation inside a CSS string.
+              ++i;
+              if (e == '\r' && i < c.size() && c[i] == '\n') ++i;
               continue;
             }
-            s.push_back(e);
-            i += 2;
+            auto hexval = [](char h) -> int {
+              if (h >= '0' && h <= '9') return h - '0';
+              if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+              if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+              return -1;
+            };
+            if (hexval(e) >= 0) {
+              // CSS escape: up to six hex digits, one following whitespace
+              // consumed. \a0 is U+00A0, \a is a line feed.
+              char32_t cp = 0;
+              int digits = 0;
+              while (i < c.size() && digits < 6 && hexval(c[i]) >= 0) {
+                cp = cp * 16 + static_cast<char32_t>(hexval(c[i]));
+                ++i;
+                ++digits;
+              }
+              if (i < c.size() && (c[i] == ' ' || c[i] == '\t' || c[i] == '\n' || c[i] == '\r' || c[i] == '\f')) {
+                const char ws = c[i++];
+                if (ws == '\r' && i < c.size() && c[i] == '\n') ++i;
+              }
+              if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+              term::append_utf8(s, cp);
+              continue;
+            }
+            term::append_utf8(s, static_cast<unsigned char>(e));
+            ++i;
             continue;
           }
           s.push_back(c[i++]);
@@ -1692,6 +1729,10 @@ class Engine {
     const bool br = st.border_right.visible();
     const bool bt = st.border_top.visible();
     const bool bb = st.border_bottom.visible();
+    const bool bl_paint = st.border_left.painted();
+    const bool br_paint = st.border_right.painted();
+    const bool bt_paint = st.border_top.painted();
+    const bool bb_paint = st.border_bottom.painted();
     const int pad_h = pad_l + pad_r + (bl ? 1 : 0) + (br ? 1 : 0);
     const int total_w = content_w + pad_h;
     const bool own_bg = st.own_bg && st.bg.v >= 0;
@@ -1715,17 +1756,28 @@ class Engine {
                                                              (static_cast<double>(st.aspect_w) * 16.0))));
       if (st.box_sizing == BoxSizing::BorderBox) target_h = std::max(0, target_h - pad_t - pad_b - (bt ? 1 : 0) - (bb ? 1 : 0));
     }
-    if (st.min_height > 0 && (target_h < 0 || target_h < st.min_height)) target_h = st.min_height;
+    auto content_height = [&](int outer_h) {
+      if (st.box_sizing == BoxSizing::BorderBox) {
+        return std::max(0, outer_h - pad_t - pad_b - (bt ? 1 : 0) - (bb ? 1 : 0));
+      }
+      return std::max(0, outer_h);
+    };
+    if (st.min_height > 0) {
+      const int min_h = content_height(st.min_height);
+      if (target_h >= 0) target_h = std::max(target_h, min_h);
+      else if (min_h > static_cast<int>(content.size())) target_h = min_h;
+    }
     if (st.max_height >= 0) {
+      const int max_h = content_height(st.max_height);
       if (target_h < 0) {
-        if (static_cast<int>(content.size()) > st.max_height) target_h = st.max_height;
-      } else if (target_h > st.max_height) {
-        target_h = st.max_height;
+        if (static_cast<int>(content.size()) > max_h) target_h = max_h;
+      } else if (target_h > max_h) {
+        target_h = max_h;
       }
     }
     const bool clip_y = st.overflow_y != Overflow::Visible || st.overflow_x != Overflow::Visible;
     const bool simple_box = !bl && !br && !bt && !bb && pad_l == 0 && pad_r == 0 && pad_t == 0 && pad_b == 0 &&
-                            !own_bg && target_h < 0 && !clip_y && !st.outline.visible();
+                            !own_bg && target_h < 0 && !clip_y && !st.outline.painted();
     if (simple_box) return content;
     if (st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible) {
       for (PageLine& ln : content) clip_line_cells(ln, content_w, st.text_ellipsis);
@@ -1735,39 +1787,48 @@ class Engine {
     }
     const int content_rows = target_h >= 0 ? target_h : static_cast<int>(content.size());
 
-    auto make_border_row = [&](const BorderSide& side, bool top) -> PageLine {
+    auto make_border_row = [&](const BorderSide& side, bool top, bool paint) -> PageLine {
       PageLine row;
       if (total_w <= 0) return row;
       PageRun r;
-      r.style = border_style(side, st);
-      if (own_bg) r.style.bg = st.bg;
-      std::string s;
-      for (int x = 0; x < total_w; ++x) {
-        char32_t ch = U'\x2500';
-        if (top) {
-          if (x == 0 && bl) ch = U'\x250C';
-          else if (x == total_w - 1 && br) ch = U'\x2510';
-        } else {
-          if (x == 0 && bl) ch = U'\x2514';
-          else if (x == total_w - 1 && br) ch = U'\x2518';
+      if (paint) {
+        r.style = border_style(side, st);
+        if (own_bg) r.style.bg = st.bg;
+        std::string s;
+        for (int x = 0; x < total_w; ++x) {
+          char32_t ch = U'\x2500';
+          if (top) {
+            if (x == 0 && bl_paint) ch = U'\x250C';
+            else if (x == total_w - 1 && br_paint) ch = U'\x2510';
+          } else {
+            if (x == 0 && bl_paint) ch = U'\x2514';
+            else if (x == total_w - 1 && br_paint) ch = U'\x2518';
+          }
+          term::append_utf8(s, ch);
         }
-        term::append_utf8(s, ch);
+        r.text = std::move(s);
+      } else {
+        r.style = space_style;
+        r.text.assign(static_cast<size_t>(total_w), ' ');
       }
-      r.text = std::move(s);
       row.runs.push_back(std::move(r));
       return row;
     };
 
     std::vector<PageLine> out;
-    if (bt) out.push_back(make_border_row(st.border_top, true));
+    if (bt) out.push_back(make_border_row(st.border_top, true, bt_paint));
     const int interior_rows = pad_t + content_rows + pad_b;
     for (int ri = 0; ri < interior_rows; ++ri) {
       PageLine line;
       if (bl) {
         PageRun r;
-        r.text = "\xE2\x94\x82";
-        r.style = border_style(st.border_left, st);
-        if (own_bg) r.style.bg = st.bg;
+        r.text = bl_paint ? "\xE2\x94\x82" : " ";
+        if (bl_paint) {
+          r.style = border_style(st.border_left, st);
+          if (own_bg) r.style.bg = st.bg;
+        } else {
+          r.style = space_style;
+        }
         add_run_pl(line, r);
       }
       if (pad_l > 0) {
@@ -1796,14 +1857,18 @@ class Engine {
       }
       if (br) {
         PageRun r;
-        r.text = "\xE2\x94\x82";
-        r.style = border_style(st.border_right, st);
-        if (own_bg) r.style.bg = st.bg;
+        r.text = br_paint ? "\xE2\x94\x82" : " ";
+        if (br_paint) {
+          r.style = border_style(st.border_right, st);
+          if (own_bg) r.style.bg = st.bg;
+        } else {
+          r.style = space_style;
+        }
         add_run_pl(line, r);
       }
       out.push_back(std::move(line));
     }
-    if (bb) out.push_back(make_border_row(st.border_bottom, false));
+    if (bb) out.push_back(make_border_row(st.border_bottom, false, bb_paint));
     // Visible overflow keeps painting content beyond a fixed/max height, but
     // the box border and background still stop at the box height.
     if (!clip_y && target_h >= 0 && static_cast<int>(content.size()) > target_h) {
@@ -1821,7 +1886,7 @@ class Engine {
         out.push_back(std::move(over));
       }
     }
-    if (st.outline.visible() && total_w > 0 && !out.empty()) {
+    if (st.outline.painted() && total_w > 0 && !out.empty()) {
       const term::Style os = border_style(st.outline, st);
       auto outline_row = [&](bool top) {
         PageLine row;
@@ -2108,7 +2173,90 @@ class Engine {
     ComputedStyle cs;
   };
 
-  void collect_flex_items(const Node* n, const ComputedStyle& pst, int depth, std::vector<FlexItem>& out) const {
+  // Style for an anonymous flex/grid item generated from a text node: it
+  // inherits typography but none of the parent's box geometry or borders.
+  static ComputedStyle anonymous_item_style(const ComputedStyle& pst) {
+    ComputedStyle s = pst;
+    s.display = Display::Inline;
+    s.indent = 0;
+    s.margin_left = 0;
+    s.margin_right = 0;
+    s.padding_left = 0;
+    s.padding_right = 0;
+    s.text_indent = 0;
+    s.margin_before = 0;
+    s.margin_after = 0;
+    s.padding_top = 0;
+    s.padding_bottom = 0;
+    s.margin_left_auto = false;
+    s.margin_right_auto = false;
+    s.margin_top_auto = false;
+    s.margin_bottom_auto = false;
+    s.width = -1;
+    s.height = -1;
+    s.min_width = 0;
+    s.max_width = -1;
+    s.min_height = 0;
+    s.max_height = -1;
+    s.box_sizing = BoxSizing::ContentBox;
+    s.aspect_w = 0;
+    s.aspect_h = 0;
+    s.border_top = BorderSide{};
+    s.border_right = BorderSide{};
+    s.border_bottom = BorderSide{};
+    s.border_left = BorderSide{};
+    s.outline = BorderSide{};
+    s.outline_offset = 0;
+    s.position = Position::Static;
+    s.top = s.right = s.bottom = s.left = 0;
+    s.has_top = s.has_right = s.has_bottom = s.has_left = false;
+    s.float_mode = FloatMode::None;
+    s.clear_mode = ClearMode::None;
+    s.z_index = 0;
+    s.z_index_auto = true;
+    s.overflow_x = Overflow::Visible;
+    s.overflow_y = Overflow::Visible;
+    s.text_ellipsis = false;
+    s.flex_direction = FlexDirection::Row;
+    s.flex_wrap = FlexWrap::NoWrap;
+    s.justify_content = JustifyContent::FlexStart;
+    s.align_items = AlignItems::Stretch;
+    s.align_content = AlignContent::Stretch;
+    s.align_self = SelfAlign::Auto;
+    s.justify_self = SelfAlign::Auto;
+    s.justify_items = SelfAlign::Stretch;
+    s.flex_grow = 0.0;
+    s.flex_shrink = 1.0;
+    s.flex_basis_auto = true;
+    s.flex_basis = 0;
+    s.order = 0;
+    s.row_gap = 0;
+    s.column_gap = 0;
+    s.grid_columns = GridTemplate{};
+    s.grid_rows = GridTemplate{};
+    s.grid_auto_columns = GridTrack{};
+    s.grid_auto_rows = GridTrack{};
+    s.grid_auto_flow = GridAutoFlow::Row;
+    s.border_collapse = false;
+    s.border_spacing_x = 1;
+    s.border_spacing_y = 0;
+    s.border_spacing_explicit = false;
+    s.caption_bottom = false;
+    s.table_fixed = false;
+    s.empty_cells_hide = false;
+    s.own_bg = false;
+    s.bg = term::Color{-1};
+    s.column_count = -1;
+    s.column_width = -1;
+    s.column_gap_explicit = false;
+    s.column_span_all = false;
+    s.translate_x = 0;
+    s.translate_y = 0;
+    return s;
+  }
+
+  void collect_flex_items(const Node* n, const ComputedStyle& pst, int depth, std::vector<FlexItem>& out,
+                          int cb_cols, int cb_rows) const {
     if (n == nullptr || depth > kMaxDepth) return;
     for (const auto& ch : n->children) {
       if (!ch) continue;
@@ -2121,14 +2269,15 @@ class Engine {
         if (!any && !pst.pre_space) continue;
         FlexItem it;
         it.text_node = ch.get();
-        it.cs = pst;
-        it.cs.display = Display::Inline;
+        it.cs = anonymous_item_style(pst);
         out.push_back(std::move(it));
       } else if (ch->type == NodeType::Element) {
-        ComputedStyle cs = compute_style(*ch, pst);
+        ComputedStyle cs = compute_style(*ch, pst, cb_cols, cb_rows);
         if (cs.display == Display::None) continue;
+        // Out-of-flow children of flex/grid containers are not flex/grid items.
+        if (cs.position == Position::Absolute || cs.position == Position::Fixed) continue;
         if (cs.display == Display::Contents) {
-          collect_flex_items(ch.get(), cs, depth + 1, out);
+          collect_flex_items(ch.get(), cs, depth + 1, out, cb_cols, cb_rows);
           continue;
         }
         FlexItem it;
@@ -2254,7 +2403,7 @@ class Engine {
       it.cs.display = Display::Inline;
       items.push_back(std::move(it));
     }
-    collect_flex_items(n, st, depth + 1, items);
+    collect_flex_items(n, st, depth + 1, items, content_w, st.height >= 0 ? st.height : -1);
     if (generated_text(*n, st, PseudoElement::After, gtext, gst)) {
       FlexItem it;
       it.generated = gtext;
@@ -2564,7 +2713,7 @@ class Engine {
     if (depth > kMaxDepth) return result;
     content_w = std::max(1, content_w);
     std::vector<FlexItem> items;
-    collect_flex_items(n, st, depth + 1, items);
+    collect_flex_items(n, st, depth + 1, items, content_w, st.height >= 0 ? st.height : -1);
     if (items.empty()) return result;
     std::stable_sort(items.begin(), items.end(), [](const FlexItem& a, const FlexItem& b) { return a.cs.order < b.cs.order; });
     const int col_gap = std::max(0, st.column_gap);
@@ -2808,70 +2957,107 @@ class Engine {
     // Column widths.
     std::vector<int> col_w(static_cast<size_t>(ncols), 1);
     std::vector<int> col_min(static_cast<size_t>(ncols), 1);
+    std::vector<int> col_max(static_cast<size_t>(ncols), -1);  // -1 = unbounded
     std::vector<double> col_fr(static_cast<size_t>(ncols), 0.0);
-    std::vector<bool> col_auto(static_cast<size_t>(ncols), true);
-    int fixed_sum = 0;
+    std::vector<bool> col_auto(static_cast<size_t>(ncols), false);
+    std::vector<bool> col_content(static_cast<size_t>(ncols), false);
     double fr_sum = 0;
+    auto resolve_track_cells = [&](GridTrack::Kind kind, double value) -> double {
+      if (kind == GridTrack::Kind::Fixed) return value;
+      if (kind == GridTrack::Kind::Percent) return value * content_w / 100.0;
+      return 0.0;
+    };
     for (int c = 0; c < ncols; ++c) {
       GridTrack tr;
       if (c < static_cast<int>(col_tracks.size())) tr = col_tracks[static_cast<size_t>(c)];
       else tr = st.grid_auto_columns;
+      const size_t ci = static_cast<size_t>(c);
       if (tr.kind == GridTrack::Kind::Fixed) {
-        col_w[static_cast<size_t>(c)] = std::max(1, static_cast<int>(std::lround(tr.value)));
-        col_auto[static_cast<size_t>(c)] = false;
+        col_w[ci] = std::max(1, static_cast<int>(std::lround(tr.value)));
       } else if (tr.kind == GridTrack::Kind::Percent) {
-        col_w[static_cast<size_t>(c)] = std::max(1, static_cast<int>(std::lround(tr.value * content_w / 100.0)));
-        col_auto[static_cast<size_t>(c)] = false;
+        col_w[ci] = std::max(1, static_cast<int>(std::lround(tr.value * content_w / 100.0)));
       } else if (tr.kind == GridTrack::Kind::Fraction) {
-        col_fr[static_cast<size_t>(c)] = std::max(0.0, tr.value);
-        fr_sum += col_fr[static_cast<size_t>(c)];
-        col_w[static_cast<size_t>(c)] = 0;
-        col_auto[static_cast<size_t>(c)] = false;
+        col_fr[ci] = std::max(0.0, tr.value);
+        fr_sum += col_fr[ci];
+        col_w[ci] = 0;
+      } else if (tr.kind == GridTrack::Kind::MinContent || tr.kind == GridTrack::Kind::MaxContent) {
+        col_content[ci] = true;
+        col_w[ci] = 1;
+      } else if (tr.kind == GridTrack::Kind::Auto) {
+        col_auto[ci] = true;
       } else if (tr.kind == GridTrack::Kind::MinMax && tr.max_kind == GridTrack::Kind::Fraction) {
-        double min_px = 0;
-        if (tr.min_kind == GridTrack::Kind::Fixed) min_px = tr.min_value;
-        else if (tr.min_kind == GridTrack::Kind::Percent) min_px = tr.min_value * content_w / 100.0;
-        col_min[static_cast<size_t>(c)] = std::max(1, static_cast<int>(std::lround(min_px)));
-        col_w[static_cast<size_t>(c)] = 0;
-        col_fr[static_cast<size_t>(c)] = std::max(0.0, tr.max_value);
-        fr_sum += col_fr[static_cast<size_t>(c)];
-        col_auto[static_cast<size_t>(c)] = false;
+        const double min_px = resolve_track_cells(tr.min_kind, tr.min_value);
+        col_min[ci] = std::max(1, static_cast<int>(std::lround(min_px)));
+        col_w[ci] = 0;
+        col_fr[ci] = std::max(0.0, tr.max_value);
+        fr_sum += col_fr[ci];
       } else if (tr.kind == GridTrack::Kind::MinMax) {
-        double base = 0;
-        if (tr.min_kind == GridTrack::Kind::Fixed) base = tr.min_value;
-        else if (tr.min_kind == GridTrack::Kind::Percent) base = tr.min_value * content_w / 100.0;
-        else if (tr.max_kind == GridTrack::Kind::Fixed) base = tr.max_value;
-        col_w[static_cast<size_t>(c)] = std::max(1, static_cast<int>(std::lround(base)));
-        col_min[static_cast<size_t>(c)] = col_w[static_cast<size_t>(c)];
-        col_auto[static_cast<size_t>(c)] = base <= 0;
-      }
-      if (col_auto[static_cast<size_t>(c)]) col_w[static_cast<size_t>(c)] = 1;
-      if (!col_auto[static_cast<size_t>(c)]) fixed_sum += col_w[static_cast<size_t>(c)];
-    }
-    for (size_t i = 0; i < items.size(); ++i) {
-      const GridPlace& pl = places[i];
-      int auto_count = 0;
-      for (int c = pl.col; c < pl.col + pl.col_span && c < ncols; ++c) {
-        if (col_auto[static_cast<size_t>(c)]) ++auto_count;
-      }
-      if (auto_count == 0) continue;
-      const int need = preferred_outer_width(items[i], depth, content_w);
-      int fixed_in_span = 0;
-      for (int c = pl.col; c < pl.col + pl.col_span && c < ncols; ++c) {
-        if (!col_auto[static_cast<size_t>(c)]) fixed_in_span += col_w[static_cast<size_t>(c)];
-      }
-      const int want_auto = std::max(1, (need - fixed_in_span - col_gap * (pl.col_span - 1)) / auto_count);
-      for (int c = pl.col; c < pl.col + pl.col_span && c < ncols; ++c) {
-        if (col_auto[static_cast<size_t>(c)]) {
-          col_w[static_cast<size_t>(c)] = std::max(col_w[static_cast<size_t>(c)], want_auto);
+        const double min_px = resolve_track_cells(tr.min_kind, tr.min_value);
+        const int min_cells = std::max(0, static_cast<int>(std::lround(min_px)));
+        if (tr.max_kind == GridTrack::Kind::Fixed || tr.max_kind == GridTrack::Kind::Percent) {
+          const double max_px = resolve_track_cells(tr.max_kind, tr.max_value);
+          const int max_cells = std::max(min_cells, static_cast<int>(std::lround(max_px)));
+          col_w[ci] = min_cells;
+          col_min[ci] = std::max(1, min_cells);
+          col_max[ci] = max_cells;
+        } else if (tr.max_kind == GridTrack::Kind::MinContent) {
+          col_content[ci] = true;
+          col_w[ci] = std::max(1, min_cells);
+          col_min[ci] = std::max(1, min_cells);
+        } else {
+          col_auto[ci] = true;
+          col_w[ci] = std::max(1, min_cells);
+          col_min[ci] = std::max(1, min_cells);
         }
       }
     }
-    int sum_non_auto = fixed_sum;
-    for (int c = 0; c < ncols; ++c) {
-      if (col_auto[static_cast<size_t>(c)]) sum_non_auto += col_w[static_cast<size_t>(c)];
+    for (size_t i = 0; i < items.size(); ++i) {
+      const GridPlace& pl = places[i];
+      int content_tracks = 0;
+      for (int c = pl.col; c < pl.col + pl.col_span && c < ncols; ++c) {
+        const size_t ci = static_cast<size_t>(c);
+        if (col_auto[ci] || col_content[ci]) ++content_tracks;
+      }
+      if (content_tracks == 0) continue;
+      const int need = preferred_outer_width(items[i], depth, content_w);
+      int fixed_in_span = 0;
+      for (int c = pl.col; c < pl.col + pl.col_span && c < ncols; ++c) {
+        const size_t ci = static_cast<size_t>(c);
+        if (!col_auto[ci] && !col_content[ci]) fixed_in_span += col_w[ci];
+      }
+      const int want = std::max(1, (need - fixed_in_span - col_gap * (pl.col_span - 1)) / content_tracks);
+      for (int c = pl.col; c < pl.col + pl.col_span && c < ncols; ++c) {
+        const size_t ci = static_cast<size_t>(c);
+        if (col_auto[ci] || col_content[ci]) col_w[ci] = std::max(col_w[ci], want);
+      }
     }
+    int sum_non_auto = 0;
+    for (int c = 0; c < ncols; ++c) sum_non_auto += col_w[static_cast<size_t>(c)];
     const int gaps_w = col_gap * (ncols - 1);
+    // Grow max-bounded minmax() tracks up to their limits before flexible
+    // tracks or auto stretching consume the remaining space.
+    int bounded_free = content_w - sum_non_auto - gaps_w;
+    while (bounded_free > 0) {
+      int active = 0;
+      for (int c = 0; c < ncols; ++c) {
+        const size_t ci = static_cast<size_t>(c);
+        if (col_max[ci] >= 0 && col_w[ci] < col_max[ci]) ++active;
+      }
+      if (active == 0) break;
+      const int share = std::max(1, bounded_free / active);
+      bool grew = false;
+      for (int c = 0; c < ncols && bounded_free > 0; ++c) {
+        const size_t ci = static_cast<size_t>(c);
+        if (col_max[ci] < 0 || col_w[ci] >= col_max[ci]) continue;
+        const int add = std::min({share, bounded_free, col_max[ci] - col_w[ci]});
+        if (add <= 0) continue;
+        col_w[ci] += add;
+        sum_non_auto += add;
+        bounded_free -= add;
+        grew = true;
+      }
+      if (!grew) break;
+    }
     if (fr_sum > 0) {
       const int avail_for_fr = std::max(0, content_w - sum_non_auto - gaps_w);
       std::vector<int> active;
@@ -3112,7 +3298,8 @@ class Engine {
 
   // Draws character art for an image as a block at the current flow position,
   // honouring the flow's text alignment (e.g. inside <center>).
-  void render_image_art(const image::Image& img, const ComputedStyle& st, int disp_w = 0, int disp_h = 0) {
+  void render_image_art(const image::Image& img, const ComputedStyle& st, int disp_w = 0, int disp_h = 0,
+                        bool allow_inline = false) {
     const Flow f = cur_flow_;
     image::ArtSpec spec;
     spec.max_cols = std::max(1, f.avail);
@@ -3122,8 +3309,30 @@ class Engine {
     spec.disp_h = disp_h;
     const image::Art art = image::render_ascii(img, spec);
     if (art.empty()) return;
-    flush();
     const term::Style base = run_style(st);
+    if (allow_inline && art.rows == 1) {
+      // A one-line image (small icons, badges) stays in the inline flow so
+      // surrounding text continues on the same line.
+      for (int x = 0; x < art.cols;) {
+        const image::ArtCell& c0 = art.at(x, 0);
+        int xe = x + 1;
+        while (xe < art.cols) {
+          const image::ArtCell& c1 = art.at(xe, 0);
+          if (c1.ch != c0.ch || c1.fg.v != c0.fg.v || c1.bg.v != c0.bg.v) break;
+          ++xe;
+        }
+        term::Style rs = base;
+        if (c0.fg.v >= 0) rs.fg = c0.fg;
+        if (c0.bg.v >= 0) rs.bg = c0.bg;
+        std::string text;
+        text.reserve(static_cast<size_t>(xe - x) * 3);
+        for (int k = x; k < xe; ++k) term::append_utf8(text, c0.ch);
+        push_atom(std::move(text), rs, -1, -1, false, false);
+        x = xe;
+      }
+      return;
+    }
+    flush();
     int offset = 0;
     if (f.align == TextAlign::Center) offset = std::max(0, (f.avail - art.cols) / 2);
     else if (f.align == TextAlign::Right) offset = std::max(0, f.avail - art.cols);
@@ -3175,12 +3384,28 @@ class Engine {
     return any ? std::min(n, 100000) : 0;
   }
 
+  static bool block_display(Display d) {
+    return d == Display::Block || d == Display::ListItem || d == Display::Table ||
+           d == Display::TableCaption || d == Display::Flex || d == Display::Grid || d == Display::FlowRoot;
+  }
+
   void render_image(const Node* el, const ComputedStyle& st) {
+    const bool block = block_display(st.display);
+    if (block) flush();
+    struct BlockEnd {
+      Engine* e;
+      bool active;
+      ~BlockEnd() {
+        if (active) e->flush();
+      }
+    } block_end{this, block};
     // HTML: the width/height attributes give the display size in CSS pixels;
     // with only one of them the other follows the image's aspect ratio.
     const auto display_size = [&](const image::Image& img, int& dw, int& dh) {
       dw = px_dim_attr(el, "width");
       dh = px_dim_attr(el, "height");
+      if (st.width >= 0) dw = st.width * (cell_px_.w > 0 ? cell_px_.w : 8);
+      if (st.height >= 0) dh = st.height * (cell_px_.h > 0 ? cell_px_.h : 18);
       if (img.width <= 0 || img.height <= 0) return;
       if (dw > 0 && dh == 0) {
         dh = std::max(1, static_cast<int>(std::lround(static_cast<double>(dw) * img.height / img.width)));
@@ -3199,7 +3424,7 @@ class Engine {
             if (image::decode_image_data_uri(sv, img, err)) {
               int dw = 0, dh = 0;
               display_size(img, dw, dh);
-              render_image_art(img, st, dw, dh);
+              render_image_art(img, st, dw, dh, !block);
               return;
             }
           }
@@ -3213,7 +3438,7 @@ class Engine {
             if (it != images_->end() && it->second.image != nullptr && !it->second.image->empty()) {
               int dw = 0, dh = 0;
               display_size(*it->second.image, dw, dh);
-              render_image_art(*it->second.image, st, dw, dh);
+              render_image_art(*it->second.image, st, dw, dh, !block);
               return;
             }
           }
@@ -3223,6 +3448,55 @@ class Engine {
     const std::string* alt = el->attr("alt");
     if (alt == nullptr || alt->empty() || !st.visible) return;
     push_atom("[" + collapse_ws(*alt) + "]", run_style(st), -1, -1, false, false);
+  }
+
+  // A video (or other media placeholder): draws the poster image when it
+  // could be fetched and decoded, otherwise a compact label.
+  void render_video(const Node* el, const ComputedStyle& st) {
+    const bool block = block_display(st.display);
+    if (block) flush();
+    struct BlockEnd {
+      Engine* e;
+      bool active;
+      ~BlockEnd() {
+        if (active) e->flush();
+      }
+    } block_end{this, block};
+    if (st.visible) {
+      if (const std::string* poster = el->attr("poster"); poster != nullptr && !poster->empty()) {
+        const std::string_view sv = trim_view(*poster);
+        std::string resolved;
+        if (sv.size() >= 5 && iequals(sv.substr(0, 5), "data:")) {
+          resolved = std::string(sv);
+        } else if (base_ok_) {
+          if (const auto u = net::parse_url(sv, &base_obj_); u && u->is_http()) resolved = u->serialize();
+        }
+        if (!resolved.empty()) {
+          image::Image local;
+          const image::Image* img = nullptr;
+          if (resolved.rfind("data:", 0) == 0) {
+            std::string err;
+            if (resolved.size() <= 8u * 1024u * 1024u && image::decode_image_data_uri(resolved, local, err)) img = &local;
+          } else if (images_ != nullptr) {
+            const auto it = images_->find(resolved);
+            if (it != images_->end() && it->second.image != nullptr && !it->second.image->empty()) img = it->second.image.get();
+          }
+          if (img != nullptr) {
+            int dw = px_dim_attr(el, "width");
+            int dh = px_dim_attr(el, "height");
+            if (st.width >= 0) dw = st.width * (cell_px_.w > 0 ? cell_px_.w : 8);
+            if (st.height >= 0) dh = st.height * (cell_px_.h > 0 ? cell_px_.h : 18);
+            if (img->width > 0 && img->height > 0) {
+              if (dw > 0 && dh == 0) dh = std::max(1, static_cast<int>(std::lround(static_cast<double>(dw) * img->height / img->width)));
+              else if (dh > 0 && dw == 0) dw = std::max(1, static_cast<int>(std::lround(static_cast<double>(dh) * img->width / img->height)));
+            }
+            render_image_art(*img, st, dw, dh);
+            return;
+          }
+        }
+      }
+    }
+    push_atom("[video]", run_style(st), -1, -1, false, false);
   }
 
   void render_hr(const ComputedStyle& st, const Flow& flow) {
@@ -3830,6 +4104,16 @@ class Engine {
       if (child->type != NodeType::Element) continue;
       ComputedStyle cs = compute_style(*child, st);
       if (cs.display == Display::None) continue;
+      if (child->ns == Namespace::Html && child->name == "li" && cs.display == Display::Inline) {
+        // Inline list items (hlist navbars) flow together on one line and
+        // have no list marker; their ::before/::after separators still apply.
+        std::string gtext;
+        ComputedStyle gst;
+        if (generated_text(*child, cs, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
+        walk_children(child, cs, depth + 1);
+        if (generated_text(*child, cs, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+        continue;
+      }
       if (child->ns == Namespace::Html && (cs.display == Display::ListItem || child->name == "li")) {
         if (const std::string* lv = child->attr("value"); lv != nullptr) {
           bool ok = !lv->empty();
@@ -3868,6 +4152,11 @@ class Engine {
         } else if (mst.list_style_explicit) {
           marker = marker_for_type(mst.list_type, ordinal);
         }
+        if (cs.float_mode != FloatMode::None && cs.position != Position::Absolute &&
+            cs.position != Position::Fixed) {
+          render_float_list_item(child, cs, st, parent_flow, depth, 0, marker, mst);
+          continue;
+        }
         Flow pf = parent_flow;
         pf.base = parent_flow.base;  // render_list_item_block computes columns from marker_col
         pf.avail = parent_flow.avail;
@@ -3890,6 +4179,102 @@ class Engine {
   }
 
   // ---------------------------------------------------------------- tables
+  // Approximate width of generated ::before/::after content, used when
+  // shrinking inline-block boxes (e.g. nowrap navbars with li separators).
+  int estimate_pseudo_width(const Node* n, const ComputedStyle& st, PseudoElement pe, int depth) const {
+    if (n == nullptr || !sheet_.has_pseudo_rules(pe)) return 0;
+    ComputedStyle gst = pseudo_style(*n, st, pe);
+    if (!gst.has_content || gst.display == Display::None || !gst.visible) return 0;
+    const std::string& c = gst.content;
+    std::string text;
+    size_t i = 0;
+    auto hexval = [](char h) -> int {
+      if (h >= '0' && h <= '9') return h - '0';
+      if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+      if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+      return -1;
+    };
+    while (i < c.size()) {
+      while (i < c.size() && is_space(c[i])) ++i;
+      if (i >= c.size()) break;
+      if (c[i] == '"' || c[i] == '\'') {
+        const char q = c[i++];
+        while (i < c.size() && c[i] != q) {
+          if (c[i] == '\\' && i + 1 < c.size()) {
+            ++i;
+            const char e = c[i];
+            if (e == '\n' || e == '\f' || e == '\r') {
+              ++i;
+              if (e == '\r' && i < c.size() && c[i] == '\n') ++i;
+              continue;
+            }
+            if (hexval(e) >= 0) {
+              char32_t cp = 0;
+              int digits = 0;
+              while (i < c.size() && digits < 6 && hexval(c[i]) >= 0) {
+                cp = cp * 16 + static_cast<char32_t>(hexval(c[i]));
+                ++i;
+                ++digits;
+              }
+              if (i < c.size() && (c[i] == ' ' || c[i] == '\t' || c[i] == '\n' || c[i] == '\r' || c[i] == '\f')) {
+                const char ws = c[i++];
+                if (ws == '\r' && i < c.size() && c[i] == '\n') ++i;
+              }
+              if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+              term::append_utf8(text, cp);
+              continue;
+            }
+            term::append_utf8(text, static_cast<unsigned char>(e));
+            ++i;
+            continue;
+          }
+          text.push_back(c[i++]);
+        }
+        if (i < c.size()) ++i;
+        continue;
+      }
+      std::string ident;
+      if (!detail::read_css_ident(c, i, ident)) {
+        ++i;
+        continue;
+      }
+      if (i < c.size() && c[i] == '(') {
+        size_t j = i + 1;
+        int depth_paren = 1;
+        char q = 0;
+        while (j < c.size() && depth_paren > 0) {
+          const char d = c[j];
+          if (q != 0) {
+            if (d == '\\') ++j;
+            else if (d == q) q = 0;
+          } else if (d == '"' || d == '\'') {
+            q = d;
+          } else if (d == '(') {
+            ++depth_paren;
+          } else if (d == ')') {
+            --depth_paren;
+            if (depth_paren == 0) break;
+          }
+          ++j;
+        }
+        const std::string_view arg = std::string_view(c).substr(i + 1, j > i + 1 ? j - i - 1 : 0);
+        const std::string ilo = detail::lower_str(ident);
+        if (ilo == "attr") {
+          const std::string_view an = detail::trim_sv(arg);
+          if (const std::string* v = n->attr(an)) text += *v;
+        } else if (ilo == "counter" || ilo == "counters") {
+          text += "0";
+        }
+        i = j < c.size() ? j + 1 : c.size();
+      }
+    }
+    (void)depth;
+    // Preserve a trailing space: generated content like "\a0 · " separates
+    // inline items, and that trailing space occupies a cell between them.
+    const bool trail = !text.empty() && is_space(text.back());
+    return cells_of(collapse_ws(text)) + (trail ? 1 : 0);
+  }
+
   // Rough natural width of a node's content in cells (no side effects).
   // estimate_width computes the node's style from its parent style;
   // estimate_width_styled takes an already computed style for the node.
@@ -3898,6 +4283,46 @@ class Engine {
     if (st.display == Display::None || n->ns != Namespace::Html) return 0;
     if (n->name == "br") return 0;
     if (n->name == "img") {
+      if (st.width >= 0) return std::max(1, st.width);
+      int dw = px_dim_attr(n, "width");
+      int dh = px_dim_attr(n, "height");
+      int iw = 0;
+      int ih = 0;
+      if (const std::string* src = n->attr("src"); src != nullptr && !src->empty()) {
+        const std::string_view sv = trim_view(*src);
+        if (sv.size() >= 5 && iequals(sv.substr(0, 5), "data:")) {
+          if (sv.size() <= 8u * 1024u * 1024u) {
+            image::Image img;
+            std::string err;
+            if (image::decode_image_data_uri(sv, img, err)) {
+              iw = img.width;
+              ih = img.height;
+            }
+          }
+        } else if (images_ != nullptr) {
+          std::string resolved;
+          if (const auto u = net::parse_url(sv, base_ok_ ? &base_obj_ : nullptr)) resolved = u->serialize();
+          if (!resolved.empty()) {
+            const auto it = images_->find(resolved);
+            if (it != images_->end() && it->second.image != nullptr && !it->second.image->empty()) {
+              iw = it->second.image->width;
+              ih = it->second.image->height;
+            }
+          }
+        }
+      }
+      if (iw > 0 && ih > 0) {
+        if (dw > 0 && dh == 0) {
+          dh = std::max(1, static_cast<int>(std::lround(static_cast<double>(dw) * ih / iw)));
+        } else if (dh > 0 && dw == 0) {
+          dw = std::max(1, static_cast<int>(std::lround(static_cast<double>(dh) * iw / ih)));
+        }
+        if (dw <= 0) dw = iw;
+        const int cell_w = cell_px_.w > 0 ? cell_px_.w : 8;
+        int cols = std::max(1, (dw + cell_w - 1) / cell_w);
+        if (st.max_width >= 0) cols = std::min(cols, std::max(1, st.max_width));
+        return cols;
+      }
       const std::string* alt = n->attr("alt");
       return alt != nullptr ? cells_of(*alt) + 2 : 0;
     }
@@ -3918,16 +4343,62 @@ class Engine {
     }
     if (n->name == "button") return cells_of(text_content(n)) + 4;
     if (n->name == "textarea") return dim_attr(n, "cols", kFieldDefaultCells, 1, 200) + 4;
+    if (n->name == "video" || n->name == "canvas" || n->name == "object" || n->name == "iframe") {
+      if (st.width >= 0) return std::max(1, st.width);
+      const int dw = px_dim_attr(n, "width");
+      if (dw > 0) {
+        const int cell_w = cell_px_.w > 0 ? cell_px_.w : 8;
+        return std::max(1, (dw + cell_w - 1) / cell_w);
+      }
+      return 32;
+    }
     const bool blocky = st.display == Display::Block || st.display == Display::ListItem ||
                         st.display == Display::Table || st.display == Display::TableRowGroup ||
                         st.display == Display::TableRow || st.display == Display::TableCell ||
                         st.display == Display::TableCaption;
+    auto blocky_display = [](Display d) {
+      return d == Display::Block || d == Display::ListItem || d == Display::Table ||
+             d == Display::TableRowGroup || d == Display::TableRow || d == Display::TableCell ||
+             d == Display::TableCaption || d == Display::Flex || d == Display::Grid ||
+             d == Display::FlowRoot;
+    };
+    auto child_outer_extra = [&](const ComputedStyle& cst) {
+      const int extra = std::max(0, cst.padding_right) + std::max(0, cst.margin_right) +
+                        (cst.border_right.visible() ? 1 : 0);
+      if (!blocky_display(cst.display)) {
+        return extra + std::max(0, cst.padding_left) + std::max(0, cst.margin_left) +
+               (cst.border_left.visible() ? 1 : 0);
+      }
+      return extra;
+    };
     if (blocky) {
       int w = 0;
-      for (const auto& c : n->children) w = std::max(w, estimate_width(c.get(), st, depth + 1));
+      int float_sum = 0;
+      const bool table_box = st.display == Display::Table;
+      for (const auto& c : n->children) {
+        if (table_box && c && c->type == NodeType::Element && c->ns == Namespace::Html &&
+            (c->name == "caption" || c->name == "figcaption")) {
+          continue;
+        }
+        if (c != nullptr && c->type == NodeType::Element && c->ns == Namespace::Html) {
+          const ComputedStyle cst = compute_style(*c, st);
+          if (cst.display == Display::None) continue;
+          const int cw = estimate_width_styled(c.get(), cst, depth + 1) + child_outer_extra(cst);
+          const bool floats = cst.float_mode != FloatMode::None && cst.position != Position::Absolute &&
+                              cst.position != Position::Fixed;
+          if (floats) {
+            float_sum += cw;
+            w = std::max(w, float_sum);
+          } else {
+            w = std::max(w, cw);
+          }
+          continue;
+        }
+        w = std::max(w, estimate_width(c.get(), st, depth + 1));
+      }
       return w + st.indent;
     }
-    int w = 0;
+    int w = estimate_pseudo_width(n, st, PseudoElement::Before, depth);
     bool prev_space = false;
     for (const auto& c : n->children) {
       if (c->type == NodeType::Text) {
@@ -3947,14 +4418,112 @@ class Engine {
           }
         }
         prev_space = pending;
-      } else {
-        const int cw = estimate_width(c.get(), st, depth + 1);
+      } else if (c->type == NodeType::Element) {
+        const ComputedStyle cst = compute_style(*c, st);
+        if (cst.display == Display::None) continue;
+        int cw = estimate_width_styled(c.get(), cst, depth + 1) + child_outer_extra(cst);
         if (cw > 0 && prev_space && w > 0) ++w;
         if (cw > 0) prev_space = false;
         w += cw;
       }
     }
+    w += estimate_pseudo_width(n, st, PseudoElement::After, depth);
     return w;
+  }
+
+  // Minimum content width (longest unbreakable word / widest atomic box).
+  // Table columns never shrink below this while wrapping text can still
+  // absorb the remaining squeeze.
+  int estimate_min_width_styled(const Node* n, const ComputedStyle& st, int depth) const {
+    if (n == nullptr || depth > kMaxDepth || n->type != NodeType::Element) return 0;
+    if (st.display == Display::None || n->ns != Namespace::Html) return 0;
+    if (st.nowrap) return std::max(1, estimate_width_styled(n, st, depth));
+    if (n->name == "img" || n->name == "input" || n->name == "select" || n->name == "button" ||
+        n->name == "textarea" || n->name == "video" || n->name == "canvas" || n->name == "object" ||
+        n->name == "iframe" || n->name == "svg") {
+      return std::max(1, estimate_width_styled(n, st, depth));
+    }
+    const bool blocky = st.display == Display::Block || st.display == Display::ListItem ||
+                        st.display == Display::Table || st.display == Display::TableRowGroup ||
+                        st.display == Display::TableRow || st.display == Display::TableCell ||
+                        st.display == Display::TableCaption || st.display == Display::Flex ||
+                        st.display == Display::Grid || st.display == Display::FlowRoot;
+    if (blocky) {
+      int w = 0;
+      const bool table_box = st.display == Display::Table;
+      for (const auto& c : n->children) {
+        if (table_box && c && c->type == NodeType::Element && c->ns == Namespace::Html &&
+            (c->name == "caption" || c->name == "figcaption")) {
+          continue;
+        }
+        w = std::max(w, estimate_min_width(c.get(), st, depth + 1));
+      }
+      return std::max(1, w + st.indent);
+    }
+    if ((st.display == Display::InlineBlock || st.display == Display::InlineFlex ||
+         st.display == Display::InlineGrid) && st.width >= 0) {
+      return std::max(1, st.width);
+    }
+    if (st.break_anywhere) return 1;
+    int best = 0;
+    int cur = 0;
+    auto end_word = [&]() {
+      if (cur > best) best = cur;
+      cur = 0;
+    };
+    for (const auto& c : n->children) {
+      if (c == nullptr) continue;
+      if (c->type == NodeType::Text) {
+        if (!st.visible) continue;
+        size_t ti = 0;
+        while (ti < c->text.size()) {
+          const char32_t cp = term::next_cp(c->text, ti);
+          if (cp <= 0x7f && is_space(static_cast<char>(cp))) {
+            end_word();
+          } else {
+            const int cw = term::char_width(cp);
+            if (cw > 0) cur += cw;
+          }
+        }
+      } else if (c->type == NodeType::Element) {
+        ComputedStyle cst = compute_style(*c, st);
+        if (cst.display == Display::None) continue;
+        const int cw = estimate_min_width_styled(c.get(), cst, depth + 1);
+        if (cw > best) best = cw;
+        cur += cw;
+        if (cst.display == Display::Block || cst.display == Display::ListItem ||
+            cst.display == Display::Table || cst.display == Display::Flex ||
+            cst.display == Display::Grid || cst.display == Display::FlowRoot) {
+          end_word();
+        }
+      }
+    }
+    end_word();
+    return std::max(1, best + st.indent);
+  }
+
+  int estimate_min_width(const Node* n, const ComputedStyle& pst, int depth) const {
+    if (n == nullptr || depth > kMaxDepth) return 0;
+    if (n->type == NodeType::Text) {
+      if (!pst.visible) return 0;
+      int best = 0;
+      int cur = 0;
+      size_t ti = 0;
+      while (ti < n->text.size()) {
+        const char32_t cp = term::next_cp(n->text, ti);
+        if (cp <= 0x7f && is_space(static_cast<char>(cp))) {
+          if (cur > best) best = cur;
+          cur = 0;
+        } else {
+          const int cw = term::char_width(cp);
+          if (cw > 0) cur += cw;
+        }
+      }
+      return std::max(best, cur);
+    }
+    if (n->type != NodeType::Element) return 0;
+    ComputedStyle st = compute_style(*n, pst);
+    return estimate_min_width_styled(n, st, depth);
   }
 
   int estimate_width(const Node* n, const ComputedStyle& pst, int depth) const {
@@ -4189,13 +4758,28 @@ class Engine {
     const int tavail = std::max(4, parent_flow.avail);
 
     if (rows.empty()) {
-      // Not a real table (or only unsupported structure): lay out its content
-      // as ordinary block content.
+      // Not a real table (for example a floated figure with display:table and
+      // a table-caption child): shrink to the widest non-caption content so a
+      // thumbnail stays as wide as its image and the caption wraps inside it.
       cur_flow_ = parent_flow;
+      int est = 0;
+      for (const auto& c : table->children) {
+        if (!c || hidden_nodes_.count(c.get()) != 0) continue;
+        if (c->type == NodeType::Text) {
+          est = std::max(est, estimate_width(c.get(), st, depth + 1));
+          continue;
+        }
+        if (c->type != NodeType::Element) continue;
+        ComputedStyle cst = compute_style(*c, st);
+        if (cst.display == Display::None || cst.display == Display::TableCaption || c->name == "caption") continue;
+        const int ce = estimate_width_styled(c.get(), cst, depth + 1);
+        est = std::max(est, ce);
+      }
+      if (est > 0) cur_flow_.avail = std::clamp(est, 1, tavail);
       walk_children(table, st, depth + 1);
       flush();
       cur_flow_ = saved_flow;
-      used_w = tavail;
+      used_w = est > 0 ? std::clamp(est, 1, tavail) : tavail;
       return;
     }
 
@@ -4278,12 +4862,38 @@ class Engine {
       if (cs.min_width > 0) desired = std::max(desired, cs.min_width + (cs.box_sizing == BoxSizing::BorderBox ? 0 : cell_fixed_extras(cs)));
       return std::clamp(desired, 1, 400);
     };
+    auto cell_min_w = [&](const TablePlace& p) {
+      const ComputedStyle& cs = p.style;
+      int minimum = estimate_min_width_styled(p.node, cs, 0) + cellpad + std::max(0, cs.padding_right) +
+                    std::max(0, cs.margin_right) + (cs.border_right.visible() ? 1 : 0) + 1;
+      if (cs.min_width > 0) minimum = std::max(minimum, cs.min_width + (cs.box_sizing == BoxSizing::BorderBox ? 0 : cell_fixed_extras(cs)));
+      return std::clamp(minimum, kMinTabCols, 400);
+    };
 
     std::vector<int> natural(static_cast<size_t>(ncols), kMinTabCols);
+    std::vector<int> min_w(static_cast<size_t>(ncols), kMinTabCols);
     for (const TablePlace& p : places) {
       if (p.col_span != 1) continue;
       const int w = cell_desired_w(p);
       if (w > natural[static_cast<size_t>(p.col)]) natural[static_cast<size_t>(p.col)] = w;
+      const int m = cell_min_w(p);
+      if (m > min_w[static_cast<size_t>(p.col)]) min_w[static_cast<size_t>(p.col)] = m;
+    }
+    for (const TablePlace& p : places) {
+      if (p.col_span <= 1) continue;
+      const int m = cell_min_w(p);
+      int have = gap * (p.col_span - 1);
+      for (int c = p.col; c < p.col + p.col_span && c < ncols; ++c) have += min_w[static_cast<size_t>(c)];
+      if (have < m) {
+        int deficit = m - have;
+        int cols = std::min(p.col_span, ncols - p.col);
+        const int each = deficit / std::max(1, cols);
+        const int rem = deficit % std::max(1, cols);
+        for (int i = 0; i < cols; ++i) {
+          int& mw = min_w[static_cast<size_t>(p.col + i)];
+          mw = std::min(400, mw + each + (i < rem ? 1 : 0));
+        }
+      }
     }
     for (const TablePlace& p : places) {
       if (p.col_span <= 1) continue;
@@ -4300,7 +4910,10 @@ class Engine {
         }
       }
     }
-    for (int c = 0; c < ncols; ++c) natural[static_cast<size_t>(c)] = std::clamp(natural[static_cast<size_t>(c)], kMinTabCols, 400);
+    for (int c = 0; c < ncols; ++c) {
+      min_w[static_cast<size_t>(c)] = std::min(min_w[static_cast<size_t>(c)], 400);
+      natural[static_cast<size_t>(c)] = std::clamp(natural[static_cast<size_t>(c)], min_w[static_cast<size_t>(c)], 400);
+    }
 
     const bool definite_w = st.width >= 0;
     std::vector<int> widths(static_cast<size_t>(ncols), kMinTabCols);
@@ -4359,21 +4972,63 @@ class Engine {
       }
     }
     if (sum + gaps_w > tavail) {
+      // Shrink flexible width above each column's minimum-content width;
+      // columns holding long labels keep their words intact while wide list
+      // columns absorb the squeeze and wrap.
+      int min_sum = 0;
+      for (int c = 0; c < ncols; ++c) min_sum += min_w[static_cast<size_t>(c)];
       const int budget = std::max(ncols * kMinTabCols, tavail - gaps_w);
-      const double scale = static_cast<double>(budget) / static_cast<double>(std::max(1, sum));
-      sum = 0;
-      for (int c = 0; c < ncols; ++c) {
-        widths[static_cast<size_t>(c)] = std::max(kMinTabCols, static_cast<int>(std::floor(static_cast<double>(widths[static_cast<size_t>(c)]) * scale)));
-        sum += widths[static_cast<size_t>(c)];
-      }
-      while (sum > budget) {
-        int widest = 0;
-        for (int c = 1; c < ncols; ++c) {
-          if (widths[static_cast<size_t>(c)] > widths[static_cast<size_t>(widest)]) widest = c;
+      if (min_sum > budget) {
+        // The table cannot fit even at minimum content widths; fall back to
+        // proportional shrink so the grid still respects its available width.
+        const double scale = static_cast<double>(budget) / static_cast<double>(std::max(1, sum));
+        sum = 0;
+        for (int c = 0; c < ncols; ++c) {
+          widths[static_cast<size_t>(c)] =
+              std::max(kMinTabCols, static_cast<int>(std::floor(static_cast<double>(widths[static_cast<size_t>(c)]) * scale)));
+          sum += widths[static_cast<size_t>(c)];
         }
-        if (widths[static_cast<size_t>(widest)] <= 1) break;
-        --widths[static_cast<size_t>(widest)];
-        --sum;
+        while (sum > budget) {
+          int widest = 0;
+          for (int c = 1; c < ncols; ++c) {
+            if (widths[static_cast<size_t>(c)] > widths[static_cast<size_t>(widest)]) widest = c;
+          }
+          if (widths[static_cast<size_t>(widest)] <= 1) break;
+          --widths[static_cast<size_t>(widest)];
+          --sum;
+        }
+      }
+      const int target = std::max(budget, min_sum);
+      int excess = sum - target;
+      int slack = sum - min_sum;
+      if (excess > 0 && slack > 0) {
+        if (excess >= slack) {
+          for (int c = 0; c < ncols; ++c) widths[static_cast<size_t>(c)] = min_w[static_cast<size_t>(c)];
+          sum = min_sum;
+        } else {
+          int removed = 0;
+          for (int c = 0; c < ncols; ++c) {
+            const int room = widths[static_cast<size_t>(c)] - min_w[static_cast<size_t>(c)];
+            const int cut = static_cast<int>(static_cast<long long>(excess) * room / std::max(1, slack));
+            widths[static_cast<size_t>(c)] -= cut;
+            removed += cut;
+          }
+          while (removed < excess) {
+            int pick = -1;
+            int best_room = 0;
+            for (int c = 0; c < ncols; ++c) {
+              const int room = widths[static_cast<size_t>(c)] - min_w[static_cast<size_t>(c)];
+              if (room > best_room) {
+                best_room = room;
+                pick = c;
+              }
+            }
+            if (pick < 0) break;
+            --widths[static_cast<size_t>(pick)];
+            ++removed;
+          }
+          sum -= removed;
+        }
       }
     }
     auto col_x = [&](int c) {
@@ -4567,6 +5222,9 @@ class Engine {
   // it as an overlay layer. Absolute boxes anchor at the current containing
   // block flow position; fixed boxes pin to the viewport origin.
   void render_absolute(const Node* n, const ComputedStyle& st, const ComputedStyle& pst, const Flow& flow, int depth) {
+    // A hidden out-of-flow box (visibility:hidden) paints nothing and must not
+    // expand the page's line bounds through an overlay layer.
+    if (!st.visible) return;
     flush();
     const bool fixed = st.position == Position::Fixed;
     const int ml = std::max(0, st.margin_left);
@@ -4634,36 +5292,25 @@ class Engine {
     sc.bfc->layers.push_back(std::move(layer));
   }
 
-  // Renders a floated element into an isolated BFC, measures it, finds its
-  // position among the containing block's existing floats, and queues it as a
-  // layer on the enclosing BFC.
-  void render_float(const Node* n, const ComputedStyle& st, const ComputedStyle& pst, const Flow& flow, int depth) {
-    flush();
+  // Positions an already-rendered floated box among the containing block's
+  // existing floats and queues it as a layer on the enclosing BFC.
+  void place_float_lines(const ComputedStyle& st, const Flow& flow, std::vector<PageLine>&& sink) {
+    if (sink.empty()) return;
     const bool on_left = st.float_mode != FloatMode::Right;
     const int ml = std::max(0, st.margin_left);
     const int mr = std::max(0, st.margin_right);
     const int box_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
                       (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
-    const int avail = std::max(1, flow.avail - ml - mr);
-    int content_avail = avail;
-    if (st.width >= 0) {
-      const int wspec = st.box_sizing == BoxSizing::BorderBox ? st.width + ml + mr
-                                                              : st.width + box_h + ml + mr;
-      content_avail = std::clamp(wspec, 1, std::max(1, flow.avail));
-    } else if (!float_replaced_like(n, st)) {
-      const int est = estimate_width(n, st, depth + 1) + std::max(0, st.padding_right) + mr +
-                      (st.border_right.visible() ? 1 : 0);
-      content_avail = std::clamp(est, 1, avail);
-    }
-    std::vector<PageLine> sink = render_out_of_flow_box(n, st, pst, content_avail, depth);
-    if (sink.empty()) return;
     int float_w = 0;
     for (const PageLine& ln : sink) float_w = std::max(float_w, line_cells_used(ln));
     if (st.width >= 0) {
-      const int spec_outer = st.box_sizing == BoxSizing::BorderBox ? st.width + ml + mr
-                                                                   : st.width + box_h + ml + mr;
-      float_w = std::max(float_w, spec_outer);
+      const int spec_inner = st.box_sizing == BoxSizing::BorderBox ? st.width : st.width + box_h;
+      float_w = std::max(float_w, spec_inner);
     }
+    // Sink lines already include the left margin (and padding/border); only
+    // the right margin lies outside them.
+    (void)ml;
+    const int outer_w = float_w + mr;
     const int float_h = static_cast<int>(sink.size());
     if (scopes_.empty() || scopes_.back().bfc == nullptr) return;
     const LayoutScope& sc = scopes_.back();
@@ -4672,7 +5319,7 @@ class Engine {
     if (st.clear_mode != ClearMode::None) y = clear_target_y(y, st.clear_mode);
     const int cb_left = sc.x_off + flow.base;
     const int cb_right = cb_left + std::max(1, flow.avail);
-    const int w = std::min(std::max(1, float_w), std::max(1, cb_right - cb_left));
+    const int w = std::min(std::max(1, outer_w), std::max(1, cb_right - cb_left));
     auto overlaps_v = [&](const FloatRect& f, int y0, int h) { return y0 < f.bottom && y0 + h > f.top; };
     int x = cb_left;
     for (int guard = 0; guard < 20000; ++guard) {
@@ -4719,6 +5366,94 @@ class Engine {
     sc.bfc->layers.push_back(std::move(layer));
   }
 
+  // Renders a floated element into an isolated BFC, measures it, finds its
+  // position among the containing block's existing floats, and queues it as a
+  // layer on the enclosing BFC.
+  void render_float(const Node* n, const ComputedStyle& st, const ComputedStyle& pst, const Flow& flow, int depth) {
+    flush();
+    const int ml = std::max(0, st.margin_left);
+    const int mr = std::max(0, st.margin_right);
+    const int box_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
+                      (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
+    const int avail = std::max(1, flow.avail - ml - mr);
+    int content_avail = avail;
+    if (st.width >= 0) {
+      const int wspec = st.box_sizing == BoxSizing::BorderBox ? st.width + ml + mr
+                                                              : st.width + box_h + ml + mr;
+      content_avail = std::clamp(wspec, 1, std::max(1, flow.avail));
+    } else if (!float_replaced_like(n, st)) {
+      const int est = estimate_width(n, st, depth + 1) + std::max(0, st.padding_right) + mr +
+                      (st.border_right.visible() ? 1 : 0);
+      content_avail = std::clamp(est, 1, avail);
+    }
+    std::vector<PageLine> sink = render_out_of_flow_box(n, st, pst, content_avail, depth);
+    place_float_lines(st, flow, std::move(sink));
+  }
+
+  // Floated list items (navbars/footer icon rows) leave the list flow and sit
+  // beside each other. Render the item's block box into an isolated BFC and
+  // prepend its list marker like a normal item.
+  void render_float_list_item(const Node* li, const ComputedStyle& cs, const ComputedStyle& list_st,
+                              const Flow& flow, int depth, int marker_col, const std::string& marker,
+                              const ComputedStyle& marker_st) {
+    flush();
+    const int ml = std::max(0, cs.margin_left);
+    const int mr = std::max(0, cs.margin_right);
+    const int box_h = std::max(0, cs.padding_left) + std::max(0, cs.padding_right) +
+                      (cs.border_left.visible() ? 1 : 0) + (cs.border_right.visible() ? 1 : 0);
+    const int avail = std::max(1, flow.avail - ml - mr);
+    const int mw = cells_of(marker);
+    const bool show_marker = marker_st.visible && !marker.empty();
+    int content_avail = avail;
+    if (cs.width >= 0) {
+      const int wspec = cs.box_sizing == BoxSizing::BorderBox ? cs.width + ml + mr
+                                                              : cs.width + box_h + ml + mr;
+      content_avail = std::clamp(wspec, 1, std::max(1, flow.avail));
+    } else {
+      const int est = estimate_width_styled(li, cs, depth + 1) + std::max(0, cs.padding_right) + mr +
+                      (cs.border_right.visible() ? 1 : 0) + marker_col + mw;
+      content_avail = std::clamp(est, 1, avail);
+    }
+    std::vector<PageLine> sub = render_out_of_flow_box(li, cs, list_st, content_avail, depth);
+    std::vector<PageLine> sink;
+    if (sub.empty()) {
+      if (marker_col > 0 || show_marker) {
+        PageLine line;
+        if (marker_col > 0) {
+          PageRun pad;
+          pad.text.assign(static_cast<size_t>(marker_col), ' ');
+          line.runs.push_back(std::move(pad));
+        }
+        if (show_marker) {
+          PageRun mrk;
+          mrk.text = marker;
+          mrk.style = run_style(marker_st);
+          line.runs.push_back(std::move(mrk));
+        }
+        sink.push_back(std::move(line));
+      }
+    } else {
+      for (size_t i = 0; i < sub.size(); ++i) {
+        PageLine line;
+        const int left = (i == 0 && show_marker) ? marker_col : marker_col + mw;
+        if (left > 0) {
+          PageRun pad;
+          pad.text.assign(static_cast<size_t>(left), ' ');
+          line.runs.push_back(std::move(pad));
+        }
+        if (i == 0 && show_marker) {
+          PageRun mrk;
+          mrk.text = marker;
+          mrk.style = run_style(marker_st);
+          line.runs.push_back(std::move(mrk));
+        }
+        for (auto& r : sub[i].runs) line.runs.push_back(std::move(r));
+        sink.push_back(std::move(line));
+      }
+    }
+    place_float_lines(cs, flow, std::move(sink));
+  }
+
   // --------------------------------------------------------------- walking
   void walk_children(const Node* n, const ComputedStyle& st, int depth) {
     for (const auto& c : n->children) walk_node(c.get(), st, depth);
@@ -4759,7 +5494,10 @@ class Engine {
       return;
     }
 
-    ComputedStyle st = compute_style(*n, pst);
+    const int walk_cb_cols = std::max(1, cur_flow_.avail);
+    const bool is_root_element = n->parent != nullptr && n->parent->type == NodeType::Document;
+    const int walk_cb_rows = is_root_element ? viewport_rows_ : (pst.height >= 0 ? pst.height : -1);
+    ComputedStyle st = compute_style(*n, pst, walk_cb_cols, walk_cb_rows);
     if (st.display == Display::None) return;
     if (n != out_of_flow_root_ && st.display != Display::Contents &&
         (st.position == Position::Absolute || st.position == Position::Fixed)) {
@@ -4838,6 +5576,10 @@ class Engine {
       render_image(n, st);
       return;
     }
+    if (tag == "video") {
+      render_video(n, st);
+      return;
+    }
     if (tag == "input") {
       render_input(n, st);
       return;
@@ -4864,16 +5606,28 @@ class Engine {
     if (tag == "a") {
       const int link = add_link(*n);
       if (link >= 0) {
-        const size_t mark = pend_.size();
-        std::string gtext;
-        ComputedStyle gst;
-        if (generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
-        walk_children(n, st, depth + 1);
-        if (generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
-        for (size_t i = mark; i < pend_.size(); ++i) {
-          if (pend_[i].link < 0 && pend_[i].control < 0) pend_[i].link = link;
+        if (st.display == Display::Inline || st.display == Display::Contents) {
+          const size_t mark = pend_.size();
+          std::string gtext;
+          ComputedStyle gst;
+          if (generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
+          walk_children(n, st, depth + 1);
+          if (generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+          for (size_t i = mark; i < pend_.size(); ++i) {
+            if (pend_[i].link < 0 && pend_[i].control < 0) pend_[i].link = link;
+          }
+          return;
         }
-        return;
+        // A block-level anchor keeps its link on all content laid out in block
+        // formatting (e.g. a logo link wrapping images).
+        const int saved_link = cur_link_;
+        cur_link_ = link;
+        struct LinkRestore {
+          Engine* e;
+          int saved;
+          ~LinkRestore() { e->cur_link_ = saved; }
+        } link_restore{this, saved_link};
+        // Fall through to the block/inline-block layout below.
       }
       // <a> without href: ordinary inline element.
     }
@@ -5021,6 +5775,7 @@ class Engine {
   std::vector<InlineItem> pend_;
   Flow cur_flow_;
   int cur_form_ = -1;
+  int cur_link_ = -1;
   bool base_ok_ = false;
   bool base_pending_ = true;
   int list_depth_ = 0;

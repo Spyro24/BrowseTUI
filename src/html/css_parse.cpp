@@ -602,10 +602,43 @@ struct SupportsParser {
     if (consume_word("not")) return !parse_not();
     return parse_unit();
   }
+  // Evaluates a function-form supports feature such as selector(...) or
+  // font-tech(...); returns true when the name is a supports function (with
+  // the answer in ok) and false when it is some other function.
+  bool eval_supports_fn(std::string_view fn, bool& ok) {
+    const std::string_view t = trim_sv(fn);
+    const std::string lo = lower_str(t);
+    if (lo.rfind("selector(", 0) == 0 && !lo.empty() && lo.back() == ')') {
+      SelectorList list;
+      ok = parse_selector_list(trim_sv(t.substr(9, t.size() - 10)), false, false, list) &&
+           !list.selectors.empty();
+      return true;
+    }
+    if (lo.rfind("font-tech(", 0) == 0 || lo.rfind("font-format(", 0) == 0) {
+      ok = false;
+      return true;
+    }
+    return false;
+  }
+
   bool parse_unit() {
     ws();
     if (i >= s.size()) return false;
-    if (s[i] != '(') return false;
+    if (s[i] != '(') {
+      // Supports features may appear bare: selector(...), font-tech(...).
+      size_t k = i;
+      while (k < s.size() && is_ident_char(s[k])) ++k;
+      if (k < s.size() && s[k] == '(') {
+        const size_t close = matching_paren(s, k);
+        if (close == std::string_view::npos) return false;
+        bool ok = false;
+        if (eval_supports_fn(s.substr(i, close + 1 - i), ok)) {
+          i = close + 1;
+          return ok;
+        }
+      }
+      return false;
+    }
     const size_t close = matching_paren(s, i);
     if (close == std::string_view::npos) return false;
     const std::string_view inner = trim_sv(s.substr(i + 1, close - i - 1));

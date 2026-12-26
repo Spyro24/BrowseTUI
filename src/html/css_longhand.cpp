@@ -72,8 +72,16 @@ size_t find_top_comma(std::string_view s) {
 bool parse_simple_track(std::string_view tok, bool horizontal, const PropEnv& env, const ComputedStyle& st,
                         GridTrack& out) {
   const std::string lo = lower_str(tok);
-  if (lo == "auto" || lo == "min-content" || lo == "max-content" || lo == "fit-content") {
+  if (lo == "auto" || lo == "fit-content") {
     out.kind = GridTrack::Kind::Auto;
+    return true;
+  }
+  if (lo == "min-content") {
+    out.kind = GridTrack::Kind::MinContent;
+    return true;
+  }
+  if (lo == "max-content") {
+    out.kind = GridTrack::Kind::MaxContent;
     return true;
   }
   if (lo.size() >= 3 && lo.compare(lo.size() - 2, 2, "fr") == 0) {
@@ -555,6 +563,14 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       else st.max_height = -1;
       return true;
     }
+    // A percentage height whose containing block has no definite height
+    // behaves as auto. env.percent_rows < 0 signals that here.
+    if (vertical && env.percent_rows < 0 && v.find('%') != std::string_view::npos) {
+      if (n == "height") st.height = -1;
+      else if (n == "max-height") st.max_height = -1;
+      else if (n == "min-height") st.min_height = 0;
+      return true;
+    }
     const auto c = len_cells(v, vertical, env, st, false);
     if (!c) return false;
     const int val = std::max(0, *c);
@@ -794,7 +810,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     st.font_size_px = static_cast<int>(std::lround(px));
     const double ratio = px / 16.0;
     if (ratio < 0.85) st.font_level = 1;
-    else if (ratio >= 1.75) st.font_level = 3;
+    else if (ratio >= 1.9) st.font_level = 3;
     else if (ratio >= 1.25) st.font_level = 2;
     else st.font_level = 0;
     return true;

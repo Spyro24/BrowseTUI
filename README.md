@@ -29,7 +29,10 @@ tables (colspan/rowspan cells, `caption-side`, `vertical-align`,
 floats and `clear` with block-formatting-context containment (tables and BFC roots drop below active floats), relative
 offsets, out-of-flow absolute/fixed overlays, sticky-as-static, multicol
 (`column-count`, `column-width`, `column-gap`, `column-rule`), outlines,
-direction `rtl` with compact bidi reordering in LTR and RTL text, presentational HTML attributes
+direction `rtl` with compact bidi reordering in LTR and RTL text,
+viewport units (`vw`/`vh`), CSS escapes in generated content, transparent
+borders, inline and floated list items, table minimum-content column sizing,
+bare `selector(...)` in `@supports`, presentational HTML attributes
 (`dir`, `bgcolor`, `font`, table cell attributes, `align`), and
 `<details>/<summary>`, `<ruby>`, `<q>`, reversed lists. Layout produces styled
 runs with word wrap, centred/right/justified alignment, indents, box-drawing
@@ -45,9 +48,10 @@ screen while scrolling, animations/transitions, and non-translate transforms
 are still open.
 SVGs (standalone `image/svg+xml` pages and inline `<svg>`) are rendered as
 text-symbol art: braille cells and full blocks for shapes, with `<text>`
-overlaid as literal characters. PNG and GIF images (standalone `image/png` /
-`image/gif` responses and inline `data:` `<img>`) are decoded by btui's own
-decoders and drawn as coloured character art: each cell samples an 8x8 block
+overlaid as literal characters. PNG, GIF and baseline JPEG images (standalone `image/png` / `image/gif` /
+`image/jpeg` responses, inline `data:` `<img>` and remote `<img src>`
+images, including SVG images rasterized with the SVG renderer) are decoded
+by btui's own decoders and drawn as coloured character art: each cell samples an 8x8 block
 of the image, tries every Unicode block-element glyph (quadrants, halves,
 one-eighth bars and shades) and every printable ASCII glyph (0x21–0x7E,
 matched with 4-bit fractional coverage masks that approximate a common
@@ -68,9 +72,12 @@ prints standalone images as braille art. The PNG decoder uses zlib inflate
 (all colour types and bit depths, palettes, tRNS transparency, all scanline
 filters, Adam7 interlacing); the GIF decoder handles GIF87a/GIF89a, global and
 local colour tables, LZW, transparency and interlacing, drawing the first
-frame. HTML pages also have their remote `<img src>` PNG/GIF images fetched in
-the background and drawn inline (alt text is kept when an image is missing or
-cannot be decoded); animations and other image formats are not supported yet.
+frame; the JPEG decoder handles baseline sequential SOF0 grayscale and YCbCr
+with 4:2:0/4:2:2/4:4:4 sampling and restart markers (progressive and
+arithmetic JPEG are rejected). HTML pages also have their remote `<img src>`
+images fetched in the background and drawn inline (alt text is kept when an
+image is missing or cannot be decoded); animations, progressive JPEG, SVG
+DOM and other image formats are not supported yet.
 Other non-HTML responses are shown raw. The tab bar, toolbar (back / forward /
 reload), address + search bar, settings menu, keyboard/mouse page cursor with
 text selection and clipboard copy, wheel scrolling and the page input-capture
@@ -116,7 +123,7 @@ smoke-test prerequisites are left out. Without the script, the equivalent is
 `--dump URL` fetches a URL and writes the page to stdout: visible text for
 HTML/XHTML (decoded, entities expanded, hidden elements dropped), text-symbol
 art for SVG (braille cells / full blocks, `<text>` overlaid), braille art for
-PNG and GIF images, and the raw response bytes for anything else. A bare host gets `https://`; `localhost`,
+PNG, GIF and JPEG images, and the raw response bytes for anything else. A bare host gets `https://`; `localhost`,
 `127.x` and `[::1]` get `http://`. It exits 0 for any HTTP response (including
 4xx/5xx) and 1 for network or URL errors, printing `btui: <message>` to stderr.
 `--timeout SEC` (1–3600) sets the connect, idle and total timeouts for `--dump`.

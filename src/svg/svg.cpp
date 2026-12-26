@@ -1,6 +1,7 @@
 #include "svg/svg.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "html/dom.hpp"
+#include "image/png.hpp"
 #include "xml/xml.hpp"
 
 namespace btui::svg {
@@ -77,21 +79,35 @@ std::string trim(std::string_view s) {
   return std::string(s);
 }
 
+// Locale-independent decimal number parse (std::strtod honours LC_NUMERIC,
+// which the terminal UI sets from the user's environment, breaking SVG path
+// data such as "12.5" under comma-decimal locales). On success advances p.
+bool next_number(const char*& p, const char* end, double& out) {
+  while (p < end && is_ws(*p)) ++p;
+  if (p >= end) return false;
+  const char* q = p;
+  if (*q == '+') ++q;
+  double v = 0.0;
+  const auto res = std::from_chars(q, end, v);
+  if (res.ec != std::errc()) return false;
+  out = v;
+  p = res.ptr;
+  return true;
+}
+
 std::vector<double> parse_numbers(std::string_view s) {
   std::vector<double> out;
-  const std::string buf(s);
-  const char* p = buf.c_str();
-  while (*p != 0) {
-    while (*p != 0 && (is_ws(*p) || *p == ',')) ++p;
-    if (*p == 0) break;
-    char* end = nullptr;
-    const double v = std::strtod(p, &end);
-    if (end == p) {
+  const char* p = s.data();
+  const char* end = p + s.size();
+  while (p < end) {
+    while (p < end && (is_ws(*p) || *p == ',')) ++p;
+    if (p >= end) break;
+    double v = 0.0;
+    if (!next_number(p, end, v)) {
       ++p;
       continue;
     }
     out.push_back(v);
-    p = end;
   }
   return out;
 }
@@ -99,9 +115,10 @@ std::vector<double> parse_numbers(std::string_view s) {
 double parse_num(std::string_view s, double def) {
   const std::string buf(trim(s));
   if (buf.empty()) return def;
-  char* end = nullptr;
-  const double v = std::strtod(buf.c_str(), &end);
-  if (end == buf.c_str()) return def;
+  const char* p = buf.data();
+  const char* end = p + buf.size();
+  double v = 0.0;
+  if (!next_number(p, end, v)) return def;
   return v;
 }
 
@@ -154,7 +171,65 @@ struct Style {
   bool visible = true;
   double font_size = 16.0;
   int anchor = 0;  // 0 start, 1 middle, 2 end
+  uint32_t fill_rgb = 0x000000;
+  uint32_t stroke_rgb = 0x000000;
+  double fill_opacity = 1.0;
+  double stroke_opacity = 1.0;
 };
+
+// Parses the common CSS/SVG colour spellings: #rgb, #rrggbb, rgb()/rgba()
+// and a handful of named colours. Returns false when unknown.
+bool parse_color(std::string_view raw, uint32_t& rgb) {
+  const std::string v = lower(trim(raw));
+  if (v.empty()) return false;
+  auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
+  if (v[0] == '#') {
+    if (v.size() == 4 || v.size() == 5) {
+      const int r = hex(v[1]), g = hex(v[2]), b = hex(v[3]);
+      if (r < 0 || g < 0 || b < 0) return false;
+      rgb = (static_cast<uint32_t>(r * 17) << 16) | (static_cast<uint32_t>(g * 17) << 8) |
+            static_cast<uint32_t>(b * 17);
+      return true;
+    }
+    if (v.size() == 7 || v.size() == 9) {
+      int c[6];
+      for (int i = 0; i < 6; ++i) {
+        c[i] = hex(v[static_cast<size_t>(i) + 1]);
+        if (c[i] < 0) return false;
+      }
+      rgb = (static_cast<uint32_t>(c[0] * 16 + c[1]) << 16) |
+            (static_cast<uint32_t>(c[2] * 16 + c[3]) << 8) |
+            static_cast<uint32_t>(c[4] * 16 + c[5]);
+      return true;
+    }
+    return false;
+  }
+  if (v.rfind("rgb", 0) == 0) {
+    const size_t lp = v.find('(');
+    const size_t rp = v.find(')');
+    if (lp == std::string::npos || rp == std::string::npos || rp <= lp) return false;
+    const std::vector<double> n = parse_numbers(v.substr(lp + 1, rp - lp - 1));
+    if (n.size() < 3) return false;
+    auto ch = [](double x) {
+      return x <= 1.0 && x >= 0.0 ? static_cast<uint32_t>(x * 255.0 + 0.5)
+                                  : static_cast<uint32_t>(std::clamp(x, 0.0, 255.0));
+    };
+    rgb = (ch(n[0]) << 16) | (ch(n[1]) << 8) | ch(n[2]);
+    return true;
+  }
+  struct Named { const char* name; uint32_t rgb; };
+  static const Named kNames[] = {{"black", 0x000000}, {"white", 0xffffff}, {"red", 0xff0000},
+    {"green", 0x008000}, {"blue", 0x0000ff}, {"gray", 0x808080}, {"grey", 0x808080},
+    {"silver", 0xc0c0c0}, {"yellow", 0xffff00}, {"orange", 0xffa500}, {"currentcolor", 0x000000}};
+  for (const Named& n : kNames) {
+    if (v == n.name) { rgb = n.rgb; return true; }
+  }
+  return false;
+}
 
 void apply_prop(Style& st, std::string_view raw_name, std::string_view raw_value) {
   const std::string name = lower(trim(raw_name));
@@ -162,8 +237,12 @@ void apply_prop(Style& st, std::string_view raw_name, std::string_view raw_value
   if (value.empty() || value == "inherit") return;
   if (name == "fill") {
     st.fill = !(value == "none" || value == "transparent");
+    uint32_t rgb = 0;
+    if (st.fill && parse_color(value, rgb)) st.fill_rgb = rgb;
   } else if (name == "stroke") {
     st.stroke = !(value == "none" || value == "transparent");
+    uint32_t rgb = 0;
+    if (st.stroke && parse_color(value, rgb)) st.stroke_rgb = rgb;
   } else if (name == "fill-rule" || name == "clip-rule") {
     st.even_odd = value == "evenodd";
   } else if (name == "stroke-width") {
@@ -178,9 +257,11 @@ void apply_prop(Style& st, std::string_view raw_name, std::string_view raw_value
     else if (value == "end") st.anchor = 2;
     else st.anchor = 0;
   } else if (name == "fill-opacity") {
-    if (parse_num(value, 1.0) <= 0.001) st.fill = false;
+    st.fill_opacity = std::clamp(parse_num(value, 1.0), 0.0, 1.0);
+    if (st.fill_opacity <= 0.001) st.fill = false;
   } else if (name == "stroke-opacity") {
-    if (parse_num(value, 1.0) <= 0.001) st.stroke = false;
+    st.stroke_opacity = std::clamp(parse_num(value, 1.0), 0.0, 1.0);
+    if (st.stroke_opacity <= 0.001) st.stroke = false;
   }
 }
 
@@ -382,18 +463,14 @@ Shape parse_path(std::string_view d) {
 
   const std::string buf(d);
   const char* p = buf.c_str();
+  const char* end = p + buf.size();
   auto skip_sep = [&]() {
-    while (*p != 0 && (is_ws(*p) || *p == ',')) ++p;
+    while (p < end && (is_ws(*p) || *p == ',')) ++p;
   };
   auto next_num = [&](double& v) -> bool {
     skip_sep();
-    if (*p == 0) return false;
-    char* end = nullptr;
-    const double r = std::strtod(p, &end);
-    if (end == p) return false;
-    v = r;
-    p = end;
-    return true;
+    if (p >= end) return false;
+    return next_number(p, end, v);
   };
   auto next_flag = [&](bool& v) -> bool {
     skip_sep();
@@ -570,11 +647,16 @@ void add_ellipse(Shape& s, double cx, double cy, double rx, double ry, int n = 4
 
 class Raster {
  public:
-  Raster(int dot_w, int dot_h) : w_(dot_w), h_(dot_h), bits_(static_cast<size_t>(dot_w) * static_cast<size_t>(dot_h), 0) {}
+  Raster(int dot_w, int dot_h)
+      : w_(dot_w), h_(dot_h), bits_(static_cast<size_t>(dot_w) * static_cast<size_t>(dot_h), 0) {}
+  explicit Raster(image::Image* img)
+      : w_(img != nullptr ? img->width : 0), h_(img != nullptr ? img->height : 0), img_(img) {}
 
-  void set(int x, int y) {
-    if (x < 0 || y < 0 || x >= w_ || y >= h_) return;
-    bits_[static_cast<size_t>(y) * static_cast<size_t>(w_) + static_cast<size_t>(x)] = 1;
+  void set_paint(uint32_t rgb, double alpha) {
+    pr_ = static_cast<uint8_t>((rgb >> 16) & 0xFF);
+    pg_ = static_cast<uint8_t>((rgb >> 8) & 0xFF);
+    pb_ = static_cast<uint8_t>(rgb & 0xFF);
+    pa_ = static_cast<uint8_t>(std::clamp(alpha, 0.0, 1.0) * 255.0 + 0.5);
   }
 
   void fill(const Shape& shape, bool even_odd) {
@@ -612,7 +694,7 @@ class Raster {
         for (size_t i = 0; i + 1 < xs.size(); i += 2) {
           const int xa = std::max(0, static_cast<int>(std::ceil(xs[i].first - 0.5)));
           const int xb = std::min(w_ - 1, static_cast<int>(std::floor(xs[i + 1].first - 0.500001)));
-          for (int x = xa; x <= xb; ++x) { set(x, y); any = true; }
+          for (int x = xa; x <= xb; ++x) { paint(x, y); any = true; }
         }
       } else {
         int winding = 0;
@@ -621,7 +703,7 @@ class Raster {
           if (winding != 0) {
             const int xa = std::max(0, static_cast<int>(std::ceil(xs[i].first - 0.5)));
             const int xb = std::min(w_ - 1, static_cast<int>(std::floor(xs[i + 1].first - 0.500001)));
-            for (int x = xa; x <= xb; ++x) { set(x, y); any = true; }
+            for (int x = xa; x <= xb; ++x) { paint(x, y); any = true; }
           }
         }
       }
@@ -629,7 +711,7 @@ class Raster {
     if (!any) {
       const int cx = static_cast<int>(std::floor((minx + maxx) * 0.5));
       const int cy = static_cast<int>(std::floor((miny + maxy) * 0.5));
-      if (cx >= 0 && cy >= 0 && cx < w_ && cy < h_) set(cx, cy);
+      if (cx >= 0 && cy >= 0 && cx < w_ && cy < h_) paint(cx, cy);
     }
   }
 
@@ -656,15 +738,45 @@ class Raster {
 
   int width() const { return w_; }
   int height() const { return h_; }
+  bool touched() const { return touched_; }
   bool at(int x, int y) const {
     if (x < 0 || y < 0 || x >= w_ || y >= h_) return false;
     return bits_[static_cast<size_t>(y) * static_cast<size_t>(w_) + static_cast<size_t>(x)] != 0;
   }
 
  private:
+  void set_bit(int x, int y) {
+    if (x < 0 || y < 0 || x >= w_ || y >= h_) return;
+    bits_[static_cast<size_t>(y) * static_cast<size_t>(w_) + static_cast<size_t>(x)] = 1;
+  }
+
+  void paint(int x, int y) {
+    if (x < 0 || y < 0 || x >= w_ || y >= h_) return;
+    if (img_ == nullptr) {
+      set_bit(x, y);
+      touched_ = true;
+      return;
+    }
+    if (pa_ == 0) return;
+    touched_ = true;
+    uint8_t* d = &img_->rgba[(static_cast<size_t>(y) * static_cast<size_t>(w_) + static_cast<size_t>(x)) * 4];
+    const double sa = static_cast<double>(pa_) / 255.0;
+    const double da = static_cast<double>(d[3]) / 255.0;
+    const double oa = sa + da * (1.0 - sa);
+    if (oa <= 0.0) return;
+    auto mix = [&](uint8_t src, uint8_t dst) {
+      const double v = (static_cast<double>(src) * sa + static_cast<double>(dst) * da * (1.0 - sa)) / oa;
+      return static_cast<uint8_t>(std::clamp(v + 0.5, 0.0, 255.0));
+    };
+    d[0] = mix(pr_, d[0]);
+    d[1] = mix(pg_, d[1]);
+    d[2] = mix(pb_, d[2]);
+    d[3] = static_cast<uint8_t>(std::clamp(oa * 255.0 + 0.5, 0.0, 255.0));
+  }
+
   void stamp(double cx, double cy, double radius) {
     if (radius <= 0.5) {
-      set(static_cast<int>(std::floor(cx)), static_cast<int>(std::floor(cy)));
+      paint(static_cast<int>(std::floor(cx)), static_cast<int>(std::floor(cy)));
       return;
     }
     const int r = static_cast<int>(std::ceil(radius));
@@ -674,14 +786,17 @@ class Raster {
       for (int x = x0 - r; x <= x0 + r; ++x) {
         const double ddx = static_cast<double>(x) + 0.5 - cx;
         const double ddy = static_cast<double>(y) + 0.5 - cy;
-        if (ddx * ddx + ddy * ddy <= radius * radius) set(x, y);
+        if (ddx * ddx + ddy * ddy <= radius * radius) paint(x, y);
       }
     }
   }
 
-  int w_;
-  int h_;
+  int w_ = 0;
+  int h_ = 0;
   std::vector<uint8_t> bits_;
+  image::Image* img_ = nullptr;
+  bool touched_ = false;
+  uint8_t pr_ = 0, pg_ = 0, pb_ = 0, pa_ = 255;
 };
 
 struct TextItem {
@@ -709,6 +824,28 @@ class Renderer {
  public:
   explicit Renderer(int max_cols) : max_cols_(max_cols) {}
 
+  // Rasterizes the SVG into out (already-sized RGBA buffer) using fill/stroke
+  // colours. Returns true when at least one pixel was painted.
+  bool render_image(const El& root, int out_w, int out_h, image::Image& out) {
+    if (out_w < 1 || out_h < 1) return false;
+    double vb_x = 0, vb_y = 0, vb_w = 300, vb_h = 150;
+    parse_viewbox(root, vb_x, vb_y, vb_w, vb_h);
+    vb_x_ = vb_x; vb_y_ = vb_y; vb_w_ = vb_w; vb_h_ = vb_h;
+    cols_ = 0; rows_ = 0;
+    dot_w_ = out_w; dot_h_ = out_h;
+    out.width = out_w; out.height = out_h;
+    out.rgba.assign(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4, 0);
+    ids_.clear();
+    texts_.clear();
+    fill_ids(root);
+    Raster r(&out);
+    raster_ = &r;
+    raster_->set_paint(0x000000, 1.0);
+    rasterize(root, view_matrix(root, static_cast<double>(out_w), static_cast<double>(out_h)), Style{}, 0);
+    raster_ = nullptr;
+    return r.touched();
+  }
+
   std::string render(const El& root) {
     double vb_x = 0, vb_y = 0, vb_w = 300, vb_h = 150;
     parse_viewbox(root, vb_x, vb_y, vb_w, vb_h);
@@ -733,30 +870,7 @@ class Renderer {
     fill_ids(root);
 
     // ViewBox -> dot grid matrix (preserveAspectRatio).
-    const double dot_w = static_cast<double>(dot_w_);
-    const double dot_h = static_cast<double>(dot_h_);
-    Matrix v;
-    std::string par = "xMidYMid meet";
-    if (const std::string* p = root.attr("preserveAspectRatio")) par = trim(*p);
-    if (par.rfind("none", 0) == 0) {
-      const double sx = dot_w / vb_w;
-      const double sy = dot_h / vb_h;
-      v.a = sx; v.d = sy; v.e = -vb_x * sx; v.f = -vb_y * sy;
-    } else {
-      const double sx = dot_w / vb_w;
-      const double sy = dot_h / vb_h;
-      const bool slice = par.find("slice") != std::string::npos;
-      const double s = slice ? std::max(sx, sy) : std::min(sx, sy);
-      const double used_w = vb_w * s;
-      const double used_h = vb_h * s;
-      double ax = (dot_w - used_w) / 2.0;
-      double ay = (dot_h - used_h) / 2.0;
-      if (par.find("xMin") != std::string::npos) ax = 0.0;
-      else if (par.find("xMax") != std::string::npos) ax = dot_w - used_w;
-      if (par.find("YMin") != std::string::npos) ay = 0.0;
-      else if (par.find("YMax") != std::string::npos) ay = dot_h - used_h;
-      v.a = s; v.d = s; v.e = ax - vb_x * s; v.f = ay - vb_y * s;
-    }
+    const Matrix v = view_matrix(root, static_cast<double>(dot_w_), static_cast<double>(dot_h_));
     rasterize(root, v, Style{}, 0);
     raster_ = nullptr;
     stamp_texts();
@@ -804,6 +918,32 @@ class Renderer {
   }
 
  private:
+  Matrix view_matrix(const El& root, double dot_w, double dot_h) const {
+    Matrix v;
+    std::string par = "xMidYMid meet";
+    if (const std::string* p = root.attr("preserveAspectRatio")) par = trim(*p);
+    if (par.rfind("none", 0) == 0) {
+      const double sx = dot_w / vb_w_;
+      const double sy = dot_h / vb_h_;
+      v.a = sx; v.d = sy; v.e = -vb_x_ * sx; v.f = -vb_y_ * sy;
+      return v;
+    }
+    const double sx = dot_w / vb_w_;
+    const double sy = dot_h / vb_h_;
+    const bool slice = par.find("slice") != std::string::npos;
+    const double s = slice ? std::max(sx, sy) : std::min(sx, sy);
+    const double used_w = vb_w_ * s;
+    const double used_h = vb_h_ * s;
+    double ax = (dot_w - used_w) / 2.0;
+    double ay = (dot_h - used_h) / 2.0;
+    if (par.find("xMin") != std::string::npos) ax = 0.0;
+    else if (par.find("xMax") != std::string::npos) ax = dot_w - used_w;
+    if (par.find("YMin") != std::string::npos) ay = 0.0;
+    else if (par.find("YMax") != std::string::npos) ay = dot_h - used_h;
+    v.a = s; v.d = s; v.e = ax - vb_x_ * s; v.f = ay - vb_y_ * s;
+    return v;
+  }
+
   void parse_viewbox(const El& root, double& x, double& y, double& w, double& h) const {
     x = 0; y = 0; w = 0; h = 0;
     if (const std::string* vb = root.attr("viewBox")) {
@@ -936,9 +1076,13 @@ class Renderer {
     const bool paint_fill = st.fill && st.visible;
     const bool paint_stroke = st.stroke && st.visible;
     if (!paint_fill && !paint_stroke) return;
-    if (paint_fill) raster_->fill(dev, st.even_odd);
+    if (paint_fill) {
+      raster_->set_paint(st.fill_rgb, st.fill_opacity);
+      raster_->fill(dev, st.even_odd);
+    }
     if (paint_stroke) {
       const double scale = matrix_scale(my_ctm);
+      raster_->set_paint(st.stroke_rgb, st.stroke_opacity);
       raster_->stroke(dev, st.stroke_width * scale * 0.5);
     }
   }
@@ -1058,6 +1202,132 @@ std::string render_el(const El& el, int max_cols) {
 }
 
 }  // namespace
+
+bool looks_like_svg(std::string_view data) {
+  // Skip a UTF-8 BOM, whitespace, XML declaration / comments / doctype.
+  size_t i = 0;
+  if (data.size() >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
+      static_cast<unsigned char>(data[1]) == 0xBB && static_cast<unsigned char>(data[2]) == 0xBF) {
+    i = 3;
+  }
+  while (i < data.size() && is_ws(data[i])) ++i;
+  for (int guard = 0; guard < 8; ++guard) {
+    if (i >= data.size()) return false;
+    if (data[i] == '<') {
+      if (data.compare(i, 4, "<!--") == 0) {
+        const size_t end = data.find("-->", i + 4);
+        if (end == std::string_view::npos) return false;
+        i = end + 3;
+      } else if (data.compare(i, 2, "<?") == 0) {
+        const size_t end = data.find("?>", i + 2);
+        if (end == std::string_view::npos) return false;
+        i = end + 2;
+      } else if (data.compare(i, 2, "<!") == 0) {
+        const size_t end = data.find('>', i + 2);
+        if (end == std::string_view::npos) return false;
+        i = end + 1;
+      } else {
+        size_t j = i + 1;
+        while (j < data.size() && is_ws(data[j])) ++j;
+        if (j < data.size() && data[j] == '/') ++j;
+        const size_t start = j;
+        while (j < data.size() && ((data[j] >= 'a' && data[j] <= 'z') ||
+                                   (data[j] >= 'A' && data[j] <= 'Z') ||
+                                   (data[j] >= '0' && data[j] <= '9') ||
+                                   data[j] == ':' || data[j] == '_' || data[j] == '-')) ++j;
+        const std::string name = lower(data.substr(start, j - start));
+        return name == "svg";
+      }
+    }
+    while (i < data.size() && is_ws(data[i])) ++i;
+  }
+  return false;
+}
+
+bool decode_image(std::string_view data, image::Image& out, std::string& err) {
+  out = image::Image{};
+  err.clear();
+  if (data.empty()) {
+    err = "empty SVG";
+    return false;
+  }
+  xml::Document doc = xml::parse(data);
+  if (doc.root == nullptr) {
+    err = "invalid SVG";
+    return false;
+  }
+  const xml::Node* node = nullptr;
+  struct Find {
+    static const xml::Node* run(const xml::Node* n) {
+      if (n == nullptr || n->type != xml::NodeType::Element) return nullptr;
+      if (lower(n->name) == "svg") return n;
+      for (const auto& c : n->children) {
+        if (const xml::Node* r = run(c.get())) return r;
+      }
+      return nullptr;
+    }
+  };
+  node = Find::run(doc.root.get());
+  if (node == nullptr) {
+    err = "not an SVG document";
+    return false;
+  }
+  const El root = from_xml(*node);
+  double vb_x = 0, vb_y = 0, vb_w = 300, vb_h = 150;
+  bool have_vb = false;
+  if (const std::string* vb = root.attr("viewBox")) {
+    const std::vector<double> n = parse_numbers(*vb);
+    if (n.size() >= 4 && n[2] > 0.0 && n[3] > 0.0) {
+      vb_x = n[0]; vb_y = n[1]; vb_w = n[2]; vb_h = n[3];
+      have_vb = true;
+    }
+  }
+  auto dim = [](const std::string* raw, double fallback) {
+    if (raw == nullptr) return fallback;
+    std::string v = lower(trim(*raw));
+    // Strip common CSS units; only px (unitless) is meaningful here.
+    double scale = 1.0;
+    if (v.size() > 2 && v.compare(v.size() - 2, 2, "px") == 0) v.erase(v.size() - 2);
+    else if (v.size() > 2 && v.compare(v.size() - 2, 2, "pt") == 0) { v.erase(v.size() - 2); scale = 96.0 / 72.0; }
+    else if (v.size() > 2 && v.compare(v.size() - 2, 2, "em") == 0) { v.erase(v.size() - 2); scale = 16.0; }
+    else if (v.size() > 1 && v.back() == '%') { return fallback; }
+    const double n = parse_num(v, 0.0);
+    return n > 0.0 ? n * scale : fallback;
+  };
+  double w = dim(root.attr("width"), have_vb ? vb_w : 300.0);
+  double h = dim(root.attr("height"), have_vb ? vb_h : 150.0);
+  if (!(root.attr("width") != nullptr && parse_num(lower(trim(*root.attr("width"))), 0.0) > 0.0) &&
+      root.attr("height") != nullptr && h > 0.0 && have_vb) {
+    w = h * vb_w / vb_h;
+  } else if (root.attr("width") != nullptr && root.attr("height") == nullptr &&
+             parse_num(lower(trim(*root.attr("width"))), 0.0) > 0.0 && have_vb) {
+    h = w * vb_h / vb_w;
+  }
+  int iw = static_cast<int>(std::lround(w));
+  int ih = static_cast<int>(std::lround(h));
+  if (iw < 1) iw = 1;
+  if (ih < 1) ih = 1;
+  // Cap the raster resolution while preserving the aspect ratio.
+  const int kMaxDim = 512;
+  if (iw > kMaxDim || ih > kMaxDim) {
+    const double s = static_cast<double>(kMaxDim) / static_cast<double>(std::max(iw, ih));
+    iw = std::max(1, static_cast<int>(std::lround(iw * s)));
+    ih = std::max(1, static_cast<int>(std::lround(ih * s)));
+  }
+  if (iw > image::kMaxDimension || ih > image::kMaxDimension ||
+      static_cast<size_t>(iw) * static_cast<size_t>(ih) > image::kMaxPixels) {
+    err = "SVG too large";
+    return false;
+  }
+  Renderer r(60);
+  if (!r.render_image(root, iw, ih, out)) {
+    out = image::Image{};
+    err = "empty SVG";
+    return false;
+  }
+  (void)vb_x; (void)vb_y;
+  return true;
+}
 
 std::string render_xml(const xml::Node& root, int max_cols) {
   if (!root.is_element()) return {};

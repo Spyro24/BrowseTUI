@@ -3316,7 +3316,7 @@ void test_image_decode() {
   CHECK(image::decode_image_data_uri("data:image/gif," + percent_encode(basic), img, err));
   EXPECT_STR(hex_rgba(img), kGifBasicHex);
 
-  CHECK(!image::decode_image_data_uri("data:image/jpeg;base64,AAAA", img, err));
+  CHECK(!image::decode_image_data_uri("data:image/webp;base64,AAAA", img, err));
   EXPECT_STR(err, "not an image data URI");
   CHECK(!image::decode_image_data_uri("data:image/gif;base64,!!!!", img, err));
   EXPECT_STR(err, "bad base64 data");
@@ -5032,6 +5032,157 @@ void test_dom_layout_fixes() {
   }
 }
 
+void test_wikipedia_rendering_fixes() {
+  // Viewport units use the layout viewport, not a fixed 80x24 default.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>body{margin:0}.box{width:50vw;height:10px;background-color:#0000ff}</style></head>"
+        "<body><div class=\"box\">x</div></body>", ps, 80, 24);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) CHECK(line_width(rp.lines[0]) == 40);
+    const PageRun* x = find_run(rp, "x");
+    CHECK(x != nullptr && x->style.bg.v == xterm_rgb(0, 0, 255));
+  }
+  // @supports accepts bare selector(...) conditions: focus-visible is
+  // supported so its negation is false, and an unknown pseudo-class negates
+  // to true.
+  {
+    PageState ps;
+    const RenderedPage supported = layout_css(
+        "<!doctype html><head><style>@supports selector(:focus-visible){p{font-weight:bold}}</style></head>"
+        "<body><p style=\"margin:0\">y</p></body>", ps, 40);
+    const PageRun* y = find_run(supported, "y");
+    CHECK(y != nullptr && y->style.bold);
+    const RenderedPage notsup = layout_css(
+        "<!doctype html><head><style>@supports not selector(:focus-visible){p{color:#ff0000}}</style></head>"
+        "<body><p style=\"margin:0\">x</p></body>", ps, 40);
+    const PageRun* x = find_run(notsup, "x");
+    CHECK(x != nullptr && x->style.fg.v == -1);
+    const RenderedPage unknown = layout_css(
+        "<!doctype html><head><style>@supports not selector(p >){p{color:#00ff00}}</style></head>"
+        "<body><p style=\"margin:0\">z</p></body>", ps, 40);
+    const PageRun* z = find_run(unknown, "z");
+    CHECK(z != nullptr && z->style.fg.v == xterm_rgb(0, 255, 0));
+  }
+  // CSS hex escapes in generated content decode (\\a0 is NBSP) and trailing
+  // spaces in pseudo content still occupy an inline cell.
+  {
+    PageState ps;
+    const RenderedPage esc = layout_css(
+        "<!doctype html><head><style>.a::after{content:\"\\a0 · \"}</style></head>"
+        "<body><p style=\"margin:0\"><span class=\"a\">A</span><span>B</span></p></body>", ps, 40);
+    CHECK(line_with(esc, "A\xC2\xA0\xC2\xB7 B") >= 0);
+  }
+  // Inline list items (hlist navboxes) have no bullet and keep separators.
+  {
+    PageState ps;
+    const RenderedPage hl = layout_css(
+        "<!doctype html><head><style>.hlist{margin:0;padding:0;list-style:none}"
+        ".hlist li{display:inline}.hlist li::after{content:\"\\a0 · \"}</style></head>"
+        "<body><ul class=\"hlist\"><li>A</li><li>B</li></ul></body>", ps, 40);
+    CHECK(line_with(hl, "A\xC2\xA0\xC2\xB7 B") >= 0);
+    CHECK(line_with(hl, "\xE2\x80\xA2") < 0);
+  }
+  // Transparent borders reserve their space but paint no border glyphs.
+  {
+    PageState ps;
+    const RenderedPage tb = layout_css(
+        "<!doctype html><body><div style=\"display:inline-block;border:2px solid transparent;"
+        "padding:0 1ch;background-color:#0000ff\">x</div></body>", ps, 20);
+    const int l = line_with(tb, "x");
+    CHECK(l >= 0);
+    if (l >= 0) CHECK(col_of(tb, l, "x") > 0);
+    CHECK(line_with(tb, "\xE2\x94\x8C") < 0);
+    CHECK(line_with(tb, "\xE2\x94\x82") < 0);
+  }
+  // A one-line image stays inline between the surrounding text.
+  {
+    PageState st;
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://example.com/pic.png", make_resource(base64_str(kPng4x2B64)));
+    const PageContent pc = parse_page(
+        "<!doctype html><body><p style=\"margin:0\">before <img src=\"/pic.png\"> after</p></body>",
+        "text/html; charset=utf-8");
+    const RenderedPage rp = layout_document(pc.doc, st, "http://example.com/", 40, &images, ImageCellPixels{1, 2});
+    const int l = line_with(rp, "before");
+    CHECK(l >= 0);
+    if (l >= 0) {
+      CHECK(line_with(rp, "after") == l);
+      const std::string t = line_at(rp, l);
+      const size_t art = t.find("\xE2\x96\x88");
+      CHECK(art != std::string::npos && t.find("before") < art && art < t.find("after"));
+    }
+  }
+  // Floated list items sit side by side; inline-flex padding and list-item
+  // margins are part of the float width.
+  {
+    PageState ps;
+    const RenderedPage fl = layout_css(
+        "<!doctype html><body><div style=\"width:24ch\">"
+        "<ul style=\"float:right;margin:0;padding:0;list-style:none\">"
+        "<li style=\"float:left;margin-left:1ch\"><span style=\"display:inline-flex;padding:0 2ch\">AA</span></li>"
+        "<li style=\"float:left;margin-left:1ch\"><span style=\"display:inline-flex;padding:0 2ch\">BB</span></li>"
+        "</ul></div></body>", ps, 24);
+    const int l = line_with(fl, "AA");
+    CHECK(l >= 0);
+    if (l >= 0) {
+      CHECK(line_with(fl, "BB") == l);
+      CHECK(col_of(fl, l, "AA") < col_of(fl, l, "BB"));
+      CHECK(line_width(fl.lines[static_cast<size_t>(l)]) == 24);
+    }
+    CHECK(line_with(fl, "\xE2\x80\xA6") < 0);
+  }
+  // Table columns keep their minimum content width so words stay intact while
+  // flexible list columns wrap.
+  {
+    PageState ps;
+    const RenderedPage t28 = layout_css(
+        "<!doctype html><body><table style=\"width:28ch\"><tr><td>Web standards</td>"
+        "<td>HTML CSS DOM JavaScript</td></tr></table></body>", ps, 46);
+    CHECK(line_with(t28, "standards") >= 0);
+    CHECK(line_with(t28, "JavaScript") >= 0);
+    const RenderedPage t46 = layout_css(
+        "<!doctype html><body><table style=\"width:46ch\"><tr><td>Features</td>"
+        "<td>Bookmarks · Extensions · Privacy mode</td></tr></table></body>", ps, 46);
+    const int bm = line_with(t46, "Bookmarks");
+    CHECK(bm >= 0);
+    if (bm >= 0) {
+      CHECK(line_with(t46, "Privacy") == bm);
+      CHECK(line_with(t46, "mode") > bm);
+    }
+  }
+  // SVG decoding is independent of the process numeric locale.
+  {
+    const char* prev = std::setlocale(LC_NUMERIC, nullptr);
+    const std::string saved = prev != nullptr ? prev : "C";
+    bool comma_locale = false;
+    for (const char* loc : {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8"}) {
+      if (std::setlocale(LC_NUMERIC, loc) != nullptr) {
+        comma_locale = true;
+        break;
+      }
+    }
+    (void)comma_locale;
+    const std::string doc =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\" viewBox=\"0 0 10 10\">"
+        "<rect x=\"0.5\" y=\"0.5\" width=\"9.5\" height=\"9.5\" fill=\"#ff0000\"/></svg>";
+    image::Image img;
+    std::string err;
+    const bool ok = btui::svg::decode_image(doc, img, err);
+    std::setlocale(LC_NUMERIC, saved.c_str());
+    CHECK(ok);
+    if (ok) {
+      CHECK(img.width == 10 && img.height == 10);
+      size_t opaque = 0;
+      for (size_t i = 3; i < img.rgba.size(); i += 4) {
+        if (img.rgba[i] != 0) ++opaque;
+      }
+      CHECK(opaque > 50);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5082,6 +5233,7 @@ int main() {
   test_css_and_image_regressions();
   test_dom_layout_fixes();
   test_style_index_correctness();
+  test_wikipedia_rendering_fixes();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

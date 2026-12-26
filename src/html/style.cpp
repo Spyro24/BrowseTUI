@@ -843,6 +843,8 @@ void StyleSheet::apply(const Node& element, ComputedStyle& st) const {
   ctx.state = nullptr;
   ctx.percent_base_cols = 80;
   ctx.percent_base_rows = 24;
+  ctx.viewport_cols = 80;
+  ctx.viewport_rows = 24;
   apply_cascade(element, st, ctx, std::string_view());
 }
 
@@ -858,8 +860,8 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   env.percent_cols = ctx.percent_base_cols;
   env.percent_rows = ctx.percent_base_rows;
   env.prefers_dark = ctx.prefers_dark;
-  env.viewport_w_px = ctx.percent_base_cols * 8;
-  env.viewport_h_px = ctx.percent_base_rows * 16;
+  env.viewport_w_px = std::max(1, ctx.viewport_cols) * 8;
+  env.viewport_h_px = std::max(1, ctx.viewport_rows) * 16;
 
   if (rules_.empty() && inline_style.empty()) return;
   std::vector<Candidate> cands;
@@ -931,8 +933,8 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
   env.percent_cols = ctx.percent_base_cols;
   env.percent_rows = ctx.percent_base_rows;
   env.prefers_dark = ctx.prefers_dark;
-  env.viewport_w_px = ctx.percent_base_cols * 8;
-  env.viewport_h_px = ctx.percent_base_rows * 16;
+  env.viewport_w_px = std::max(1, ctx.viewport_cols) * 8;
+  env.viewport_h_px = std::max(1, ctx.viewport_rows) * 16;
 
   std::vector<Candidate> cands;
   uint32_t seq = 0;
@@ -1046,7 +1048,7 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
     return st;
   }
   if (in_tags(tag, {"head", "title", "meta", "link", "style", "script", "template", "iframe", "noembed", "noframes",
-                    "canvas", "audio", "video", "source", "track", "datalist", "map", "param", "base", "area", "embed"})) {
+                    "canvas", "audio", "source", "track", "datalist", "map", "param", "base", "area", "embed"})) {
     st.display = Display::None;
     return st;
   }
@@ -1070,7 +1072,7 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
     st.display = Display::Block;
     st.pre_space = true;
   }
-  if (in_tags(tag, {"input", "select", "button", "img", "svg", "math", "object", "progress", "meter"}))
+  if (in_tags(tag, {"input", "select", "button", "img", "svg", "math", "object", "progress", "meter", "video"}))
     st.display = Display::InlineBlock;
   if (tag == "dialog" && !el.has_attr("open")) st.display = Display::None;
 

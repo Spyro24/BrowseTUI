@@ -1081,9 +1081,17 @@ void Browser::page_clamp(PageView& v) const {
   v.cur_col = std::clamp(v.cur_col, 0, max_col);
   v.anchor_line = std::clamp(v.anchor_line, 0, max_line);
   v.anchor_col = std::clamp(v.anchor_col, 0, max_col);
-  // Keep the cursor inside the viewport, scrolling the page just enough.
+  // Scrolling is independent of the cursor: keep the viewport within the
+  // document here. Cursor movement re-checks visibility separately so that
+  // wheel/Space scrolling is not pulled back to the cursor line.
   const int max_scroll = std::max(0, n - vh);
   v.scroll = std::clamp(v.scroll, 0, max_scroll);
+}
+
+void Browser::page_keep_cursor_visible(PageView& v) const {
+  const int n = layout_.page_nlines;
+  const int vh = std::max(1, layout_.page_rows);
+  const int max_scroll = std::max(0, n - vh);
   if (v.cur_line < v.scroll) v.scroll = v.cur_line;
   if (v.cur_line >= v.scroll + vh) v.scroll = v.cur_line - vh + 1;
   v.scroll = std::clamp(v.scroll, 0, max_scroll);
@@ -1105,7 +1113,7 @@ void Browser::page_move_cursor(int dline, int dcol, bool extend) {
   const int max_col = std::max(0, layout_.page_tw - 1);
   v.cur_line = std::clamp(v.cur_line + dline, 0, max_line);
   v.cur_col = std::clamp(v.cur_col + dcol, 0, max_col);
-  page_clamp(v);
+  page_keep_cursor_visible(v);
 }
 
 void Browser::page_move_line_edge(bool to_end, bool extend) {
@@ -1127,7 +1135,7 @@ void Browser::page_move_line_edge(bool to_end, bool extend) {
     if (li < layout_.page_line_w.size()) target = std::min(layout_.page_line_w[li], max_col);
   }
   v.cur_col = target;
-  page_clamp(v);
+  page_keep_cursor_visible(v);
 }
 
 void Browser::page_scroll_by(int delta) {

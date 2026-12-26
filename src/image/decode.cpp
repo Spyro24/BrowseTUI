@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "image/jpeg.hpp"
+
 namespace btui::image {
 
 namespace {
@@ -39,6 +41,7 @@ int hex_val(char c) {
 bool decode_image(std::string_view data, Image& out, std::string& err) {
   if (looks_like_png(data)) return decode_png(data, out, err);
   if (looks_like_gif(data)) return decode_gif(data, out, err);
+  if (looks_like_jpeg(data)) return decode_jpeg(data, out, err);
   out = Image{};
   return fail(err, "unknown image format");
 }
@@ -52,7 +55,8 @@ bool decode_image_data_uri(std::string_view uri, Image& out, std::string& err) {
   const std::string_view meta = uri.substr(5, comma - 5);
   const size_t semi = meta.find(';');
   const std::string type = lower_trim(meta.substr(0, semi == std::string_view::npos ? meta.size() : semi));
-  if (type != "image/png" && type != "image/gif") return fail(err, "not an image data URI");
+  if (type != "image/png" && type != "image/gif" && type != "image/jpeg" && type != "image/jpg")
+    return fail(err, "not an image data URI");
   const bool base64 = lower_trim(meta).find("base64") != std::string::npos;
   const std::string_view payload = uri.substr(comma + 1);
   std::string bytes;

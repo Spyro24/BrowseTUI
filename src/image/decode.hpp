@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "image/gif.hpp"
+#include "image/jpeg.hpp"
 #include "image/png.hpp"
 
 namespace btui::image {

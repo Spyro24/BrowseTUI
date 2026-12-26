@@ -17,6 +17,7 @@
 #include "html/style.hpp"
 #include "image/decode.hpp"
 #include "net/http1.hpp"
+#include "svg/svg.hpp"
 
 namespace btui::app {
 
@@ -87,7 +88,11 @@ void fetch_page_images(const std::vector<std::string>& urls, LoadJob& job) {
         } else {
           auto img = std::make_shared<image::Image>();
           std::string err;
+          const std::string ctype = got->header_or("content-type", "");
+          const bool maybe_svg = ctype.find("svg") != std::string::npos || svg::looks_like_svg(got->body);
           if (image::decode_image(got->body, *img, err)) {
+            res.image = std::move(img);
+          } else if (maybe_svg && svg::decode_image(got->body, *img, err)) {
             res.image = std::move(img);
           } else {
             res.error = std::move(err);

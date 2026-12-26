@@ -76,10 +76,12 @@ struct BorderSide {
   term::Color color{-1};
   bool current_color = true;  // border-color defaults to currentColor
   bool visible() const { return style != BorderStyle::None && style != BorderStyle::Hidden && width > 0; }
+  // A transparent border reserves its cell in layout but paints no glyph.
+  bool painted() const { return visible() && (current_color || color.v >= 0); }
 };
 
 struct GridTrack {
-  enum class Kind { Auto, Fixed, Percent, Fraction, MinMax };
+  enum class Kind { Auto, MinContent, MaxContent, Fixed, Percent, Fraction, MinMax };
   Kind kind = Kind::Auto;
   double value = 0.0;  // cells (Fixed), percent (Percent), fr (Fraction)
   Kind min_kind = Kind::Auto;
@@ -483,6 +485,8 @@ struct CascadeContext {
   const MatchState* state = nullptr;
   int percent_base_cols = 80;
   int percent_base_rows = 24;
+  int viewport_cols = 80;
+  int viewport_rows = 24;
   bool prefers_dark = false;
 };
 

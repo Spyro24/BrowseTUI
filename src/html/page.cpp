@@ -170,9 +170,9 @@ bool looks_like_image(std::string_view body, std::string_view content_type) {
   const size_t semi = ct.find(';');
   if (semi != std::string_view::npos) ct = ct.substr(0, semi);
   const std::string mime = lower_trim(ct);
-  if (mime == "image/png" || mime == "image/gif") return true;
+  if (mime == "image/png" || mime == "image/gif" || mime == "image/jpeg" || mime == "image/jpg") return true;
   if (!mime.empty() && mime != "application/octet-stream") return false;
-  return image::looks_like_png(body) || image::looks_like_gif(body);
+  return image::looks_like_png(body) || image::looks_like_gif(body) || image::looks_like_jpeg(body);
 }
 
 std::vector<std::string> collect_image_urls(const Document& doc, std::string_view document_url) {
@@ -225,16 +225,16 @@ std::vector<std::string> collect_image_urls(const Document& doc, std::string_vie
     ++visited;
     // Template contents (a Fragment child) are not rendered; skip them.
     if (n->type == NodeType::Fragment) continue;
-    if (n->is_html("img")) {
-      const std::string* src = n->attr("src");
-      if (src != nullptr) {
-        const std::string_view sv = trim_view(*src);
-        if (!sv.empty() && !starts_with_ci(sv, 0, "data:") && !starts_with_ci(sv, 0, "javascript:") &&
-            !starts_with_ci(sv, 0, "blob:")) {
-          if (const auto u = net::parse_url(sv, base_ok ? &base : nullptr); u && u->is_http()) {
-            std::string resolved = u->serialize();
-            if (std::find(out.begin(), out.end(), resolved) == out.end()) out.push_back(std::move(resolved));
-          }
+    const std::string* media_ref = nullptr;
+    if (n->is_html("img")) media_ref = n->attr("src");
+    else if (n->is_html("video")) media_ref = n->attr("poster");
+    if (media_ref != nullptr) {
+      const std::string_view sv = trim_view(*media_ref);
+      if (!sv.empty() && !starts_with_ci(sv, 0, "data:") && !starts_with_ci(sv, 0, "javascript:") &&
+          !starts_with_ci(sv, 0, "blob:")) {
+        if (const auto u = net::parse_url(sv, base_ok ? &base : nullptr); u && u->is_http()) {
+          std::string resolved = u->serialize();
+          if (std::find(out.begin(), out.end(), resolved) == out.end()) out.push_back(std::move(resolved));
         }
       }
     }

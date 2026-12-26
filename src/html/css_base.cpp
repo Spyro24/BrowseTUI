@@ -1030,7 +1030,9 @@ std::optional<double> eval_length_px(std::string_view text, double em_px, double
 
 std::optional<int> len_cells(std::string_view text, bool vertical, const PropEnv& env, const ComputedStyle& st,
                              bool allow_negative) {
-  const double base_px = vertical ? static_cast<double>(env.percent_rows) * 16.0
+  const double rows = env.percent_rows >= 0 ? static_cast<double>(env.percent_rows)
+                                             : static_cast<double>(env.viewport_h_px) / 16.0;
+  const double base_px = vertical ? rows * 16.0
                                   : static_cast<double>(env.percent_cols) * 8.0;
   const auto px = eval_length_px(text, static_cast<double>(st.font_size_px), base_px, env.viewport_w_px, env.viewport_h_px);
   if (!px) return std::nullopt;
