@@ -9,6 +9,8 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "html/dom.hpp"
@@ -504,6 +506,12 @@ class StyleSheet {
   void apply_pseudo(const Node& element, ComputedStyle& st, PseudoElement pe, const CascadeContext& ctx) const;
   bool empty() const { return rules_.empty(); }
   size_t rule_count() const { return rules_.size(); }
+  // Apps indices of author rules whose selectors can match element to out as
+  // (rule index, selector index) pairs with the best specificity for each
+  // rule. Keeps the cascade proportional to matching rules, not all rules.
+  void matching_rules(const Node& element, const MatchState& state, PseudoElement target,
+                      std::vector<std::pair<uint32_t, uint32_t>>& out) const;
+  bool has_pseudo_rules(PseudoElement target) const;
 
  private:
   friend struct CssParser;
@@ -514,7 +522,33 @@ class StyleSheet {
     if (layer_order_.find(id) == layer_order_.end()) layer_order_[id] = order;
   }
 
+  struct RuleIndexEntry {
+    uint32_t rule = 0;
+    uint32_t sel = 0;
+  };
+  struct RuleIndexHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+  };
+  struct RuleIndexEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+  };
+  using RuleIndexMap =
+      std::unordered_map<std::string, std::vector<RuleIndexEntry>, RuleIndexHash, RuleIndexEq>;
+  void rebuild_rule_index() const;
+  void ensure_rule_index() const {
+    if (indexed_rules_ != rules_.size()) rebuild_rule_index();
+  }
+
   std::vector<StyleRule> rules_;
+  mutable RuleIndexMap id_index_;
+  mutable RuleIndexMap class_index_;
+  mutable RuleIndexMap tag_index_;
+  mutable RuleIndexMap attr_index_;
+  mutable std::vector<RuleIndexEntry> other_index_;
+  mutable size_t indexed_rules_ = 0;
+  mutable uint32_t pseudo_mask_ = 0;
   std::vector<std::string> layer_names_;
   std::map<std::string, int> layer_ids_;
   std::map<int, int> layer_order_;

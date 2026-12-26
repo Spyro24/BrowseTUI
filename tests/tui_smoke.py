@@ -283,10 +283,11 @@ check('duckduckgo.com/?q=terminal+browser' in s.g.text(1), 'plain query searches
 s.send('x', 0.3)                            # close tab 2 -> tab 1 active
 check(s.g.text(0).count('×') == 1 and is_example_tab(s.g.text(0)), 'x closes the active tab')
 s.send('T', 0.25)                           # reopen closed tab (search tab) after current
-check(s.g.text(0).count('×') == 2, 'T reopens the closed tab')
+check(wait_until(s, lambda: s.g.text(0).count('×') == 2), 'T reopens the closed tab')
 
 # settings menu via keyboard
 s.send('?', 0.25)
+check(wait_until(s, lambda: 'Settings' in menu_dump(s)), '? opens the settings menu')
 d = menu_dump(s)
 check('Settings' in d and 'Search engine' in d and 'DuckDuckGo' in d, '? opens settings menu (search engine row)')
 check('Theme' in d and 'Default' in d, 'menu shows theme row')
@@ -596,6 +597,27 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/narrow.css':
             self.reply(200, '.m { background-color: #00ff00; }', 'text/css; charset=utf-8')
+        elif path == '/prog':
+            body = ('<!doctype html><html><head><title>Progressive</title>'
+                    '<link rel="stylesheet" href="/progslow.css"></head><body>'
+                    '<p>PROGRESSIVE TEXT</p><img src="/progslow.gif" alt="prog fallback">'
+                    '</body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/progform':
+            body = ('<!doctype html><html><head><title>Prog Form</title>'
+                    '<link rel="stylesheet" href="/progform.css"></head><body>'
+                    '<p>PROGFORM</p><form><input type="text" name="a" value="AAA"> '
+                    '<input type="text" name="b" value="BBB"></form></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/progform.css':
+            time.sleep(1.0)
+            self.reply(200, 'input[name=a] { display: none; }', 'text/css; charset=utf-8')
+        elif path == '/progslow.css':
+            time.sleep(1.0)
+            self.reply(200, 'p { color: #ff0000; }', 'text/css; charset=utf-8')
+        elif path == '/progslow.gif':
+            time.sleep(1.0)
+            self.reply(200, GIF_4X2, 'image/gif')
         elif path == '/ext.css':
             body = '.ext { color: #ff0000; } .ext::before { content: "["; } .ext::after { content: "]"; }'
             self.reply(200, body, 'text/css; charset=utf-8')
@@ -810,6 +832,33 @@ s.resize(40, 24)
 check(wait_for(s, lambda: media_is_green()), 'media-qualified stylesheet applies after narrowing to 40 columns')
 s.resize(80, 24)
 check(wait_for(s, lambda: 'Media' in page_text(s) and not media_is_green()), 'media-qualified stylesheet stops applying after widening back')
+
+# g2a3) the HTML document is shown before slow stylesheet/image subresources
+# finish; both load in parallel and update the page when they arrive.
+goto(s, '%s/prog' % BASE)
+check(wait_for(s, lambda: 'PROGRESSIVE TEXT' in page_text(s), 0.7),
+      'HTML page is displayed before slow CSS and image subresources finish')
+def prog_ready():
+    pt = page_text(s)
+    if 'prog fallback' in pt:
+        return False
+    for y in range(2, 23):
+        x = s.g.text(y).find('PROGRESSIVE TEXT')
+        if x >= 0:
+            return s.g.fg[y][x] == 9
+    return False
+check(wait_for(s, lambda: prog_ready(), 4.0),
+      'slow stylesheet and image both apply after the document is already shown')
+
+# g2a4) form values survive progressive CSS hiding an earlier control.
+goto(s, '%s/progform' % BASE)
+check(wait_for(s, lambda: '[AAA' in page_text(s) and '[BBB' in page_text(s), 0.7),
+      'form page is interactive before its stylesheet arrives')
+pos = find_text(s, '[BBB')
+click(s, pos[0] + 2, pos[1])
+s.send('\x7f\x7f\x7fzz', 0.2)
+check(wait_for(s, lambda: 'AAA' not in page_text(s) and '[zz' in page_text(s), 4.0),
+      'typed form value stays on its control after progressive CSS hides an earlier control')
 
 # g2b) links, CSS hiding, clicking through history, form controls
 goto(s, '%s/links' % BASE)

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -26,23 +28,39 @@ constexpr int kImageTimeoutMs = 6000;   // per image, connect / idle / total
 constexpr int kImageBudgetMs = 12000;   // whole page's image loading
 constexpr size_t kImageWorkers = 4;
 constexpr size_t kMaxStylesheets = 16;
+constexpr size_t kCssWorkers = 4;
 constexpr size_t kMaxStylesheetBytes = 1024u * 1024u;
 constexpr int kCssTimeoutMs = 5000;
 constexpr int kCssBudgetMs = 10000;
 constexpr int kMaxCssImportDepth = 4;
 
-// Fetches the document's remote <img src> images (PNG/GIF) and decodes them
-// into page.images. Runs on the fetch thread after the HTML is parsed; the
-// whole batch is bounded by a time budget so a dead image host cannot stall
-// the page forever.
-void fetch_page_images(const std::string& document_url, html::PageContent& page) {
-  std::vector<std::string> urls = html::collect_image_urls(page.doc, document_url);
-  if (urls.size() > kMaxRemoteImages) urls.resize(kMaxRemoteImages);
+void publish_image(LoadJob& job, const std::string& url, html::ImageResource res) {
+  std::lock_guard<std::mutex> lock(job.mu);
+  ResourceUpdate up;
+  up.url = url;
+  up.image = std::move(res);
+  job.updates.push_back(std::move(up));
+  ++job.resource_revision;
+}
+
+void publish_stylesheet(LoadJob& job, const std::string& url, std::string css) {
+  std::lock_guard<std::mutex> lock(job.mu);
+  ResourceUpdate up;
+  up.url = url;
+  up.is_stylesheet = true;
+  up.css = std::move(css);
+  job.updates.push_back(std::move(up));
+  ++job.resource_revision;
+}
+
+// Fetches the document's remote <img src> images (PNG/GIF) and decodes them.
+// Runs on background worker threads while the page is already displayed;
+// each finished image bumps the resource revision so the UI can redraw.
+void fetch_page_images(const std::vector<std::string>& urls, LoadJob& job) {
   if (urls.empty()) return;
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kImageBudgetMs);
   std::atomic<size_t> next{0};
-  std::mutex mu;
 
   const auto worker = [&]() {
     for (;;) {
@@ -76,8 +94,7 @@ void fetch_page_images(const std::string& document_url, html::PageContent& page)
           }
         }
       }
-      std::lock_guard<std::mutex> lock(mu);
-      page.images.emplace(urls[idx], std::move(res));
+      publish_image(job, urls[idx], std::move(res));
     }
   };
 
@@ -88,69 +105,127 @@ void fetch_page_images(const std::string& document_url, html::PageContent& page)
   for (auto& t : threads) t.join();
 }
 
-// Fetches the document's linked stylesheets and their top-level @imports into
-// page.stylesheets (resolved absolute URL -> CSS text). Bounded in count, size
-// and time so a slow CSS host cannot stall the page forever.
-void fetch_page_stylesheets(const std::string& document_url, html::PageContent& page) {
-  std::vector<std::string> initial = html::collect_stylesheet_links(page.doc, document_url);
-  const std::string base = html::document_base_url(page.doc, document_url);
-  for (const std::string& inline_css : html::collect_inline_css_texts(page.doc)) {
-    for (const std::string& imp : html::collect_import_urls(inline_css, base)) initial.push_back(imp);
-  }
+// Fetches linked stylesheets and their top-level @imports on a small worker
+// pool, in parallel with image loading.
+void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& job) {
   if (initial.empty()) return;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kCssBudgetMs);
   struct Pending {
     std::string url;
     int depth = 0;
   };
-  std::vector<Pending> queue;
-  for (const std::string& u : initial) queue.push_back(Pending{u, 0});
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<Pending> queue;
   std::set<std::string> seen;
-  size_t head = 0;
-  while (head < queue.size() && page.stylesheets.size() < kMaxStylesheets) {
-    const Pending cur = queue[head++];
-    if (!seen.insert(cur.url).second) continue;
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) break;
-    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-    const int ms = static_cast<int>(std::max<long long>(250, std::min<long long>(left, kCssTimeoutMs)));
-    net::RequestOptions ro;
-    ro.connect_timeout_ms = ms;
-    ro.idle_timeout_ms = ms;
-    ro.total_timeout_ms = ms;
-    ro.max_body_bytes = kMaxStylesheetBytes;
-    net::HttpClient client;
-    const auto got = client.get(cur.url, ro);
-    if (!got || got->status < 200 || got->status >= 300) continue;
-    page.stylesheets[cur.url] = got->body;
-    if (cur.depth < kMaxCssImportDepth) {
-      for (const std::string& imp : html::collect_import_urls(got->body, cur.url)) {
-        queue.push_back(Pending{imp, cur.depth + 1});
+  size_t active = 0;
+  size_t started = 0;
+  for (const std::string& u : initial) {
+    if (queue.size() >= kMaxStylesheets) break;
+    if (seen.insert(u).second) queue.push_back(Pending{u, 0});
+  }
+  if (queue.empty()) return;
+
+  const auto worker = [&]() {
+    for (;;) {
+      Pending cur;
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return !queue.empty() || active == 0 || started >= kMaxStylesheets; });
+        if (queue.empty() || started >= kMaxStylesheets) return;
+        cur = std::move(queue.front());
+        queue.pop_front();
+        ++active;
+        ++started;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      bool fetched = false;
+      std::string body;
+      if (now < deadline) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int ms = static_cast<int>(std::max<long long>(250, std::min<long long>(left, kCssTimeoutMs)));
+        net::RequestOptions ro;
+        ro.connect_timeout_ms = ms;
+        ro.idle_timeout_ms = ms;
+        ro.total_timeout_ms = ms;
+        ro.max_body_bytes = kMaxStylesheetBytes;
+        net::HttpClient client;
+        const auto got = client.get(cur.url, ro);
+        if (got && got->status >= 200 && got->status < 300) {
+          body = got->body;
+          fetched = true;
+        }
+      }
+      std::vector<std::string> imports;
+      if (fetched) {
+        if (cur.depth < kMaxCssImportDepth) imports = html::collect_import_urls(body, cur.url);
+        publish_stylesheet(job, cur.url, std::move(body));
+      }
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        --active;
+        if (fetched && cur.depth < kMaxCssImportDepth) {
+          for (const std::string& imp : imports) {
+            if (started + queue.size() + active >= kMaxStylesheets) break;
+            if (seen.insert(imp).second) queue.push_back(Pending{imp, cur.depth + 1});
+          }
+        }
+        cv.notify_all();
       }
     }
-  }
+  };
+
+  const size_t nthreads = std::min(kCssWorkers, std::max<size_t>(2, initial.size()));
+  std::vector<std::thread> threads;
+  threads.reserve(nthreads);
+  for (size_t i = 0; i < nthreads; ++i) threads.emplace_back(worker);
+  for (auto& t : threads) t.join();
 }
 
 void finish_job(const std::shared_ptr<LoadJob>& job, net::Result<net::Response> res) {
   FetchResult fr;
+  std::vector<std::string> image_urls;
+  std::vector<std::string> initial_css;
+  bool html = false;
   if (res) {
     fr.ok = true;
     fr.response = *res;
     const std::string* ct = fr.response.header("content-type");
     fr.page = html::parse_page(fr.response.body, ct != nullptr ? std::string_view(*ct) : std::string_view());
     if (fr.page.is_html) {
+      html = true;
       const std::string doc_url = fr.response.url.serialize();
-      fetch_page_stylesheets(doc_url, fr.page);
-      fetch_page_images(doc_url, fr.page);
+      image_urls = html::collect_image_urls(fr.page.doc, doc_url);
+      if (image_urls.size() > kMaxRemoteImages) image_urls.resize(kMaxRemoteImages);
+      initial_css = html::collect_stylesheet_links(fr.page.doc, doc_url);
+      const std::string base = html::document_base_url(fr.page.doc, doc_url);
+      for (const std::string& inline_css : html::collect_inline_css_texts(fr.page.doc)) {
+        for (const std::string& imp : html::collect_import_urls(inline_css, base)) initial_css.push_back(imp);
+      }
     }
   } else {
     fr.error = res.error();
   }
+  const bool has_resources = html && (!image_urls.empty() || !initial_css.empty());
+  {
+    std::lock_guard<std::mutex> lock(job->mu);
+    job->result = std::move(fr);
+    job->document_ready = true;
+    if (!has_resources) job->done = true;
+  }
+  if (!has_resources) return;
+
+  // Stylesheets and images load at the same time; the page is already usable.
+  std::thread css_thread;
+  if (!initial_css.empty()) {
+    css_thread = std::thread([job, css = std::move(initial_css)]() { fetch_page_stylesheets(css, *job); });
+  }
+  if (!image_urls.empty()) fetch_page_images(image_urls, *job);
+  if (css_thread.joinable()) css_thread.join();
+
   std::lock_guard<std::mutex> lock(job->mu);
-  job->result = std::move(fr);
   job->done = true;
 }
-
 }  // namespace
 
 std::shared_ptr<LoadJob> start_fetch(const std::string& url) {
@@ -179,8 +254,18 @@ bool fetch_done(LoadJob& job) {
 
 bool take_fetch(LoadJob& job, FetchResult& out) {
   std::lock_guard<std::mutex> lock(job.mu);
-  if (!job.done) return false;
+  if (!job.document_ready || job.result_taken) return false;
   out = std::move(job.result);
+  job.result_taken = true;
+  return true;
+}
+
+bool take_resources(LoadJob& job, uint64_t& seen_revision, std::vector<ResourceUpdate>& out) {
+  std::lock_guard<std::mutex> lock(job.mu);
+  if (job.resource_revision == seen_revision) return false;
+  seen_revision = job.resource_revision;
+  out = std::move(job.updates);
+  job.updates.clear();
   return true;
 }
 

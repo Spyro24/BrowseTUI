@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -628,6 +629,9 @@ void Browser::start_entry_load(HistoryEntry& e) {
   // A load starts with a fresh document state and layout; the old rendered
   // page must not be used with the new document.
   e.state.reset();
+  e.resources.reset();
+  e.resources_rev = 0;
+  e.resource_pending = false;
   e.rendered.reset();
   e.rendered_w = -1;
   e.rendered_h = -1;
@@ -669,14 +673,153 @@ void Browser::navigate_to(const std::string& url, bool use_post, const std::stri
   }
 }
 
+namespace {
+
+// Stable identity of a form control across re-layouts, used to move live
+// values/focus when progressive CSS changes which controls are rendered.
+std::string control_key(const html::ControlInfo& c) {
+  std::string s;
+  auto add = [&](std::string_view v) {
+    s += std::to_string(v.size());
+    s += ':';
+    s.append(v);
+  };
+  s += std::to_string(static_cast<int>(c.kind));
+  s += ';';
+  s += std::to_string(c.form);
+  s += ';';
+  s += c.disabled ? '1' : '0';
+  s += c.default_checked ? '1' : '0';
+  s += std::to_string(c.default_selected);
+  s += ';';
+  add(c.name);
+  add(c.value);
+  add(c.placeholder);
+  add(c.default_text);
+  s += std::to_string(c.options.size());
+  s += ';';
+  for (const std::string& o : c.options) add(o);
+  for (const std::string& o : c.option_values) add(o);
+  return s;
+}
+
+html::PageState::Value control_default(const html::ControlInfo& c) {
+  html::PageState::Value v;
+  if (c.kind == html::ControlInfo::Kind::Text || c.kind == html::ControlInfo::Kind::Password ||
+      c.kind == html::ControlInfo::Kind::Textarea || c.kind == html::ControlInfo::Kind::Hidden) {
+    v.text = c.default_text;
+    v.caret = v.text.size();
+  } else if (c.kind == html::ControlInfo::Kind::Checkbox || c.kind == html::ControlInfo::Kind::Radio) {
+    v.checked = c.default_checked;
+  } else if (c.kind == html::ControlInfo::Kind::Select) {
+    v.selected = c.default_selected;
+  }
+  return v;
+}
+
+std::string link_key(const html::LinkInfo& l) {
+  std::string s;
+  s += std::to_string(l.href.size());
+  s += ':';
+  s.append(l.href);
+  s += std::to_string(l.resolved.size());
+  s += ':';
+  s.append(l.resolved);
+  return s;
+}
+
+}  // namespace
+
 void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) return;
   if (e.state == nullptr) e.state = std::make_shared<html::PageState>();
   if (e.rendered != nullptr && e.rendered_w == tw && e.rendered_h == rows && !e.rendered_dirty) return;
   const std::string final_url = e.doc->response.url.serialize();
-  e.rendered = std::make_shared<html::RenderedPage>(html::layout_document(
-      e.doc->page.doc, *e.state, final_url, std::max(8, tw), &e.doc->page.images,
-      html::ImageCellPixels{cell_w_px_, cell_h_px_}, &e.doc->page.stylesheets, std::max(1, rows)));
+  const std::map<std::string, html::ImageResource>* images = &e.doc->page.images;
+  const std::map<std::string, std::string>* sheets = &e.doc->page.stylesheets;
+  if (e.resources != nullptr) {
+    images = &e.resources->images;
+    sheets = &e.resources->stylesheets;
+  }
+  const std::shared_ptr<const html::RenderedPage> old_render = e.rendered;
+  std::vector<html::PageState::Value> old_values;
+  int old_focus = -1;
+  int old_focus_link = -1;
+  const bool have_old = old_render != nullptr && !old_render->controls.empty();
+  if (have_old) {
+    old_values = e.state->values;
+    old_focus = e.state->focus;
+    old_focus_link = e.state->focus_link;
+  }
+  auto run_layout = [&]() {
+    e.rendered = std::make_shared<html::RenderedPage>(html::layout_document(
+        e.doc->page.doc, *e.state, final_url, std::max(8, tw), images,
+        html::ImageCellPixels{cell_w_px_, cell_h_px_}, sheets, std::max(1, rows)));
+    e.rendered_at = std::chrono::steady_clock::now();
+  };
+  run_layout();
+  if (have_old && e.rendered != nullptr) {
+    const std::vector<html::ControlInfo>& old_controls = old_render->controls;
+    const std::vector<html::ControlInfo>& new_controls = e.rendered->controls;
+    std::vector<std::string> old_keys;
+    std::vector<std::string> new_keys;
+    old_keys.reserve(old_controls.size());
+    new_keys.reserve(new_controls.size());
+    for (const html::ControlInfo& c : old_controls) old_keys.push_back(control_key(c));
+    for (const html::ControlInfo& c : new_controls) new_keys.push_back(control_key(c));
+    if (old_keys != new_keys) {
+      // Match controls by signature and occurrence order so values typed
+      // before a stylesheet changed control visibility are not lost or moved
+      // to a different control.
+      std::unordered_map<std::string, std::vector<size_t>> old_groups;
+      std::unordered_map<std::string, std::vector<size_t>> new_groups;
+      for (size_t i = 0; i < old_keys.size(); ++i) old_groups[old_keys[i]].push_back(i);
+      for (size_t i = 0; i < new_keys.size(); ++i) new_groups[new_keys[i]].push_back(i);
+      std::vector<size_t> old_to_new(old_keys.size(), static_cast<size_t>(-1));
+      std::unordered_map<std::string, size_t> seen_occ;
+      for (size_t i = 0; i < old_keys.size(); ++i) {
+        const size_t occ = seen_occ[old_keys[i]]++;
+        const auto git = new_groups.find(old_keys[i]);
+        if (git != new_groups.end() && occ < git->second.size()) old_to_new[i] = git->second[occ];
+      }
+      // New controls start from their markup defaults; only matching controls
+      // inherit the live value from before the re-layout.
+      std::vector<html::PageState::Value> merged;
+      merged.reserve(new_controls.size());
+      for (const html::ControlInfo& c : new_controls) merged.push_back(control_default(c));
+      for (size_t i = 0; i < old_keys.size() && i < old_values.size(); ++i) {
+        const size_t j = old_to_new[i];
+        if (j < merged.size()) merged[j] = old_values[i];
+      }
+      e.state->values = std::move(merged);
+      if (old_focus >= 0 && static_cast<size_t>(old_focus) < old_to_new.size()) {
+        const size_t j = old_to_new[static_cast<size_t>(old_focus)];
+        e.state->focus = j == static_cast<size_t>(-1) ? -1 : static_cast<int>(j);
+      } else if (old_focus < 0) {
+        e.state->focus = -1;
+      }
+      if (old_focus_link >= 0 && static_cast<size_t>(old_focus_link) < old_render->links.size()) {
+        const std::string want = link_key(old_render->links[static_cast<size_t>(old_focus_link)]);
+        size_t occ = 0;
+        for (size_t i = 0; i < static_cast<size_t>(old_focus_link); ++i) {
+          if (link_key(old_render->links[i]) == want) ++occ;
+        }
+        e.state->focus_link = -1;
+        for (size_t j = 0; j < e.rendered->links.size(); ++j) {
+          if (link_key(e.rendered->links[j]) == want) {
+            if (occ == 0) {
+              e.state->focus_link = static_cast<int>(j);
+              break;
+            }
+            --occ;
+          }
+        }
+      }
+      // Lay out again with the remapped values so the rendered widgets show
+      // the preserved state (and layout's own state sizing sees it).
+      run_layout();
+    }
+  }
   e.rendered_w = tw;
   e.rendered_h = rows;
   e.rendered_dirty = false;
@@ -776,24 +919,50 @@ void Browser::tick() {
     for (size_t ei = 0; ei < tab.entries.size(); ++ei) {
       HistoryEntry& e = tab.entries[ei];
       if (!e.loading || e.job == nullptr) continue;
-      FetchResult fr;
-      if (!take_fetch(*e.job, fr)) continue;
-      e.job.reset();
-      e.loading = false;
-      e.doc = std::make_shared<const FetchResult>(std::move(fr));
-      e.state.reset();
-      e.rendered.reset();
-      e.rendered_w = -1;
-  e.rendered_h = -1;
-      e.rendered_dirty = true;
-      e.view = PageView{};
-      if (ti != cur_ || ei != tab.hist) continue;  // background tab or old entry
-      const FetchResult& d = *e.doc;
-      if (d.ok) {
-        notice_ = "Loaded HTTP " + std::to_string(d.response.status) + " · " + std::to_string(d.response.body.size()) +
-                  " bytes";
-      } else {
-        notice_ = "Load failed: " + d.error.message;
+      if (e.doc == nullptr) {
+        FetchResult fr;
+        if (take_fetch(*e.job, fr)) {
+          e.doc = std::make_shared<const FetchResult>(std::move(fr));
+          e.state.reset();
+          e.rendered.reset();
+          e.rendered_w = -1;
+          e.rendered_h = -1;
+          e.rendered_dirty = true;
+          e.view = PageView{};
+          if (ti == cur_ && ei == tab.hist) {
+            const FetchResult& d = *e.doc;
+            if (d.ok) {
+              notice_ = "Loaded HTTP " + std::to_string(d.response.status) + " · " +
+                        std::to_string(d.response.body.size()) + " bytes";
+            } else {
+              notice_ = "Load failed: " + d.error.message;
+            }
+          }
+        }
+      }
+      auto pull_resources = [&]() -> bool {
+        std::vector<ResourceUpdate> updates;
+        if (!take_resources(*e.job, e.resources_rev, updates)) return false;
+        if (e.resources == nullptr) e.resources = std::make_shared<PageResources>();
+        for (ResourceUpdate& up : updates) {
+          if (up.is_stylesheet) e.resources->stylesheets[up.url] = std::move(up.css);
+          else e.resources->images[up.url] = std::move(up.image);
+        }
+        return !updates.empty();
+      };
+      bool got = pull_resources();
+      const bool done = fetch_done(*e.job);
+      if (done) got = pull_resources() || got;
+      if (got) e.resource_pending = true;
+      const auto now = std::chrono::steady_clock::now();
+      if (e.resource_pending &&
+          (done || e.rendered == nullptr || now - e.rendered_at >= std::chrono::milliseconds(80))) {
+        e.rendered_dirty = true;
+        e.resource_pending = false;
+      }
+      if (done) {
+        e.job.reset();
+        e.loading = false;
       }
     }
   }

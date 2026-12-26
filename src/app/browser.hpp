@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -82,7 +84,11 @@ struct HistoryEntry {
   // Live form state of the HTML document (control values, focus) and the
   // laid-out page for the current width. Filled in lazily while rendering.
   mutable std::shared_ptr<html::PageState> state;
+  mutable std::shared_ptr<PageResources> resources;  // loaded CSS/images, updated incrementally
+  mutable uint64_t resources_rev = 0;
+  mutable bool resource_pending = false;
   mutable std::shared_ptr<html::RenderedPage> rendered;
+  mutable std::chrono::steady_clock::time_point rendered_at;
   mutable int rendered_w = -1;
   mutable int rendered_h = -1;
   mutable bool rendered_dirty = true;

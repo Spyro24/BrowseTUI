@@ -157,7 +157,11 @@ until M6 adds the config file.
 
 Address-bar URLs and the optional start URL are fetched on a background
 thread while the UI stays responsive; the page shows `Loading…` until the
-response arrives. A finished page starts with an
+response arrives. An HTML page is shown as soon as its document response is
+parsed: linked stylesheets (up to four workers, including recursive
+`@import`s) and remote images then load in parallel in the background and
+re-render the page as they arrive, so slow subresources never block the text.
+A finished page starts with an
 `HTTP <status> <reason> · <content-type> · <N> bytes` line, followed by the
 page text (chunked transfer, gzip/deflate, redirects, TLS and caps are handled
 by the client). HTML responses are decoded (HTTP charset, BOM, `<meta
@@ -176,7 +180,8 @@ error statuses (4xx/5xx) appear as pages with their body; network failures
 (DNS, connection, TLS, timeout, protocol, size caps, too many redirects) show
 an error page. Back/forward reuse the stored document without refetching
 (including unsent form edits), `r` refetches it, and the status row reports
-`Loaded HTTP ...` or `Load failed: ...` when a load finishes.
+`Loaded HTTP ...` when the document response arrives or `Load failed: ...`
+when a load fails; subresources that arrive later update the displayed page.
 
 ## Links and forms
 

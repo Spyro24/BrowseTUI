@@ -419,21 +419,14 @@ std::string_view candidate_value(const Candidate& c) {
   return c.decl != nullptr ? std::string_view(c.decl->value) : std::string_view(c.inline_value);
 }
 
-void collect_rule_candidates(const std::vector<StyleRule>& rules, const Node& element, const MatchState& state,
-                             PseudoElement target, const std::map<int, int>& layer_orders,
-                             std::vector<Candidate>& out, uint32_t& seq) {
-  for (const StyleRule& rule : rules) {
+void collect_rule_candidates(const std::vector<StyleRule>& rules,
+                             const std::vector<std::pair<uint32_t, uint32_t>>& matched, PseudoElement target,
+                             const std::map<int, int>& layer_orders, std::vector<Candidate>& out, uint32_t& seq) {
+  for (const auto& hit : matched) {
+    if (hit.first >= rules.size()) continue;
+    const StyleRule& rule = rules[hit.first];
     if (rule.pseudo != target) continue;
-    uint32_t best_spec = 0;
-    bool matched = false;
-    for (size_t si = 0; si < rule.selectors.size(); ++si) {
-      if (matches_complex(rule.selectors[si], element, state)) {
-        matched = true;
-        const uint32_t sp = si < rule.specificity.size() ? rule.specificity[si] : 0;
-        if (sp > best_spec) best_spec = sp;
-      }
-    }
-    if (!matched) continue;
+    const uint32_t best_spec = hit.second;
     for (const Declaration& d : rule.declarations) {
       if (d.important) continue;
       Candidate c;
@@ -475,6 +468,15 @@ void collect_inline_candidates(const std::vector<Declaration>& decls, const std:
 
 std::map<std::string, std::string> resolve_custom_props(const std::vector<Candidate>& sorted,
                                                          const std::map<std::string, std::string>* inherited) {
+  bool any_custom = false;
+  for (const Candidate& c : sorted) {
+    const std::string_view nm = candidate_name(c);
+    if (nm.size() >= 2 && nm[0] == '-' && nm[1] == '-') {
+      any_custom = true;
+      break;
+    }
+  }
+  if (!any_custom && (inherited == nullptr || inherited->empty())) return {};
   struct Entry {
     long long rank = 0;
     bool important = false;
@@ -571,6 +573,270 @@ int StyleSheet::anonymous_layer() {
   return intern_layer(name);
 }
 
+namespace {
+
+struct IndexKey {
+  SimpleSelector::Kind kind = SimpleSelector::Kind::Universal;
+  std::string_view name;
+};
+
+// Finds key(s) that an element must match for this compound to match.
+// Returns false when no safe key can be derived (the caller falls back to the
+// universal bucket). For :is()/:where() every alternative must yield a key so
+// the rule can be indexed under all alternatives.
+bool compound_index_keys(const CompoundSelector& comp, std::vector<IndexKey>& out, int depth) {
+  if (depth > 8) return false;
+  bool direct = false;
+  for (const SimpleSelector& part : comp.parts) {
+    if (part.kind == SimpleSelector::Kind::Id || part.kind == SimpleSelector::Kind::Class ||
+        part.kind == SimpleSelector::Kind::Tag) {
+      out.push_back(IndexKey{part.kind, part.name});
+      direct = true;
+    } else if (part.kind == SimpleSelector::Kind::Attr) {
+      out.push_back(IndexKey{SimpleSelector::Kind::Attr, part.name});
+      direct = true;
+    }
+  }
+  if (direct) return true;
+  bool expanded = false;
+  for (const SimpleSelector& part : comp.parts) {
+    if (part.kind != SimpleSelector::Kind::PseudoClass) continue;
+    if (part.pseudo != PseudoClassKind::Is && part.pseudo != PseudoClassKind::Where) continue;
+    if (part.list_arg == nullptr || part.list_arg->selectors.empty()) return false;
+    expanded = true;
+    for (const ComplexSelector& branch : part.list_arg->selectors) {
+      if (branch.compounds.empty()) return false;
+      if (!compound_index_keys(branch.compounds.back(), out, depth + 1)) return false;
+    }
+  }
+  return expanded;
+}
+
+}  // namespace
+
+void StyleSheet::rebuild_rule_index() const {
+  id_index_.clear();
+  class_index_.clear();
+  tag_index_.clear();
+  attr_index_.clear();
+  other_index_.clear();
+  pseudo_mask_ = 0;
+
+  // Helper: gather id/class tokens of compounds that must be ancestors (or
+  // the element itself) for the selector to match.
+  auto eligible = [](const ComplexSelector& sel, std::vector<const SimpleSelector*>& ids,
+                     std::vector<const SimpleSelector*>& classes, const SimpleSelector*& tag) {
+    ids.clear();
+    classes.clear();
+    tag = nullptr;
+    if (sel.compounds.empty()) return;
+    ptrdiff_t ci = static_cast<ptrdiff_t>(sel.compounds.size()) - 1;
+    for (;;) {
+      for (const SimpleSelector& part : sel.compounds[static_cast<size_t>(ci)].parts) {
+        if (part.kind == SimpleSelector::Kind::Id) ids.push_back(&part);
+        else if (part.kind == SimpleSelector::Kind::Class) classes.push_back(&part);
+      }
+      if (ci <= 0) break;
+      const char comb = static_cast<size_t>(ci - 1) < sel.combinators.size()
+                            ? sel.combinators[static_cast<size_t>(ci - 1)]
+                            : ' ';
+      if (comb != ' ' && comb != '>') break;
+      --ci;
+    }
+    for (const SimpleSelector& part : sel.compounds.back().parts) {
+      if (part.kind == SimpleSelector::Kind::Tag) {
+        tag = &part;
+        break;
+      }
+    }
+  };
+
+  // First pass: count how many selectors would share each candidate bucket.
+  std::unordered_map<std::string_view, uint32_t, RuleIndexHash, RuleIndexEq> id_freq;
+  std::unordered_map<std::string_view, uint32_t, RuleIndexHash, RuleIndexEq> class_freq;
+  std::vector<const SimpleSelector*> ids;
+  std::vector<const SimpleSelector*> classes;
+  const SimpleSelector* tag = nullptr;
+  for (size_t ri = 0; ri < rules_.size(); ++ri) {
+    const StyleRule& rule = rules_[ri];
+    const unsigned pe = static_cast<unsigned>(rule.pseudo);
+    if (pe < 32) pseudo_mask_ |= (1u << pe);
+    for (const ComplexSelector& sel : rule.selectors) {
+      eligible(sel, ids, classes, tag);
+      for (const SimpleSelector* p : ids) ++id_freq[p->name];
+      for (size_t a = 0; a < classes.size(); ++a) {
+        bool dup = false;
+        for (size_t b = 0; b < a; ++b) {
+          if (classes[b]->name == classes[a]->name) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) ++class_freq[classes[a]->name];
+      }
+    }
+  }
+
+  // Second pass: put every selector into its smallest matching bucket.
+  for (size_t ri = 0; ri < rules_.size(); ++ri) {
+    const StyleRule& rule = rules_[ri];
+    for (size_t si = 0; si < rule.selectors.size(); ++si) {
+      const ComplexSelector& sel = rule.selectors[si];
+      RuleIndexEntry entry{static_cast<uint32_t>(ri), static_cast<uint32_t>(si)};
+      eligible(sel, ids, classes, tag);
+      const SimpleSelector* best = nullptr;
+      uint32_t best_freq = UINT32_MAX;
+      for (const SimpleSelector* p : ids) {
+        const auto it = id_freq.find(p->name);
+        const uint32_t f = it == id_freq.end() ? UINT32_MAX : it->second;
+        if (f < best_freq) {
+          best_freq = f;
+          best = p;
+        }
+      }
+      for (const SimpleSelector* p : classes) {
+        const auto it = class_freq.find(p->name);
+        const uint32_t f = it == class_freq.end() ? UINT32_MAX : it->second;
+        if (f < best_freq) {
+          best_freq = f;
+          best = p;
+        }
+      }
+      auto add_key = [&](IndexKey key) {
+        if (key.kind == SimpleSelector::Kind::Id) id_index_[std::string(key.name)].push_back(entry);
+        else if (key.kind == SimpleSelector::Kind::Class) class_index_[std::string(key.name)].push_back(entry);
+        else if (key.kind == SimpleSelector::Kind::Tag) tag_index_[std::string(key.name)].push_back(entry);
+        else if (key.kind == SimpleSelector::Kind::Attr) attr_index_[std::string(key.name)].push_back(entry);
+      };
+      if (best != nullptr && best->kind == SimpleSelector::Kind::Id) {
+        id_index_[best->name].push_back(entry);
+      } else if (best != nullptr) {
+        class_index_[best->name].push_back(entry);
+      } else if (tag != nullptr) {
+        tag_index_[tag->name].push_back(entry);
+      } else {
+        std::vector<IndexKey> keys;
+        const CompoundSelector& rightmost = sel.compounds.back();
+        if (compound_index_keys(rightmost, keys, 0)) {
+          for (size_t k = 0; k < keys.size(); ++k) {
+            bool dup = false;
+            for (size_t q = 0; q < k; ++q) {
+              if (keys[q].kind == keys[k].kind && keys[q].name == keys[k].name) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup) add_key(keys[k]);
+          }
+        } else {
+          bool have_attr = false;
+          for (const SimpleSelector& part : rightmost.parts) {
+            if (part.kind == SimpleSelector::Kind::Attr) {
+              add_key(IndexKey{SimpleSelector::Kind::Attr, part.name});
+              have_attr = true;
+              break;
+            }
+          }
+          if (!have_attr) other_index_.push_back(entry);
+        }
+      }
+    }
+  }
+  indexed_rules_ = rules_.size();
+}
+
+bool StyleSheet::has_pseudo_rules(PseudoElement target) const {
+  ensure_rule_index();
+  const unsigned pe = static_cast<unsigned>(target);
+  return pe < 32 && (pseudo_mask_ & (1u << pe)) != 0;
+}
+
+void StyleSheet::matching_rules(const Node& element, const MatchState& state, PseudoElement target,
+                                std::vector<std::pair<uint32_t, uint32_t>>& out) const {
+  out.clear();
+  ensure_rule_index();
+  auto consider = [&](const std::vector<RuleIndexEntry>& entries) {
+    for (const RuleIndexEntry& entry : entries) {
+      if (entry.rule >= rules_.size()) continue;
+      const StyleRule& rule = rules_[entry.rule];
+      if (rule.pseudo != target || entry.sel >= rule.selectors.size()) continue;
+      if (!matches_complex(rule.selectors[entry.sel], element, state)) continue;
+      const uint32_t sp = entry.sel < rule.specificity.size() ? rule.specificity[entry.sel] : 0;
+      bool seen = false;
+      for (auto& hit : out) {
+        if (hit.first == entry.rule) {
+          if (sp > hit.second) hit.second = sp;
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) out.emplace_back(entry.rule, sp);
+    }
+  };
+  consider(other_index_);
+  if (!id_index_.empty() || !class_index_.empty()) {
+    std::array<std::string_view, 64> seen_ids;
+    std::array<std::string_view, 64> seen_classes;
+    size_t n_ids = 0;
+    size_t n_classes = 0;
+    auto use_id = [&](std::string_view id) {
+      if (id.empty()) return;
+      for (size_t s = 0; s < n_ids; ++s) {
+        if (seen_ids[s] == id) return;
+      }
+      if (n_ids < seen_ids.size()) seen_ids[n_ids++] = id;
+      const auto it = id_index_.find(id);
+      if (it != id_index_.end()) consider(it->second);
+    };
+    auto use_classes = [&](std::string_view cls) {
+      size_t i = 0;
+      while (i < cls.size()) {
+        while (i < cls.size() && is_ws(cls[i])) ++i;
+        const size_t start = i;
+        while (i < cls.size() && !is_ws(cls[i])) ++i;
+        if (i == start) continue;
+        const std::string_view tok = cls.substr(start, i - start);
+        bool seen = false;
+        for (size_t s = 0; s < n_classes; ++s) {
+          if (seen_classes[s] == tok) {
+            seen = true;
+            break;
+          }
+        }
+        if (seen) continue;
+        if (n_classes < seen_classes.size()) seen_classes[n_classes++] = tok;
+        const auto it = class_index_.find(tok);
+        if (it != class_index_.end()) consider(it->second);
+      }
+    };
+    for (const Node* p = &element; p != nullptr; p = p->parent) {
+      if (!p->is_element()) continue;
+      if (const std::string* id = p->attr("id")) use_id(*id);
+      if (const std::string* cls = p->attr("class")) use_classes(*cls);
+    }
+  }
+  if (!tag_index_.empty()) {
+    const std::string tag_name = lower_str(element.name);
+    const auto it = tag_index_.find(tag_name);
+    if (it != tag_index_.end()) consider(it->second);
+  }
+  if (!attr_index_.empty()) {
+    for (const Attr& a : element.attrs) {
+      const auto it = attr_index_.find(a.name);
+      if (it != attr_index_.end()) consider(it->second);
+    }
+  }
+  if (out.size() > 1) {
+    std::stable_sort(out.begin(), out.end(), [&](const std::pair<uint32_t, uint32_t>& a,
+                                                 const std::pair<uint32_t, uint32_t>& b) {
+      const uint32_t oa = rules_[a.first].order;
+      const uint32_t ob = rules_[b.first].order;
+      if (oa != ob) return oa < ob;
+      return a.first < b.first;
+    });
+  }
+}
+
 void StyleSheet::apply(const Node& element, ComputedStyle& st) const {
   CascadeContext ctx;
   ctx.parent = nullptr;
@@ -595,11 +861,20 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   env.viewport_w_px = ctx.percent_base_cols * 8;
   env.viewport_h_px = ctx.percent_base_rows * 16;
 
+  if (rules_.empty() && inline_style.empty()) return;
   std::vector<Candidate> cands;
   uint32_t seq = 0;
-  collect_rule_candidates(rules_, element, state, PseudoElement::None, layer_order_, cands, seq);
-  const std::vector<Declaration> inline_decls = parse_declaration_list(inline_style);
-  collect_inline_candidates(inline_decls, layer_order_, cands, seq);
+  if (!rules_.empty()) {
+    std::vector<std::pair<uint32_t, uint32_t>> matched;
+    matching_rules(element, state, PseudoElement::None, matched);
+    collect_rule_candidates(rules_, matched, PseudoElement::None, layer_order_, cands, seq);
+  }
+  std::vector<Declaration> inline_decls;
+  if (!inline_style.empty()) {
+    inline_decls = parse_declaration_list(inline_style);
+    collect_inline_candidates(inline_decls, layer_order_, cands, seq);
+  }
+  if (cands.empty()) return;
   std::stable_sort(cands.begin(), cands.end(), candidate_less);
 
   const std::map<std::string, std::string> resolved_custom = resolve_custom_props(cands, &parent_style->custom_props);
@@ -643,9 +918,13 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
 
 void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElement pe,
                               const CascadeContext& ctx) const {
-  const ComputedStyle base = st;
+  if (rules_.empty()) return;
   const MatchState empty_state;
   const MatchState& state = ctx.state != nullptr ? *ctx.state : empty_state;
+  std::vector<std::pair<uint32_t, uint32_t>> matched;
+  matching_rules(element, state, pe, matched);
+  if (matched.empty()) return;
+  const ComputedStyle base = st;
 
   PropEnv env;
   env.parent = &base;
@@ -657,7 +936,7 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
 
   std::vector<Candidate> cands;
   uint32_t seq = 0;
-  collect_rule_candidates(rules_, element, state, pe, layer_order_, cands, seq);
+  collect_rule_candidates(rules_, matched, pe, layer_order_, cands, seq);
   std::stable_sort(cands.begin(), cands.end(), candidate_less);
   const std::map<std::string, std::string> resolved_custom = resolve_custom_props(cands, &base.custom_props);
   st.custom_props = resolved_custom;

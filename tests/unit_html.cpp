@@ -4574,6 +4574,95 @@ bool line_has_bg(const RenderedPage& rp, int line, int rgb) {
   return false;
 }
 
+void test_style_index_correctness() {
+  PageState ps;
+  std::string shared_rules;
+  for (int i = 0; i < 40; ++i) {
+    shared_rules += ".other" + std::to_string(i) + " .shared span { color: #00ff00; }\n";
+  }
+  const std::string html =
+      "<!doctype html><html><head><style>"
+      ".shared span { color: #00ff00; }\n"
+      ".rare .shared span { color: #ff0000; }\n" +
+      shared_rules +
+      ".wrap #target { color: #0000ff; }\n"
+      ".anc + span { text-decoration: line-through; }\n"
+      "[data-m='1'] em { text-decoration: underline; }\n"
+      ".no, .yes { font-weight: bold; }\n"
+      ":is(.is1, #is2) i { color: #abcdef; }\n"
+      ".anc .inside-sib { background-color: #123456; }\n"
+      ":where(.w1, .w2) { color: #112233; }\n"
+      ":where(h5, h6) { color: #445566; }\n"
+      "[data-flag] { background-color: #654321; }\n"
+      ":is(.deep span, .alt) b { color: #fedcba; }\n"
+      "p.note::before { content: '['; } p.note::after { content: ']'; }\n"
+      "</style></head><body>"
+      "<div class='rare'><div class='shared'><span>RARE</span></div></div>"
+      "<div class='plain'><div class='shared'><span>PLAIN</span></div></div>"
+      "<div class='wrap'><div><a id='target'>TARGET</a></div></div>"
+      "<div class='anc'><span class='inside-sib'>INSIDE</span></div>"
+      "<p class='anc'>x</p><span>ADJ</span>"
+      "<div data-m='1'><em>EM</em></div>"
+      "<p class='yes'>YESONLY</p><p class='no'>NOONLY</p>"
+      "<div class='is1'><i>ITAL</i></div>"
+      "<p class='w2'>WHEREONLY</p><h6>WHERETAG</h6>"
+      "<div data-flag>ATTRONLY</div>"
+      "<div class='deep'><span><b>ISDEEP</b></span></div><div class='alt'><b>ISROOT</b></div>"
+      "<p class='note'>NOTE</p>"
+      "</body></html>";
+  const RenderedPage rp = layout_css(html, ps, 60);
+  const PageRun* rare = find_run(rp, "RARE");
+  const PageRun* plain = find_run(rp, "PLAIN");
+  const PageRun* target = find_run(rp, "TARGET");
+  const PageRun* inside = find_run(rp, "INSIDE");
+  const PageRun* adj = find_run(rp, "ADJ");
+  const PageRun* em = find_run(rp, "EM");
+  const PageRun* yes = find_run(rp, "YESONLY");
+  const PageRun* no = find_run(rp, "NOONLY");
+  const PageRun* ital = find_run(rp, "ITAL");
+  const PageRun* where = find_run(rp, "WHEREONLY");
+  const PageRun* wheretag = find_run(rp, "WHERETAG");
+  const PageRun* attr = find_run(rp, "ATTRONLY");
+  const PageRun* isdeep = find_run(rp, "ISDEEP");
+  const PageRun* isroot = find_run(rp, "ISROOT");
+  CHECK(rare && plain && target && inside && adj && em && yes && no && ital && where && wheretag && attr &&
+        isdeep && isroot);
+  if (rare && plain && target && inside && adj && em && yes && no && ital && where && wheretag && attr &&
+      isdeep && isroot) {
+    CHECK(rare->style.fg.v == xterm_rgb(255, 0, 0));
+    CHECK(plain->style.fg.v == xterm_rgb(0, 255, 0));
+    CHECK(target->style.fg.v == xterm_rgb(0, 0, 255));
+    CHECK(!inside->style.strike);
+    CHECK(adj->style.strike);
+    CHECK(em->style.underline);
+    CHECK(yes->style.bold && no->style.bold);
+    CHECK(ital->style.fg.v == xterm_rgb(0xab, 0xcd, 0xef));
+    CHECK(where->style.fg.v == xterm_rgb(0x11, 0x22, 0x33));
+    CHECK(wheretag->style.fg.v == xterm_rgb(0x44, 0x55, 0x66));
+    CHECK(attr->style.bg.v == xterm_rgb(0x65, 0x43, 0x21));
+    CHECK(isdeep->style.fg.v == xterm_rgb(0xfe, 0xdc, 0xba));
+    CHECK(isroot->style.fg.v == xterm_rgb(0xfe, 0xdc, 0xba));
+  }
+  CHECK(line_with(rp, "[NOTE]") >= 0);
+  {
+    // Non-ASCII table text is sized by code points, not UTF-8 bytes.
+    PageState ps_plain;
+    PageState ps_utf8;
+    const RenderedPage ascii = layout_css(
+        "<!doctype html><body><table border=1><tr><td>test</td></tr></table></body>", ps_plain, 20);
+    const RenderedPage utf8 = layout_css(
+        "<!doctype html><body><table border=1><tr><td>\xD1\x82\xD0\xB5\xD1\x81\xD1\x82</td></tr></table></body>",
+        ps_utf8, 20);
+    CHECK(ascii.lines.size() == utf8.lines.size());
+    bool widths_match = ascii.lines.size() == utf8.lines.size();
+    const size_t n = std::min(ascii.lines.size(), utf8.lines.size());
+    for (size_t i = 0; i < n; ++i) {
+      if (line_width(ascii.lines[i]) != line_width(utf8.lines[i])) widths_match = false;
+    }
+    CHECK(widths_match);
+  }
+}
+
 void test_dom_layout_fixes() {
   // Floats: left float wraps following text, clear drops below, and right
   // floats shorten the line from the right.
@@ -4992,6 +5081,7 @@ int main() {
   test_css_layout_extras();
   test_css_and_image_regressions();
   test_dom_layout_fixes();
+  test_style_index_correctness();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

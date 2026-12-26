@@ -475,6 +475,18 @@ bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& 
   return !out.parts.empty();
 }
 
+bool ws_token_equals(std::string_view list, std::string_view want) {
+  size_t i = 0;
+  while (i < list.size()) {
+    while (i < list.size() && is_ws(list[i])) ++i;
+    const size_t start = i;
+    while (i < list.size() && !is_ws(list[i])) ++i;
+    const size_t len = i - start;
+    if (len == want.size() && list.compare(start, len, want) == 0) return true;
+  }
+  return false;
+}
+
 bool is_doc_root(const Node& el) {
   return el.parent != nullptr && el.parent->type == NodeType::Document;
 }
@@ -651,15 +663,7 @@ bool matches_compound(const CompoundSelector& comp, const Node& el, const MatchS
       }
       case SimpleSelector::Kind::Class: {
         const std::string* cls = el.attr("class");
-        if (cls == nullptr) return false;
-        bool found = false;
-        for (const std::string_view tok : split_top_level_ws(*cls)) {
-          if (tok == ss.name) {
-            found = true;
-            break;
-          }
-        }
-        if (!found) return false;
+        if (cls == nullptr || !ws_token_equals(*cls, ss.name)) return false;
         break;
       }
       case SimpleSelector::Kind::Attr: {
@@ -672,14 +676,7 @@ bool matches_compound(const CompoundSelector& comp, const Node& el, const MatchS
           if (have != want) return false;
         } else if (ss.attr_op == AttrOp::Includes) {
           if (want.empty() || want.find_first_of(" \t\n\r\f") != std::string::npos) return false;
-          bool found = false;
-          for (const std::string_view tok : split_top_level_ws(have)) {
-            if (tok == want) {
-              found = true;
-              break;
-            }
-          }
-          if (!found) return false;
+          if (!ws_token_equals(have, want)) return false;
         } else if (ss.attr_op == AttrOp::DashMatch) {
           if (!(have == want || (have.size() > want.size() && have.compare(0, want.size(), want) == 0 &&
                                  have[want.size()] == '-')))
