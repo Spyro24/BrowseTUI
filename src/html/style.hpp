@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -297,6 +298,24 @@ bool patch_empty(const StylePatch& patch);
 // currentColor or transparent. Returns false for invalid values (transparent
 // is reported as -1).
 bool parse_css_color(std::string_view text, term::Color& out);
+
+// RGB components of one xterm-256 palette entry.
+struct XtermRgb {
+  int r;
+  int g;
+  int b;
+};
+
+// The xterm-256 palette used by rgb_to_xterm and image colour matching.
+const std::array<XtermRgb, 256>& xterm_palette();
+
+// Weighted squared RGB difference used for palette matching.
+inline long long xterm_color_error(int r, int g, int b, const XtermRgb& c) {
+  const long long dr = r - c.r;
+  const long long dg = g - c.g;
+  const long long db = b - c.b;
+  return 2 * dr * dr + 4 * dg * dg + 3 * db * db;
+}
 
 // Nearest xterm-256 index for an RGB triple.
 int rgb_to_xterm(int r, int g, int b);

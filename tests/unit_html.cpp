@@ -2229,6 +2229,72 @@ void test_image_art() {
       CHECK(art.at(0, 0).bg.v == -1);
     }
   }
+  // A wider glyph set recreates finer edges and patterns using both colours.
+  {
+    const btui::term::Color yellow = art_rgb(255, 255, 0);
+    auto cell_spec = [] {
+      image::ArtSpec sp;
+      sp.max_cols = 80;
+      sp.cell_w = 8;
+      sp.cell_h = 8;
+      return sp;
+    };
+    auto cell_img = [](uint8_t r, uint8_t g, uint8_t b, auto paint) {
+      image::Image img;
+      img.width = 8;
+      img.height = 8;
+      img.rgba.assign(8 * 8 * 4, 0);
+      for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+          uint8_t c[4] = {r, g, b, 255};
+          paint(x, y, c);
+          std::copy(c, c + 4, img.rgba.begin() + static_cast<long>((y * 8 + x) * 4));
+        }
+      }
+      return img;
+    };
+    // Left 3/8 red over blue picks the left-three-eighths block.
+    const image::Image left = cell_img(0, 0, 255, [](int x, int, uint8_t* c) {
+      if (x < 3) c[0] = 255, c[2] = 0;
+    });
+    const image::Art a = image::render_ascii(left, cell_spec());
+    CHECK(!a.empty() && a.at(0, 0).ch == U'\x258D' && a.at(0, 0).fg == red && a.at(0, 0).bg == blue);
+    // Bottom 3/8 yellow under blue picks the lower-three-eighths block.
+    const image::Image bottom = cell_img(0, 0, 255, [](int, int y, uint8_t* c) {
+      if (y >= 5) c[0] = 255, c[1] = 255, c[2] = 0;
+    });
+    const image::Art b = image::render_ascii(bottom, cell_spec());
+    CHECK(!b.empty() && b.at(0, 0).ch == U'\x2583' && b.at(0, 0).fg == yellow && b.at(0, 0).bg == blue);
+    // Top 1/8 red picks the upper-one-eighth block.
+    const image::Image top = cell_img(0, 0, 255, [](int, int y, uint8_t* c) {
+      if (y == 0) c[0] = 255, c[2] = 0;
+    });
+    const image::Art t = image::render_ascii(top, cell_spec());
+    CHECK(!t.empty() && t.at(0, 0).ch == U'\x2594' && t.at(0, 0).fg == red && t.at(0, 0).bg == blue);
+    // Right 1/8 red picks the right-one-eighth block.
+    const image::Image right = cell_img(0, 0, 255, [](int x, int, uint8_t* c) {
+      if (x == 7) c[0] = 255, c[2] = 0;
+    });
+    const image::Art r = image::render_ascii(right, cell_spec());
+    CHECK(!r.empty() && r.at(0, 0).ch == U'\x2595' && r.at(0, 0).fg == red && r.at(0, 0).bg == blue);
+    // A light shade pattern picks the 25% shade with both colours.
+    const image::Image light = cell_img(0, 0, 255, [](int x, int y, uint8_t* c) {
+      if (x % 2 == 0 && y % 2 == 0) c[0] = 255, c[2] = 0;
+    });
+    const image::Art ls = image::render_ascii(light, cell_spec());
+    CHECK(!ls.empty() && ls.at(0, 0).ch == U'\x2591' && ls.at(0, 0).fg == red && ls.at(0, 0).bg == blue);
+    // A red/blue checkerboard picks the 50% shade with both colours.
+    const image::Image checker = cell_img(0, 0, 255, [](int x, int y, uint8_t* c) {
+      if ((x + y) % 2 == 0) c[0] = 255, c[2] = 0;
+    });
+    const image::Art ck = image::render_ascii(checker, cell_spec());
+    CHECK(!ck.empty() && ck.at(0, 0).ch == U'\x2592' && ck.at(0, 0).fg == red && ck.at(0, 0).bg == blue);
+    // A uniform half-transparent red cell picks the 50% shade on the default
+    // background with red ink.
+    image::Image half = cell_img(255, 0, 0, [](int, int, uint8_t* c) { c[3] = 128; });
+    const image::Art h = image::render_ascii(half, cell_spec());
+    CHECK(!h.empty() && h.at(0, 0).ch == U'\x2592' && h.at(0, 0).fg == red && h.at(0, 0).bg.v == -1);
+  }
   // Downscaling: 4x4 with red left half and blue right half to 2 columns.
   {
     image::Image img;

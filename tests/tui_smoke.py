@@ -904,7 +904,7 @@ os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 
 # PNG/GIF images: own decoders, coloured character art, decode errors
 s = Session(); s.read(0.5)
-BLOCKS = '█▀▄▌▐▖▗▘▝▚▞▙▛▜▟'
+BLOCKS = '█▀▄▌▐▖▗▘▝▚▞▙▛▜▟▁▂▃▅▆▇▉▊▋▍▎▏▔▕░▒▓'
 def is_art(y, x):
     return s.g.cells[y][x] in BLOCKS and (s.g.fg[y][x] is not None or s.g.bg[y][x] is not None)
 
@@ -978,7 +978,7 @@ for y in range(2, 23):
 check(ix is not None and s.g.fg[iy][ix] == 9 and s.g.bg[iy][ix] == 12, 'inline PNG cell uses the red foreground and blue background')
 
 goto(s, '%s/gif' % BASE)
-check(wait_for(s, lambda: s.g.text(5).startswith('▀▀█▀')), 'GIF page renders quadrant block character art')
+check(wait_for(s, lambda: s.g.text(5).startswith('▀▀█▀')), 'GIF page renders block character art')
 check('HTTP 200 OK' in s.g.text(2) and 'image/gif' in s.g.text(2), 'GIF response header shows status and content type')
 check([s.g.fg[5][x] for x in range(4)] == [9, 10, 12, 11], 'GIF ink colours map to xterm colours')
 check([s.g.bg[5][x] for x in range(4)] == [233, 11, 12, 10], 'GIF background colours map to xterm colours')

@@ -22,9 +22,9 @@ using namespace detail;
 
 // ------------------------------------------------------------------- colours
 
-int rgb_to_xterm(int r, int g, int b) {
-  static const std::array<std::array<int, 3>, 256> table = [] {
-    std::array<std::array<int, 3>, 256> t{};
+const std::array<XtermRgb, 256>& xterm_palette() {
+  static const std::array<XtermRgb, 256> table = [] {
+    std::array<XtermRgb, 256> t{};
     const int base[16][3] = {
         {0, 0, 0},       {128, 0, 0},     {0, 128, 0},     {128, 128, 0},   {0, 0, 128},     {128, 0, 128},
         {0, 128, 128},   {192, 192, 192}, {128, 128, 128}, {255, 0, 0},     {0, 255, 0},     {255, 255, 0},
@@ -46,14 +46,15 @@ int rgb_to_xterm(int r, int g, int b) {
     }
     return t;
   }();
+  return table;
+}
+
+int rgb_to_xterm(int r, int g, int b) {
+  const auto& table = xterm_palette();
   int best = 0;
-  int best_d = 1 << 30;
+  long long best_d = LLONG_MAX;
   for (int i = 0; i < 256; ++i) {
-    const auto& c = table[static_cast<size_t>(i)];
-    const int dr = r - c[0];
-    const int dg = g - c[1];
-    const int db = b - c[2];
-    const int d = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
+    const long long d = xterm_color_error(r, g, b, table[static_cast<size_t>(i)]);
     if (d < best_d) {
       best_d = d;
       best = i;
