@@ -167,8 +167,9 @@ struct Row {
 class Engine {
  public:
   Engine(const Document& doc, PageState& state, const std::string& base_url, int width,
-         const std::map<std::string, ImageResource>* images)
-      : doc_(doc), state_(state), base_url_(base_url), width_(std::max(8, width)), images_(images) {
+         const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels)
+      : doc_(doc), state_(state), base_url_(base_url), width_(std::max(8, width)), images_(images),
+        cell_px_(cell_pixels) {
     if (const auto u = net::parse_url(base_url_)) {
       base_obj_ = *u;
       base_ok_ = true;
@@ -631,10 +632,15 @@ class Engine {
 
   // Draws character art for an image as a block at the current flow position,
   // honouring the flow's text alignment (e.g. inside <center>).
-  void render_image_art(const image::Image& img, const ComputedStyle& st) {
+  void render_image_art(const image::Image& img, const ComputedStyle& st, int disp_w = 0, int disp_h = 0) {
     const Flow f = cur_flow_;
-    const image::Art art =
-        image::render_ascii(img, std::min(std::max(1, f.avail), image::kMaxImageCols), image::kMaxImageRows);
+    image::ArtSpec spec;
+    spec.max_cols = std::max(1, f.avail);
+    spec.cell_w = cell_px_.w;
+    spec.cell_h = cell_px_.h;
+    spec.disp_w = disp_w;
+    spec.disp_h = disp_h;
+    const image::Art art = image::render_ascii(img, spec);
     if (art.empty()) return;
     flush();
     const term::Style base = run_style(st);
@@ -671,7 +677,37 @@ class Engine {
     space_after(st.margin_after);
   }
 
+  // HTML "rules for parsing non-negative integers" for an <img> width/height
+  // attribute, in CSS pixels: leading whitespace, digits, trailing junk ignored.
+  // Missing, negative or non-numeric values give 0; values are capped.
+  static int px_dim_attr(const Node* el, const char* name) {
+    const std::string* v = el->attr(name);
+    if (v == nullptr) return 0;
+    size_t i = 0;
+    while (i < v->size() && is_space((*v)[i])) ++i;
+    int n = 0;
+    bool any = false;
+    while (i < v->size() && (*v)[i] >= '0' && (*v)[i] <= '9') {
+      any = true;
+      if (n < 100000) n = n * 10 + ((*v)[i] - '0');
+      ++i;
+    }
+    return any ? std::min(n, 100000) : 0;
+  }
+
   void render_image(const Node* el, const ComputedStyle& st) {
+    // HTML: the width/height attributes give the display size in CSS pixels;
+    // with only one of them the other follows the image's aspect ratio.
+    const auto display_size = [&](const image::Image& img, int& dw, int& dh) {
+      dw = px_dim_attr(el, "width");
+      dh = px_dim_attr(el, "height");
+      if (img.width <= 0 || img.height <= 0) return;
+      if (dw > 0 && dh == 0) {
+        dh = std::max(1, static_cast<int>(std::lround(static_cast<double>(dw) * img.height / img.width)));
+      } else if (dh > 0 && dw == 0) {
+        dw = std::max(1, static_cast<int>(std::lround(static_cast<double>(dh) * img.width / img.height)));
+      }
+    };
     if (st.visible) {
       if (const std::string* src = el->attr("src"); src != nullptr && !src->empty()) {
         const std::string_view sv = trim_view(*src);
@@ -681,7 +717,9 @@ class Engine {
             image::Image img;
             std::string err;
             if (image::decode_image_data_uri(sv, img, err)) {
-              render_image_art(img, st);
+              int dw = 0, dh = 0;
+              display_size(img, dw, dh);
+              render_image_art(img, st, dw, dh);
               return;
             }
           }
@@ -693,7 +731,9 @@ class Engine {
           if (!resolved.empty()) {
             const auto it = images_->find(resolved);
             if (it != images_->end() && it->second.image != nullptr && !it->second.image->empty()) {
-              render_image_art(*it->second.image, st);
+              int dw = 0, dh = 0;
+              display_size(*it->second.image, dw, dh);
+              render_image_art(*it->second.image, st, dw, dh);
               return;
             }
           }
@@ -1688,13 +1728,14 @@ class Engine {
   int list_depth_ = 0;
   net::Url base_obj_;
   const std::map<std::string, ImageResource>* images_ = nullptr;
+  ImageCellPixels cell_px_{};
 };
 
 }  // namespace
 
 RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
-                             const std::map<std::string, ImageResource>* images) {
-  Engine e(doc, state, base_url, width, images);
+                             const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels) {
+  Engine e(doc, state, base_url, width, images, cell_pixels);
   return e.run();
 }
 

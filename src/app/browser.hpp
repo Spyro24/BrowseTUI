@@ -193,6 +193,7 @@ class Browser {
   bool page_control_key(const term::KeyEvent& k);
   void page_tab_focus(bool backward);
   void mark_rendered_dirty();
+  void mark_all_rendered_dirty();
   std::string focused_control_hint() const;
   std::string link_hint() const;
   static bool is_network_url(const std::string& url);
@@ -257,6 +258,10 @@ class Browser {
 
   std::string home_ = "btui://newtab";
   ThemeKind theme_ = ThemeKind::Default;
+  // Character cell calibration in screen pixels (Settings menu); images are
+  // drawn at their real pixel size, so this turns image pixels into cells.
+  int cell_w_px_ = 8;
+  int cell_h_px_ = 18;
   std::vector<std::pair<std::string, std::string>> search_engines_;
   size_t search_idx_ = 0;
 

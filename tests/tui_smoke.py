@@ -282,6 +282,7 @@ s.send('?', 0.25)
 d = menu_dump(s)
 check('Settings' in d and 'Search engine' in d and 'DuckDuckGo' in d, '? opens settings menu (search engine row)')
 check('Theme' in d and 'Default' in d, 'menu shows theme row')
+check('Character width' in d and '8 px' in d and 'Character height' in d and '18 px' in d, 'menu shows character calibration rows')
 check('Set home to current page' in d and 'About btui' in d and 'Close' in d, 'menu shows action rows')
 s.send('\r', 0.2)                           # cycle search engine forward
 check('Google' in menu_dump(s), 'Enter cycles the search engine to Google')
@@ -291,8 +292,9 @@ check('High contrast' in menu_dump(s), 'Enter on Theme switches to High contrast
 check(b'48;5;226' in s.raw[-4096:], 'theme change emits the high-contrast palette')
 s.send('\x1b[D', 0.2)                       # Left -> back to Default
 check('Default' in menu_dump(s), 'Left cycles the theme back to Default')
-s.send('\x1b[B', 0.12)                      # Set home row
-s.send('\r', 0.25)
+for _ in range(3):
+    s.send('\x1b[B', 0.12)                  # Down past the calibration rows
+s.send('\r', 0.25)                          # Set home row
 check('Settings' not in menu_dump(s), 'Enter on Set home closes the menu')
 check('Home page set to' in s.g.dump(rows=range(18, 24)), 'setting home shows a notice')
 s.send('\x1b', 0.2)                         # any key clears the notice
@@ -306,7 +308,7 @@ check('google.com/search?q=btui+test' in s.g.text(1), 'search uses the selected 
 # mouse: gear click, menu item click, tab click and × click
 s.send('\x1b[<0;78;2M\x1b[<0;78;2m', 0.3)
 check('Settings' in menu_dump(s), 'clicking the gear opens settings')
-s.send('\x1b[<0;77;8M\x1b[<0;77;8m', 0.3)   # "About btui" item
+s.send('\x1b[<0;77;10M\x1b[<0;77;10m', 0.3)  # "About btui" item
 check('About' in s.g.dump(rows=range(4, 20)), 'clicking About btui opens the about dialog')
 s.send('\r', 0.25)
 check('About' not in s.g.dump(rows=range(4, 20)), 'Enter closes the about dialog')
@@ -874,6 +876,51 @@ os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 
 # PNG/GIF images: own decoders, coloured character art, decode errors
 s = Session(); s.read(0.5)
+RAMP = '@%#*+=-:.'
+def is_art(y, x):
+    return s.g.cells[y][x] in RAMP and s.g.fg[y][x] is not None
+
+# Default calibration is 8 x 18 screen pixels per character cell, so images
+# occupy their real pixel size (one image pixel is one screen pixel).
+goto(s, '%s/frogfind' % BASE)
+check(wait_for(s, lambda: 'FrogFind!' in page_text(s) and any(is_art(y, x) for y in range(5, 23) for x in range(80))), 'FrogFind logo renders at real pixel size with default cells')
+check('FrogFind frog logo' not in page_text(s), 'FrogFind logo alt text is replaced by the image')
+art_rows = [y for y in range(5, 23) if any(is_art(y, x) for x in range(80))]
+art_xs = [x for y in art_rows for x in range(80) if is_art(y, x)]
+check(3 <= len(art_rows) <= 5, '174x80 logo takes 5 rows at 18 px per cell (got %d)' % len(art_rows))
+check(art_xs and max(art_xs) - min(art_xs) + 1 <= 22, '174x80 logo takes 22 columns at 8 px per cell (got %d)' % (max(art_xs) - min(art_xs) + 1 if art_xs else 0))
+check(art_xs and min(art_xs) >= 29, 'logo is centred for its 22-cell width')
+
+goto(s, '%s/centerimg' % BASE)
+check(wait_for(s, lambda: '*' in page_text(s) and 'centred gif fallback' not in page_text(s)), 'centred 4x2 GIF collapses to one cell with default cells')
+cx = None
+for y in range(2, 23):
+    if '*' in s.g.text(y):
+        cx = s.g.text(y).index('*')
+        break
+check(cx == 39, 'one-cell centred image starts at column 39 in an 80-column terminal')
+
+goto(s, '%s/png' % BASE)
+check(wait_for(s, lambda: s.g.text(5).startswith('%')), '4x2 PNG averages into one cell with default cells')
+check(s.g.fg[5][0] == 5 and s.g.bg[5][0] is None, 'averaged PNG cell uses the purple foreground over the default background')
+check(all(c is None for c in s.g.fg[5][1:]), 'an averaged one-column image leaves the rest of the row unstyled')
+
+# Calibrate the character cell to 1 x 2 px through the settings menu so the
+# remaining image checks can inspect individual pixel cells.
+s.send('?', 0.25)
+check('Character width' in menu_dump(s) and '8 px' in menu_dump(s), 'calibration menu shows the 8 px default width')
+check('Character height' in menu_dump(s) and '18 px' in menu_dump(s), 'calibration menu shows the 18 px default height')
+s.send('j', 0.1)
+s.send('j', 0.1)
+check('Character width' in menu_dump(s), 'j moves the menu selection to Character width')
+s.send('h' * 7, 0.25)
+check('1 px' in menu_dump(s), 'h decreases the character width to 1 px')
+s.send('j', 0.1)
+s.send('h' * 16, 0.3)
+check('2 px' in menu_dump(s), 'h decreases the character height to 2 px')
+s.send('\x1b', 0.2)
+check('Settings' not in menu_dump(s), 'Esc closes the settings menu after calibrating')
+
 goto(s, '%s/png' % BASE)
 check(wait_for(s, lambda: s.g.text(5).startswith('##%%')), 'PNG page renders character art')
 check('HTTP 200 OK' in s.g.text(2) and 'image/png' in s.g.text(2), 'PNG response header shows status and content type')
@@ -929,15 +976,12 @@ for y in range(2, 23):
 check(cx == 38, 'centred 4-cell image starts at column 38 in an 80-column terminal')
 
 goto(s, '%s/frogfind' % BASE)
-RAMP = '@%#*+=-:.'
-def is_art(y, x):
-    return s.g.cells[y][x] in RAMP and s.g.fg[y][x] is not None
 check(wait_for(s, lambda: 'FrogFind!' in page_text(s) and any(is_art(y, x) for y in range(5, 23) for x in range(80))), 'FrogFind-like page renders its remote logo as character art')
 check('FrogFind frog logo' not in page_text(s), 'FrogFind logo alt text is replaced by the image')
 art_rows = [y for y in range(5, 23) if any(is_art(y, x) for x in range(80))]
 art_xs = [x for y in art_rows for x in range(80) if is_art(y, x)]
-check(3 <= len(art_rows) <= 9, 'FrogFind logo is compact (at most 9 rows of character art, got %d)' % len(art_rows))
-check(art_xs and max(art_xs) - min(art_xs) + 1 <= 40, 'FrogFind logo is at most 40 columns wide (got %d)' % (max(art_xs) - min(art_xs) + 1 if art_xs else 0))
+check(len(art_rows) <= 18, 'calibrated 1x2 px FrogFind logo fits the visible rows (got %d)' % len(art_rows))
+check(art_xs and max(art_xs) - min(art_xs) + 1 <= 80, 'calibrated 1x2 px FrogFind logo is shrunk to at most 80 columns (got %d)' % (max(art_xs) - min(art_xs) + 1 if art_xs else 0))
 
 goto(s, '%s/img404' % BASE)
 check(wait_for(s, lambda: 'remote missing fallback' in page_text(s)), 'missing remote image falls back to alt text')

@@ -81,18 +81,23 @@ term::Color xterm_of(const uint8_t* rgb) {
 
 }  // namespace
 
-Art render_ascii(const Image& img, int max_cols, int max_rows) {
+Art render_ascii(const Image& img, const ArtSpec& spec) {
   Art art;
   if (img.empty() || img.rgba.size() != static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4) return art;
-  if (max_cols < 1) return art;
-  // Natural cell size: one column per pixel, two pixel rows per cell row.
-  const double nat_cols = static_cast<double>(img.width);
-  const double nat_rows = std::max(1.0, static_cast<double>(img.height) / 2.0);
-  double scale = std::min(1.0, static_cast<double>(max_cols) / nat_cols);
-  if (max_rows > 0) scale = std::min(scale, static_cast<double>(max_rows) / nat_rows);
-  const int cols = std::clamp(static_cast<int>(std::lround(nat_cols * scale)), 1, max_cols);
+  if (spec.max_cols < 1) return art;
+  const int cell_w = std::max(1, spec.cell_w);
+  const int cell_h = std::max(1, spec.cell_h);
+  const int px_w = spec.disp_w > 0 ? spec.disp_w : img.width;
+  const int px_h = spec.disp_h > 0 ? spec.disp_h : img.height;
+  // Real pixel size: one image pixel is one screen pixel, so the image covers
+  // ceil(px_w / cell_w) columns and ceil(px_h / cell_h) rows of cells.
+  const double nat_cols = static_cast<double>(std::max(1, (px_w + cell_w - 1) / cell_w));
+  const double nat_rows = static_cast<double>(std::max(1, (px_h + cell_h - 1) / cell_h));
+  double scale = std::min(1.0, static_cast<double>(spec.max_cols) / nat_cols);
+  if (spec.max_rows > 0) scale = std::min(scale, static_cast<double>(spec.max_rows) / nat_rows);
+  const int cols = std::clamp(static_cast<int>(std::lround(nat_cols * scale)), 1, spec.max_cols);
   int rows = std::max(1, static_cast<int>(std::lround(nat_rows * scale)));
-  if (max_rows > 0) rows = std::min(rows, max_rows);
+  if (spec.max_rows > 0) rows = std::min(rows, spec.max_rows);
   std::vector<uint8_t> scaled;
   scale_rgba(img, cols, rows, scaled);
   static constexpr char kRamp[] = "@%#*+=-:. ";  // dark (dense) to light (sparse)

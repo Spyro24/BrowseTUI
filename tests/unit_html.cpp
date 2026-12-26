@@ -2130,6 +2130,30 @@ btui::term::Color art_rgb(int r, int g, int b) { return btui::term::Color{rgb_to
 void test_image_art() {
   const btui::term::Color red = art_rgb(255, 0, 0);
   const btui::term::Color blue = art_rgb(0, 0, 255);
+  // Cells of 1x2 screen pixels keep these cases at pixel granularity.
+  const auto spec = [](int max_cols, int max_rows = 0, int disp_w = 0, int disp_h = 0) {
+    image::ArtSpec sp;
+    sp.max_cols = max_cols;
+    sp.max_rows = max_rows;
+    sp.cell_w = 1;
+    sp.cell_h = 2;
+    sp.disp_w = disp_w;
+    sp.disp_h = disp_h;
+    return sp;
+  };
+  const auto solid = [](int w, int h, uint8_t r, uint8_t g, uint8_t bl) {
+    image::Image img;
+    img.width = w;
+    img.height = h;
+    img.rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4, 0);
+    for (size_t i = 0; i + 3 < img.rgba.size(); i += 4) {
+      img.rgba[i] = r;
+      img.rgba[i + 1] = g;
+      img.rgba[i + 2] = bl;
+      img.rgba[i + 3] = 255;
+    }
+    return img;
+  };
 
   // One opaque red pixel: a dense glyph in red over the default background.
   {
@@ -2137,7 +2161,7 @@ void test_image_art() {
     img.width = 1;
     img.height = 1;
     img.rgba = {255, 0, 0, 255};
-    const image::Art art = image::render_ascii(img, 80);
+    const image::Art art = image::render_ascii(img, spec(80));
     CHECK(art.cols == 1 && art.rows == 1);
     if (!art.empty()) {
       CHECK(art.at(0, 0).ch == U'#');  // luminance 76 -> ramp[2]
@@ -2151,19 +2175,19 @@ void test_image_art() {
     black.width = 1;
     black.height = 1;
     black.rgba = {0, 0, 0, 255};
-    const image::Art b = image::render_ascii(black, 80);
+    const image::Art b = image::render_ascii(black, spec(80));
     CHECK(!b.empty() && b.at(0, 0).ch == U'@' && b.at(0, 0).fg == art_rgb(0, 0, 0));
     image::Image white;
     white.width = 1;
     white.height = 1;
     white.rgba = {255, 255, 255, 255};
-    const image::Art w = image::render_ascii(white, 80);
+    const image::Art w = image::render_ascii(white, spec(80));
     CHECK(!w.empty() && w.at(0, 0).ch == U' ' && w.at(0, 0).fg.v == -1 && w.at(0, 0).bg.v == -1);
     image::Image clear;
     clear.width = 2;
     clear.height = 2;
     clear.rgba.assign(16, 0);
-    const image::Art c = image::render_ascii(clear, 80);
+    const image::Art c = image::render_ascii(clear, spec(80));
     CHECK(c.cols == 2 && c.rows == 1);
     if (!c.empty()) CHECK(c.at(0, 0).ch == U' ' && c.at(0, 0).fg.v == -1 && c.at(0, 0).bg.v == -1);
   }
@@ -2173,7 +2197,7 @@ void test_image_art() {
     img.width = 1;
     img.height = 2;
     img.rgba = {255, 0, 0, 255, 0, 0, 255, 255};
-    const image::Art art = image::render_ascii(img, 80);
+    const image::Art art = image::render_ascii(img, spec(80));
     CHECK(art.cols == 1 && art.rows == 1);
     if (!art.empty()) {
       CHECK(art.at(0, 0).ch == U'%');  // avg (127,0,127), luminance 52 -> ramp[1]
@@ -2192,43 +2216,51 @@ void test_image_art() {
         img.rgba.insert(img.rgba.end(), c, c + 4);
       }
     }
-    const image::Art art = image::render_ascii(img, 2);
+    const image::Art art = image::render_ascii(img, spec(2));
     CHECK(art.cols == 2 && art.rows == 1);
     if (art.cols == 2 && art.rows == 1) {
       CHECK(art.at(0, 0).ch == U'#' && art.at(0, 0).fg == red);
       CHECK(art.at(1, 0).ch == U'%' && art.at(1, 0).fg == blue);
     }
     // Never upscaled: 4x4 pixels become 4 columns x 2 rows of cells.
-    const image::Art big = image::render_ascii(img, 80);
+    const image::Art big = image::render_ascii(img, spec(80));
     CHECK(big.cols == 4 && big.rows == 2);
     // max_rows limits the height: 10x10 pixels capped at 2 rows -> 4x2 cells.
-    image::Image sq;
-    sq.width = 10;
-    sq.height = 10;
-    sq.rgba.assign(static_cast<size_t>(10 * 10 * 4), 0);
-    for (size_t i = 0; i < sq.rgba.size(); i += 4) {
-      sq.rgba[i + 1] = 255;
-      sq.rgba[i + 3] = 255;
-    }
-    const image::Art fit = image::render_ascii(sq, 80, 2);
+    image::Image sq = solid(10, 10, 0, 255, 0);
+    const image::Art fit = image::render_ascii(sq, spec(80, 2));
     CHECK(fit.cols == 4 && fit.rows == 2);
-    // The display caps keep a wide picture at 40x10 cells and a tall one at 3x16.
-    image::Image wide;
-    wide.width = 200;
-    wide.height = 100;
-    wide.rgba.assign(static_cast<size_t>(200 * 100 * 4), 0);
-    for (size_t i = 3; i < wide.rgba.size(); i += 4) wide.rgba[i] = 255;
-    const image::Art capped = image::render_ascii(wide, image::kMaxImageCols, image::kMaxImageRows);
-    CHECK(capped.cols == 40 && capped.rows == 10);
-    image::Image tall;
-    tall.width = 10;
-    tall.height = 100;
-    tall.rgba.assign(static_cast<size_t>(10 * 100 * 4), 0);
-    for (size_t i = 3; i < tall.rgba.size(); i += 4) tall.rgba[i] = 255;
-    const image::Art tallart = image::render_ascii(tall, image::kMaxImageCols, image::kMaxImageRows);
-    CHECK(tallart.cols == 3 && tallart.rows == 16);
     // Zero columns yields empty art.
-    CHECK(image::render_ascii(sq, 0).empty());
+    CHECK(image::render_ascii(sq, spec(0)).empty());
+  }
+  // Real pixel size with the default 8x18 px cell: a 174x80 image takes
+  // 22 x 5 cells; 200x100 fits 80 columns as 25 x 6; 1000x500 is shrunk to
+  // 80 columns and 18 rows. -dump/HTML use this path.
+  {
+    const image::ArtSpec def;  // 8 x 18 px cells, 80 columns
+    const image::Art logo = image::render_ascii(solid(174, 80, 128, 128, 128), def);
+    CHECK(logo.cols == 22 && logo.rows == 5);
+    const image::Art wide = image::render_ascii(solid(200, 100, 128, 128, 128), def);
+    CHECK(wide.cols == 25 && wide.rows == 6);
+    const image::Art huge = image::render_ascii(solid(1000, 500, 128, 128, 128), def);
+    CHECK(huge.cols == 80 && huge.rows == 18);
+    // A 10x100 image is 2 x 6 cells; max_rows=3 shrinks it to 1 x 3.
+    image::Image tall = solid(10, 100, 128, 128, 128);
+    const image::Art t = image::render_ascii(tall, def);
+    CHECK(t.cols == 2 && t.rows == 6);
+    image::ArtSpec lim = def;
+    lim.max_rows = 3;
+    const image::Art tf = image::render_ascii(tall, lim);
+    CHECK(tf.cols == 1 && tf.rows == 3);
+    // Display size in screen pixels (HTML width/height attributes) sets the
+    // grid: an 87x40 px display area is 11 x 3 cells of 8 x 18 px.
+    image::ArtSpec small = def;
+    small.disp_w = 87;
+    small.disp_h = 40;
+    const image::Art sdisp = image::render_ascii(solid(174, 80, 128, 128, 128), small);
+    CHECK(sdisp.cols == 11 && sdisp.rows == 3);
+    image::ArtSpec none = def;
+    none.max_cols = 0;
+    CHECK(image::render_ascii(solid(174, 80, 128, 128, 128), none).empty());
   }
   // Braille art: all dark 2x4 becomes a single full braille cell plus newline.
   {
@@ -3299,9 +3331,10 @@ void test_layout_remote_images() {
   const std::string png = base64_str(kPng4x2B64);
   const std::string gif = base64_str(kGifBasicB64);
   const auto layout_with = [&](const std::string& html_src, const std::string& base,
-                               const std::map<std::string, ImageResource>& images, int width) {
+                               const std::map<std::string, ImageResource>& images, int width,
+                               ImageCellPixels px = ImageCellPixels{1, 2}) {
     const PageContent pc = parse_page(html_src, "text/html; charset=utf-8");
-    return layout_document(pc.doc, st, base, width, &images);
+    return layout_document(pc.doc, st, base, width, &images, px);
   };
   // Coloured character art carries a foreground colour over the default background.
   const auto has_art = [](const RenderedPage& rp) {
@@ -3395,10 +3428,42 @@ void test_layout_remote_images() {
     const std::string html_src =
         "<!doctype html><body><img src=\"data:image/gif;base64," + std::string(kGifBasicB64) +
         "\" alt=\"gif fallback\"></body>";
-    const RenderedPage rp = layout_html(html_src, st, "http://example.com/", 40);
+    const PageContent pc = parse_page(html_src, "text/html; charset=utf-8");
+    const RenderedPage rp = layout_document(pc.doc, st, "http://example.com/", 40, nullptr, ImageCellPixels{1, 2});
     CHECK(find_run(rp, "gif fallback") == nullptr);
     const PageRun* art = find_run(rp, "%");
     CHECK(art != nullptr && art->style.fg.v == xterm_rgb(132, 10, 15) && art->style.bg.v == -1);
+  }
+  {
+    // Real pixel size with default 8x18 px cells: the 4x2 PNG averages into
+    // a single cell; width/height attributes give the display size in CSS
+    // pixels (32x36 px -> 4 x 2 cells, like a browser; the 4x2 PNG has red
+    // and blue halves across both rows), and width alone keeps the aspect
+    // ratio (16 px wide -> 16x8 px display -> 2 x 1 cells averaging to #%).
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://example.com/pic.png", make_resource(png));
+    const RenderedPage def = layout_with(
+        "<!doctype html><body><img src=\"/pic.png\" alt=\"fallback\"></body>", "http://example.com/", images, 40,
+        ImageCellPixels{});
+    CHECK(find_run(def, "fallback") == nullptr);
+    const PageRun* one = find_run(def, "%");
+    CHECK(one != nullptr && one->style.fg.v == xterm_rgb(127, 0, 127) && one->style.bg.v == -1);
+    CHECK(find_run(def, "##") == nullptr);
+
+    const RenderedPage sized = layout_with(
+        "<!doctype html><body><img src=\"/pic.png\" width=\"32\" height=\"36\"></body>", "http://example.com/",
+        images, 40, ImageCellPixels{});
+    CHECK(sized.lines.size() == 2);
+    if (sized.lines.size() == 2) {
+      EXPECT_STR(line_text(sized.lines[0]), "##%%");
+      EXPECT_STR(line_text(sized.lines[1]), "##%%");
+    }
+
+    const RenderedPage wonly = layout_with(
+        "<!doctype html><body><img src=\"/pic.png\" width=\"16\"></body>", "http://example.com/", images, 40,
+        ImageCellPixels{});
+    CHECK(wonly.lines.size() == 1);
+    if (wonly.lines.size() == 1) EXPECT_STR(line_text(wonly.lines[0]), "#%");
   }
 }
 
@@ -3422,7 +3487,8 @@ void test_layout_png_img() {
     // A 4x2 PNG becomes one row of four glyph cells (two red, two blue).
     const std::string html = std::string("<!doctype html><body><img src=\"data:image/png;base64,") + kPng4x2B64 +
                              "\"></body>";
-    const RenderedPage rp = layout_html(html, st, "http://example.com/", 40);
+    const PageContent pc = parse_page(html, "text/html; charset=utf-8");
+    const RenderedPage rp = layout_document(pc.doc, st, "http://example.com/", 40, nullptr, ImageCellPixels{1, 2});
     int cells = 0, red_cells = 0, blue_cells = 0;
     for (const PageLine& l : rp.lines) {
       for (const PageRun& r : l.runs) {

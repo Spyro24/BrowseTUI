@@ -28,8 +28,14 @@ blocks for shapes, with `<text>` overlaid as literal characters. PNG and GIF
 images (standalone `image/png` / `image/gif` responses and inline `data:`
 `<img>`) are decoded by btui's own decoders and drawn as character art: each
 cell is a glyph from a luminance ramp (`@%#*+=-:. `, dark to light) in the
-image's colour over the terminal background, capped at 40 columns × 16 rows;
-`--dump` prints them as braille art. The PNG decoder uses zlib inflate
+image's colour over the terminal background. Images take their real pixel size
+(one image pixel is one screen pixel): the natural grid is
+`ceil(px / cell)` cells with a character cell of 8 × 18 screen pixels by
+default, shrunk proportionally only when wider than the available page width.
+HTML `width`/`height` attributes set the display size in CSS pixels (a missing
+one follows the image's aspect ratio). Settings → Character width / Character
+height calibrate the cell from 1 to 64 px and re-render open pages. `--dump`
+prints standalone images as braille art. The PNG decoder uses zlib inflate
 (all colour types and bit depths, palettes, tRNS transparency, all scanline
 filters, Adam7 interlacing); the GIF decoder handles GIF87a/GIF89a, global and
 local colour tables, LZW, transparency and interlacing, drawing the first
@@ -100,7 +106,7 @@ PNG and GIF images, and the raw response bytes for anything else. A bare host ge
 | `x`, `Ctrl-W` | Close tab (closing the last tab quits) |
 | `T` | Reopen the last closed tab |
 | `1`–`9`, `Alt-1`–`Alt-9`, `Ctrl-PgUp`/`PgDn` | Switch tab |
-| `?`, `F1` | Settings menu (search engine, theme, home page, about, close) |
+| `?`, `F1` | Settings menu (search engine, theme, character width/height, home page, about, close) |
 | `←` `→` `↑` `↓` | Move the page cursor (when the page has not locked the keys) |
 | `Shift`+arrows, `Shift`+`Home`/`End` | Extend the selection from the cursor |
 | `Home` / `End`, `PgUp` / `PgDn` | Start / end of line, cursor a screen up / down |

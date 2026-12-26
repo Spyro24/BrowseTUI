@@ -673,8 +673,9 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw) const {
   if (e.state == nullptr) e.state = std::make_shared<html::PageState>();
   if (e.rendered != nullptr && e.rendered_w == tw && !e.rendered_dirty) return;
   const std::string final_url = e.doc->response.url.serialize();
-  e.rendered = std::make_shared<html::RenderedPage>(
-      html::layout_document(e.doc->page.doc, *e.state, final_url, std::max(8, tw), &e.doc->page.images));
+  e.rendered = std::make_shared<html::RenderedPage>(html::layout_document(
+      e.doc->page.doc, *e.state, final_url, std::max(8, tw), &e.doc->page.images,
+      html::ImageCellPixels{cell_w_px_, cell_h_px_}));
   e.rendered_w = tw;
   e.rendered_dirty = false;
 }
@@ -682,6 +683,15 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw) const {
 html::PageState* Browser::entry_state(const HistoryEntry& e) const { return e.state.get(); }
 
 void Browser::mark_rendered_dirty() { tabs_[cur_].entry().rendered_dirty = true; }
+
+void Browser::mark_all_rendered_dirty() {
+  for (Tab& t : tabs_) {
+    for (HistoryEntry& e : t.entries) e.rendered_dirty = true;
+  }
+  for (Tab& t : closed_) {
+    for (HistoryEntry& e : t.entries) e.rendered_dirty = true;
+  }
+}
 
 std::string Browser::page_title_from_url(const std::string& url) {
   if (url.empty() || url == "btui://newtab") return "New Tab";
@@ -1754,23 +1764,33 @@ void Browser::menu_cycle(int item, int delta) {
     search_idx_ = static_cast<size_t>(((static_cast<int>(search_idx_) + delta) % n + n) % n);
   } else if (item == 1) {
     theme_ = static_cast<ThemeKind>(((static_cast<int>(theme_) + delta) % 3 + 3) % 3);
+  } else if (item == 2 || item == 3) {
+    // Character calibration: screen pixels per terminal cell (1..64 px).
+    int& v = item == 2 ? cell_w_px_ : cell_h_px_;
+    const int nv = std::clamp(v + delta, 1, 64);
+    if (nv != v) {
+      v = nv;
+      mark_all_rendered_dirty();
+    }
   }
 }
 
 void Browser::menu_activate(int item) {
   switch (item) {
     case 0:
-    case 1: menu_cycle(item, +1); break;
-    case 2: set_home_to_current(); break;
-    case 3: open_about(); break;
-    case 4: menu_open_ = false; break;
+    case 1:
+    case 2:
+    case 3: menu_cycle(item, +1); break;
+    case 4: set_home_to_current(); break;
+    case 5: open_about(); break;
+    case 6: menu_open_ = false; break;
     default: break;
   }
 }
 
 void Browser::on_menu_key(const term::KeyEvent& k) {
   using term::KeyKind;
-  constexpr int kN = 5;
+  constexpr int kN = 7;
   if (k.kind == KeyKind::Esc) {
     menu_open_ = false;
     return;
@@ -1787,11 +1807,11 @@ void Browser::on_menu_key(const term::KeyEvent& k) {
     menu_sel_ = (menu_sel_ + 1) % kN;
     return;
   }
-  if (k.kind == KeyKind::Left && menu_sel_ < 2) {
+  if (k.kind == KeyKind::Left && menu_sel_ < 4) {
     menu_cycle(menu_sel_, -1);
     return;
   }
-  if (k.kind == KeyKind::Right && menu_sel_ < 2) {
+  if (k.kind == KeyKind::Right && menu_sel_ < 4) {
     menu_cycle(menu_sel_, +1);
     return;
   }
@@ -1800,10 +1820,10 @@ void Browser::on_menu_key(const term::KeyEvent& k) {
       case 'k': menu_sel_ = (menu_sel_ + kN - 1) % kN; break;
       case 'j': menu_sel_ = (menu_sel_ + 1) % kN; break;
       case 'h':
-        if (menu_sel_ < 2) menu_cycle(menu_sel_, -1);
+        if (menu_sel_ < 4) menu_cycle(menu_sel_, -1);
         break;
       case 'l':
-        if (menu_sel_ < 2) menu_cycle(menu_sel_, +1);
+        if (menu_sel_ < 4) menu_cycle(menu_sel_, +1);
         break;
       case 'q':
       case '?': menu_open_ = false; break;
@@ -1872,9 +1892,9 @@ void Browser::on_mouse(const term::MouseEvent& m) {
     if (mx >= layout_.menu_x && mx < layout_.menu_x + layout_.menu_w && my >= layout_.menu_y &&
         my < layout_.menu_y + layout_.menu_h) {
       const int row = my - (layout_.menu_y + 2);
-      if (row >= 0 && row < 5) {
+      if (row >= 0 && row < 7) {
         menu_sel_ = row;
-        if (row == 0 || row == 1) menu_cycle(row, +1);
+        if (row >= 0 && row <= 3) menu_cycle(row, +1);
         else menu_activate(row);
       }
       return;
@@ -2320,8 +2340,11 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
       if (!d.page.image_error.empty()) add(d.page.image_error, p.page_dim);
       return;
     }
-    const int cols = std::max(1, std::min(tw, image::kMaxImageCols));
-    const image::Art art = image::render_ascii(*d.page.image, cols, image::kMaxImageRows);
+    image::ArtSpec spec;
+    spec.max_cols = std::max(1, tw);
+    spec.cell_w = cell_w_px_;
+    spec.cell_h = cell_h_px_;
+    const image::Art art = image::render_ascii(*d.page.image, spec);
     for (int y = 0; y < art.rows; ++y) {
       PageLine pl;
       pl.style = p.page;
@@ -2382,7 +2405,7 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
 }
 
 void Browser::compute_menu_rect(Layout& l) {
-  constexpr int kItems = 5;
+  constexpr int kItems = 7;
   int mw = std::min(48, std::max(20, l.w - 4));
   if (mw > l.w) mw = l.w;
   const int mh = kItems + 4;
@@ -2410,7 +2433,7 @@ void Browser::render_menu(term::Screen& s, const Palette& p) {
   (void)inner;
 
   // Recompute height locally so rendering works even when the layout clamp is tight.
-  constexpr int kItems = 5;
+  constexpr int kItems = 7;
   const int mh = kItems + 4;
   const int total_h = std::min(mh, layout_.h - my);
   s.box(mx, my, mw, total_h, p.menu_border, p.menu_bg);
@@ -2436,9 +2459,11 @@ void Browser::render_menu(term::Screen& s, const Palette& p) {
 
   item_row(0, "Search engine", "‹ " + search_engines_[search_idx_].first + " ›");
   item_row(1, "Theme", "‹ " + std::string(theme_name()) + " ›");
-  item_row(2, "Set home to current page", "");
-  item_row(3, "About btui", "");
-  item_row(4, "Close", "Esc");
+  item_row(2, "Character width", "‹ " + std::to_string(cell_w_px_) + " px ›");
+  item_row(3, "Character height", "‹ " + std::to_string(cell_h_px_) + " px ›");
+  item_row(4, "Set home to current page", "");
+  item_row(5, "About btui", "");
+  item_row(6, "Close", "Esc");
 
   // Footer hint inside the box.
   if (total_h >= mh) {

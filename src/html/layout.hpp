@@ -75,6 +75,14 @@ struct RenderedPage {
   std::vector<FormInfo> forms;
 };
 
+// Physical size of one character cell in screen pixels. Images are laid out
+// at their real pixel size (HTML width/height attributes or intrinsic size),
+// so a cell of 8 x 18 px shows a 174 x 80 px image as 22 x 5 character cells.
+struct ImageCellPixels {
+  int w = 8;
+  int h = 18;
+};
+
 // Lays out a parsed document at the given width in terminal cells: styled
 // runs with bold/italic/underline/colours, word wrapping, alignment, indents,
 // list markers, aligned tables, preformatted blocks, SVG art blocks, and
@@ -83,9 +91,11 @@ struct RenderedPage {
 // state.focus / state.focus_link are preserved. base_url resolves relative
 // hrefs, form actions and is used as the fallback action. images maps resolved
 // absolute image URLs to fetched resources (decoded PNG/GIF <img> art); when
-// null or missing an image draws its alt text instead.
+// null or missing an image draws its alt text instead. cell_pixels gives the
+// physical size of a character cell, which turns image pixels into cells.
 RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
-                             const std::map<std::string, ImageResource>* images = nullptr);
+                             const std::map<std::string, ImageResource>* images = nullptr,
+                             ImageCellPixels cell_pixels = {});
 
 // Plain UTF-8 text of a line's runs (no trailing spaces stripped).
 std::string line_text(const PageLine& line);
