@@ -149,7 +149,15 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "flex-basis") { dst.flex_basis_auto = src.flex_basis_auto; dst.flex_basis = src.flex_basis; }
   else if (n == "order") dst.order = src.order;
   else if (n == "row-gap") dst.row_gap = src.row_gap;
-  else if (n == "column-gap") dst.column_gap = src.column_gap;
+  else if (n == "column-gap") { dst.column_gap = src.column_gap; dst.column_gap_explicit = src.column_gap_explicit; }
+  else if (n == "column-count") dst.column_count = src.column_count;
+  else if (n == "column-width") dst.column_width = src.column_width;
+  else if (n == "column-span") dst.column_span_all = src.column_span_all;
+  else if (n == "column-rule-width") dst.column_rule.width = src.column_rule.width;
+  else if (n == "column-rule-style") dst.column_rule.style = src.column_rule.style;
+  else if (n == "column-rule-color") { dst.column_rule.color = src.column_rule.color; dst.column_rule.current_color = src.column_rule.current_color; }
+  else if (n == "grid-auto-columns") dst.grid_auto_columns = src.grid_auto_columns;
+  else if (n == "grid-auto-rows") dst.grid_auto_rows = src.grid_auto_rows;
   else if (n == "grid-template-columns") dst.grid_columns = src.grid_columns;
   else if (n == "grid-template-rows") dst.grid_rows = src.grid_rows;
   else if (n == "grid-template-areas") dst.grid_areas = src.grid_areas;
@@ -429,9 +437,11 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "font-weight", "font-style", "font-variant-caps", "font-family", "tab-size", "direction", "list-style-type",
       "list-style-position", "list-style-image", "flex-direction", "flex-wrap", "justify-content", "align-items",
       "align-content", "align-self", "justify-self", "justify-items", "flex-grow", "flex-shrink", "flex-basis",
-      "order", "row-gap", "column-gap", "grid-template-columns", "grid-template-rows", "grid-template-areas",
-      "grid-auto-flow", "grid-column-start", "grid-column-end", "grid-row-start", "grid-row-end", "transform",
-      "content", "quotes", "counter-reset", "counter-increment", "counter-set", "filter",
+      "order", "row-gap", "column-gap", "column-count", "column-width", "column-span", "column-rule-width",
+      "column-rule-style", "column-rule-color", "grid-template-columns", "grid-template-rows", "grid-template-areas",
+      "grid-auto-flow", "grid-auto-columns", "grid-auto-rows", "grid-column-start", "grid-column-end",
+      "grid-row-start", "grid-row-end", "transform", "content", "quotes", "counter-reset", "counter-increment",
+      "counter-set", "filter",
   };
   for (const char* p : kAll) {
     const ComputedStyle* src = nullptr;

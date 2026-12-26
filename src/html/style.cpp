@@ -839,4 +839,206 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   return st;
 }
 
+namespace {
+
+bool attr_integer(const std::string* v, int& out) {
+  if (v == nullptr) return false;
+  std::string_view s = trim_sv(*v);
+  if (s.empty()) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (s[i] == '+' || s[i] == '-') {
+    neg = s[i] == '-';
+    ++i;
+  }
+  long long n = 0;
+  bool any = false;
+  while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+    any = true;
+    if (n < 1000000) n = n * 10 + (s[i] - '0');
+    ++i;
+  }
+  if (!any) return false;
+  out = static_cast<int>(neg ? -n : n);
+  return true;
+}
+
+// HTML legacy dimension attribute: "100" is CSS pixels, "50%" is a
+// percentage, anything else is handed to the CSS length parser unchanged.
+std::string html_dim_value(const std::string& raw) {
+  const std::string s = std::string(trim_sv(raw));
+  if (s.empty()) return s;
+  bool digits = true;
+  for (char c : s) {
+    if (c < '0' || c > '9') {
+      digits = false;
+      break;
+    }
+  }
+  return digits ? s + "px" : s;
+}
+
+bool strong_char_rtl(char32_t cp) {
+  if (cp >= 0x0660 && cp <= 0x0669) return false;  // Arabic-Indic digits
+  if (cp >= 0x06F0 && cp <= 0x06F9) return false;  // Extended Arabic-Indic digits
+  if (cp >= 0x0590 && cp <= 0x08FF) return true;
+  if (cp >= 0xFB1D && cp <= 0xFDFF) return true;
+  if (cp >= 0xFE70 && cp <= 0xFEFF) return true;
+  if (cp >= 0x10800 && cp <= 0x10FFF) return true;
+  if (cp >= 0x1E800 && cp <= 0x1EFFF) return true;
+  return false;
+}
+
+bool strong_char_ltr(char32_t cp) {
+  if ((cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9) || (cp >= 0x0966 && cp <= 0x096F) ||
+      (cp >= 0xFF10 && cp <= 0xFF19)) {
+    return false;
+  }
+  if (cp >= U'A' && cp <= U'Z') return true;
+  if (cp >= U'a' && cp <= U'z') return true;
+  if (cp >= 0x00C0 && cp <= 0x02AF) return true;
+  if (cp >= 0x0370 && cp <= 0x058F) return true;
+  if (cp >= 0x0900 && cp <= 0x1FFF) return true;
+  if (cp >= 0x2C00 && cp <= 0xD7FF) return true;
+  return false;
+}
+
+// First strong character in tree order for dir="auto": 1 = rtl, 0 = ltr,
+// -1 = no strong character found.
+int auto_dir_rtl(const Node& n, int depth) {
+  if (depth > 64) return -1;
+  if (n.type == NodeType::Text) {
+    size_t i = 0;
+    while (i < n.text.size()) {
+      const unsigned char c = static_cast<unsigned char>(n.text[i]);
+      char32_t cp = c;
+      if (c >= 0xC0) cp = term::next_cp(n.text, i);
+      else ++i;
+      if (strong_char_rtl(cp)) return 1;
+      if (strong_char_ltr(cp)) return 0;
+    }
+    return -1;
+  }
+  for (const auto& c : n.children) {
+    if (!c) continue;
+    if (c->type == NodeType::Element) {
+      const std::string* d = c->attr("dir");
+      if (d != nullptr && !trim_sv(*d).empty()) continue;  // nested dir overrides
+    }
+    const int r = auto_dir_rtl(*c, depth + 1);
+    if (r >= 0) return r;
+  }
+  return -1;
+}
+
+const std::string* inherited_table_attr(const Node& el, const char* name) {
+  if (const std::string* a = el.attr(name)) return a;
+  const Node* p = el.parent;
+  while (p != nullptr && p->is_element()) {
+    const bool rowish = p->name == "tr" || p->name == "thead" || p->name == "tbody" || p->name == "tfoot";
+    if (rowish) {
+      if (const std::string* pa = p->attr(name)) return pa;
+      p = p->parent;
+      continue;
+    }
+    if (p->name == "table" && std::string_view(name) == "bgcolor") {
+      if (const std::string* pa = p->attr(name)) return pa;
+    }
+    break;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+void apply_presentational_hints(const Node& el, ComputedStyle& st, int viewport_cols, int viewport_rows) {
+  if (!el.is_element() || el.ns != Namespace::Html) return;
+  PropEnv env;
+  env.parent = nullptr;
+  env.percent_cols = std::max(1, viewport_cols);
+  env.percent_rows = std::max(1, viewport_rows);
+  env.viewport_w_px = env.percent_cols * 8;
+  env.viewport_h_px = env.percent_rows * 16;
+  const std::string& tag = el.name;
+  auto hint = [&](const char* name, std::string_view value) {
+    if (!value.empty()) apply_longhand(st, name, value, env);
+  };
+  // dir attribute maps to direction at the lowest author priority.
+  if (const std::string* d = el.attr("dir"); d != nullptr) {
+    const std::string lo = lower_str(trim_sv(*d));
+    if (lo == "rtl") st.rtl = true;
+    else if (lo == "ltr") st.rtl = false;
+    else if (lo == "auto") {
+      const int r = auto_dir_rtl(el, 0);
+      if (r >= 0) st.rtl = r == 1;
+    }
+  }
+  if (tag == "html" || tag == "body") {
+    if (const std::string* bg = el.attr("bgcolor"); bg != nullptr) hint("background-color", trim_sv(*bg));
+    if (const std::string* text = el.attr("text"); text != nullptr) hint("color", trim_sv(*text));
+  }
+  if (tag == "font") {
+    if (const std::string* col = el.attr("color"); col != nullptr) hint("color", trim_sv(*col));
+    if (const std::string* fs = el.attr("size"); fs != nullptr) {
+      int sz = 0;
+      std::string_view s = trim_sv(*fs);
+      if (attr_integer(fs, sz)) {
+        if (!s.empty() && (s[0] == '+' || s[0] == '-')) {
+          const int base_idx = std::clamp(static_cast<int>(std::lround(st.font_size_px / 4.0)), 1, 7);
+          sz = std::clamp(base_idx + sz, 1, 7);
+        }
+        static const int kFontPx[8] = {0, 10, 13, 16, 18, 24, 32, 48};
+        const int clamped = std::clamp(sz, 1, 7);
+        hint("font-size", std::to_string(kFontPx[clamped]) + "px");
+      }
+    }
+  }
+  if (tag == "table") {
+    if (const std::string* w = el.attr("width"); w != nullptr) hint("width", html_dim_value(*w));
+    if (const std::string* h = el.attr("height"); h != nullptr) hint("height", html_dim_value(*h));
+    if (const std::string* bg = el.attr("bgcolor"); bg != nullptr) hint("background-color", trim_sv(*bg));
+    if (const std::string* b = el.attr("border"); b != nullptr) {
+      int width = 0;
+      if (attr_integer(b, width) && width > 0) {
+        for (const char* side : {"top", "right", "bottom", "left"}) {
+          hint((std::string("border-") + side + "-width").c_str(), "1px");
+          hint((std::string("border-") + side + "-style").c_str(), "solid");
+        }
+      }
+    }
+  }
+  if (tag == "td" || tag == "th") {
+    if (const std::string* w = el.attr("width"); w != nullptr) hint("width", html_dim_value(*w));
+    if (const std::string* h = el.attr("height"); h != nullptr) hint("height", html_dim_value(*h));
+    if (const std::string* bg = inherited_table_attr(el, "bgcolor"); bg != nullptr) hint("background-color", trim_sv(*bg));
+    if (const std::string* va = inherited_table_attr(el, "valign"); va != nullptr) hint("vertical-align", trim_sv(*va));
+    if (el.has_attr("nowrap")) hint("white-space", "nowrap");
+  }
+  if (tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot") {
+    if (const std::string* bg = el.attr("bgcolor"); bg != nullptr) hint("background-color", trim_sv(*bg));
+    if (const std::string* va = el.attr("valign"); va != nullptr) hint("vertical-align", trim_sv(*va));
+  }
+  if (tag == "hr") {
+    if (const std::string* w = el.attr("width"); w != nullptr) hint("width", html_dim_value(*w));
+    if (const std::string* col = el.attr("color"); col != nullptr) hint("color", trim_sv(*col));
+    if (const std::string* al = el.attr("align"); al != nullptr) {
+      const std::string lo = lower_str(trim_sv(*al));
+      if (lo == "center") hint("text-align", "center");
+      else if (lo == "left") hint("text-align", "left");
+      else if (lo == "right") hint("text-align", "right");
+    }
+  }
+  if (tag == "img") {
+    if (const std::string* al = el.attr("align"); al != nullptr) {
+      const std::string lo = lower_str(trim_sv(*al));
+      if (lo == "left") hint("float", "left");
+      else if (lo == "right") hint("float", "right");
+    }
+  }
+  if (tag == "br") {
+    // clear on <br> is honoured in layout (br_clear).
+  }
+  recompute_indent(st);
+}
+
 }  // namespace btui::html

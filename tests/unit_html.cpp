@@ -4540,6 +4540,409 @@ void test_css_and_image_regressions() {
   }
 }
 
+
+std::string line_at(const RenderedPage& rp, int i) {
+  if (i < 0 || i >= static_cast<int>(rp.lines.size())) return std::string();
+  return line_text(rp.lines[static_cast<size_t>(i)]);
+}
+
+int col_of(const RenderedPage& rp, int line, std::string_view needle) {
+  const std::string t = line_at(rp, line);
+  const size_t p = t.find(needle);
+  if (p == std::string::npos) return -1;
+  int cells = 0;
+  size_t i = 0;
+  while (i < p) {
+    if (static_cast<unsigned char>(t[i]) < 0x80) {
+      ++i;
+      ++cells;
+    } else {
+      const size_t s0 = i;
+      const char32_t cp = btui::term::next_cp(t, i);
+      (void)cp;
+      cells += (i - s0 >= 3 && i - s0 <= 4) ? 2 : 1;
+    }
+  }
+  return cells;
+}
+
+bool line_has_bg(const RenderedPage& rp, int line, int rgb) {
+  if (line < 0 || line >= static_cast<int>(rp.lines.size())) return false;
+  for (const PageRun& r : rp.lines[static_cast<size_t>(line)].runs) {
+    if (r.style.bg.v == rgb) return true;
+  }
+  return false;
+}
+
+void test_dom_layout_fixes() {
+  // Floats: left float wraps following text, clear drops below, and right
+  // floats shorten the line from the right.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:30ch\">"
+        "<div style=\"float:left;width:10ch\">LEFT BR<br>BOX</div>"
+        "<p style=\"margin:0\">one two three four five six seven eight nine ten eleven twelve</p>"
+        "<div style=\"clear:left\">after</div></div></body>", ps, 30);
+    CHECK(rp.lines.size() >= 4);
+    EXPECT_STR(line_at(rp, 0), "LEFT BR   one two three four");
+    EXPECT_STR(line_at(rp, 1), "BOX       five six seven eight");
+    EXPECT_STR(line_at(rp, 2), "nine ten eleven twelve");
+    EXPECT_STR(line_at(rp, 3), "after");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:24ch\">"
+        "<div style=\"float:right;width:8ch\">RIGHT</div>"
+        "<p style=\"margin:0\">alpha beta gamma delta epsilon zeta eta theta iota</p></div></body>", ps, 24);
+    CHECK(rp.lines.size() >= 3);
+    EXPECT_STR(line_at(rp, 0), "alpha beta gammaRIGHT");
+    EXPECT_STR(line_at(rp, 1), "delta epsilon zeta eta");
+    EXPECT_STR(line_at(rp, 2), "theta iota");
+  }
+  {
+    // Two left floats sit side by side and text continues past both.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:30ch\">"
+        "<div style=\"float:left;width:5ch\">AAA</div><div style=\"float:left;width:5ch\">BBB</div>"
+        "<p style=\"margin:0\">one two three four five six seven eight nine ten eleven twelve</p></div></body>", ps, 30);
+    CHECK(rp.lines.size() >= 1);
+    EXPECT_STR(line_at(rp, 0), "AAA  BBB  one two three four");
+  }
+  {
+    // <br clear=all> puts the following line below the float without an extra
+    // blank line.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:20ch\">"
+        "<div style=\"float:left;width:5ch\">A<br>B</div>xy<br clear=all>after</div></body>", ps, 20);
+    CHECK(rp.lines.size() >= 3);
+    EXPECT_STR(line_at(rp, 0), "A    xy");
+    EXPECT_STR(line_at(rp, 2), "after");
+  }
+  {
+    // Floats inside a table cell and inside an inline-block stay contained in
+    // those independent formatting contexts.
+    PageState ps;
+    const RenderedPage cell = layout_css(
+        "<!doctype html><body><table><tr><td style=\"width:12ch\">"
+        "<div style=\"float:left;width:4ch\">F</div>abcdefg hij</td><td>next</td></tr></table></body>", ps, 30);
+    CHECK(line_with(cell, "F") >= 0);
+    CHECK(line_with(cell, "next") >= 0);
+    const RenderedPage ib = layout_css(
+        "<!doctype html><body><div style=\"width:30ch\">x<span style=\"display:inline-block;width:12ch\">"
+        "<div style=\"float:left;width:4ch\">F</div>abcdefgh</span>y</div></body>", ps, 30);
+    EXPECT_STR(line_at(ib, 0), "xF   abcdefghy");
+  }
+
+  // Relative offsets stay in flow; absolute/sticky boxes do not shift normal
+  // flow insets unless relative.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:20ch\">"
+        "<div style=\"position:relative; left:2ch\">R</div>"
+        "<div style=\"position:absolute; left:3ch\">X</div>"
+        "<div style=\"position:sticky; top:2ch\">S</div>end</div></body>", ps, 20);
+    CHECK(rp.lines.size() >= 3);
+    EXPECT_STR(line_at(rp, 0), "  R");
+    EXPECT_STR(line_at(rp, 1), "S  X");
+    EXPECT_STR(line_at(rp, 2), "end");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:20ch\">hello<br>"
+        "<span style=\"position:absolute; left:4ch; top:0\">ABS</span>world</div></body>", ps, 20);
+    CHECK(rp.lines.size() >= 2);
+    EXPECT_STR(line_at(rp, 0), "hellABS");
+    EXPECT_STR(line_at(rp, 1), "world");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><p>line1</p><p>line2</p>"
+        "<div style=\"position:fixed; right:0; bottom:1ch\">FIX</div></body>", ps, 20, 6);
+    CHECK(rp.lines.size() >= 5);
+    if (rp.lines.size() >= 5) {
+      const std::string l = line_at(rp, 4);
+      CHECK(l.find("FIX") != std::string::npos);
+      CHECK(col_of(rp, 4, "FIX") == 17);
+    }
+  }
+
+  // Outline is painted around the box outside its border.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:6ch; outline:1px solid #ff0000\">hi</div></body>", ps, 20);
+    CHECK(rp.lines.size() >= 3);
+    const std::string rule = "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80";
+    EXPECT_STR(line_at(rp, 0), "\xE2\x94\x8C" + rule + "\xE2\x94\x90");
+    EXPECT_STR(line_at(rp, 1), "\xE2\x94\x82" "hi    " "\xE2\x94\x82");
+    EXPECT_STR(line_at(rp, 2), "\xE2\x94\x94" + rule + "\xE2\x94\x98");
+  }
+
+  // Multi-column layout, column-width derived columns and column-rule.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"column-count:2; column-gap:2ch; column-rule:1px solid #ff0000; width:24ch\">"
+        "<p>one two three four five six seven eight nine ten eleven twelve</p></div></body>", ps, 24);
+    CHECK(rp.lines.size() >= 3);
+    CHECK(line_at(rp, 0).find("one two") != std::string::npos);
+    CHECK(line_at(rp, 0).find("\xE2\x94\x82") != std::string::npos);
+    CHECK(line_at(rp, 0).find("nine ten") != std::string::npos);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:24ch; column-width:8ch; column-gap:0ch\">"
+        "<p>A one two three four five six seven eight nine ten eleven</p></div></body>", ps, 24);
+    CHECK(rp.lines.size() >= 3);
+    EXPECT_STR(line_at(rp, 0), "A one   four    eight");
+    EXPECT_STR(line_at(rp, 1), "two     five sixnine ten");
+  }
+
+  // grid-auto-columns for implicit columns; grid-auto-rows sets row height.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"display:grid; width:20ch; grid-auto-flow:column; "
+        "grid-auto-columns:4ch; grid-auto-rows:32px\"><span>A</span><span>B</span><span>C</span></div></body>", ps, 20);
+    CHECK(rp.lines.size() >= 2);
+    EXPECT_STR(line_at(rp, 0), "A   B   C");
+    CHECK(trimmed(line_at(rp, 1)).empty());
+  }
+
+  // Table layout: colspan/rowspan, captions top/bottom, vertical-align,
+  // empty-cells, spacing, fixed layout, cell backgrounds and presentational
+  // hints.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><table style=\"width:30ch\" border=1><caption>Cap</caption>"
+        "<tr><th rowspan=2>A</th><th colspan=2>BC</th></tr>"
+        "<tr><td>b</td><td>c</td></tr>"
+        "<tr><td>d</td><td>e</td><td>f</td></tr></table></body>", ps, 30);
+    CHECK(rp.lines.size() >= 6);
+    std::string top_rule = "\xE2\x94\x8C";
+    for (int i = 0; i < 30; ++i) top_rule += "\xE2\x94\x80";
+    top_rule += "\xE2\x94\x90";
+    EXPECT_STR(line_at(rp, 0), std::string(13, ' ') + "Cap");
+    EXPECT_STR(line_at(rp, 1), top_rule);
+    CHECK(line_at(rp, 1).rfind("\xE2\x94\x8C", 0) == 0);
+    CHECK(line_at(rp, 5).rfind("\xE2\x94\x94", 0) == 0);
+    const int la = line_with(rp, "A");
+    const int lb = line_with(rp, "b");
+    const int ld = line_with(rp, "d");
+    CHECK(la >= 0 && lb > la && ld > lb);
+    if (la >= 0 && lb > la && ld > lb) {
+      CHECK(col_of(rp, la, "A") < col_of(rp, lb, "b"));
+      CHECK(col_of(rp, lb, "b") == col_of(rp, ld, "e"));
+      CHECK(col_of(rp, la, "BC") > col_of(rp, la, "A"));
+      CHECK(line_at(rp, ld).rfind("\xE2\x94\x82 d", 0) == 0);
+    }
+    const RenderedPage cap_bottom = layout_css(
+        "<!doctype html><body><table style=\"caption-side:bottom\"><caption>Below</caption>"
+        "<tr><td>x</td></tr></table></body>", ps, 20);
+    CHECK(cap_bottom.lines.size() >= 2);
+    if (cap_bottom.lines.size() >= 2) {
+      EXPECT_STR(line_at(cap_bottom, 0), " x");
+      CHECK(line_at(cap_bottom, 1).find("Below") != std::string::npos);
+      CHECK(col_of(cap_bottom, 1, "Below") == 7);
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><table style=\"width:18ch\">"
+        "<tr><td style=\"height:48px\">top</td><td style=\"vertical-align:bottom\">bot</td>"
+        "<td style=\"vertical-align:middle\">mid</td></tr></table></body>", ps, 18);
+    CHECK(rp.lines.size() >= 3);
+    if (rp.lines.size() >= 3) {
+      CHECK(col_of(rp, 0, "top") == 1);
+      CHECK(col_of(rp, 1, "mid") == 13);
+      CHECK(col_of(rp, 2, "bot") == 7);
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><table cellpadding=3 cellspacing=0><tr><td>x</td><td>y</td></tr></table></body>", ps, 20);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) {
+      CHECK(col_of(rp, 0, "x") == 3);
+      CHECK(col_of(rp, 0, "y") == 8);
+    }
+    const RenderedPage sy = layout_css(
+        "<!doctype html><body><table style=\"border-spacing:0 32px\"><tr><td>x</td></tr>"
+        "<tr><td>y</td></tr></table></body>", ps, 20);
+    const int lx = line_with(sy, "x");
+    const int ly = line_with(sy, "y");
+    CHECK(lx >= 0 && ly == lx + 3);
+    const RenderedPage fx = layout_css(
+        "<!doctype html><body><table style=\"width:20ch; table-layout:fixed\">"
+        "<tr><td style=\"width:5ch\">A</td><td>B</td></tr><tr><td>x</td><td>y</td></tr></table></body>", ps, 20);
+    CHECK(!fx.lines.empty() && fx.lines.size() >= 2);
+    if (fx.lines.size() >= 2) {
+      CHECK(col_of(fx, 0, "A") == 1);
+      CHECK(col_of(fx, 0, "B") == 9);
+      CHECK(col_of(fx, 1, "x") == 1);
+      CHECK(col_of(fx, 1, "y") == 9);
+    }
+    const RenderedPage ec = layout_css(
+        "<!doctype html><body><table style=\"empty-cells:hide\"><tr><td></td>"
+        "<td bgcolor=\"#00ff00\">z</td></tr></table></body>", ps, 20);
+    CHECK(!ec.lines.empty());
+    if (!ec.lines.empty()) {
+      CHECK(!line_has_bg(ec, 0, xterm_rgb(0, 255, 0)) || line_at(ec, 0).find("z") != std::string::npos);
+      const PageRun* zr = find_run(ec, "z");
+      CHECK(zr != nullptr && zr->style.bg.v == xterm_rgb(0, 255, 0));
+      // The empty cell (plus its spacing) before z's cell must stay unpainted;
+      // z's own cell padding may carry the green background.
+      const int zpos = static_cast<int>(line_at(ec, 0).find('z'));
+      int cursor = 0;
+      bool green_before_cell = false;
+      for (const PageRun& r : ec.lines[0].runs) {
+        if (r.style.bg.v == xterm_rgb(0, 255, 0) && cursor < zpos - 1) green_before_cell = true;
+        cursor += static_cast<int>(r.text.size());
+      }
+      CHECK(!green_before_cell);
+    }
+  }
+  {
+    // Cell and row backgrounds come from bgcolor attributes; valign/nowrap
+    // and body/font presentational hints apply with lower priority than CSS.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><table><tr bgcolor=\"#445566\"><td valign=\"bottom\">y</td></tr></table>"
+        "<table><tr><td bgcolor=\"#112233\">q</td></tr></table></body>", ps, 30);
+    const PageRun* y = find_run(rp, "y");
+    const PageRun* q = find_run(rp, "q");
+    CHECK(y != nullptr && y->style.bg.v == xterm_rgb(0x44, 0x55, 0x66));
+    CHECK(q != nullptr && q->style.bg.v == xterm_rgb(0x11, 0x22, 0x33));
+    const RenderedPage h = layout_css(
+        "<!doctype html><body bgcolor=\"#ff0000\" text=\"#00ff00\"><font color=\"#0000ff\" size=7>x</font>"
+        "<hr width=10 align=right></body>", ps, 20);
+    // <font size=7> is the legacy large-font mapping, which also reaches the
+    // heading-like uppercase transform.
+    const PageRun* xr = find_run(h, "X");
+    CHECK(xr != nullptr && xr->style.fg.v == xterm_rgb(0, 0, 255));
+    const PageRun* bg = find_run(h, "X");
+    CHECK(bg != nullptr && bg->style.bg.v == xterm_rgb(255, 0, 0));
+  }
+
+  // DOM semantics: <details>/<summary>, <ruby>, <q>, reversed lists, dir.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><details><summary>S</summary><p>H</p></details>"
+        "<details open><summary>T</summary><p>V</p></details></body>", ps, 30);
+    CHECK(line_with(rp, "S") >= 0);
+    CHECK(line_with(rp, "H") < 0);
+    CHECK(line_with(rp, "T") >= 0);
+    CHECK(line_with(rp, "V") >= 0);
+    CHECK(line_with(rp, "\xE2\x96\xB8") >= 0);
+    CHECK(line_with(rp, "\xE2\x96\xBE") >= 0);
+    const RenderedPage q = layout_css("<p><q>hi</q></p>", ps, 20);
+    EXPECT_STR(line_at(q, 0), "\xE2\x80\x9C" "hi" "\xE2\x80\x9D");
+    const RenderedPage ruby = layout_css("<p><ruby>漢<rt>kan</rt><rp>(</rp></ruby></p>", ps, 20);
+    EXPECT_STR(line_at(ruby, 0), "漢(kan)");
+    const RenderedPage ol = layout_css(
+        "<ol reversed><li>a</li><li>b</li></ol>"
+        "<ol reversed start=5 type=A><li>x</li><li type=i>y</li></ol>", ps, 30);
+    CHECK(line_with(ol, "2. a") >= 0);
+    CHECK(line_with(ol, "1. b") >= 0);
+    CHECK(line_with(ol, "E. x") >= 0);
+    CHECK(line_with(ol, "iv. y") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rtl = layout_css("<p dir=\"rtl\">abc 123</p>", ps, 20);
+    const int l = line_with(rtl, "abc 123");
+    CHECK(l >= 0);
+    if (l >= 0) CHECK(col_of(rtl, l, "abc 123") == 13);
+    const RenderedPage auto_rtl = layout_css("<p dir=auto>\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D</p>", ps, 20);
+    EXPECT_STR(line_at(auto_rtl, 0), "                \xD7\x9D\xD7\x95\xD7\x9C\xD7\xA9");
+    const RenderedPage auto_ltr = layout_css("<p dir=auto>hello</p>", ps, 20);
+    EXPECT_STR(line_at(auto_ltr, 0), "hello");
+    const RenderedPage mixed = layout_css(
+        "<p dir=\"rtl\">abc \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D 12</p>", ps, 20);
+    CHECK(line_with(mixed, "12 \xD7\x9D\xD7\x95\xD7\x9C\xD7\xA9 abc") >= 0);
+    const RenderedPage auto_digits = layout_css("<p dir=auto>123</p>", ps, 20);
+    EXPECT_STR(line_at(auto_digits, 0), "123");
+  }
+  {
+    // Nested out-of-flow boxes keep floating/overlaying inside an out-of-flow
+    // parent; floats in list items stay clear of the marker; tables avoid
+    // floats and auto table borders wrap the full grid width.
+    PageState ps;
+    const RenderedPage nf = layout_css(
+        "<!doctype html><body><div style=\"width:30ch\"><div style=\"float:left;width:12ch\">"
+        "A<br><div style=\"float:left;width:4ch\">B</div>xy<br>C</div>"
+        "<p style=\"margin:0\">one two three four five six seven eight</p></div></body>", ps, 30);
+    CHECK(line_with(nf, "B   xy") >= 0);
+    CHECK(line_with(nf, "A           one two three four") >= 0);
+    const RenderedPage na = layout_css(
+        "<!doctype html><body><div style=\"width:20ch\"><div style=\"float:left;width:10ch\">"
+        "xy<span style=\"position:absolute; left:0; top:1\">AB</span>zw</div></div></body>", ps, 20);
+    CHECK(line_at(na, 0) == "xy");
+    CHECK(line_at(na, 1) == "AB");
+    const RenderedPage li = layout_css(
+        "<!doctype html><body><ul><li><div style=\"float:left;width:5ch\">F</div>one two three four five six seven eight</li></ul></body>",
+        ps, 30);
+    CHECK(li.lines.size() >= 2);
+    CHECK(line_at(li, 0).find("\xE2\x80\xA2 F") != std::string::npos);
+    CHECK(line_at(li, 1).find("five six seven eight") != std::string::npos);
+    const RenderedPage tf = layout_css(
+        "<!doctype html><body><div style=\"width:30ch\"><div style=\"float:left;width:6ch\">FL</div>"
+        "<table border=1><tr><td>t</td></tr></table></div></body>", ps, 30);
+    CHECK(line_at(tf, 0) == "FL");
+    CHECK(line_at(tf, 1).rfind("\xE2\x94\x8C", 0) == 0);
+    const RenderedPage ab = layout_css(
+        "<!doctype html><body><table border=1><tr><td style=\"width:10ch\">x</td></tr></table></body>", ps, 20);
+    CHECK(line_at(ab, 0).size() > 20);
+    CHECK(line_at(ab, 1).find('x') != std::string::npos);
+  }
+  {
+    // rowspan=0 spans the remaining rows; LTR paragraphs reorder embedded
+    // RTL runs; nested <q> alternates quote pairs and quotes:none is silent.
+    PageState ps;
+    const RenderedPage rs = layout_css(
+        "<!doctype html><body><table><tr><td rowspan=0>A</td><td>b</td></tr>"
+        "<tr><td>c</td></tr><tr><td>d</td></tr></table></body>", ps, 20);
+    CHECK(rs.lines.size() >= 3);
+    if (rs.lines.size() >= 3) {
+      const int cb = col_of(rs, 0, "b");
+      CHECK(cb > 1);
+      CHECK(col_of(rs, 1, "c") == cb);
+      CHECK(col_of(rs, 2, "d") == cb);
+    }
+    const RenderedPage ltr = layout_css("<p>abc \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D def</p>", ps, 20);
+    CHECK(line_with(ltr, "abc \xD7\x9D\xD7\x95\xD7\x9C\xD7\xA9 def") >= 0);
+    const RenderedPage q = layout_css(
+        "<!doctype html><head><style>.n { quotes: none; }</style></head><body>"
+        "<p><q>a<q>b</q>c</q></p><p><q class=n>x</q></p></body>", ps, 20);
+    CHECK(line_with(q, "\xE2\x80\x9C" "a\xE2\x80\x98" "b\xE2\x80\x99" "c\xE2\x80\x9D") >= 0);
+    CHECK(line_with(q, ">x<") < 0);
+    CHECK(line_with(q, "x") >= 0);
+  }
+  {
+    // Presentational hints lose to author CSS.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>td { background-color:#0000ff !important; }"
+        "table { border-spacing:0; }</style></head>"
+        "<body><table cellpadding=3 cellspacing=2><tr><td bgcolor=\"#00ff00\" width=50%>x</td></tr></table>"
+        "<p dir=ltr>abc</p><p dir=auto style=\"direction:rtl\">abc</p></body>", ps, 20);
+    const PageRun* x = find_run(rp, "x");
+    CHECK(x != nullptr && x->style.bg.v == xterm_rgb(0, 0, 255));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4588,6 +4991,7 @@ int main() {
   test_css_pseudo_lists_forms();
   test_css_layout_extras();
   test_css_and_image_regressions();
+  test_dom_layout_fixes();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

@@ -23,17 +23,26 @@ line-height, spacing, transforms, decorations), boxes (width/height/min/max,
 aspect-ratio, margins, padding, borders, background-colour fills,
 box-sizing, overflow clipping and ellipsis, visibility, opacity), lists and
 counters, flex and grid layout (tracks, `fr`, `minmax()`, `repeat()`, areas,
-auto-flow row/column, dense packing), tables, relative offsets, direction
-`rtl` and translate transforms. Layout produces styled runs with word wrap,
-centred/right/justified alignment, indents, box-drawing borders, list
-markers, flex/grid boxes, tables with aligned columns, preformatted blocks
-and inline SVG art blocks. Links are clickable (absolute, relative,
-`javascript:` links ignored) and form controls are live widgets: text,
-password, textarea, checkbox, radio, select, submit, reset, button and
+auto-flow row/column, dense packing, `grid-auto-columns`/`grid-auto-rows`),
+tables (colspan/rowspan cells, `caption-side`, `vertical-align`,
+`empty-cells: hide`, `table-layout: fixed`, border-spacing, cellpadding),
+floats and `clear` with block-formatting-context containment (tables and BFC roots drop below active floats), relative
+offsets, out-of-flow absolute/fixed overlays, sticky-as-static, multicol
+(`column-count`, `column-width`, `column-gap`, `column-rule`), outlines,
+direction `rtl` with compact bidi reordering in LTR and RTL text, presentational HTML attributes
+(`dir`, `bgcolor`, `font`, table cell attributes, `align`), and
+`<details>/<summary>`, `<ruby>`, `<q>`, reversed lists. Layout produces styled
+runs with word wrap, centred/right/justified alignment, indents, box-drawing
+borders, list markers, flex/grid boxes, tables with aligned columns,
+preformatted blocks and inline SVG art blocks. Links are clickable (absolute,
+relative, `javascript:` links ignored) and form controls are live widgets:
+text, password, textarea, checkbox, radio, select, submit, reset, button and
 hidden inputs, driven by mouse or keyboard (Tab, typing, Enter), submitted
-as GET query strings or urlencoded POST bodies. Scripts do not run yet; floats,
-absolute/fixed/sticky positioning, multicol, subgrid, animations, table
-caption-side/empty-cells and full bidi/writing-mode layout are still open.
+as GET query strings or urlencoded POST bodies. Scripts do not run yet;
+subgrid, column-span fragmentation, full bidi/writing-mode layout, absolute
+positioning relative to a positioned ancestor, fixed elements pinned to the
+screen while scrolling, animations/transitions, and non-translate transforms
+are still open.
 SVGs (standalone `image/svg+xml` pages and inline `<svg>`) are rendered as
 text-symbol art: braille cells and full blocks for shapes, with `<text>`
 overlaid as literal characters. PNG and GIF images (standalone `image/png` /
@@ -248,10 +257,14 @@ decoding (UTF-8, UTF-16, 26 single-byte encodings), charset sniffing,
 tokenizer states, tree builder, text extraction, XML parser, SVG
 text-symbol renderer, page sniffing, CSS colours/declarations/selectors,
 cascade/layers/custom properties/at-rules and nesting, layout (boxes, borders,
-overflow, flex, grid, pseudo-elements, counters, lists, tables, transforms,
-text visual properties, external/imported stylesheets, state pseudo-classes,
-resolved links, form controls, state, focus caret, hidden inputs), and random
-malformed-input fuzzing with invariants.
+overflow, flex, grid, grid auto tracks, pseudo-elements, counters, lists,
+tables (colspan/rowspan, captions, vertical alignment, empty cells, spacing,
+fixed layout), floats/clear and BFC containment, relative/absolute/fixed
+overlays, outlines, multicol, bidi/RTL text, presentational attributes,
+`<details>/<summary>`, `<ruby>`, `<q>`, transforms, text visual properties,
+external/imported stylesheets, state pseudo-classes, resolved links, form
+controls, state, focus caret, hidden inputs), and random malformed-input
+fuzzing with invariants.
 - `tests/html5lib_runner.cpp` runs the vendored official html5lib
   tree-construction corpus (`tests/html5lib-tests/`) through btui's parser:
   1792/1792 tests, 3549/3549 runs pass (the 3 scripted files are skipped).

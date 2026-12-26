@@ -220,6 +220,8 @@ struct ComputedStyle {
   // grid containers and items
   GridTemplate grid_columns{};
   GridTemplate grid_rows{};
+  GridTrack grid_auto_columns{};  // implicit column track size
+  GridTrack grid_auto_rows{};     // implicit row track size
   GridAutoFlow grid_auto_flow = GridAutoFlow::Row;
   GridLine grid_column_start{};
   GridLine grid_column_end{};
@@ -246,6 +248,13 @@ struct ComputedStyle {
   std::vector<CounterOp> counter_reset;
   std::vector<CounterOp> counter_increment;
   std::vector<CounterOp> counter_set;
+
+  // multi-column layout
+  int column_count = -1;   // -1 = auto, otherwise number of columns
+  int column_width = -1;   // cells; -1 = auto
+  bool column_gap_explicit = false;
+  bool column_span_all = false;
+  BorderSide column_rule{};
 
   // transform approximation (cell offsets)
   int translate_x = 0;
@@ -538,6 +547,11 @@ bool media_query_matches(std::string_view query, const MediaContext& media);
 // Base style for an element: inherited properties from parent, then the
 // user-agent defaults for its tag. Call before applying author rules.
 ComputedStyle ua_style(const Node& element, const ComputedStyle& parent);
+
+// Applies HTML presentational-hint attributes (width/height/align/valign/
+// bgcolor/text/color/font size/nowrap/border/dir/...) to st at the lowest
+// author priority, before the author cascade. viewport sizes are in cells.
+void apply_presentational_hints(const Node& element, ComputedStyle& st, int viewport_cols, int viewport_rows);
 
 // Root style (the viewport / initial containing block).
 ComputedStyle root_style();

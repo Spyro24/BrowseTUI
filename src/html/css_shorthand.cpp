@@ -183,8 +183,9 @@ bool known_property(std::string_view name) {
       "scale", "content", "quotes", "counter-reset", "counter-increment", "counter-set", "direction", "unicode-bidi",
       "outline-width", "outline-style", "outline-color", "outline-offset", "filter", "box-shadow", "text-shadow",
       "cursor", "user-select", "pointer-events", "resize", "appearance", "accent-color", "caret-color",
-      "scroll-behavior", "scrollbar-color", "scrollbar-width", "object-fit", "object-position", "columns",
-      "column-count", "column-width", "column-rule", "column-span", "break-before", "break-after", "break-inside",
+      "scroll-behavior", "scrollbar-color", "scrollbar-width", "object-fit", "object-position",
+      "column-count", "column-width", "column-span", "column-rule-width", "column-rule-style", "column-rule-color",
+      "columns", "column-rule", "break-before", "break-after", "break-inside",
       "contain", "content-visibility", "will-change", "isolation", "mix-blend-mode", "clip-path", "mask",
       "perspective", "backface-visibility", "writing-mode", "transition", "transition-property",
       "transition-duration", "transition-timing-function", "transition-delay", "animation", "animation-name",
@@ -593,6 +594,38 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
     out.emplace_back("outline-width", bp.width);
     out.emplace_back("outline-style", bp.style);
     out.emplace_back("outline-color", bp.color);
+    return true;
+  }
+  if (nm == "column-rule") {
+    if (kw) {
+      emit_kw(out, {"column-rule-width", "column-rule-style", "column-rule-color"}, v);
+      return true;
+    }
+    const BorderParts bp = parse_border_parts(v);
+    out.emplace_back("column-rule-width", bp.width);
+    out.emplace_back("column-rule-style", bp.style);
+    out.emplace_back("column-rule-color", bp.color);
+    return true;
+  }
+  if (nm == "columns") {
+    if (kw) {
+      emit_kw(out, {"column-count", "column-width"}, v);
+      return true;
+    }
+    std::string count = "auto";
+    std::string width = "auto";
+    for (const std::string_view tok : split_top_level_ws(v)) {
+      const std::string lo = lower_str(tok);
+      if (lo == "auto") continue;
+      bool is_num = !tok.empty();
+      for (char c : tok) {
+        if (c < '0' || c > '9') { is_num = false; break; }
+      }
+      if (is_num) count = std::string(tok);
+      else width = std::string(tok);
+    }
+    out.emplace_back("column-count", count);
+    out.emplace_back("column-width", width);
     return true;
   }
   if (nm == "grid-column" || nm == "grid-row") {

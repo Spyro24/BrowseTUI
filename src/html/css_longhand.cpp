@@ -1019,15 +1019,51 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   if (n == "row-gap" || n == "column-gap") {
     if (lo == "normal") {
       if (n == "row-gap") st.row_gap = 0;
-      else st.column_gap = 0;
+      else {
+        st.column_gap = 0;
+        st.column_gap_explicit = false;
+      }
       return true;
     }
     const bool vertical = n == "row-gap";
     const auto c = len_cells(v, vertical, env, st, false);
     if (!c) return false;
     if (vertical) st.row_gap = std::clamp(*c, 0, 50);
-    else st.column_gap = std::clamp(*c, 0, 500);
+    else {
+      st.column_gap = std::clamp(*c, 0, 500);
+      st.column_gap_explicit = true;
+    }
     return true;
+  }
+  // Multi-column layout.
+  if (n == "column-count") {
+    if (lo == "auto") {
+      st.column_count = -1;
+      return true;
+    }
+    int cnt = 0;
+    if (!parse_integer(v, cnt) || cnt < 1) return false;
+    st.column_count = std::clamp(cnt, 1, 64);
+    return true;
+  }
+  if (n == "column-width") {
+    if (lo == "auto") {
+      st.column_width = -1;
+      return true;
+    }
+    const auto c = len_cells(v, false, env, st, false);
+    if (!c) return false;
+    st.column_width = std::clamp(*c, 1, 500);
+    return true;
+  }
+  if (n == "column-span") {
+    if (lo == "none") st.column_span_all = false;
+    else if (lo == "all") st.column_span_all = true;
+    else return false;
+    return true;
+  }
+  if (n == "column-rule-width" || n == "column-rule-style" || n == "column-rule-color") {
+    return set_border_side(st.column_rule, std::string_view(n).substr(12));
   }
   // Grid.
   if (n == "grid-template-columns") {
@@ -1049,7 +1085,15 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else return false;
     return true;
   }
-  if (n == "grid-auto-columns" || n == "grid-auto-rows") return true;
+  if (n == "grid-auto-columns" || n == "grid-auto-rows") {
+    const bool horizontal = n == "grid-auto-columns";
+    const auto toks = split_top_level_ws(v);
+    GridTrack tr;
+    if (toks.empty() || !parse_grid_track_token(toks[0], horizontal, env, st, tr)) return false;
+    if (horizontal) st.grid_auto_columns = tr;
+    else st.grid_auto_rows = tr;
+    return true;
+  }
   if (n == "grid-column-start" || n == "grid-column-end" || n == "grid-row-start" || n == "grid-row-end") {
     GridLine gl;
     if (!parse_grid_line(v, gl)) return false;
@@ -1079,7 +1123,11 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "quotes") {
-    if (lo == "none" || lo == "auto") {
+    if (lo == "none") {
+      st.quotes = {std::string()};
+      return true;
+    }
+    if (lo == "auto") {
       st.quotes.clear();
       return true;
     }
@@ -1154,6 +1202,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   if (n == "background" || n == "border" || n == "outline" || n == "font" || n == "flex" || n == "gap" ||
       n == "inset" || n == "margin" || n == "padding" || n == "overflow" || n == "list-style" ||
       n == "text-decoration" || n == "place-items" || n == "place-content" || n == "place-self" ||
+      n == "columns" || n == "column-rule" ||
       n == "grid-column" || n == "grid-row" || n == "grid-area" || n == "grid-template" || n == "grid") {
     return false;  // shorthands are expanded before apply_longhand
   }
@@ -1164,7 +1213,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction",
       "animation-fill-mode", "animation-play-state", "cursor", "user-select", "pointer-events", "resize",
       "appearance", "accent-color", "caret-color", "scroll-behavior", "scrollbar-color", "scrollbar-width",
-      "object-fit", "object-position", "columns", "column-count", "column-width", "column-rule", "column-span",
+      "object-fit", "object-position",
       "break-before", "break-after", "break-inside", "contain", "content-visibility", "will-change", "isolation",
       "mix-blend-mode", "clip-path", "mask", "perspective", "backface-visibility", "writing-mode", "unicode-bidi",
       "zoom", "line-clamp", "box-orient", "box-flex", "box-align", "box-pack", "user-drag", "tap-highlight-color",
