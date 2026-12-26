@@ -81,43 +81,34 @@ term::Color xterm_of(const uint8_t* rgb) {
 
 }  // namespace
 
-Art render_halfblock(const Image& img, int max_cols, int max_rows) {
+Art render_ascii(const Image& img, int max_cols, int max_rows) {
   Art art;
   if (img.empty() || img.rgba.size() != static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4) return art;
   if (max_cols < 1) return art;
-  int tw = 0, th = 0;
-  fit_dims(img.width, img.height, max_cols, max_rows > 0 ? max_rows * 2 : 0, tw, th);
+  // Natural cell size: one column per pixel, two pixel rows per cell row.
+  const double nat_cols = static_cast<double>(img.width);
+  const double nat_rows = std::max(1.0, static_cast<double>(img.height) / 2.0);
+  double scale = std::min(1.0, static_cast<double>(max_cols) / nat_cols);
+  if (max_rows > 0) scale = std::min(scale, static_cast<double>(max_rows) / nat_rows);
+  const int cols = std::clamp(static_cast<int>(std::lround(nat_cols * scale)), 1, max_cols);
+  int rows = std::max(1, static_cast<int>(std::lround(nat_rows * scale)));
+  if (max_rows > 0) rows = std::min(rows, max_rows);
   std::vector<uint8_t> scaled;
-  scale_rgba(img, tw, th, scaled);
-  const int rows = (th + 1) / 2;
-  art.cols = tw;
+  scale_rgba(img, cols, rows, scaled);
+  static constexpr char kRamp[] = "@%#*+=-:. ";  // dark (dense) to light (sparse)
+  constexpr int kRampLen = 10;
+  art.cols = cols;
   art.rows = rows;
-  art.cells.resize(static_cast<size_t>(tw) * static_cast<size_t>(rows));
-  for (int cy = 0; cy < rows; ++cy) {
-    const int ty = cy * 2;
-    for (int cx = 0; cx < tw; ++cx) {
-      const uint8_t* top = &scaled[(static_cast<size_t>(ty) * static_cast<size_t>(tw) + static_cast<size_t>(cx)) * 4];
-      const bool has_top = top[3] >= 128;
-      bool has_bottom = false;
-      const uint8_t* bottom = nullptr;
-      if (ty + 1 < th) {
-        bottom = &scaled[(static_cast<size_t>(ty + 1) * static_cast<size_t>(tw) + static_cast<size_t>(cx)) * 4];
-        has_bottom = bottom[3] >= 128;
-      }
-      ArtCell& cell = art.cells[static_cast<size_t>(cy) * static_cast<size_t>(tw) + static_cast<size_t>(cx)];
-      if (has_top && has_bottom) {
-        cell.ch = U'\u2580';
-        cell.fg = xterm_of(top);
-        cell.bg = xterm_of(bottom);
-      } else if (has_top) {
-        cell.ch = U'\u2580';
-        cell.fg = xterm_of(top);
-      } else if (has_bottom) {
-        cell.ch = U'\u2584';
-        cell.fg = xterm_of(bottom);
-      } else {
-        cell.ch = U' ';
-      }
+  art.cells.resize(static_cast<size_t>(cols) * static_cast<size_t>(rows));
+  for (int y = 0; y < rows; ++y) {
+    for (int x = 0; x < cols; ++x) {
+      const uint8_t* p = &scaled[(static_cast<size_t>(y) * static_cast<size_t>(cols) + static_cast<size_t>(x)) * 4];
+      ArtCell& cell = art.cells[static_cast<size_t>(y) * static_cast<size_t>(cols) + static_cast<size_t>(x)];
+      if (p[3] < 128) continue;  // transparent: default blank cell
+      const uint32_t lum = (299u * p[0] + 587u * p[1] + 114u * p[2]) / 1000u;
+      const int idx = static_cast<int>(lum * static_cast<uint32_t>(kRampLen - 1) / 255u);
+      cell.ch = static_cast<char32_t>(static_cast<unsigned char>(kRamp[idx]));
+      if (cell.ch != U' ') cell.fg = xterm_of(p);
     }
   }
   return art;

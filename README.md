@@ -26,8 +26,10 @@ external stylesheets are not fetched. SVGs (standalone `image/svg+xml` pages
 and inline `<svg>`) are rendered as text-symbol art: braille cells and full
 blocks for shapes, with `<text>` overlaid as literal characters. PNG and GIF
 images (standalone `image/png` / `image/gif` responses and inline `data:`
-`<img>`) are decoded by btui's own decoders and drawn as coloured half-block
-cells; `--dump` prints them as braille art. The PNG decoder uses zlib inflate
+`<img>`) are decoded by btui's own decoders and drawn as character art: each
+cell is a glyph from a luminance ramp (`@%#*+=-:. `, dark to light) in the
+image's colour over the terminal background, capped at 40 columns × 16 rows;
+`--dump` prints them as braille art. The PNG decoder uses zlib inflate
 (all colour types and bit depths, palettes, tRNS transparency, all scanline
 filters, Adam7 interlacing); the GIF decoder handles GIF87a/GIF89a, global and
 local colour tables, LZW, transparency and interlacing, drawing the first

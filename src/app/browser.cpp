@@ -2314,14 +2314,14 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
   constexpr size_t kMaxDocLines = 20000;
   bool truncated = false;
   if (d.page.is_image) {
-    // Standalone PNG/GIF image: own decoder + coloured half-block cells sized to the page width.
+    // Standalone PNG/GIF image: own decoder + coloured character-cell art.
     if (!d.page.image || d.page.image->empty()) {
       add("This image couldn't be decoded", p.page_heading);
       if (!d.page.image_error.empty()) add(d.page.image_error, p.page_dim);
       return;
     }
-    const int cols = std::max(1, std::min(tw, 400));
-    const image::Art art = image::render_halfblock(*d.page.image, cols, 1000);
+    const int cols = std::max(1, std::min(tw, image::kMaxImageCols));
+    const image::Art art = image::render_ascii(*d.page.image, cols, image::kMaxImageRows);
     for (int y = 0; y < art.rows; ++y) {
       PageLine pl;
       pl.style = p.page;

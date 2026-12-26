@@ -872,77 +872,76 @@ check(b'\x1b[31m' not in s.raw[raw_mark:] and b'\x07' not in s.raw[raw_mark:], '
 check('bad' in s.g.text(0), 'tab title containing an escape byte still renders as text')
 os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 
-# PNG images: own decoder, coloured half-block cells, decode errors
+# PNG/GIF images: own decoders, coloured character art, decode errors
 s = Session(); s.read(0.5)
 goto(s, '%s/png' % BASE)
-check(wait_for(s, lambda: s.g.cells[5][0] == '\u2580' and s.g.cells[5][3] == '\u2580'), 'PNG page renders half-block cells')
+check(wait_for(s, lambda: s.g.text(5).startswith('##%%')), 'PNG page renders character art')
 check('HTTP 200 OK' in s.g.text(2) and 'image/png' in s.g.text(2), 'PNG response header shows status and content type')
-check(s.g.text(5).startswith('\u2580\u2580\u2580\u2580'), '4x2 PNG fills four cells wide')
-check([s.g.fg[5][x] for x in range(4)] == [9, 9, 12, 12], 'PNG pixel colours map to red and blue foreground cells')
-check([s.g.bg[5][x] for x in range(4)] == [9, 9, 12, 12], 'PNG pixel colours map to red and blue background cells')
+check([s.g.fg[5][x] for x in range(4)] == [9, 9, 12, 12], 'PNG pixel colours map to red and blue glyphs')
+check(all(c is None for c in s.g.bg[5]), 'character art leaves the background at its default')
 check(all(c is None for c in s.g.fg[5][4:]), 'cells to the right of the image stay unstyled')
 
 goto(s, '%s/badpng' % BASE)
 check(wait_for(s, lambda: "couldn't be decoded" in page_text(s)), 'invalid PNG shows a decode error')
 check('unknown image format' in page_text(s), 'PNG decode error names the problem')
-check('\u2580' not in page_text(s), 'invalid PNG draws no image cells')
+check(not any(s.g.cells[y][x] in '@%#*+=-:.' and s.g.fg[y][x] is not None for y in range(5, 23) for x in range(80)), 'invalid PNG draws no image cells')
 
 goto(s, '%s/imgdata' % BASE)
-check(wait_for(s, lambda: 'before' in page_text(s) and 'after' in page_text(s) and '\u2580' in page_text(s)), 'inline data:image/png is drawn in an HTML page')
+check(wait_for(s, lambda: 'before' in page_text(s) and 'after' in page_text(s) and '%' in page_text(s)), 'inline data:image/png is drawn in an HTML page')
 check('fallback' not in page_text(s), 'inline PNG alt text is not shown when the image decodes')
 ix = iy = None
 for y in range(2, 23):
-    if '\u2580' in s.g.cells[y]:
-        ix, iy = s.g.cells[y].index('\u2580'), y
+    if '%' in s.g.cells[y]:
+        ix, iy = s.g.cells[y].index('%'), y
         break
-check(ix is not None and s.g.fg[iy][ix] == 9 and s.g.bg[iy][ix] == 12, 'inline PNG cell uses red foreground and blue background')
-os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
+check(ix is not None and s.g.fg[iy][ix] == 5 and s.g.bg[iy][ix] is None, 'inline PNG cell is a glyph in the averaged xterm colour')
 
-# GIF images and remote <img src> loading
-s = Session(); s.read(0.5)
 goto(s, '%s/gif' % BASE)
-check(wait_for(s, lambda: s.g.cells[5][0] == '\u2580' and s.g.cells[5][3] == '\u2580'), 'GIF page renders half-block cells')
+check(wait_for(s, lambda: s.g.text(5).startswith('%-%-')), 'GIF page renders character art')
 check('HTTP 200 OK' in s.g.text(2) and 'image/gif' in s.g.text(2), 'GIF response header shows status and content type')
-check(s.g.text(5).startswith('\u2580\u2580\u2580\u2580'), '4x2 GIF fills four cells wide')
-check([s.g.fg[5][x] for x in range(4)] == [9, 10, 12, 11], 'GIF pixel colours map to red, green, blue and yellow foreground cells')
+check([s.g.fg[5][x] for x in range(4)] == [88, 118, 12, 118], 'GIF cell colours map to averaged xterm colours')
+check(all(c is None for c in s.g.bg[5]), 'GIF art leaves the background at its default')
 check(all(c is None for c in s.g.fg[5][4:]), 'cells to the right of the GIF stay unstyled')
 
 goto(s, '%s/badgif' % BASE)
 check(wait_for(s, lambda: "couldn't be decoded" in page_text(s)), 'invalid GIF shows a decode error')
 check('unknown image format' in page_text(s), 'GIF decode error names the problem')
-check('\u2580' not in page_text(s), 'invalid GIF draws no image cells')
+check(not any(s.g.cells[y][x] in '@%#*+=-:.' and s.g.fg[y][x] is not None for y in range(5, 23) for x in range(80)), 'invalid GIF draws no image cells')
 
 goto(s, '%s/imgpage' % BASE)
-check(wait_for(s, lambda: 'before' in page_text(s) and 'after' in page_text(s) and '\u2580' in page_text(s)), 'remote <img src> GIF is fetched and drawn in an HTML page')
+check(wait_for(s, lambda: 'before' in page_text(s) and 'after' in page_text(s) and '%-%-' in page_text(s)), 'remote <img src> GIF is fetched and drawn in an HTML page')
 check('remote gif fallback' not in page_text(s), 'remote GIF alt text is not shown when the image loads')
 ix = iy = None
 for y in range(2, 23):
-    if '\u2580' in s.g.cells[y]:
-        ix, iy = s.g.cells[y].index('\u2580'), y
+    if '%-%-' in s.g.text(y):
+        ix, iy = s.g.text(y).index('%-%-'), y
         break
-check(ix is not None and [s.g.fg[iy][ix + k] for k in range(4)] == [9, 10, 12, 11], 'remote GIF uses the GIF palette colours')
+check(ix is not None and [s.g.fg[iy][ix + k] for k in range(4)] == [88, 118, 12, 118], 'remote GIF uses the averaged GIF colours')
 check('[remote broken fallback]' in page_text(s), 'remote image that fails to decode falls back to alt text')
 
 goto(s, '%s/centerimg' % BASE)
-check(wait_for(s, lambda: '\u2580' in page_text(s) and 'centred gif fallback' not in page_text(s)), 'centred remote GIF is drawn without alt text')
+check(wait_for(s, lambda: '%-%-' in page_text(s) and 'centred gif fallback' not in page_text(s)), 'centred remote GIF is drawn without alt text')
 cx = None
 for y in range(2, 23):
-    if '\u2580' in s.g.cells[y]:
-        cx = s.g.cells[y].index('\u2580')
+    if '%-%-' in s.g.text(y):
+        cx = s.g.text(y).index('%-%-')
         break
 check(cx == 38, 'centred 4-cell image starts at column 38 in an 80-column terminal')
 
 goto(s, '%s/frogfind' % BASE)
-check(wait_for(s, lambda: 'FrogFind!' in page_text(s) and '\u2580' in page_text(s)), 'FrogFind-like page renders its remote logo')
+RAMP = '@%#*+=-:.'
+def is_art(y, x):
+    return s.g.cells[y][x] in RAMP and s.g.fg[y][x] is not None
+check(wait_for(s, lambda: 'FrogFind!' in page_text(s) and any(is_art(y, x) for y in range(5, 23) for x in range(80))), 'FrogFind-like page renders its remote logo as character art')
 check('FrogFind frog logo' not in page_text(s), 'FrogFind logo alt text is replaced by the image')
-logo_rows = sum(1 for y in range(2, 23) if '\u2580' in s.g.cells[y])
-check(logo_rows >= 10, 'FrogFind logo fills most of the page with half-block art (got %d rows)' % logo_rows)
-coloured = any(s.g.fg[y][x] is not None for y in range(2, 23) for x in range(80) if s.g.cells[y][x] == '\u2580')
-check(coloured, 'FrogFind logo cells carry foreground colours')
+art_rows = [y for y in range(5, 23) if any(is_art(y, x) for x in range(80))]
+art_xs = [x for y in art_rows for x in range(80) if is_art(y, x)]
+check(3 <= len(art_rows) <= 9, 'FrogFind logo is compact (at most 9 rows of character art, got %d)' % len(art_rows))
+check(art_xs and max(art_xs) - min(art_xs) + 1 <= 40, 'FrogFind logo is at most 40 columns wide (got %d)' % (max(art_xs) - min(art_xs) + 1 if art_xs else 0))
 
 goto(s, '%s/img404' % BASE)
 check(wait_for(s, lambda: 'remote missing fallback' in page_text(s)), 'missing remote image falls back to alt text')
-check('\u2580' not in page_text(s), 'missing remote image draws no image cells')
+check(not any(s.g.cells[y][x] in '@%#*+=-:.' and s.g.fg[y][x] is not None for y in range(5, 23) for x in range(80)), 'missing remote image draws no image cells')
 os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 
 

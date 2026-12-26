@@ -2131,59 +2131,54 @@ void test_image_art() {
   const btui::term::Color red = art_rgb(255, 0, 0);
   const btui::term::Color blue = art_rgb(0, 0, 255);
 
-  // Two opaque pixels in one cell: upper half block with top fg and bottom bg.
-  {
-    image::Image img;
-    img.width = 1;
-    img.height = 2;
-    img.rgba = {255, 0, 0, 255, 0, 0, 255, 255};
-    const image::Art art = image::render_halfblock(img, 80);
-    CHECK(art.cols == 1 && art.rows == 1);
-    if (!art.empty()) {
-      CHECK(art.at(0, 0).ch == U'\u2580');
-      CHECK(art.at(0, 0).fg == red);
-      CHECK(art.at(0, 0).bg == blue);
-    }
-  }
-  // An odd height leaves the lower half transparent and uses the default bg.
+  // One opaque red pixel: a dense glyph in red over the default background.
   {
     image::Image img;
     img.width = 1;
     img.height = 1;
     img.rgba = {255, 0, 0, 255};
-    const image::Art art = image::render_halfblock(img, 80);
+    const image::Art art = image::render_ascii(img, 80);
     CHECK(art.cols == 1 && art.rows == 1);
     if (!art.empty()) {
-      CHECK(art.at(0, 0).ch == U'\u2580');
+      CHECK(art.at(0, 0).ch == U'#');  // luminance 76 -> ramp[2]
       CHECK(art.at(0, 0).fg == red);
       CHECK(art.at(0, 0).bg.v == -1);
     }
   }
-  // Only the lower pixel opaque: lower half block in fg, default bg.
+  // Black gets the densest glyph, white and transparent pixels stay blank.
+  {
+    image::Image black;
+    black.width = 1;
+    black.height = 1;
+    black.rgba = {0, 0, 0, 255};
+    const image::Art b = image::render_ascii(black, 80);
+    CHECK(!b.empty() && b.at(0, 0).ch == U'@' && b.at(0, 0).fg == art_rgb(0, 0, 0));
+    image::Image white;
+    white.width = 1;
+    white.height = 1;
+    white.rgba = {255, 255, 255, 255};
+    const image::Art w = image::render_ascii(white, 80);
+    CHECK(!w.empty() && w.at(0, 0).ch == U' ' && w.at(0, 0).fg.v == -1 && w.at(0, 0).bg.v == -1);
+    image::Image clear;
+    clear.width = 2;
+    clear.height = 2;
+    clear.rgba.assign(16, 0);
+    const image::Art c = image::render_ascii(clear, 80);
+    CHECK(c.cols == 2 && c.rows == 1);
+    if (!c.empty()) CHECK(c.at(0, 0).ch == U' ' && c.at(0, 0).fg.v == -1 && c.at(0, 0).bg.v == -1);
+  }
+  // 1x2 red over blue: one cell averaging both pixel rows.
   {
     image::Image img;
     img.width = 1;
     img.height = 2;
-    img.rgba = {0, 0, 0, 0, 0, 0, 255, 255};
-    const image::Art art = image::render_halfblock(img, 80);
+    img.rgba = {255, 0, 0, 255, 0, 0, 255, 255};
+    const image::Art art = image::render_ascii(img, 80);
     CHECK(art.cols == 1 && art.rows == 1);
     if (!art.empty()) {
-      CHECK(art.at(0, 0).ch == U'\u2584');
-      CHECK(art.at(0, 0).fg == blue);
+      CHECK(art.at(0, 0).ch == U'%');  // avg (127,0,127), luminance 52 -> ramp[1]
+      CHECK(art.at(0, 0).fg == art_rgb(127, 0, 127));
       CHECK(art.at(0, 0).bg.v == -1);
-    }
-  }
-  // Both halves transparent: a blank cell.
-  {
-    image::Image img;
-    img.width = 2;
-    img.height = 2;
-    img.rgba.assign(16, 0);
-    const image::Art art = image::render_halfblock(img, 80);
-    CHECK(art.cols == 2 && art.rows == 1);
-    if (!art.empty()) {
-      CHECK(art.at(0, 0).ch == U' ');
-      CHECK(art.at(0, 0).fg.v == -1 && art.at(0, 0).bg.v == -1);
     }
   }
   // Downscaling: 4x4 with red left half and blue right half to 2 columns.
@@ -2197,24 +2192,43 @@ void test_image_art() {
         img.rgba.insert(img.rgba.end(), c, c + 4);
       }
     }
-    const image::Art art = image::render_halfblock(img, 2);
+    const image::Art art = image::render_ascii(img, 2);
     CHECK(art.cols == 2 && art.rows == 1);
     if (art.cols == 2 && art.rows == 1) {
-      CHECK(art.at(0, 0).ch == U'\u2580' && art.at(0, 0).fg == red && art.at(0, 0).bg == red);
-      CHECK(art.at(1, 0).ch == U'\u2580' && art.at(1, 0).fg == blue && art.at(1, 0).bg == blue);
+      CHECK(art.at(0, 0).ch == U'#' && art.at(0, 0).fg == red);
+      CHECK(art.at(1, 0).ch == U'%' && art.at(1, 0).fg == blue);
     }
-    // Never upscaled.
-    const image::Art big = image::render_halfblock(img, 80);
+    // Never upscaled: 4x4 pixels become 4 columns x 2 rows of cells.
+    const image::Art big = image::render_ascii(img, 80);
     CHECK(big.cols == 4 && big.rows == 2);
-    // max_rows limits the height (max_rows=2 → at most 4 pixel rows).
+    // max_rows limits the height: 10x10 pixels capped at 2 rows -> 4x2 cells.
     image::Image sq;
     sq.width = 10;
     sq.height = 10;
-    sq.rgba.assign(static_cast<size_t>(10 * 10 * 4), 255);
-    const image::Art fit = image::render_halfblock(sq, 80, 2);
+    sq.rgba.assign(static_cast<size_t>(10 * 10 * 4), 0);
+    for (size_t i = 0; i < sq.rgba.size(); i += 4) {
+      sq.rgba[i + 1] = 255;
+      sq.rgba[i + 3] = 255;
+    }
+    const image::Art fit = image::render_ascii(sq, 80, 2);
     CHECK(fit.cols == 4 && fit.rows == 2);
+    // The display caps keep a wide picture at 40x10 cells and a tall one at 3x16.
+    image::Image wide;
+    wide.width = 200;
+    wide.height = 100;
+    wide.rgba.assign(static_cast<size_t>(200 * 100 * 4), 0);
+    for (size_t i = 3; i < wide.rgba.size(); i += 4) wide.rgba[i] = 255;
+    const image::Art capped = image::render_ascii(wide, image::kMaxImageCols, image::kMaxImageRows);
+    CHECK(capped.cols == 40 && capped.rows == 10);
+    image::Image tall;
+    tall.width = 10;
+    tall.height = 100;
+    tall.rgba.assign(static_cast<size_t>(10 * 100 * 4), 0);
+    for (size_t i = 3; i < tall.rgba.size(); i += 4) tall.rgba[i] = 255;
+    const image::Art tallart = image::render_ascii(tall, image::kMaxImageCols, image::kMaxImageRows);
+    CHECK(tallart.cols == 3 && tallart.rows == 16);
     // Zero columns yields empty art.
-    CHECK(image::render_halfblock(sq, 0).empty());
+    CHECK(image::render_ascii(sq, 0).empty());
   }
   // Braille art: all dark 2x4 becomes a single full braille cell plus newline.
   {
@@ -3289,31 +3303,40 @@ void test_layout_remote_images() {
     const PageContent pc = parse_page(html_src, "text/html; charset=utf-8");
     return layout_document(pc.doc, st, base, width, &images);
   };
+  // Coloured character art carries a foreground colour over the default background.
+  const auto has_art = [](const RenderedPage& rp) {
+    for (const PageLine& l : rp.lines) {
+      for (const PageRun& r : l.runs) {
+        if (r.style.bg.v == -1 && r.style.fg.v != -1) return true;
+      }
+    }
+    return false;
+  };
   {
-    // Remote PNG resolved against the document URL.
+    // Remote PNG resolved against the document URL: 4x2 pixels become one row
+    // of four glyph cells, red then blue.
     std::map<std::string, ImageResource> images;
     images.emplace("http://example.com/dir/pic.png", make_resource(png));
     const RenderedPage rp = layout_with(
         "<!doctype html><body><img src=\"pic.png\" alt=\"fallback\"></body>",
         "http://example.com/dir/page.html", images, 40);
     CHECK(find_run(rp, "fallback") == nullptr);
-    int upper = 0, red = 0, blue = 0;
+    int cells = 0, red = 0, blue = 0;
     for (const PageLine& l : rp.lines) {
       for (const PageRun& r : l.runs) {
-        int cells = 0;
-        for (size_t i = 0; i + 2 < r.text.size(); i += 3) {
-          if (r.text.compare(i, 3, "\xE2\x96\x80") == 0) ++cells;
+        for (char c : r.text) {
+          if (c != '#' && c != '%') continue;
+          ++cells;
+          if (r.style.fg.v == xterm_rgb(255, 0, 0) && r.style.bg.v == -1) ++red;
+          if (r.style.fg.v == xterm_rgb(0, 0, 255) && r.style.bg.v == -1) ++blue;
         }
-        if (cells == 0) continue;
-        upper += cells;
-        if (r.style.fg.v == xterm_rgb(255, 0, 0) && r.style.bg.v == xterm_rgb(255, 0, 0)) red += cells;
-        if (r.style.fg.v == xterm_rgb(0, 0, 255) && r.style.bg.v == xterm_rgb(0, 0, 255)) blue += cells;
       }
     }
-    CHECK(upper == 4 && red == 2 && blue == 2);
+    CHECK(cells == 4 && red == 2 && blue == 2);
   }
   {
-    // Remote GIF resolved against <base href>.
+    // Remote GIF resolved against <base href>: the first cell averages red
+    // with the dark (10,20,30) pixel below it.
     std::map<std::string, ImageResource> images;
     images.emplace("http://cdn.test/assets/logo.gif", make_resource(gif));
     const RenderedPage rp = layout_with(
@@ -3321,20 +3344,20 @@ void test_layout_remote_images() {
         "<body><img src=\"logo.gif\" alt=\"logo\"></body>",
         "http://example.com/dir/page.html", images, 40);
     CHECK(find_run(rp, "[logo]") == nullptr);
-    const PageRun* art = find_run(rp, "\xE2\x96\x80");
+    const PageRun* art = find_run(rp, "%");
     CHECK(art != nullptr);
     if (art != nullptr) {
-      CHECK(art->style.fg.v == xterm_rgb(255, 0, 0));
-      CHECK(art->style.bg.v == xterm_rgb(10, 20, 30));
+      CHECK(art->style.fg.v == xterm_rgb(132, 10, 15));
+      CHECK(art->style.bg.v == -1);
     }
   }
   {
-    // A missing or failed remote image keeps the alt text.
+    // A missing or failed remote image keeps the alt text and draws no art.
     const std::map<std::string, ImageResource> empty;
     const RenderedPage missing = layout_with(
         "<!doctype html><body><img src=\"/missing.png\" alt=\"no picture\"></body>", "http://example.com/", empty, 40);
     CHECK(find_run(missing, "[no picture]") != nullptr);
-    CHECK(find_run(missing, "\xE2\x96\x80") == nullptr);
+    CHECK(!has_art(missing));
 
     std::map<std::string, ImageResource> images;
     ImageResource bad;
@@ -3343,7 +3366,7 @@ void test_layout_remote_images() {
     const RenderedPage failed = layout_with(
         "<!doctype html><body><img src=\"bad.png\" alt=\"broken\"></body>", "http://example.com/", images, 40);
     CHECK(find_run(failed, "[broken]") != nullptr);
-    CHECK(find_run(failed, "\xE2\x96\x80") == nullptr);
+    CHECK(!has_art(failed));
   }
   {
     // <center> centres the art block in the available width.
@@ -3353,7 +3376,7 @@ void test_layout_remote_images() {
         "<!doctype html><body><center><img src=\"/pic.png\"></center></body>", "http://example.com/", images, 40);
     const PageLine* art_line = nullptr;
     for (const PageLine& l : rp.lines) {
-      if (line_text(l).find("\xE2\x96\x80") != std::string::npos) {
+      if (line_text(l).find('#') != std::string::npos) {
         art_line = &l;
         break;
       }
@@ -3363,7 +3386,7 @@ void test_layout_remote_images() {
       // 4-cell art centred in 40 columns: (40 - 4) / 2 = 18 columns of padding.
       const std::string text = line_text(*art_line);
       EXPECT_STR(text.substr(0, 18), std::string(18, ' '));
-      CHECK(text.compare(18, 3, "\xE2\x96\x80") == 0);
+      CHECK(text.compare(18, 4, "##%%") == 0);
       CHECK(line_width(*art_line) == 22);
     }
   }
@@ -3374,54 +3397,57 @@ void test_layout_remote_images() {
         "\" alt=\"gif fallback\"></body>";
     const RenderedPage rp = layout_html(html_src, st, "http://example.com/", 40);
     CHECK(find_run(rp, "gif fallback") == nullptr);
-    const PageRun* art = find_run(rp, "\xE2\x96\x80");
-    CHECK(art != nullptr && art->style.fg.v == xterm_rgb(255, 0, 0) && art->style.bg.v == xterm_rgb(10, 20, 30));
+    const PageRun* art = find_run(rp, "%");
+    CHECK(art != nullptr && art->style.fg.v == xterm_rgb(132, 10, 15) && art->style.bg.v == -1);
   }
 }
 
 void test_layout_png_img() {
   PageState st;
   {
-    // Inline data:image/png <img> draws coloured half-block art, not the alt text.
+    // Inline data:image/png <img> draws coloured character art, not the alt
+    // text: 1x2 red/blue pixels average to one cell at (127,0,127).
     const std::string html = std::string("<!doctype html><body><img src=\"data:image/png;base64,") + kPng1x2B64 +
                              "\" alt=\"fallback\"></body>";
     const RenderedPage rp = layout_html(html, st, "http://example.com/", 40);
-    const PageRun* run = find_run(rp, "\xE2\x96\x80");
+    const PageRun* run = find_run(rp, "%");
     CHECK(run != nullptr);
     if (run != nullptr) {
-      CHECK(run->style.fg.v == xterm_rgb(255, 0, 0));
-      CHECK(run->style.bg.v == xterm_rgb(0, 0, 255));
+      CHECK(run->style.fg.v == xterm_rgb(127, 0, 127));
+      CHECK(run->style.bg.v == -1);
     }
     CHECK(find_run(rp, "fallback") == nullptr);
   }
   {
-    // A 4x2 PNG becomes one row of two cells per colour group (red then blue).
+    // A 4x2 PNG becomes one row of four glyph cells (two red, two blue).
     const std::string html = std::string("<!doctype html><body><img src=\"data:image/png;base64,") + kPng4x2B64 +
                              "\"></body>";
     const RenderedPage rp = layout_html(html, st, "http://example.com/", 40);
-    int upper = 0, red_cells = 0, blue_cells = 0;
+    int cells = 0, red_cells = 0, blue_cells = 0;
     for (const PageLine& l : rp.lines) {
       for (const PageRun& r : l.runs) {
-        int cells = 0;
-        for (size_t i = 0; i + 2 < r.text.size(); i += 3) {
-          if (r.text.compare(i, 3, "\xE2\x96\x80") == 0) ++cells;
+        for (char c : r.text) {
+          if (c != '#' && c != '%') continue;
+          ++cells;
+          if (r.style.fg.v == xterm_rgb(255, 0, 0) && r.style.bg.v == -1) ++red_cells;
+          if (r.style.fg.v == xterm_rgb(0, 0, 255) && r.style.bg.v == -1) ++blue_cells;
         }
-        if (cells == 0) continue;
-        upper += cells;
-        if (r.style.fg.v == xterm_rgb(255, 0, 0) && r.style.bg.v == xterm_rgb(255, 0, 0)) red_cells += cells;
-        if (r.style.fg.v == xterm_rgb(0, 0, 255) && r.style.bg.v == xterm_rgb(0, 0, 255)) blue_cells += cells;
       }
     }
-    CHECK(upper == 4);
+    CHECK(cells == 4);
     CHECK(red_cells == 2 && blue_cells == 2);
   }
   {
-    // An invalid data URI falls back to the alt text.
+    // An invalid data URI falls back to the alt text and draws no art.
     const RenderedPage rp = layout_html(
         "<!doctype html><body><img src=\"data:image/png;base64,AAAA\" alt=\"broken picture\"></body>", st,
         "http://example.com/", 40);
     CHECK(find_run(rp, "[broken picture]") != nullptr);
-    CHECK(find_run(rp, "\xE2\x96\x80") == nullptr);
+    bool art = false;
+    for (const PageLine& l : rp.lines) {
+      for (const PageRun& r : l.runs) art = art || (r.style.bg.v == -1 && r.style.fg.v != -1);
+    }
+    CHECK(!art);
   }
 }
 

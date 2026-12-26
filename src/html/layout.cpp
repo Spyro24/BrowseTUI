@@ -629,11 +629,12 @@ class Engine {
     }
   }
 
-  // Draws half-block art for an image as a block at the current flow position,
+  // Draws character art for an image as a block at the current flow position,
   // honouring the flow's text alignment (e.g. inside <center>).
   void render_image_art(const image::Image& img, const ComputedStyle& st) {
     const Flow f = cur_flow_;
-    const image::Art art = image::render_halfblock(img, std::min(std::max(1, f.avail), 400), 400);
+    const image::Art art =
+        image::render_ascii(img, std::min(std::max(1, f.avail), image::kMaxImageCols), image::kMaxImageRows);
     if (art.empty()) return;
     flush();
     const term::Style base = run_style(st);
