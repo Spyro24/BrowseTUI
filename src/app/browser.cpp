@@ -1089,6 +1089,25 @@ void Browser::submit_form(int form, int submitter) {
     return;
   }
   const html::FormInfo f = e.rendered->forms[static_cast<size_t>(form)];
+  if (f.raw_query) {
+    // <isindex>: the field's text becomes the query string, with no name.
+    std::string val;
+    for (size_t i = 0; i < e.rendered->controls.size() && i < e.state->values.size(); ++i) {
+      const html::ControlInfo& c = e.rendered->controls[i];
+      if (c.form == form && !c.disabled && c.kind == html::ControlInfo::Kind::Text) {
+        val = e.state->values[i].text;
+        break;
+      }
+    }
+    std::string url = f.resolved_action;
+    if (!val.empty()) {
+      url += url.find('?') == std::string::npos ? "?" : "&";
+      url += url_encode(val);
+    }
+    notice_ = "Submitting search";
+    navigate_to(url, false, std::string());
+    return;
+  }
   std::string query;
   auto add_pair = [&](const std::string& k, const std::string& val) {
     if (k.empty()) return;

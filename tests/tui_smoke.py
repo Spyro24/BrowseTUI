@@ -516,6 +516,12 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
                     '<input type="submit" value="Go" name="go"> <input type="reset" value="Clear">'
                     '</form></body></html>')
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/isindex':
+            q = it.query if it.query else '(none)'
+            body = ('<!doctype html><html><head><title>Index</title>'
+                    '<isindex prompt="Find:"></head>'
+                    '<body><p>query: ' + q + '</p></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/postform':
             body = ('<!doctype html><html><head><title>Post</title></head><body>'
                     '<form action="/echo-post" method="post">'
@@ -705,12 +711,12 @@ check(wait_for(s, lambda: 'no web address' in s.g.text(23), 2.0) and 'Go to page
 goto(s, '%s/form' % BASE)
 check(wait_for(s, lambda: '[ Two' in page_text(s)), 'form controls render with their default values')
 ft = page_text(s)
-check('[hi        ]' in ft and '[ ]' in ft and '[ Two \u25be ]' in ft and '[ Go ]' in ft and '[ Clear ]' in ft, 'text, checkbox, select, submit and reset controls are drawn as widgets')
+check('[hi                  ]' in ft and '[ ]' in ft and '[ Two \u25be ]' in ft and '[ Go ]' in ft and '[ Clear ]' in ft, 'text, checkbox, select, submit and reset controls are drawn as widgets')
 pos = find_text(s, '[hi')
 click(s, pos[0] + 3, pos[1])
 s.send('\x7f\x7f', 0.2)
 s.send('cat', 0.3)
-check('[cat       ]' in page_text(s), 'clicking a text field focuses it and typing edits its value')
+check('[cat                 ]' in page_text(s), 'clicking a text field focuses it and typing edits its value')
 s.send('\t', 0.3)
 s.send(' ', 0.3)
 check('[x]' in page_text(s), 'Tab focuses the checkbox and Space toggles it')
@@ -725,7 +731,7 @@ s.send('\x1b[1;3D', 0.5)
 check(wait_for(s, lambda: '[cat' in page_text(s)), 'back returns to the form with its values preserved')
 pos = find_text(s, '[ Clear ]')
 click(s, pos[0] + 2, pos[1])
-check('[hi        ]' in page_text(s) and '[ ]' in page_text(s) and '[ Two \u25be ]' in page_text(s), 'clicking the reset button restores the form defaults')
+check('[hi                  ]' in page_text(s) and '[ ]' in page_text(s) and '[ Two \u25be ]' in page_text(s), 'clicking the reset button restores the form defaults')
 pos = find_text(s, '[ ]')
 click(s, pos[0] + 1, pos[1])
 check('[x]' in page_text(s), 'clicking a checkbox toggles it')
@@ -736,6 +742,17 @@ pos = find_text(s, '[ Go ]')
 click(s, pos[0] + 2, pos[1])
 check(wait_for(s, lambda: 'echo q=hi&c=yes&s=three&go=Go' in page_text(s)), 'clicking the submit button submits the form')
 
+# HTML 1.0/2.0 <isindex>: prompt + unnamed field; the text becomes the query
+# string of the page's own URL (no field name, no '=').
+goto(s, '%s/isindex' % BASE)
+check(wait_for(s, lambda: 'Find:' in page_text(s) and '[                    ]' in page_text(s)), 'isindex renders its prompt and a 20-cell search field')
+pos = find_text(s, '[')
+click(s, pos[0] + 1, pos[1])
+s.send('hello world', 0.3)
+s.send('\r', 0.4)
+check(wait_for(s, lambda: 'query: hello+world' in page_text(s)), 'isindex submits the text as the query string of the page URL')
+check('/isindex?hello+world' in s.g.text(1), 'isindex URL has no field name or equals sign')
+
 # POST form: typed edit, hidden input included, urlencoded body
 goto(s, '%s/postform' % BASE)
 check(wait_for(s, lambda: 'hello world' in page_text(s)), 'POST form page is shown')
@@ -743,7 +760,7 @@ pos = find_text(s, 'hello world')
 click(s, pos[0] + 2, pos[1])
 s.send('\x7f' * 11, 0.3)
 s.send('yo', 0.25)
-check('[yo        ]' in page_text(s), 'editing replaces the prefilled text')
+check('[yo                  ]' in page_text(s), 'editing replaces the prefilled text')
 s.send('\t', 0.25)   # skips the hidden input and lands on Send
 s.send('\r', 0.3)
 check(wait_for(s, lambda: 'posted application/x-www-form-urlencoded msg=yo&h=1' in page_text(s)), 'POST form submission sends the urlencoded body including hidden fields')

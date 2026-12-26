@@ -919,7 +919,7 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
                     "dialog", "dir", "fieldset", "figcaption", "figure", "footer", "form", "header", "hgroup",
                     "main", "menu", "nav", "noscript", "p", "search", "section", "h1", "h2", "h3", "h4", "h5",
                     "h6", "pre", "listing", "xmp", "plaintext", "hr", "ul", "ol", "dl", "dt", "dd", "caption",
-                    "legend", "summary", "frameset"})) {
+                    "legend", "summary", "frameset", "isindex"})) {
     st.display = Display::Block;
   }
   if (tag == "li") st.display = Display::ListItem;
@@ -939,10 +939,8 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   if (in_tags(tag, {"b", "strong", "th"})) st.bold = true;
   if (in_tags(tag, {"i", "em", "cite", "var", "dfn", "address"})) st.italic = true;
   if (in_tags(tag, {"u", "ins"})) st.underline = true;
-  if (in_tags(tag, {"h1", "h2", "h3", "h4", "h5", "h6"})) {
-    st.bold = true;
-    if (tag == "h1" || tag == "h2") st.underline = true;
-  }
+  // Headings are bold (HTML rendering: font-weight: bold, no underline).
+  if (in_tags(tag, {"h1", "h2", "h3", "h4", "h5", "h6"})) st.bold = true;
   if (tag == "th") st.align = TextAlign::Center;
   if (tag == "center") st.align = TextAlign::Center;
   // Presentational hint from old pages: <p align=center>, <div align=right>...
@@ -963,8 +961,8 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
       st.link = true;
     }
   }
-  if (in_tags(tag, {"p", "ul", "ol", "dl", "pre", "blockquote", "table", "figure", "fieldset", "hr", "listing",
-                    "xmp", "plaintext", "form"})) {
+  if (in_tags(tag, {"p", "ul", "ol", "menu", "dir", "dl", "pre", "blockquote", "table", "figure", "fieldset", "hr",
+                    "listing", "xmp", "plaintext", "form", "isindex"})) {
     st.margin_after = 1;
   }
   if (in_tags(tag, {"h1", "h2", "h3", "h4", "h5", "h6"})) {

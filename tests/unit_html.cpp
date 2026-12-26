@@ -2228,7 +2228,9 @@ void test_layout_lists_tables() {
     const std::string next_raw = line_text(nested.lines[2]);
     EXPECT_STR(trimmed(outer_raw), "\xE2\x80\xA2 outer");
     const size_t outer_pos = outer_raw.find("\xE2\x80\xA2 outer");
-    const size_t inner_pos = inner_raw.find("\xE2\x80\xA2 inner");
+    // Nested unordered lists use the circle marker, then squares.
+    EXPECT_STR(trimmed(inner_raw), "\xE2\x97\xA6 inner");
+    const size_t inner_pos = inner_raw.find("\xE2\x97\xA6 inner");
     CHECK(outer_pos != std::string::npos && inner_pos != std::string::npos && inner_pos > outer_pos);
     // "next" is a sibling of "outer", so its marker aligns with outer's.
     CHECK(next_raw.find("\xE2\x80\xA2 next") == outer_pos);
@@ -2363,8 +2365,8 @@ void test_layout_controls() {
   // Controls render as widgets using the state values; hidden ones draw nothing.
   std::string text;
   for (const PageLine& l : rp.lines) text += line_text(l) + "\n";
-  CHECK(text.find("[hi        ]") != std::string::npos);
-  CHECK(text.find("[\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2    ]") != std::string::npos);
+  CHECK(text.find("[hi                  ]") != std::string::npos);
+  CHECK(text.find("[\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2              ]") != std::string::npos);
   CHECK(text.find("secret") == std::string::npos);
   CHECK(text.find("[ ]") != std::string::npos);
   CHECK(text.find("(\xE2\x80\xA2)") != std::string::npos);  // only the checked radio
@@ -2374,7 +2376,7 @@ void test_layout_controls() {
   CHECK(text.find("[ line2 ") != std::string::npos);
   CHECK(text.find("[ Go ]") != std::string::npos);
   CHECK(text.find("[ Clear ]") != std::string::npos);
-  CHECK(text.find("[off       ]") != std::string::npos);
+  CHECK(text.find("[off                 ]") != std::string::npos);
   CHECK(text.find(" 7 ") == std::string::npos);  // hidden input value is not drawn
 
   // Editing state changes what the next layout shows.
@@ -2387,12 +2389,12 @@ void test_layout_controls() {
   rp = layout_html(html, st, "http://example.com/dir/form.html", 100);
   text.clear();
   for (const PageLine& l : rp.lines) text += line_text(l) + "\n";
-  CHECK(text.find("[bye       ]") != std::string::npos);
+  CHECK(text.find("[bye                 ]") != std::string::npos);
   CHECK(text.find("[x]") != std::string::npos);
   CHECK(text.find("( )(\xE2\x80\xA2)") != std::string::npos);  // the second radio is now checked
   CHECK(text.find("[ Three \xE2\x96\xBE ]") != std::string::npos);
   CHECK(text.find("[ edited ") != std::string::npos);
-  CHECK(text.find("[hi        ]") == std::string::npos);
+  CHECK(text.find("[hi                  ]") == std::string::npos);
 
   // Focused text field: exactly one caret run, inside the field's box.
   const int qi = control_index(rp, "q");
@@ -2429,7 +2431,7 @@ void test_layout_controls() {
   CHECK(carets == 1);
   text.clear();
   for (const PageLine& l : rp.lines) text += line_text(l) + "\n";
-  CHECK(text.find("[bye       ]") != std::string::npos);
+  CHECK(text.find("[bye                 ]") != std::string::npos);
 
   // Focused textarea: the caret lands on the right row and character.
   const int ti = control_index(rp, "t");
@@ -2470,6 +2472,94 @@ void test_layout_controls() {
   CHECK(line_width(focused_empty.lines[0]) >= 12);
 }
 
+void test_layout_html_legacy() {
+  PageState st;
+  {
+    // <base href> resolves relative links and form actions; the first base
+    // wins, and an empty form action still submits to the document's own URL.
+    const RenderedPage rp = layout_html(
+        "<!doctype html><html><head><base href=\"http://example.org/sub/\"><base href=\"http://second.test/\"></head>"
+        "<body><a href=\"doc.html\">link</a><form action=\"find\"></form><form></form></body></html>",
+        st, "http://example.com/dir/page.html", 80);
+    CHECK(rp.links.size() == 1);
+    if (rp.links.size() == 1) EXPECT_STR(rp.links[0].resolved, "http://example.org/sub/doc.html");
+    CHECK(rp.forms.size() == 2);
+    if (rp.forms.size() == 2) {
+      EXPECT_STR(rp.forms[0].resolved_action, "http://example.org/sub/find");
+      EXPECT_STR(rp.forms[1].resolved_action, "http://example.com/dir/page.html");
+    }
+  }
+  {
+    // <isindex> renders its prompt and a 20-cell field in a GET form targeting
+    // the document URL; the field is unnamed and submits as a raw query.
+    const RenderedPage rp = layout_html(
+        "<!doctype html><html><head><isindex prompt=\"Find:\"></head><body><p>after</p></body></html>",
+        st, "http://example.com/search", 80);
+    CHECK(rp.forms.size() == 1);
+    if (rp.forms.size() == 1) {
+      CHECK(rp.forms[0].raw_query);
+      EXPECT_STR(rp.forms[0].resolved_action, "http://example.com/search");
+      EXPECT_STR(rp.forms[0].method, "get");
+    }
+    CHECK(rp.controls.size() == 1);
+    if (rp.controls.size() == 1) {
+      CHECK(rp.controls[0].kind == ControlInfo::Kind::Text);
+      EXPECT_STR(rp.controls[0].name, "");
+      CHECK(rp.controls[0].form == 0);
+    }
+    EXPECT_STR(line_text(rp.lines[0]), "Find: [                    ]");
+    CHECK(find_run(rp, "after") != nullptr);
+  }
+  {
+    // MENU and DIR are unordered lists; OL still numbers its items.
+    const RenderedPage rp = layout_html(
+        "<menu><li>m1<li>m2</menu><dir><li>d1</dir><ol><li>o1</ol>", st, "http://example.com/", 40);
+    EXPECT_STR(trimmed(line_text(rp.lines[0])), "\xE2\x80\xA2 m1");
+    EXPECT_STR(trimmed(line_text(rp.lines[1])), "\xE2\x80\xA2 m2");
+    EXPECT_STR(trimmed(line_text(rp.lines[3])), "\xE2\x80\xA2 d1");
+    EXPECT_STR(trimmed(line_text(rp.lines[5])), "1. o1");
+  }
+  {
+    // Nested unordered lists use the circle marker, then squares.
+    const RenderedPage rp = layout_html(
+        "<ul><li>a<ul><li>b<ul><li>c</ul></ul></ul>", st, "http://example.com/", 40);
+    EXPECT_STR(trimmed(line_text(rp.lines[0])), "\xE2\x80\xA2 a");
+    EXPECT_STR(trimmed(line_text(rp.lines[1])), "\xE2\x97\xA6 b");
+    EXPECT_STR(trimmed(line_text(rp.lines[2])), "\xE2\x96\xAA c");
+  }
+  {
+    // Headings are bold, not underlined.
+    const RenderedPage rp = layout_html("<h1>One</h1><h2>Two</h2>", st, "http://example.com/", 40);
+    const PageRun* h1 = find_run(rp, "One");
+    const PageRun* h2 = find_run(rp, "Two");
+    CHECK(h1 && h1->style.bold && !h1->style.underline);
+    CHECK(h2 && h2->style.bold && !h2->style.underline);
+  }
+  {
+    // size on text inputs and cols/rows on textareas set the widget box;
+    // the defaults are 20 cells and 20 x 2.
+    const RenderedPage rp = layout_html(
+        "<input name=\"a\"><input name=\"b\" size=\"12\" value=\"x\">"
+        "<textarea name=\"t\" cols=\"6\" rows=\"3\">hi</textarea>",
+        st, "http://example.com/", 80);
+    std::string text;
+    for (const PageLine& l : rp.lines) text += line_text(l) + "\n";
+    CHECK(text.find("[                    ]") != std::string::npos);
+    CHECK(text.find("[x           ]") != std::string::npos);
+    CHECK(text.find("[ hi     ]") != std::string::npos);
+    int rows = 0;
+    for (const PageLine& l : rp.lines) {
+      for (const PageRun& r : l.runs) {
+        if (r.control == 2 && r.widget) {
+          ++rows;
+          break;
+        }
+      }
+    }
+    CHECK(rows == 3);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2501,6 +2591,7 @@ int main() {
   test_layout_lists_tables();
   test_layout_links();
   test_layout_controls();
+  test_layout_html_legacy();
   test_fuzz();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

@@ -50,6 +50,7 @@ struct FormInfo {
   std::string action;            // as written
   std::string resolved_action;   // absolute URL (falls back to the page URL)
   std::string method;            // lowercase "get" or "post"
+  bool raw_query = false;        // <isindex>: GET ?<text>, no name and no '='
 };
 
 // Mutable per-document form state: control values plus the keyboard focus.

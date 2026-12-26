@@ -22,7 +22,7 @@ constexpr size_t kMaxLines = 40000;
 constexpr size_t kMaxControls = 4000;
 constexpr size_t kMaxLinks = 8000;
 constexpr int kLinkColor = 75;       // bright blue, readable on dark and light terminals
-constexpr int kFieldMinCells = 10;   // visible width of an empty text field
+constexpr int kFieldDefaultCells = 20;  // default text field width in cells (HTML "size" default)
 constexpr int kMinTabCols = 4;
 
 bool is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
@@ -50,6 +50,34 @@ std::string_view trim_view(std::string_view s) {
   while (a < b && is_space(s[a])) ++a;
   while (b > a && is_space(s[b - 1])) --b;
   return s.substr(a, b - a);
+}
+
+// HTML dimension attributes (input size, textarea cols/rows): leading
+// whitespace, an optional '+', then decimal digits. Anything else -> def.
+int dim_attr(const Node* el, const char* name, int def, int lo, int hi) {
+  const std::string* sv = el->attr(name);
+  if (sv == nullptr) return def;
+  size_t i = 0;
+  while (i < sv->size() && is_space((*sv)[i])) ++i;
+  if (i < sv->size() && (*sv)[i] == '+') ++i;
+  long long v = 0;
+  bool digits = false;
+  while (i < sv->size() && (*sv)[i] >= '0' && (*sv)[i] <= '9') {
+    digits = true;
+    if (v <= 1000000) v = v * 10 + ((*sv)[i] - '0');
+    ++i;
+  }
+  if (!digits) return def;
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return static_cast<int>(v);
+}
+
+// Marker for an unordered list at nesting level 0 (disc), 1 (circle), 2+ (square).
+const char* bullet_marker(int level) {
+  if (level == 0) return "\xE2\x80\xA2 ";  // U+2022 bullet
+  if (level == 1) return "\xE2\x97\xA6 ";  // U+25E6 white bullet
+  return "\xE2\x96\xAA ";                   // U+25AA black small square
 }
 
 // Collapses runs of ASCII whitespace into single spaces and trims both ends.
@@ -146,6 +174,7 @@ class Engine {
 
   RenderedPage run() {
     collect_style_sheets(doc_, sheet_);
+    apply_base_element(doc_.root.get(), 0);
     out_ = &top_;
     const Flow root{0, width_, TextAlign::Left, 0};
     cur_flow_ = root;
@@ -162,6 +191,24 @@ class Engine {
   }
 
  private:
+  // The first <base href> in tree order sets the document base URL used to
+  // resolve relative links and form actions (HTML: document base URL).
+  void apply_base_element(const Node* n, int depth) {
+    if (n == nullptr || depth > kMaxDepth || !base_pending_) return;
+    if (n->type == NodeType::Element && n->ns == Namespace::Html && n->name == "base" && n->has_attr("href")) {
+      base_pending_ = false;
+      const std::string href = *n->attr("href");
+      if (!href.empty()) {
+        if (const auto u = net::parse_url(href, base_ok_ ? &base_obj_ : nullptr); u) {
+          base_obj_ = *u;
+          base_ok_ = true;
+        }
+      }
+      return;
+    }
+    for (const auto& c : n->children) apply_base_element(c.get(), depth + 1);
+  }
+
   // ---------------------------------------------------------------- styles
   ComputedStyle compute_style(const Node& el, const ComputedStyle& parent) const {
     ComputedStyle st = ua_style(el, parent);
@@ -633,8 +680,9 @@ class Engine {
 
   // Emits the editable part of a text control as atoms, splitting at the
   // caret when focused so the caret cell becomes its own reversed run.
-  void emit_field_run(int control, std::string_view shown, size_t caret_cells, bool focused, const term::Style& rs) {
-    const int want = std::max(kFieldMinCells, cells_of(shown));
+  void emit_field_run(int control, std::string_view shown, size_t caret_cells, bool focused, const term::Style& rs,
+                      int min_cells) {
+    const int want = std::max(min_cells, cells_of(shown));
     const std::string fitted = fit_cells(shown, want);
     if (!focused) {
       push_atom(fitted, rs, -1, control, true, true);
@@ -752,7 +800,11 @@ class Engine {
       const bool focused = state_.focus == idx;
       const std::string shown = v.text.empty() && !focused && !cc.placeholder.empty() ? cc.placeholder : v.text;
       const size_t caret = std::min(v.caret, v.text.size());
-      const int inner = std::max(1, cf.avail - 4);
+      // HTML: cols/rows set the visible character box (defaults 20 x 2).
+      const int cols = dim_attr(el, "cols", kFieldDefaultCells, 1, 200);
+      const int rows = dim_attr(el, "rows", 2, 1, 200);
+      const int inner = std::max(1, std::min(cols, cf.avail - 4));
+      int emitted = 0;
       size_t start = 0;
       for (;;) {
         const size_t nl = shown.find('\n', start);
@@ -817,10 +869,77 @@ class Engine {
         b.widget = true;
         line.runs.push_back(b);
         out_->push_back(std::move(line));
+        ++emitted;
         if (nl == std::string::npos) break;
         start = nl + 1;
       }
+      // Pad up to the rows attribute so the box has its declared height.
+      for (; emitted < rows; ++emitted) {
+        PageLine line;
+        if (cf.base > 0) {
+          PageRun pad;
+          pad.text.assign(static_cast<size_t>(cf.base), ' ');
+          line.runs.push_back(std::move(pad));
+        }
+        PageRun a;
+        a.text = "[ ";
+        a.style = rs;
+        a.control = idx;
+        a.widget = true;
+        line.runs.push_back(a);
+        PageRun f;
+        f.text = std::string(static_cast<size_t>(inner), ' ');
+        f.style = rs;
+        f.control = idx;
+        f.widget = true;
+        f.field_text = true;
+        line.runs.push_back(f);
+        PageRun b;
+        b.text = " ]";
+        b.style = rs;
+        b.control = idx;
+        b.widget = true;
+        line.runs.push_back(b);
+        out_->push_back(std::move(line));
+      }
     }
+    space_after(st.margin_after);
+  }
+
+  // HTML 1.0/2.0 <isindex>: a prompt and a single-line search field whose text
+  // is submitted as the query string of the document's own URL.
+  void render_isindex(const Node* el, const ComputedStyle& st, const Flow& parent_flow) {
+    flush();
+    space_before(st.margin_before);
+    FormInfo fi;
+    fi.resolved_action = base_url_;
+    fi.method = "get";
+    fi.raw_query = true;
+    const int fidx = static_cast<int>(page_.forms.size());
+    page_.forms.push_back(std::move(fi));
+    ControlInfo c;
+    c.kind = ControlInfo::Kind::Text;
+    c.form = fidx;
+    PageState::Value def;
+    const int idx = add_control(std::move(c), def);
+    const Flow cf = child_flow(parent_flow, st);
+    const Flow saved = cur_flow_;
+    cur_flow_ = cf;
+    if (idx >= 0 && st.visible) {
+      const term::Style rs = run_style(st);
+      const PageState::Value& v = state_.values[static_cast<size_t>(idx)];
+      const bool focused = state_.focus == idx;
+      if (const std::string* p = el->attr("prompt"); p != nullptr) {
+        const std::string prompt = collapse_ws(*p);
+        if (!prompt.empty()) push_text(prompt + " ", rs, -1, -1, false, false);
+      }
+      const size_t caret = std::min(v.caret, v.text.size());
+      push_atom("[", rs, -1, idx, true, false);
+      emit_field_run(idx, v.text, static_cast<size_t>(prefix_cells(v.text, caret)), focused, rs, kFieldDefaultCells);
+      push_atom("]", rs, -1, idx, true, false);
+    }
+    flush();
+    cur_flow_ = saved;
     space_after(st.margin_after);
   }
 
@@ -907,8 +1026,11 @@ class Engine {
       else shown = v.text;
       caret_cells = static_cast<size_t>(prefix_cells(v.text, caret));
     }
+    // The field is as wide as its size attribute says (default 20 cells),
+    // and grows if its value does not fit.
+    const int min_cells = dim_attr(el, "size", kFieldDefaultCells, 1, 200);
     push_atom("[", rs, -1, idx, true, false);
-    emit_field_run(idx, shown, caret_cells, focused, rs);
+    emit_field_run(idx, shown, caret_cells, focused, rs, min_cells);
     push_atom("]", rs, -1, idx, true, false);
   }
 
@@ -1003,6 +1125,12 @@ class Engine {
     const int rel_indent = st.indent + 1;  // lists sit slightly in from their container
     const int marker_col = parent_flow.base + rel_indent;
     const int item_avail = std::max(1, parent_flow.avail - rel_indent);
+    const std::string bullet = bullet_marker(list_depth_);
+    struct DepthGuard {
+      int& d;
+      ~DepthGuard() { --d; }
+    } depth_guard{list_depth_};
+    ++list_depth_;
     for (const auto& c : el->children) {
       const Node* child = c.get();
       if (child->type == NodeType::Text) {
@@ -1013,7 +1141,7 @@ class Engine {
         Flow pf = parent_flow;
         pf.base += rel_indent;
         pf.avail = item_avail;
-        const std::string marker = ordered ? std::to_string(index++) + ". " : "\xE2\x80\xA2 ";
+        const std::string marker = ordered ? std::to_string(index++) + ". " : bullet;
         const int mw = cells_of(marker);
         flush();
         const Flow saved = cur_flow_;
@@ -1054,7 +1182,7 @@ class Engine {
       if (cs.display == Display::None) continue;
       if (child->ns == Namespace::Html && (cs.display == Display::ListItem || child->name == "li")) {
         const bool no_marker = cs.list_none;
-        std::string marker = no_marker ? std::string() : (ordered ? std::to_string(index) + ". " : "\xE2\x80\xA2 ");
+        std::string marker = no_marker ? std::string() : (ordered ? std::to_string(index) + ". " : bullet);
         if (ordered && !no_marker) ++index;
         Flow pf = parent_flow;
         pf.base = parent_flow.base;  // render_list_item_block computes columns from marker_col
@@ -1110,7 +1238,7 @@ class Engine {
       if (ty == "hidden") return 0;
       const std::string* v = n->attr("value");
       const int vw = v != nullptr ? cells_of(*v) : 0;
-      return std::max(kFieldMinCells, vw) + 2;
+      return std::max(dim_attr(n, "size", kFieldDefaultCells, 1, 200), vw) + 2;
     }
     if (n->name == "select") {
       int w = 4;
@@ -1120,7 +1248,7 @@ class Engine {
       return w + 6;
     }
     if (n->name == "button") return cells_of(text_content(n)) + 4;
-    if (n->name == "textarea") return 30;
+    if (n->name == "textarea") return dim_attr(n, "cols", kFieldDefaultCells, 1, 200) + 4;
     const bool blocky = st.display == Display::Block || st.display == Display::ListItem ||
                         st.display == Display::Table || st.display == Display::TableRowGroup ||
                         st.display == Display::TableRow || st.display == Display::TableCell ||
@@ -1409,6 +1537,13 @@ class Engine {
       render_textarea(n, st, cur_flow_);
       return;
     }
+    if (tag == "isindex") {
+      // <isindex> is an ordinary container in the tree; render the search
+      // field and then its contents (which follow it for unclosed markup).
+      render_isindex(n, st, cur_flow_);
+      walk_children(n, st, depth + 1);
+      return;
+    }
     if (tag == "a") {
       const int link = add_link(*n);
       if (link >= 0) {
@@ -1438,7 +1573,8 @@ class Engine {
       space_after(st.margin_after);
       return;
     }
-    if (tag == "ul" || tag == "ol") {
+    if (tag == "ul" || tag == "ol" || tag == "menu" || tag == "dir") {
+      // HTML 1.0/2.0: MENU and DIR are compact unordered lists like UL.
       render_list(n, st, cur_flow_, depth, tag == "ol");
       return;
     }
@@ -1475,6 +1611,8 @@ class Engine {
   Flow cur_flow_;
   int cur_form_ = -1;
   bool base_ok_ = false;
+  bool base_pending_ = true;
+  int list_depth_ = 0;
   net::Url base_obj_;
 };
 
