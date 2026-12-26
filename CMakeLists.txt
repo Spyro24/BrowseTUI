@@ -37,6 +37,8 @@ add_executable(btui
   src/xml/xml.cpp
   src/svg/svg.cpp
   src/image/png.cpp
+  src/image/gif.cpp
+  src/image/decode.cpp
   src/image/art.cpp
   src/app/loader.cpp
   src/app/browser.cpp
@@ -81,6 +83,8 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
     src/xml/xml.cpp
     src/svg/svg.cpp
     src/image/png.cpp
+    src/image/gif.cpp
+    src/image/decode.cpp
     src/image/art.cpp
   )
   target_link_libraries(btui_html_test PRIVATE ZLIB::ZLIB)
@@ -103,9 +107,12 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
     src/html/text.cpp
     src/html/style.cpp
     src/html/page.cpp
+    src/net/url.cpp
     src/xml/xml.cpp
     src/svg/svg.cpp
     src/image/png.cpp
+    src/image/gif.cpp
+    src/image/decode.cpp
     src/image/art.cpp
     src/term/screen.cpp
   )

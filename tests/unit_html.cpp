@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,6 +23,8 @@
 #include "html/text.hpp"
 #include "html/tokenizer.hpp"
 #include "image/art.hpp"
+#include "image/decode.hpp"
+#include "image/gif.hpp"
 #include "image/png.hpp"
 #include "svg/svg.hpp"
 #include "xml/xml.hpp"
@@ -1870,7 +1874,7 @@ void test_page_svg() {
 
   // A non-markup Content-Type keeps raw bytes.
   const PageContent raw = parse_page(doc, "text/plain");
-  CHECK(!raw.is_svg && !raw.is_html && !raw.is_png && raw.text.empty());
+  CHECK(!raw.is_svg && !raw.is_html && !raw.is_image && raw.text.empty());
 
   // SVG served as text/html goes through the HTML parser and is drawn inline.
   const PageContent served_html = parse_page(
@@ -2237,19 +2241,19 @@ void test_page_png() {
   const std::string png(raw.begin(), raw.end());
 
   // Sniffing: explicit mime, or a missing/generic type with the signature.
-  CHECK(looks_like_png(png, "image/png"));
-  CHECK(looks_like_png(png, "IMAGE/PNG; charset=binary"));
-  CHECK(looks_like_png(png, ""));
-  CHECK(looks_like_png(png, "application/octet-stream"));
-  CHECK(!looks_like_png(png, "text/plain"));
-  CHECK(!looks_like_png(png, "text/html"));
-  CHECK(!looks_like_png("hello", ""));
-  CHECK(looks_like_png("hello", "image/png"));  // wrong bytes, but mime says PNG
+  CHECK(looks_like_image(png, "image/png"));
+  CHECK(looks_like_image(png, "IMAGE/PNG; charset=binary"));
+  CHECK(looks_like_image(png, ""));
+  CHECK(looks_like_image(png, "application/octet-stream"));
+  CHECK(!looks_like_image(png, "text/plain"));
+  CHECK(!looks_like_image(png, "text/html"));
+  CHECK(!looks_like_image("hello", ""));
+  CHECK(looks_like_image("hello", "image/png"));  // wrong bytes, but mime says PNG
 
   // A valid PNG parses into pixels and braille text for --dump.
   {
     const PageContent pc = parse_page(png, "image/png");
-    CHECK(pc.is_png && !pc.is_html && !pc.is_svg);
+    CHECK(pc.is_image && !pc.is_html && !pc.is_svg);
     CHECK(pc.image != nullptr && !pc.image->empty());
     CHECK(pc.image_error.empty());
     if (pc.image != nullptr) {
@@ -2262,23 +2266,23 @@ void test_page_png() {
   }
   {
     const PageContent sniffed = parse_page(png, "");
-    CHECK(sniffed.is_png && sniffed.image != nullptr && sniffed.image_error.empty());
+    CHECK(sniffed.is_image && sniffed.image != nullptr && sniffed.image_error.empty());
     const PageContent octet = parse_page(png, "application/octet-stream");
-    CHECK(octet.is_png && octet.image != nullptr);
+    CHECK(octet.is_image && octet.image != nullptr);
   }
-  // A non-PNG Content-Type keeps the raw bytes.
+  // A non-image Content-Type keeps the raw bytes.
   {
     const PageContent plain = parse_page(png, "text/plain");
-    CHECK(!plain.is_png && !plain.is_html && !plain.is_svg && plain.image == nullptr);
+    CHECK(!plain.is_image && !plain.is_html && !plain.is_svg && plain.image == nullptr);
     CHECK(plain.text.empty());
   }
-  // Broken PNG bodies keep is_png, have no image and explain the failure.
+  // Broken PNG bodies keep is_image, have no image and explain the failure.
   {
     const PageContent notpng = parse_page("hello", "image/png");
-    CHECK(notpng.is_png && notpng.image == nullptr && notpng.text.empty());
-    EXPECT_STR(notpng.image_error, "not a PNG file");
+    CHECK(notpng.is_image && notpng.image == nullptr && notpng.text.empty());
+    EXPECT_STR(notpng.image_error, "unknown image format");
     const PageContent corrupt = parse_page(png.substr(0, png.size() - 20), "image/png");
-    CHECK(corrupt.is_png && corrupt.image == nullptr && corrupt.text.empty());
+    CHECK(corrupt.is_image && corrupt.image == nullptr && corrupt.text.empty());
     CHECK(!corrupt.image_error.empty());
   }
   // A real 1x2 red/blue PNG yields two braille dots in one cell.
@@ -2287,7 +2291,7 @@ void test_page_png() {
     CHECK(image::decode_base64(kPng1x2B64, r2));
     const std::string one(r2.begin(), r2.end());
     const PageContent pc = parse_page(one, "image/png");
-    CHECK(pc.is_png && pc.image != nullptr);
+    CHECK(pc.is_image && pc.image != nullptr);
     EXPECT_STR(hex_rgba(*pc.image), "ff0000ff0000ffff");
     EXPECT_STR(pc.text, "\xE2\xA0\x83\n");  // U+2803
   }
@@ -2975,6 +2979,406 @@ void test_layout_html_legacy() {
   }
 }
 
+// ------------------------------------------------------------------ GIF images
+
+constexpr const char* kGifBasicB64 =
+    "R0lGODdhBAACAIIAAP8AAAD/AAAA////AAoUHgAAAAAAAAAAACwAAAAABAACAAAIDAABBBAwgMAAAQECAgA7";
+constexpr const char* kGifBasicHex = "ff0000ff00ff00ff0000ffffffff00ff0a141effffff00ff0000ffff00ff00ff";
+constexpr const char* kGifTransB64 =
+    "R0lGODlhAgACAIEAAP8AAAD/AAAA////ACH5BAEAAAEALAAAAAACAAIAAAgHAAEEEDAgIAA7";
+constexpr const char* kGifTransHex = "ff0000ff000000000000ffffffff00ff";
+constexpr const char* kGifInterlaceB64 =
+    "R0lGODdhBQAJAIIAAP8AAAD/AAAA////AAoUHgAAAAAAAAAAACwAAAAABQAJAAAIGAABBBAwgIBAggYHFjy4UGFChAwfNkQYEAA7";
+constexpr const char* kGifAnimB64 =
+    "R0lGODlhBAACAIIAAP8AAAD/AAAA////AAoUHgAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAABAACAAAIDAABBBAwgMAAAQECAgAh+QQBCgAFACwAAAAABAACAIL/AAAA/wAAAP///wAKFB4AAAAAAAAAAAAICwAJFBgIIECBAQEBADs=";
+constexpr const char* kGifAnimHex = "ff0000ff00ff00ff0000ffffffff00ff0a141effffff00ff0000ffff00ff00ff";
+constexpr const char* kGifOffsetB64 =
+    "R0lGODlhBAAEAIEAAP8AAAD/AAAAAAAAACwBAAEAAgACAIEAAP///wAAAAAAAAACA0igAAA7";
+constexpr const char* kGifOffsetHex =
+    "00000000000000000000000000000000"
+    "000000000000ffffffff00ff00000000"
+    "00000000ffff00ff0000ffff00000000"
+    "00000000000000000000000000000000";
+
+std::string base64_str(const char* b64) {
+  std::vector<uint8_t> raw;
+  CHECK(image::decode_base64(b64, raw));
+  return std::string(raw.begin(), raw.end());
+}
+
+void test_gif_decode() {
+  image::Image img;
+  std::string err;
+
+  // Signature sniffing.
+  CHECK(image::looks_like_gif("GIF89a"));
+  CHECK(image::looks_like_gif("GIF87a"));
+  CHECK(!image::looks_like_gif("GIF90a"));
+  CHECK(!image::looks_like_gif("GIF8"));
+
+  // Basic 4x2 GIF87a with a global colour table.
+  const std::string basic = base64_str(kGifBasicB64);
+  {
+    CHECK(image::decode_gif(basic, img, err));
+    CHECK(err.empty());
+    CHECK(img.width == 4 && img.height == 2);
+    EXPECT_STR(hex_rgba(img), kGifBasicHex);
+  }
+  // Graphic Control Extension transparency: index 1 stays fully transparent.
+  {
+    CHECK(image::decode_gif(base64_str(kGifTransB64), img, err));
+    CHECK(img.width == 2 && img.height == 2);
+    EXPECT_STR(hex_rgba(img), kGifTransHex);
+  }
+  // Interlaced 5x9 GIF: deinterlaced rows must hold the 0..4 palette pattern.
+  {
+    CHECK(image::decode_gif(base64_str(kGifInterlaceB64), img, err));
+    CHECK(img.width == 5 && img.height == 9);
+    static const uint8_t kRow[5][4] = {
+        {255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 0, 255}, {10, 20, 30, 255}};
+    bool rows_ok = img.width == 5 && img.height == 9;
+    for (int y = 0; rows_ok && y < img.height; ++y) {
+      for (int x = 0; x < img.width; ++x) {
+        const uint8_t* px = &img.rgba[(static_cast<size_t>(y) * 5 + static_cast<size_t>(x)) * 4];
+        for (int k = 0; k < 4; ++k) {
+          if (px[k] != kRow[x][k]) rows_ok = false;
+        }
+      }
+    }
+    CHECK(rows_ok);
+  }
+  // Animated GIF89a: only the first frame is decoded.
+  {
+    CHECK(image::decode_gif(base64_str(kGifAnimB64), img, err));
+    CHECK(img.width == 4 && img.height == 2);
+    EXPECT_STR(hex_rgba(img), kGifAnimHex);
+  }
+  // Frame smaller than the logical screen (offset 1,1 into a 4x4 canvas) with
+  // its own local colour table: pixels outside the frame stay transparent.
+  {
+    CHECK(image::decode_gif(base64_str(kGifOffsetB64), img, err));
+    CHECK(img.width == 4 && img.height == 4);
+    EXPECT_STR(hex_rgba(img), kGifOffsetHex);
+  }
+  // Damaged files fail with a short reason and leave out empty.
+  {
+    CHECK(!image::decode_gif("hello", img, err));
+    EXPECT_STR(err, "not a GIF file");
+    CHECK(img.empty());
+    CHECK(!image::decode_gif(basic.substr(0, 8), img, err));
+    EXPECT_STR(err, "truncated file");
+    CHECK(!image::decode_gif(basic.substr(0, basic.size() - 4), img, err));
+    CHECK(!err.empty());
+    CHECK(img.empty());
+  }
+  // Zero and oversized logical screens.
+  {
+    std::string zero = basic;
+    zero[6] = '\0';
+    zero[7] = '\0';
+    CHECK(!image::decode_gif(zero, img, err));
+    EXPECT_STR(err, "image too large");
+    std::string huge = basic;
+    huge[6] = static_cast<char>(0x28);
+    huge[7] = static_cast<char>(0x23);  // 9000 wide
+    CHECK(!image::decode_gif(huge, img, err));
+    EXPECT_STR(err, "image too large");
+    std::string many = basic;
+    many[6] = static_cast<char>(0x40);
+    many[7] = static_cast<char>(0x1f);  // 8000 x 8000 = 64M pixels, over the cap
+    many[8] = static_cast<char>(0x40);
+    many[9] = static_cast<char>(0x1f);
+    CHECK(!image::decode_gif(many, img, err));
+    EXPECT_STR(err, "image too large");
+  }
+  // No global or local colour table.
+  {
+    std::string gif = std::string("GIF89a", 6);
+    gif += bytes({2, 0, 2, 0, 0x00, 0, 0});           // 2x2, no GCT
+    gif += bytes({0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0});  // image 2x2, no LCT
+    gif += bytes({2, 1, 0x00, 0, 0x3B});                // min code 2, empty block, trailer
+    CHECK(!image::decode_gif(gif, img, err));
+    EXPECT_STR(err, "missing palette");
+  }
+  // Screen descriptor followed immediately by the trailer: no image at all.
+  {
+    const std::string gif = std::string("GIF89a", 6) + bytes({1, 0, 1, 0, 0x00, 0, 0, 0x3B});
+    CHECK(!image::decode_gif(gif, img, err));
+    EXPECT_STR(err, "missing image data");
+  }
+  // Bad LZW stream (first code beyond the initial dictionary).
+  {
+    std::string gif = std::string("GIF89a", 6);
+    gif += bytes({2, 0, 2, 0, 0x80, 0, 0});           // 2x2, 2-entry GCT
+    gif += bytes({0, 0, 0, 255, 255, 255});            // black, white
+    gif += bytes({0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0});  // image 2x2, no LCT
+    gif += bytes({2, 1, 0xFF, 0, 0x3B});
+    CHECK(!image::decode_gif(gif, img, err));
+    EXPECT_STR(err, "corrupt image data");
+  }
+  // Palette index outside the colour table.
+  {
+    std::string gif = std::string("GIF89a", 6);
+    gif += bytes({1, 0, 1, 0, 0x80, 0, 0});           // 1x1, 2-entry GCT
+    gif += bytes({0, 0, 0, 255, 255, 255});            // black, white
+    gif += bytes({0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0});  // image 1x1, no LCT
+    gif += bytes({2, 1, 0x2B, 0, 0x3B});                // codes: literal 3, end
+    CHECK(!image::decode_gif(gif, img, err));
+    EXPECT_STR(err, "bad image data");
+  }
+  // Graphic Control Extension with a corrupt block size.
+  {
+    std::string gif = std::string("GIF89a", 6) + bytes({1, 0, 1, 0, 0x00, 0, 0});
+    gif += bytes({0x21, 0xF9, 3, 0, 0, 0, 0});
+    CHECK(!image::decode_gif(gif, img, err));
+    EXPECT_STR(err, "corrupt image data");
+  }
+}
+
+void test_image_decode() {
+  image::Image img;
+  std::string err;
+  const std::string basic = base64_str(kGifBasicB64);
+  const std::string png = base64_str(kPng1x2B64);
+
+  // decode_image sniffs PNG vs GIF by signature.
+  CHECK(image::decode_image(png, img, err));
+  CHECK(img.width == 1 && img.height == 2);
+  EXPECT_STR(hex_rgba(img), "ff0000ff0000ffff");
+  CHECK(image::decode_image(basic, img, err));
+  CHECK(img.width == 4 && img.height == 2);
+  EXPECT_STR(hex_rgba(img), kGifBasicHex);
+  CHECK(!image::decode_image("plain text", img, err));
+  EXPECT_STR(err, "unknown image format");
+  CHECK(img.empty());
+  const std::string bad_gif = std::string("GIF89a", 6) + bytes({1, 0, 1, 0, 0x00, 0, 0});
+  CHECK(!image::decode_image(bad_gif, img, err));
+  EXPECT_STR(err, "truncated file");
+
+  // data: URIs: PNG and GIF, base64 and percent-encoded payloads.
+  CHECK(image::decode_image_data_uri(std::string("data:image/png;base64,") + kPng1x2B64, img, err));
+  EXPECT_STR(hex_rgba(img), "ff0000ff0000ffff");
+  CHECK(image::decode_image_data_uri(std::string("data:image/gif;base64,") + kGifBasicB64, img, err));
+  EXPECT_STR(hex_rgba(img), kGifBasicHex);
+  CHECK(image::decode_image_data_uri("DATA:IMAGE/GIF;BASE64," + std::string(kGifBasicB64), img, err));
+  EXPECT_STR(hex_rgba(img), kGifBasicHex);
+  CHECK(image::decode_image_data_uri("data:image/gif," + percent_encode(basic), img, err));
+  EXPECT_STR(hex_rgba(img), kGifBasicHex);
+
+  CHECK(!image::decode_image_data_uri("data:image/jpeg;base64,AAAA", img, err));
+  EXPECT_STR(err, "not an image data URI");
+  CHECK(!image::decode_image_data_uri("data:image/gif;base64,!!!!", img, err));
+  EXPECT_STR(err, "bad base64 data");
+  CHECK(!image::decode_image_data_uri("data:image/gif;base64", img, err));
+  EXPECT_STR(err, "malformed data URI");
+  CHECK(!image::decode_image_data_uri("http://example.com/a.gif", img, err));
+  EXPECT_STR(err, "not a data URI");
+  CHECK(!image::decode_image_data_uri("data:image/gif;base64,AAAA", img, err));
+  EXPECT_STR(err, "unknown image format");
+  CHECK(img.empty());
+}
+
+void test_page_gif() {
+  const std::string gif = base64_str(kGifBasicB64);
+  // Sniffing: explicit mime, or a missing/generic type with the signature.
+  CHECK(looks_like_image(gif, "image/gif"));
+  CHECK(looks_like_image(gif, "IMAGE/GIF; charset=binary"));
+  CHECK(looks_like_image(gif, ""));
+  CHECK(looks_like_image(gif, "application/octet-stream"));
+  CHECK(!looks_like_image(gif, "text/plain"));
+  CHECK(!looks_like_image("hello", ""));
+  CHECK(looks_like_image("hello", "image/gif"));  // wrong bytes, but mime says GIF
+
+  // A valid GIF parses into pixels and braille text for --dump.
+  {
+    const PageContent pc = parse_page(gif, "image/gif");
+    CHECK(pc.is_image && !pc.is_html && !pc.is_svg);
+    CHECK(pc.image != nullptr && pc.image_error.empty());
+    if (pc.image != nullptr) {
+      CHECK(pc.image->width == 4 && pc.image->height == 2);
+      EXPECT_STR(hex_rgba(*pc.image), kGifBasicHex);
+    }
+    CHECK(!pc.text.empty() && utf8_valid(pc.text));
+  }
+  {
+    const PageContent sniffed = parse_page(gif, "");
+    CHECK(sniffed.is_image && sniffed.image != nullptr && sniffed.image_error.empty());
+    const PageContent octet = parse_page(gif, "application/octet-stream");
+    CHECK(octet.is_image && octet.image != nullptr);
+  }
+  // Broken GIFs keep is_image, have no image, and explain the failure.
+  {
+    const PageContent notgif = parse_page("hello", "image/gif");
+    CHECK(notgif.is_image && notgif.image == nullptr && notgif.text.empty());
+    EXPECT_STR(notgif.image_error, "unknown image format");
+    const PageContent corrupt = parse_page(gif.substr(0, 20), "image/gif");
+    CHECK(corrupt.is_image && corrupt.image == nullptr && corrupt.text.empty());
+    CHECK(!corrupt.image_error.empty());
+  }
+}
+
+void test_collect_image_urls() {
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><body>"
+        "<img src=\"a.png\"><img src=\" /b.png \"><img src=\"http://other.test/c.gif\">"
+        "<img src=\"a.png\"><img src=\"data:image/png;base64,AA\"><img src=\"javascript:void(0)\">"
+        "<img src=\"//cdn.test/d.png\"><img src=\"https://other.test/e.png\">"
+        "<template><img src=\"inside-template.png\"></template>"
+        "<img alt=\"no src\">"
+        "</body>",
+        "text/html");
+    const std::vector<std::string> urls = collect_image_urls(pc.doc, "http://example.com/dir/page.html");
+    CHECK(urls.size() == 5);
+    if (urls.size() == 5) {
+      EXPECT_STR(urls[0], "http://example.com/dir/a.png");
+      EXPECT_STR(urls[1], "http://example.com/b.png");
+      EXPECT_STR(urls[2], "http://other.test/c.gif");
+      EXPECT_STR(urls[3], "http://cdn.test/d.png");
+      EXPECT_STR(urls[4], "https://other.test/e.png");
+    }
+  }
+  // <base href> changes relative resolution; only the first one counts.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><head><base href=\"http://base.test/x/\"><base href=\"http://two.test/\"></head>"
+        "<body><img src=\"pic.gif\"><img src=\"/root.png\"></body>",
+        "text/html");
+    const std::vector<std::string> urls = collect_image_urls(pc.doc, "http://example.com/dir/page.html");
+    CHECK(urls.size() == 2);
+    if (urls.size() == 2) {
+      EXPECT_STR(urls[0], "http://base.test/x/pic.gif");
+      EXPECT_STR(urls[1], "http://base.test/root.png");
+    }
+  }
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><head><base href=\"/sub/\"></head><body><img src=\"p.png\"></body>", "text/html");
+    const std::vector<std::string> urls = collect_image_urls(pc.doc, "http://example.com/dir/page.html");
+    CHECK(urls.size() == 1);
+    if (urls.size() == 1) EXPECT_STR(urls[0], "http://example.com/sub/p.png");
+  }
+  // No images / only skipped schemes -> empty.
+  {
+    const PageContent none = parse_page(
+        "<!doctype html><body><img src=\"data:image/png;base64,AA\"><p>hi</p></body>", "text/html");
+    CHECK(collect_image_urls(none.doc, "http://example.com/").empty());
+    const PageContent weird = parse_page(
+        "<!doctype html><body><img src=\"javascript:x\"><img src=\"blob:http://x/y\"></body>", "text/html");
+    CHECK(collect_image_urls(weird.doc, "http://example.com/").empty());
+    Document empty_doc;
+    CHECK(collect_image_urls(empty_doc, "http://example.com/").empty());
+  }
+}
+
+ImageResource make_resource(std::string_view data) {
+  ImageResource r;
+  auto img = std::make_shared<image::Image>();
+  std::string err;
+  if (image::decode_image(data, *img, err)) r.image = std::move(img);
+  else r.error = err;
+  return r;
+}
+
+void test_layout_remote_images() {
+  PageState st;
+  const std::string png = base64_str(kPng4x2B64);
+  const std::string gif = base64_str(kGifBasicB64);
+  const auto layout_with = [&](const std::string& html_src, const std::string& base,
+                               const std::map<std::string, ImageResource>& images, int width) {
+    const PageContent pc = parse_page(html_src, "text/html; charset=utf-8");
+    return layout_document(pc.doc, st, base, width, &images);
+  };
+  {
+    // Remote PNG resolved against the document URL.
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://example.com/dir/pic.png", make_resource(png));
+    const RenderedPage rp = layout_with(
+        "<!doctype html><body><img src=\"pic.png\" alt=\"fallback\"></body>",
+        "http://example.com/dir/page.html", images, 40);
+    CHECK(find_run(rp, "fallback") == nullptr);
+    int upper = 0, red = 0, blue = 0;
+    for (const PageLine& l : rp.lines) {
+      for (const PageRun& r : l.runs) {
+        int cells = 0;
+        for (size_t i = 0; i + 2 < r.text.size(); i += 3) {
+          if (r.text.compare(i, 3, "\xE2\x96\x80") == 0) ++cells;
+        }
+        if (cells == 0) continue;
+        upper += cells;
+        if (r.style.fg.v == xterm_rgb(255, 0, 0) && r.style.bg.v == xterm_rgb(255, 0, 0)) red += cells;
+        if (r.style.fg.v == xterm_rgb(0, 0, 255) && r.style.bg.v == xterm_rgb(0, 0, 255)) blue += cells;
+      }
+    }
+    CHECK(upper == 4 && red == 2 && blue == 2);
+  }
+  {
+    // Remote GIF resolved against <base href>.
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://cdn.test/assets/logo.gif", make_resource(gif));
+    const RenderedPage rp = layout_with(
+        "<!doctype html><head><base href=\"http://cdn.test/assets/\"></head>"
+        "<body><img src=\"logo.gif\" alt=\"logo\"></body>",
+        "http://example.com/dir/page.html", images, 40);
+    CHECK(find_run(rp, "[logo]") == nullptr);
+    const PageRun* art = find_run(rp, "\xE2\x96\x80");
+    CHECK(art != nullptr);
+    if (art != nullptr) {
+      CHECK(art->style.fg.v == xterm_rgb(255, 0, 0));
+      CHECK(art->style.bg.v == xterm_rgb(10, 20, 30));
+    }
+  }
+  {
+    // A missing or failed remote image keeps the alt text.
+    const std::map<std::string, ImageResource> empty;
+    const RenderedPage missing = layout_with(
+        "<!doctype html><body><img src=\"/missing.png\" alt=\"no picture\"></body>", "http://example.com/", empty, 40);
+    CHECK(find_run(missing, "[no picture]") != nullptr);
+    CHECK(find_run(missing, "\xE2\x96\x80") == nullptr);
+
+    std::map<std::string, ImageResource> images;
+    ImageResource bad;
+    bad.error = "HTTP 404";
+    images.emplace("http://example.com/bad.png", std::move(bad));
+    const RenderedPage failed = layout_with(
+        "<!doctype html><body><img src=\"bad.png\" alt=\"broken\"></body>", "http://example.com/", images, 40);
+    CHECK(find_run(failed, "[broken]") != nullptr);
+    CHECK(find_run(failed, "\xE2\x96\x80") == nullptr);
+  }
+  {
+    // <center> centres the art block in the available width.
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://example.com/pic.png", make_resource(png));
+    const RenderedPage rp = layout_with(
+        "<!doctype html><body><center><img src=\"/pic.png\"></center></body>", "http://example.com/", images, 40);
+    const PageLine* art_line = nullptr;
+    for (const PageLine& l : rp.lines) {
+      if (line_text(l).find("\xE2\x96\x80") != std::string::npos) {
+        art_line = &l;
+        break;
+      }
+    }
+    CHECK(art_line != nullptr);
+    if (art_line != nullptr) {
+      // 4-cell art centred in 40 columns: (40 - 4) / 2 = 18 columns of padding.
+      const std::string text = line_text(*art_line);
+      EXPECT_STR(text.substr(0, 18), std::string(18, ' '));
+      CHECK(text.compare(18, 3, "\xE2\x96\x80") == 0);
+      CHECK(line_width(*art_line) == 22);
+    }
+  }
+  {
+    // Inline data:image/gif <img> draws art and hides the alt text.
+    const std::string html_src =
+        "<!doctype html><body><img src=\"data:image/gif;base64," + std::string(kGifBasicB64) +
+        "\" alt=\"gif fallback\"></body>";
+    const RenderedPage rp = layout_html(html_src, st, "http://example.com/", 40);
+    CHECK(find_run(rp, "gif fallback") == nullptr);
+    const PageRun* art = find_run(rp, "\xE2\x96\x80");
+    CHECK(art != nullptr && art->style.fg.v == xterm_rgb(255, 0, 0) && art->style.bg.v == xterm_rgb(10, 20, 30));
+  }
+}
+
 void test_layout_png_img() {
   PageState st;
   {
@@ -3045,8 +3449,12 @@ int main() {
   test_svg_render();
   test_page_svg();
   test_png_decode();
+  test_gif_decode();
+  test_image_decode();
   test_image_art();
   test_page_png();
+  test_page_gif();
+  test_collect_image_urls();
   test_css_colors();
   test_css_declarations();
   test_css_selectors();
@@ -3057,6 +3465,7 @@ int main() {
   test_layout_controls();
   test_layout_html_legacy();
   test_layout_png_img();
+  test_layout_remote_images();
   test_fuzz();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

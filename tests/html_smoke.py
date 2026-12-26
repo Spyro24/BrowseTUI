@@ -181,9 +181,13 @@ route(
 )
 PNG_4X2_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAE0lEQVR4nGP4z8AARGDiPwMyBwBnsgf5Q2OaZwAAAABJRU5ErkJggg=='
 PNG_1X2_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAADUlEQVR4nGP4zwAC/wEIAAH/2ZC7NQAAAABJRU5ErkJggg=='
+GIF_4X2_B64 = 'R0lGODdhBAACAIIAAP8AAAD/AAAA////AAoUHgAAAAAAAAAAACwAAAAABAACAAAIDAABBBAwgMAAAQECAgA7'
 route("/png", base64.b64decode(PNG_4X2_B64), "image/png")
 route("/png-sniffed", base64.b64decode(PNG_1X2_B64), None)
 route("/png-bad", b"this is not a png", "image/png")
+route("/gif", base64.b64decode(GIF_4X2_B64), "image/gif")
+route("/gif-sniffed", base64.b64decode(GIF_4X2_B64), None)
+route("/gif-bad", b"this is not a gif", "image/gif")
 route("/inline-svg", '<p>before</p><svg viewBox="0 0 8 8"><rect width="8" height="8"/></svg><p>after</p>')
 route("/inline-svg-hidden", '<p>a</p><svg display="none"><rect width="8" height="8"/></svg><p>b</p>')
 
@@ -333,7 +337,15 @@ def main():
     code, out, err, _ = dump("/png-sniffed")
     check("PNG without a Content-Type is sniffed and dumped as braille", code == 0 and out == "\u2803\n".encode(), f"code={code} out={out!r}")
     code, out, err, _ = dump("/png-bad")
-    check("broken PNG dumps nothing and reports the decode error on stderr", code == 0 and out == b"" and "PNG decode failed: not a PNG file" in err, f"code={code} out={out!r} err={err.strip()!r}")
+    check("broken PNG dumps nothing and reports the decode error on stderr", code == 0 and out == b"" and "image decode failed: unknown image format" in err, f"code={code} out={out!r} err={err.strip()!r}")
+
+    # ---- GIF decoded by btui's own decoder and dumped as braille art
+    code, out, err, _ = dump("/gif")
+    check("image/gif dumps braille art", code == 0 and err.strip() == "" and out == "\u2803\u2803\n".encode(), f"code={code} out={out!r} err={err.strip()!r}")
+    code, out, err, _ = dump("/gif-sniffed")
+    check("GIF without a Content-Type is sniffed and dumped as braille", code == 0 and out == "\u2803\u2803\n".encode(), f"code={code} out={out!r}")
+    code, out, err, _ = dump("/gif-bad")
+    check("broken GIF dumps nothing and reports the decode error on stderr", code == 0 and out == b"" and "image decode failed: unknown image format" in err, f"code={code} out={out!r} err={err.strip()!r}")
 
     srv.shutdown()
     print(f"{passed} passed, {failed} failed")

@@ -10,7 +10,7 @@
 
 #include "html/text.hpp"
 #include "image/art.hpp"
-#include "image/png.hpp"
+#include "image/decode.hpp"
 #include "net/url.hpp"
 #include "svg/svg.hpp"
 #include "term/screen.hpp"
@@ -166,8 +166,9 @@ struct Row {
 
 class Engine {
  public:
-  Engine(const Document& doc, PageState& state, const std::string& base_url, int width)
-      : doc_(doc), state_(state), base_url_(base_url), width_(std::max(8, width)) {
+  Engine(const Document& doc, PageState& state, const std::string& base_url, int width,
+         const std::map<std::string, ImageResource>* images)
+      : doc_(doc), state_(state), base_url_(base_url), width_(std::max(8, width)), images_(images) {
     if (const auto u = net::parse_url(base_url_)) {
       base_obj_ = *u;
       base_ok_ = true;
@@ -628,18 +629,23 @@ class Engine {
     }
   }
 
-  // Draws half-block art for an image as a block at the current flow position.
+  // Draws half-block art for an image as a block at the current flow position,
+  // honouring the flow's text alignment (e.g. inside <center>).
   void render_image_art(const image::Image& img, const ComputedStyle& st) {
     const Flow f = cur_flow_;
     const image::Art art = image::render_halfblock(img, std::min(std::max(1, f.avail), 400), 400);
     if (art.empty()) return;
     flush();
     const term::Style base = run_style(st);
+    int offset = 0;
+    if (f.align == TextAlign::Center) offset = std::max(0, (f.avail - art.cols) / 2);
+    else if (f.align == TextAlign::Right) offset = std::max(0, f.avail - art.cols);
+    const int pad_cols = f.base + offset;
     for (int y = 0; y < art.rows; ++y) {
       PageLine line;
-      if (f.base > 0) {
+      if (pad_cols > 0) {
         PageRun pad;
-        pad.text.assign(static_cast<size_t>(f.base), ' ');
+        pad.text.assign(static_cast<size_t>(pad_cols), ' ');
         line.runs.push_back(std::move(pad));
       }
       for (int x = 0; x < art.cols;) {
@@ -665,16 +671,30 @@ class Engine {
   }
 
   void render_image(const Node* el, const ComputedStyle& st) {
-    // A data:image/png URI is decoded and drawn inline as half-block art.
     if (st.visible) {
-      if (const std::string* src = el->attr("src"); src != nullptr && src->size() >= 5 && src->size() <= 8u * 1024u * 1024u) {
-        const std::string head = to_lower(src->substr(0, 5));
-        if (head == "data:") {
-          image::Image img;
-          std::string err;
-          if (image::decode_png_data_uri(*src, img, err)) {
-            render_image_art(img, st);
-            return;
+      if (const std::string* src = el->attr("src"); src != nullptr && !src->empty()) {
+        const std::string_view sv = trim_view(*src);
+        if (sv.size() >= 5 && iequals(sv.substr(0, 5), "data:")) {
+          // A data:image/png or data:image/gif URI is decoded and drawn inline.
+          if (sv.size() <= 8u * 1024u * 1024u) {
+            image::Image img;
+            std::string err;
+            if (image::decode_image_data_uri(sv, img, err)) {
+              render_image_art(img, st);
+              return;
+            }
+          }
+        } else if (images_ != nullptr) {
+          // A remote image fetched for the document, keyed by absolute URL and
+          // resolved against the document base URL (including <base href>).
+          std::string resolved;
+          if (const auto u = net::parse_url(sv, base_ok_ ? &base_obj_ : nullptr)) resolved = u->serialize();
+          if (!resolved.empty()) {
+            const auto it = images_->find(resolved);
+            if (it != images_->end() && it->second.image != nullptr && !it->second.image->empty()) {
+              render_image_art(*it->second.image, st);
+              return;
+            }
           }
         }
       }
@@ -1666,12 +1686,14 @@ class Engine {
   bool base_pending_ = true;
   int list_depth_ = 0;
   net::Url base_obj_;
+  const std::map<std::string, ImageResource>* images_ = nullptr;
 };
 
 }  // namespace
 
-RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width) {
-  Engine e(doc, state, base_url, width);
+RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
+                             const std::map<std::string, ImageResource>* images) {
+  Engine e(doc, state, base_url, width, images);
   return e.run();
 }
 

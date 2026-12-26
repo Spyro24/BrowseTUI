@@ -1,12 +1,15 @@
 #include "html/page.hpp"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "html/parser.hpp"
 #include "html/text.hpp"
 #include "image/art.hpp"
-#include "image/png.hpp"
+#include "image/decode.hpp"
+#include "net/url.hpp"
 #include "svg/svg.hpp"
 #include "xml/xml.hpp"
 
@@ -29,6 +32,12 @@ std::string lower_trim(std::string_view s) {
   out.reserve(s.size());
   for (char c : s) out.push_back(ascii_lower(c));
   return out;
+}
+
+std::string_view trim_view(std::string_view s) {
+  while (!s.empty() && is_ascii_space(s.front())) s.remove_prefix(1);
+  while (!s.empty() && is_ascii_space(s.back())) s.remove_suffix(1);
+  return s;
 }
 
 bool starts_with_ci(std::string_view s, size_t pos, std::string_view prefix) {
@@ -156,23 +165,93 @@ bool looks_like_svg(std::string_view body, std::string_view content_type) {
   return after == body.size() || tag_boundary(body[after]);
 }
 
-bool looks_like_png(std::string_view body, std::string_view content_type) {
+bool looks_like_image(std::string_view body, std::string_view content_type) {
   std::string_view ct = content_type;
   const size_t semi = ct.find(';');
   if (semi != std::string_view::npos) ct = ct.substr(0, semi);
   const std::string mime = lower_trim(ct);
-  if (mime == "image/png") return true;
+  if (mime == "image/png" || mime == "image/gif") return true;
   if (!mime.empty() && mime != "application/octet-stream") return false;
-  return image::looks_like_png(body);
+  return image::looks_like_png(body) || image::looks_like_gif(body);
+}
+
+std::vector<std::string> collect_image_urls(const Document& doc, std::string_view document_url) {
+  std::vector<std::string> out;
+  if (doc.root == nullptr) return out;
+  constexpr size_t kMaxImages = 64;
+  constexpr size_t kMaxVisited = 200000;
+
+  net::Url base;
+  bool base_ok = false;
+  if (const auto u = net::parse_url(document_url)) {
+    base = *u;
+    base_ok = true;
+  }
+
+  // The first <base href> in tree order sets the document base URL.
+  std::vector<const Node*> stack;
+  stack.push_back(doc.root.get());
+  const Node* base_el = nullptr;
+  size_t visited = 0;
+  while (!stack.empty() && base_el == nullptr && visited < kMaxVisited) {
+    const Node* n = stack.back();
+    stack.pop_back();
+    ++visited;
+    if (n->type == NodeType::Fragment) continue;
+    if (n->is_html("base") && n->attr("href") != nullptr) {
+      base_el = n;
+      break;
+    }
+    for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) {
+      if (*it != nullptr) stack.push_back(it->get());
+    }
+  }
+  if (base_el != nullptr) {
+    std::string_view href = trim_view(*base_el->attr("href"));
+    if (!href.empty()) {
+      if (const auto u = net::parse_url(href, base_ok ? &base : nullptr)) {
+        base = *u;
+        base_ok = true;
+      }
+    }
+  }
+
+  stack.clear();
+  stack.push_back(doc.root.get());
+  visited = 0;
+  while (!stack.empty() && out.size() < kMaxImages && visited < kMaxVisited) {
+    const Node* n = stack.back();
+    stack.pop_back();
+    ++visited;
+    // Template contents (a Fragment child) are not rendered; skip them.
+    if (n->type == NodeType::Fragment) continue;
+    if (n->is_html("img")) {
+      const std::string* src = n->attr("src");
+      if (src != nullptr) {
+        const std::string_view sv = trim_view(*src);
+        if (!sv.empty() && !starts_with_ci(sv, 0, "data:") && !starts_with_ci(sv, 0, "javascript:") &&
+            !starts_with_ci(sv, 0, "blob:")) {
+          if (const auto u = net::parse_url(sv, base_ok ? &base : nullptr); u && u->is_http()) {
+            std::string resolved = u->serialize();
+            if (std::find(out.begin(), out.end(), resolved) == out.end()) out.push_back(std::move(resolved));
+          }
+        }
+      }
+    }
+    for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) {
+      if (*it != nullptr) stack.push_back(it->get());
+    }
+  }
+  return out;
 }
 
 PageContent parse_page(std::string_view body, std::string_view content_type) {
   PageContent out;
-  if (looks_like_png(body, content_type)) {
-    out.is_png = true;
+  if (looks_like_image(body, content_type)) {
+    out.is_image = true;
     auto img = std::make_shared<image::Image>();
     std::string err;
-    if (image::decode_png(body, *img, err)) {
+    if (image::decode_image(body, *img, err)) {
       out.text = image::render_braille(*img, 60);
       out.image = std::move(img);
     } else {

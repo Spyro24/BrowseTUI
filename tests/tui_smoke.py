@@ -455,6 +455,10 @@ PNG_4X2_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAE0lEQVR4nGP4z8AAR
 PNG_1X2_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAADUlEQVR4nGP4zwAC/wEIAAH/2ZC7NQAAAABJRU5ErkJggg=='
 PNG_4X2 = base64.b64decode(PNG_4X2_B64)
 PNG_1X2 = base64.b64decode(PNG_1X2_B64)
+GIF_4X2_B64 = 'R0lGODdhBAACAIIAAP8AAAD/AAAA////AAoUHgAAAAAAAAAAACwAAAAABAACAAAIDAABBBAwgMAAAQECAgA7'
+GIF_4X2 = base64.b64decode(GIF_4X2_B64)
+FROGFIND_GIF_B64 = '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'
+FROGFIND_GIF = base64.b64decode(FROGFIND_GIF_B64)
 class PageHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self, *a):
@@ -572,6 +576,34 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
         elif path == '/imgdata':
             body = ('<!doctype html><html><head><title>Inline PNG</title></head><body>'
                     '<p>before</p><img src="data:image/png;base64,' + PNG_1X2_B64 + '" alt="fallback">'
+                    '<p>after</p></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/gif':
+            self.reply(200, GIF_4X2, 'image/gif')
+        elif path == '/badgif':
+            self.reply(200, b'this is not a gif file at all', 'image/gif')
+        elif path == '/frogfind.gif':
+            self.reply(200, FROGFIND_GIF, 'image/gif')
+        elif path == '/imgpage':
+            body = ('<!doctype html><html><head><title>Remote images</title></head><body>'
+                    '<p>before</p><img src="/gif" alt="remote gif fallback">'
+                    '<p>after</p><img src="/badgif" alt="remote broken fallback">'
+                    '</body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/centerimg':
+            body = ('<!doctype html><html><head><title>Centred image</title></head><body>'
+                    '<center><img src="/gif" alt="centred gif fallback"></center></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/frogfind':
+            body = ('<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN"><html><head><title>FrogFind!</title></head>'
+                    '<body><br><br>'
+                    '<center><h1><font color="#008000">FrogFind!</font></h1></center>'
+                    '<center><img src="/frogfind.gif" width="174" height="80" alt="FrogFind frog logo"></center>'
+                    '<center><p>Web search</p></center></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/img404':
+            body = ('<!doctype html><html><head><title>Missing image</title></head><body>'
+                    '<p>before</p><img src="/does-not-exist.png" alt="remote missing fallback">'
                     '<p>after</p></body></html>')
             self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/chunked':
@@ -852,7 +884,7 @@ check(all(c is None for c in s.g.fg[5][4:]), 'cells to the right of the image st
 
 goto(s, '%s/badpng' % BASE)
 check(wait_for(s, lambda: "couldn't be decoded" in page_text(s)), 'invalid PNG shows a decode error')
-check('not a PNG file' in page_text(s), 'PNG decode error names the problem')
+check('unknown image format' in page_text(s), 'PNG decode error names the problem')
 check('\u2580' not in page_text(s), 'invalid PNG draws no image cells')
 
 goto(s, '%s/imgdata' % BASE)
@@ -865,6 +897,54 @@ for y in range(2, 23):
         break
 check(ix is not None and s.g.fg[iy][ix] == 9 and s.g.bg[iy][ix] == 12, 'inline PNG cell uses red foreground and blue background')
 os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
+
+# GIF images and remote <img src> loading
+s = Session(); s.read(0.5)
+goto(s, '%s/gif' % BASE)
+check(wait_for(s, lambda: s.g.cells[5][0] == '\u2580' and s.g.cells[5][3] == '\u2580'), 'GIF page renders half-block cells')
+check('HTTP 200 OK' in s.g.text(2) and 'image/gif' in s.g.text(2), 'GIF response header shows status and content type')
+check(s.g.text(5).startswith('\u2580\u2580\u2580\u2580'), '4x2 GIF fills four cells wide')
+check([s.g.fg[5][x] for x in range(4)] == [9, 10, 12, 11], 'GIF pixel colours map to red, green, blue and yellow foreground cells')
+check(all(c is None for c in s.g.fg[5][4:]), 'cells to the right of the GIF stay unstyled')
+
+goto(s, '%s/badgif' % BASE)
+check(wait_for(s, lambda: "couldn't be decoded" in page_text(s)), 'invalid GIF shows a decode error')
+check('unknown image format' in page_text(s), 'GIF decode error names the problem')
+check('\u2580' not in page_text(s), 'invalid GIF draws no image cells')
+
+goto(s, '%s/imgpage' % BASE)
+check(wait_for(s, lambda: 'before' in page_text(s) and 'after' in page_text(s) and '\u2580' in page_text(s)), 'remote <img src> GIF is fetched and drawn in an HTML page')
+check('remote gif fallback' not in page_text(s), 'remote GIF alt text is not shown when the image loads')
+ix = iy = None
+for y in range(2, 23):
+    if '\u2580' in s.g.cells[y]:
+        ix, iy = s.g.cells[y].index('\u2580'), y
+        break
+check(ix is not None and [s.g.fg[iy][ix + k] for k in range(4)] == [9, 10, 12, 11], 'remote GIF uses the GIF palette colours')
+check('[remote broken fallback]' in page_text(s), 'remote image that fails to decode falls back to alt text')
+
+goto(s, '%s/centerimg' % BASE)
+check(wait_for(s, lambda: '\u2580' in page_text(s) and 'centred gif fallback' not in page_text(s)), 'centred remote GIF is drawn without alt text')
+cx = None
+for y in range(2, 23):
+    if '\u2580' in s.g.cells[y]:
+        cx = s.g.cells[y].index('\u2580')
+        break
+check(cx == 38, 'centred 4-cell image starts at column 38 in an 80-column terminal')
+
+goto(s, '%s/frogfind' % BASE)
+check(wait_for(s, lambda: 'FrogFind!' in page_text(s) and '\u2580' in page_text(s)), 'FrogFind-like page renders its remote logo')
+check('FrogFind frog logo' not in page_text(s), 'FrogFind logo alt text is replaced by the image')
+logo_rows = sum(1 for y in range(2, 23) if '\u2580' in s.g.cells[y])
+check(logo_rows >= 10, 'FrogFind logo fills most of the page with half-block art (got %d rows)' % logo_rows)
+coloured = any(s.g.fg[y][x] is not None for y in range(2, 23) for x in range(80) if s.g.cells[y][x] == '\u2580')
+check(coloured, 'FrogFind logo cells carry foreground colours')
+
+goto(s, '%s/img404' % BASE)
+check(wait_for(s, lambda: 'remote missing fallback' in page_text(s)), 'missing remote image falls back to alt text')
+check('\u2580' not in page_text(s), 'missing remote image draws no image cells')
+os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
+
 
 # h) URL given on the command line loads at startup
 s = Session(args=['--no-such-flag'])

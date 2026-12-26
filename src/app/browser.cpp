@@ -673,7 +673,8 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw) const {
   if (e.state == nullptr) e.state = std::make_shared<html::PageState>();
   if (e.rendered != nullptr && e.rendered_w == tw && !e.rendered_dirty) return;
   const std::string final_url = e.doc->response.url.serialize();
-  e.rendered = std::make_shared<html::RenderedPage>(html::layout_document(e.doc->page.doc, *e.state, final_url, std::max(8, tw)));
+  e.rendered = std::make_shared<html::RenderedPage>(
+      html::layout_document(e.doc->page.doc, *e.state, final_url, std::max(8, tw), &e.doc->page.images));
   e.rendered_w = tw;
   e.rendered_dirty = false;
 }
@@ -2312,10 +2313,10 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
   }
   constexpr size_t kMaxDocLines = 20000;
   bool truncated = false;
-  if (d.page.is_png) {
-    // PNG image: own decoder + coloured half-block cells sized to the page width.
+  if (d.page.is_image) {
+    // Standalone PNG/GIF image: own decoder + coloured half-block cells sized to the page width.
     if (!d.page.image || d.page.image->empty()) {
-      add("This PNG image couldn't be decoded", p.page_heading);
+      add("This image couldn't be decoded", p.page_heading);
       if (!d.page.image_error.empty()) add(d.page.image_error, p.page_dim);
       return;
     }

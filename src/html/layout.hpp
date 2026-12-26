@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "html/dom.hpp"
+#include "html/page.hpp"
 #include "html/style.hpp"
 #include "term/screen.hpp"
 
@@ -79,8 +81,11 @@ struct RenderedPage {
 // interactive widgets for links and form controls. Control values from state
 // are shown in the widgets; missing state entries get their defaults.
 // state.focus / state.focus_link are preserved. base_url resolves relative
-// hrefs, form actions and is used as the fallback action.
-RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width);
+// hrefs, form actions and is used as the fallback action. images maps resolved
+// absolute image URLs to fetched resources (decoded PNG/GIF <img> art); when
+// null or missing an image draws its alt text instead.
+RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
+                             const std::map<std::string, ImageResource>* images = nullptr);
 
 // Plain UTF-8 text of a line's runs (no trailing spaces stripped).
 std::string line_text(const PageLine& line);
