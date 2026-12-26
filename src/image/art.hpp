@@ -9,14 +9,15 @@
 
 namespace btui::image {
 
-// One terminal cell of character art: a printable ASCII glyph from a
-// luminance ramp (dark pixels get dense glyphs, light ones sparse glyphs) in
-// the sampled colour, over the terminal's default background. Transparent
-// cells and white pixels are plain spaces with the default colours.
+// One terminal cell of character art. The cell is split into a 2x2 grid of
+// sub-cells, each holding the colour of one screen-pixel sample. A Unicode
+// quadrant block glyph draws the sub-cells in fg, and the remaining sub-cells
+// show the cell background in bg; this gives four colour samples per character
+// cell. Fully transparent cells stay blank with the terminal default colours.
 struct ArtCell {
   char32_t ch = U' ';
-  term::Color fg{};
-  term::Color bg{};
+  term::Color fg{};  // ink colour (foreground) of the set quadrants
+  term::Color bg{};  // background colour of the unset quadrants (-1 = default)
 };
 
 struct Art {
@@ -44,10 +45,11 @@ struct ArtSpec {
 };
 
 // Renders img on a character grid of ceil(px_w / cell_w) columns by
-// ceil(px_h / cell_h) rows (before any shrink to fit). Each cell is one
-// premultiplied box-averaged sample: opaque samples (alpha >= 128) become a
-// glyph from the ramp "@%#*+=-:. " (dark to light) in the sample's xterm
-// colour, transparent samples stay blank.
+// ceil(px_h / cell_h) rows (before any shrink to fit). Each cell samples a
+// 2x2 block of the image (box-filtered), selects the best two-colour split
+// and draws it with quadrant block characters using both the foreground and
+// background colours. Partially transparent cells keep transparent quadrants
+// on the default background; fully transparent cells stay blank.
 Art render_ascii(const Image& img, const ArtSpec& spec);
 
 // Monochrome braille art (2x4 dots per cell) for plain-text output such as

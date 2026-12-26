@@ -20,6 +20,8 @@ struct Style {
   bool dim = false;
   bool underline = false;
   bool reverse = false;
+  bool strike = false;
+  bool overline = false;
   bool operator==(const Style&) const = default;
 };
 

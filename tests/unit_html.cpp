@@ -2155,7 +2155,8 @@ void test_image_art() {
     return img;
   };
 
-  // One opaque red pixel: a dense glyph in red over the default background.
+  // One opaque red pixel: all four quadrants are red, drawn as a full block
+  // with both foreground and background set to red.
   {
     image::Image img;
     img.width = 1;
@@ -2164,25 +2165,28 @@ void test_image_art() {
     const image::Art art = image::render_ascii(img, spec(80));
     CHECK(art.cols == 1 && art.rows == 1);
     if (!art.empty()) {
-      CHECK(art.at(0, 0).ch == U'#');  // luminance 76 -> ramp[2]
+      CHECK(art.at(0, 0).ch == U'\x2588');
       CHECK(art.at(0, 0).fg == red);
-      CHECK(art.at(0, 0).bg.v == -1);
+      CHECK(art.at(0, 0).bg == red);
     }
   }
-  // Black gets the densest glyph, white and transparent pixels stay blank.
+  // Black and white pixels both draw full blocks in their own colours;
+  // transparent pixels stay blank with the default colours.
   {
     image::Image black;
     black.width = 1;
     black.height = 1;
     black.rgba = {0, 0, 0, 255};
     const image::Art b = image::render_ascii(black, spec(80));
-    CHECK(!b.empty() && b.at(0, 0).ch == U'@' && b.at(0, 0).fg == art_rgb(0, 0, 0));
+    CHECK(!b.empty() && b.at(0, 0).ch == U'\x2588' && b.at(0, 0).fg == art_rgb(0, 0, 0) &&
+          b.at(0, 0).bg == art_rgb(0, 0, 0));
     image::Image white;
     white.width = 1;
     white.height = 1;
     white.rgba = {255, 255, 255, 255};
     const image::Art w = image::render_ascii(white, spec(80));
-    CHECK(!w.empty() && w.at(0, 0).ch == U' ' && w.at(0, 0).fg.v == -1 && w.at(0, 0).bg.v == -1);
+    CHECK(!w.empty() && w.at(0, 0).ch == U'\x2588' && w.at(0, 0).fg == art_rgb(255, 255, 255) &&
+          w.at(0, 0).bg == art_rgb(255, 255, 255));
     image::Image clear;
     clear.width = 2;
     clear.height = 2;
@@ -2191,7 +2195,8 @@ void test_image_art() {
     CHECK(c.cols == 2 && c.rows == 1);
     if (!c.empty()) CHECK(c.at(0, 0).ch == U' ' && c.at(0, 0).fg.v == -1 && c.at(0, 0).bg.v == -1);
   }
-  // 1x2 red over blue: one cell averaging both pixel rows.
+  // 1x2 red over blue: one cell with red top quadrants and blue bottom
+  // quadrants, drawn as the upper half block with red fg and blue bg.
   {
     image::Image img;
     img.width = 1;
@@ -2200,8 +2205,27 @@ void test_image_art() {
     const image::Art art = image::render_ascii(img, spec(80));
     CHECK(art.cols == 1 && art.rows == 1);
     if (!art.empty()) {
-      CHECK(art.at(0, 0).ch == U'%');  // avg (127,0,127), luminance 52 -> ramp[1]
-      CHECK(art.at(0, 0).fg == art_rgb(127, 0, 127));
+      CHECK(art.at(0, 0).ch == U'\x2580');
+      CHECK(art.at(0, 0).fg == red);
+      CHECK(art.at(0, 0).bg == blue);
+    }
+  }
+  // Partially transparent cells keep transparent quadrants on the default
+  // background: only the top-left quadrant is red, drawn as U+2598.
+  {
+    image::Image img;
+    img.width = 2;
+    img.height = 2;
+    img.rgba = {255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    image::ArtSpec sp;
+    sp.max_cols = 80;
+    sp.cell_w = 2;
+    sp.cell_h = 2;
+    const image::Art art = image::render_ascii(img, sp);
+    CHECK(art.cols == 1 && art.rows == 1);
+    if (!art.empty()) {
+      CHECK(art.at(0, 0).ch == U'\x2598');
+      CHECK(art.at(0, 0).fg == red);
       CHECK(art.at(0, 0).bg.v == -1);
     }
   }
@@ -2219,8 +2243,8 @@ void test_image_art() {
     const image::Art art = image::render_ascii(img, spec(2));
     CHECK(art.cols == 2 && art.rows == 1);
     if (art.cols == 2 && art.rows == 1) {
-      CHECK(art.at(0, 0).ch == U'#' && art.at(0, 0).fg == red);
-      CHECK(art.at(1, 0).ch == U'%' && art.at(1, 0).fg == blue);
+      CHECK(art.at(0, 0).ch == U'\x2588' && art.at(0, 0).fg == red && art.at(0, 0).bg == red);
+      CHECK(art.at(1, 0).ch == U'\x2588' && art.at(1, 0).fg == blue && art.at(1, 0).bg == blue);
     }
     // Never upscaled: 4x4 pixels become 4 columns x 2 rows of cells.
     const image::Art big = image::render_ascii(img, spec(80));
@@ -3336,18 +3360,18 @@ void test_layout_remote_images() {
     const PageContent pc = parse_page(html_src, "text/html; charset=utf-8");
     return layout_document(pc.doc, st, base, width, &images, px);
   };
-  // Coloured character art carries a foreground colour over the default background.
+  // Character art uses both foreground and background colours.
   const auto has_art = [](const RenderedPage& rp) {
     for (const PageLine& l : rp.lines) {
       for (const PageRun& r : l.runs) {
-        if (r.style.bg.v == -1 && r.style.fg.v != -1) return true;
+        if (r.style.bg.v != -1 || r.style.fg.v != -1) return true;
       }
     }
     return false;
   };
   {
     // Remote PNG resolved against the document URL: 4x2 pixels become one row
-    // of four glyph cells, red then blue.
+    // of four solid block cells (two red, two blue) with fg and bg set.
     std::map<std::string, ImageResource> images;
     images.emplace("http://example.com/dir/pic.png", make_resource(png));
     const RenderedPage rp = layout_with(
@@ -3357,19 +3381,21 @@ void test_layout_remote_images() {
     int cells = 0, red = 0, blue = 0;
     for (const PageLine& l : rp.lines) {
       for (const PageRun& r : l.runs) {
-        for (char c : r.text) {
-          if (c != '#' && c != '%') continue;
+        size_t i = 0;
+        while (i < r.text.size()) {
+          const char32_t cp = btui::term::next_cp(r.text, i);
+          if (cp != U'\x2588') continue;
           ++cells;
-          if (r.style.fg.v == xterm_rgb(255, 0, 0) && r.style.bg.v == -1) ++red;
-          if (r.style.fg.v == xterm_rgb(0, 0, 255) && r.style.bg.v == -1) ++blue;
+          if (r.style.fg.v == xterm_rgb(255, 0, 0) && r.style.bg.v == xterm_rgb(255, 0, 0)) ++red;
+          if (r.style.fg.v == xterm_rgb(0, 0, 255) && r.style.bg.v == xterm_rgb(0, 0, 255)) ++blue;
         }
       }
     }
     CHECK(cells == 4 && red == 2 && blue == 2);
   }
   {
-    // Remote GIF resolved against <base href>: the first cell averages red
-    // with the dark (10,20,30) pixel below it.
+    // Remote GIF resolved against <base href>: the first cell has a red top
+    // half (foreground) over the dark (10,20,30) bottom pixel (background).
     std::map<std::string, ImageResource> images;
     images.emplace("http://cdn.test/assets/logo.gif", make_resource(gif));
     const RenderedPage rp = layout_with(
@@ -3377,11 +3403,11 @@ void test_layout_remote_images() {
         "<body><img src=\"logo.gif\" alt=\"logo\"></body>",
         "http://example.com/dir/page.html", images, 40);
     CHECK(find_run(rp, "[logo]") == nullptr);
-    const PageRun* art = find_run(rp, "%");
+    const PageRun* art = find_run(rp, "\xE2\x96\x80");
     CHECK(art != nullptr);
     if (art != nullptr) {
-      CHECK(art->style.fg.v == xterm_rgb(132, 10, 15));
-      CHECK(art->style.bg.v == -1);
+      CHECK(art->style.fg.v == xterm_rgb(255, 0, 0));
+      CHECK(art->style.bg.v == xterm_rgb(10, 20, 30));
     }
   }
   {
@@ -3409,7 +3435,7 @@ void test_layout_remote_images() {
         "<!doctype html><body><center><img src=\"/pic.png\"></center></body>", "http://example.com/", images, 40);
     const PageLine* art_line = nullptr;
     for (const PageLine& l : rp.lines) {
-      if (line_text(l).find('#') != std::string::npos) {
+      if (line_text(l).find("\xE2\x96\x88") != std::string::npos) {
         art_line = &l;
         break;
       }
@@ -3419,7 +3445,7 @@ void test_layout_remote_images() {
       // 4-cell art centred in 40 columns: (40 - 4) / 2 = 18 columns of padding.
       const std::string text = line_text(*art_line);
       EXPECT_STR(text.substr(0, 18), std::string(18, ' '));
-      CHECK(text.compare(18, 4, "##%%") == 0);
+      CHECK(text.compare(18, 12, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") == 0);
       CHECK(line_width(*art_line) == 22);
     }
   }
@@ -3431,8 +3457,8 @@ void test_layout_remote_images() {
     const PageContent pc = parse_page(html_src, "text/html; charset=utf-8");
     const RenderedPage rp = layout_document(pc.doc, st, "http://example.com/", 40, nullptr, ImageCellPixels{1, 2});
     CHECK(find_run(rp, "gif fallback") == nullptr);
-    const PageRun* art = find_run(rp, "%");
-    CHECK(art != nullptr && art->style.fg.v == xterm_rgb(132, 10, 15) && art->style.bg.v == -1);
+    const PageRun* art = find_run(rp, "\xE2\x96\x80");
+    CHECK(art != nullptr && art->style.fg.v == xterm_rgb(255, 0, 0) && art->style.bg.v == xterm_rgb(10, 20, 30));
   }
   {
     // Real pixel size with default 8x18 px cells: the 4x2 PNG averages into
@@ -3446,8 +3472,8 @@ void test_layout_remote_images() {
         "<!doctype html><body><img src=\"/pic.png\" alt=\"fallback\"></body>", "http://example.com/", images, 40,
         ImageCellPixels{});
     CHECK(find_run(def, "fallback") == nullptr);
-    const PageRun* one = find_run(def, "%");
-    CHECK(one != nullptr && one->style.fg.v == xterm_rgb(127, 0, 127) && one->style.bg.v == -1);
+    const PageRun* one = find_run(def, "\xE2\x96\x8C");
+    CHECK(one != nullptr && one->style.fg.v == xterm_rgb(255, 0, 0) && one->style.bg.v == xterm_rgb(0, 0, 255));
     CHECK(find_run(def, "##") == nullptr);
 
     const RenderedPage sized = layout_with(
@@ -3455,15 +3481,15 @@ void test_layout_remote_images() {
         images, 40, ImageCellPixels{});
     CHECK(sized.lines.size() == 2);
     if (sized.lines.size() == 2) {
-      EXPECT_STR(line_text(sized.lines[0]), "##%%");
-      EXPECT_STR(line_text(sized.lines[1]), "##%%");
+      EXPECT_STR(line_text(sized.lines[0]), "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88");
+      EXPECT_STR(line_text(sized.lines[1]), "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88");
     }
 
     const RenderedPage wonly = layout_with(
         "<!doctype html><body><img src=\"/pic.png\" width=\"16\"></body>", "http://example.com/", images, 40,
         ImageCellPixels{});
     CHECK(wonly.lines.size() == 1);
-    if (wonly.lines.size() == 1) EXPECT_STR(line_text(wonly.lines[0]), "#%");
+    if (wonly.lines.size() == 1) EXPECT_STR(line_text(wonly.lines[0]), "\xE2\x96\x88\xE2\x96\x88");
   }
 }
 
@@ -3475,11 +3501,11 @@ void test_layout_png_img() {
     const std::string html = std::string("<!doctype html><body><img src=\"data:image/png;base64,") + kPng1x2B64 +
                              "\" alt=\"fallback\"></body>";
     const RenderedPage rp = layout_html(html, st, "http://example.com/", 40);
-    const PageRun* run = find_run(rp, "%");
+    const PageRun* run = find_run(rp, "\xE2\x96\x80");
     CHECK(run != nullptr);
     if (run != nullptr) {
-      CHECK(run->style.fg.v == xterm_rgb(127, 0, 127));
-      CHECK(run->style.bg.v == -1);
+      CHECK(run->style.fg.v == xterm_rgb(255, 0, 0));
+      CHECK(run->style.bg.v == xterm_rgb(0, 0, 255));
     }
     CHECK(find_run(rp, "fallback") == nullptr);
   }
@@ -3492,11 +3518,13 @@ void test_layout_png_img() {
     int cells = 0, red_cells = 0, blue_cells = 0;
     for (const PageLine& l : rp.lines) {
       for (const PageRun& r : l.runs) {
-        for (char c : r.text) {
-          if (c != '#' && c != '%') continue;
+        size_t i = 0;
+        while (i < r.text.size()) {
+          const char32_t cp = btui::term::next_cp(r.text, i);
+          if (cp != U'\x2588') continue;
           ++cells;
-          if (r.style.fg.v == xterm_rgb(255, 0, 0) && r.style.bg.v == -1) ++red_cells;
-          if (r.style.fg.v == xterm_rgb(0, 0, 255) && r.style.bg.v == -1) ++blue_cells;
+          if (r.style.fg.v == xterm_rgb(255, 0, 0) && r.style.bg.v == xterm_rgb(255, 0, 0)) ++red_cells;
+          if (r.style.fg.v == xterm_rgb(0, 0, 255) && r.style.bg.v == xterm_rgb(0, 0, 255)) ++blue_cells;
         }
       }
     }
@@ -3514,6 +3542,880 @@ void test_layout_png_img() {
       for (const PageRun& r : l.runs) art = art || (r.style.bg.v == -1 && r.style.fg.v != -1);
     }
     CHECK(!art);
+  }
+}
+
+RenderedPage layout_css(const std::string& html, PageState& st, int width, int rows = 24,
+                        const std::map<std::string, std::string>* sheets = nullptr) {
+  const PageContent pc = parse_page(html, "text/html; charset=utf-8");
+  return layout_document(pc.doc, st, "http://e/", width, nullptr, ImageCellPixels{}, sheets, rows);
+}
+
+int line_with(const RenderedPage& rp, std::string_view needle) {
+  for (size_t i = 0; i < rp.lines.size(); ++i) {
+    if (line_text(rp.lines[i]).find(needle) != std::string::npos) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+void test_css_selectors_advanced() {
+  PageState ps;
+  const RenderedPage rp = layout_css(R"HTML(<!doctype html><html><head><style>
+    :root { --accent: #00ff00; }
+    div:not(.z) { color: rgb(255,0,0); }
+    [data-k="V" i] { font-weight: bold; }
+    .x.y { font-style: italic; }
+    p:nth-child(2n+1) { text-decoration: underline; }
+    p:nth-child(1 of .x) { text-decoration: line-through; }
+    p + span.adj { color: #0000ff; }
+    div:has(> span.adj) p:first-child { text-indent: 2ch; }
+    span { color: var(--accent); }
+    :is(#p1, #p3) { color: rgb(0, 0, 255); }
+  </style></head><body>
+    <div class="x y" data-k="v"><p id="p1">one <span>green</span></p><p id="p2" class="x">two</p><span class="adj">adj</span></div>
+  </body></html>)HTML",
+                                              ps, 60);
+  const int l1 = line_with(rp, "one");
+  CHECK(l1 >= 0);
+  if (l1 >= 0) EXPECT_STR(line_text(rp.lines[static_cast<size_t>(l1)]), "  one green");
+  const PageRun* one = find_run(rp, "one");
+  const PageRun* green = find_run(rp, "green");
+  const PageRun* two = find_run(rp, "two");
+  const PageRun* adj = find_run(rp, "adj");
+  CHECK(one && green && two && adj);
+  if (one && green && two && adj) {
+    CHECK(one->style.fg.v == xterm_rgb(0, 0, 255));
+    CHECK(one->style.underline && !one->style.strike);
+    CHECK(green->style.fg.v == xterm_rgb(0, 255, 0));
+    CHECK(two->style.fg.v == xterm_rgb(255, 0, 0));
+    CHECK(two->style.bold);
+    CHECK(!two->style.underline && two->style.strike);
+    CHECK(adj->style.fg.v == xterm_rgb(0, 0, 255));
+  }
+
+  auto p_fg = [](const std::string& css, int rows = 24) -> int {
+    PageState ps2;
+    const RenderedPage r = layout_css("<!doctype html><head><style>" + css +
+                                         "</style></head><body><p>x</p></body>",
+                                     ps2, 80, rows);
+    const PageRun* run = find_run(r, "x");
+    return run != nullptr ? run->style.fg.v : -99;
+  };
+  CHECK(p_fg("p { color: #0000ff }") == xterm_rgb(0, 0, 255));
+  CHECK(p_fg("@media (min-width: 100000px) { p { color: #ff0000 } }") == -1);
+  CHECK(p_fg("@media (max-width: 100000px) { p { color: #0000ff } }") == xterm_rgb(0, 0, 255));
+  CHECK(p_fg("@supports (display: grid) { p { color: #0000ff } }") == xterm_rgb(0, 0, 255));
+  CHECK(p_fg("@supports (display: frobnicate) { p { color: #ff0000 } }") == -1);
+  CHECK(p_fg("@supports not (display: frobnicate) { p { color: #00ff00 } }") == xterm_rgb(0, 255, 0));
+  CHECK(p_fg("p { color: #ff0000 !important } p { color: #0000ff }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("p { color: #ff0000 } p { color: revert; }") == -1);
+  CHECK(p_fg("@layer base { p { color: #00ff00 } } @layer theme { p { color: #ff0000 } }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("@layer base { p { color: #00ff00 } } @layer theme { p { color: #ff0000 } } @layer base { p { color: #0000ff } }") ==
+        xterm_rgb(255, 0, 0));
+  CHECK(p_fg("@layer theme { p { color: #ff0000 } } p { color: #0000ff }") == xterm_rgb(0, 0, 255));
+  CHECK(p_fg("@layer theme { p { color: #ff0000 !important } } p { color: #0000ff !important }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("@layer a { p { color: #00ff00 !important } } @layer b { p { color: #ff0000 !important } }") == xterm_rgb(0, 255, 0));
+  CHECK(p_fg("@layer a { p { color: #00ff00 } } @layer b { p { color: #ff0000; color: revert-layer } }") == xterm_rgb(0, 255, 0));
+  CHECK(p_fg("@layer b, a; @layer a { p { color: #ff0000 } } @layer b { p { color: #0000ff } }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("p { --x: #0000ff; color: var(--x) }") == xterm_rgb(0, 0, 255));
+  CHECK(p_fg("p { color: var(--missing, #00ff00) }") == xterm_rgb(0, 255, 0));
+  CHECK(p_fg("p { color: rgb(calc(100 + 155), max(0, 0), min(255, 0)) }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("p { color: hsl(120 100% 25%) }") == rgb_to_xterm(0, 128, 0));
+  CHECK(p_fg("p { color: var(--bad) }") == -1);
+  CHECK(p_fg("@media (min-height: 300px) { p { color: #0000ff } }", 20) == xterm_rgb(0, 0, 255));
+  CHECK(p_fg("@media (min-height: 300px) { p { color: #0000ff } }", 10) == -1);
+  CHECK(p_fg("@media (orientation: landscape) { p { color: #0000ff } }", 20) == xterm_rgb(0, 0, 255));
+
+  {
+    PageState ps3;
+    const RenderedPage r = layout_css(
+        "<!doctype html><head><style>p { color: #ff0000 !important }</style></head>"
+        "<body><p style=\"color: #00ff00 !important\">x</p><p style=\"color: #0000ff\">y</p></body>",
+        ps3, 40);
+    const PageRun* x = find_run(r, "x");
+    const PageRun* y = find_run(r, "y");
+    CHECK(x && x->style.fg.v == xterm_rgb(0, 255, 0));
+    CHECK(y && y->style.fg.v == xterm_rgb(255, 0, 0));
+  }
+}
+
+void test_css_layout_flex_grid() {
+  auto flex = [](const std::string& decl, const std::string& items, int w = 60) {
+    PageState ps;
+    return layout_css("<!doctype html><body><div style=\"" + decl + "\">" + items + "</div></body>", ps, w);
+  };
+  {
+    const RenderedPage r = flex("display:flex", "<div>A</div><div>B</div><div>C</div>");
+    CHECK(r.lines.size() == 1);
+    if (!r.lines.empty()) EXPECT_STR(line_text(r.lines[0]), "ABC");
+  }
+  {
+    const RenderedPage r = flex("display:flex; column-gap:2ch", "<div>A</div><div>B</div><div>C</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "A  B  C");
+  }
+  {
+    const RenderedPage r = flex("display:flex; width:11ch; justify-content:space-between", "<div>A</div><div>B</div><div>C</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "A    B    C");
+  }
+  {
+    const RenderedPage r = flex("display:flex; width:9ch; justify-content:center", "<div>A</div><div>B</div><div>C</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "   ABC");
+  }
+  {
+    const RenderedPage r = flex("display:flex; width:7ch; justify-content:flex-end", "<div>A</div><div>B</div><div>C</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "    ABC");
+  }
+  {
+    const RenderedPage r = flex("display:flex; width:11ch; justify-content:space-around", "<div>A</div><div>B</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "  A     B");
+  }
+  {
+    const RenderedPage r = flex("display:flex; width:11ch; justify-content:space-evenly", "<div>A</div><div>B</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "   A   B");
+  }
+  {
+    const RenderedPage r = flex("display:flex; width:10ch", "<div style=\"flex:1\">A</div><div style=\"flex:1\">B</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "A    B");
+  }
+  {
+    const RenderedPage r = flex("display:flex; width:12ch", "<div style=\"flex-grow:1\">A</div><div style=\"flex-grow:2\">B</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "A    B");
+  }
+  {
+    const RenderedPage r = flex("display:flex; flex-wrap:wrap; width:4ch", "<div>aa</div><div>bb</div><div>cc</div>");
+    CHECK(r.lines.size() == 2);
+    if (r.lines.size() == 2) {
+      EXPECT_STR(line_text(r.lines[0]), "aabb");
+      EXPECT_STR(line_text(r.lines[1]), "cc");
+    }
+  }
+  {
+    const RenderedPage r = flex("display:flex; flex-wrap:wrap; width:5ch; column-gap:1ch", "<div>aa</div><div>bb</div><div>cc</div>");
+    CHECK(r.lines.size() == 2);
+    if (r.lines.size() == 2) {
+      EXPECT_STR(line_text(r.lines[0]), "aa bb");
+      EXPECT_STR(line_text(r.lines[1]), "cc");
+    }
+  }
+  {
+    const RenderedPage r = flex("display:flex; flex-direction:row-reverse; width:10ch", "<div>A</div><div>B</div><div>C</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "       CBA");
+  }
+  {
+    const RenderedPage r = flex("display:flex", "<div style=\"order:2\">A</div><div style=\"order:1\">B</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "BA");
+  }
+  {
+    const RenderedPage r = flex("display:flex; flex-direction:column; row-gap:1lh", "<div>A</div><div>B</div>");
+    CHECK(r.lines.size() == 3);
+    if (r.lines.size() == 3) {
+      EXPECT_STR(line_text(r.lines[0]), "A");
+      EXPECT_STR(line_text(r.lines[1]), "");
+      EXPECT_STR(line_text(r.lines[2]), "B");
+    }
+  }
+  {
+    const RenderedPage r = flex("display:flex; flex-direction:column; align-items:center; width:9ch", "<div>A</div><div>B</div>");
+    CHECK(r.lines.size() == 2);
+    if (r.lines.size() == 2) {
+      EXPECT_STR(line_text(r.lines[0]), "    A");
+      EXPECT_STR(line_text(r.lines[1]), "    B");
+    }
+  }
+  {
+    const RenderedPage r = flex("display:flex; flex-direction:column; height:3lh; width:9ch",
+                                 "<div style=\"flex-grow:1\">A</div><div style=\"flex-grow:1\">B</div>");
+    CHECK(r.lines.size() == 3);
+    if (r.lines.size() == 3) {
+      EXPECT_STR(line_text(r.lines[0]), "A");
+      EXPECT_STR(line_text(r.lines[1]), "");
+      EXPECT_STR(line_text(r.lines[2]), "B");
+    }
+  }
+  {
+    const RenderedPage r = flex("display:flex; align-items:flex-end",
+                                 "<div style=\"width:1ch\">A</div><div style=\"width:1ch\">B<br>C</div>");
+    CHECK(r.lines.size() == 2);
+    if (r.lines.size() == 2) {
+      EXPECT_STR(line_text(r.lines[0]), " B");
+      EXPECT_STR(line_text(r.lines[1]), "AC");
+    }
+  }
+  {
+    const RenderedPage r = flex("display:flex; align-items:center",
+                                 "<div style=\"width:1ch\">A</div><div style=\"width:1ch\">B<br>C</div>");
+    CHECK(r.lines.size() == 2);
+    if (r.lines.size() == 2) {
+      EXPECT_STR(line_text(r.lines[0]), "AB");
+      EXPECT_STR(line_text(r.lines[1]), " C");
+    }
+  }
+
+  auto grid = [](const std::string& decl, const std::string& items, int w = 60) {
+    PageState ps;
+    return layout_css("<!doctype html><body><div style=\"" + decl + "\">" + items + "</div></body>", ps, w);
+  };
+  {
+    const RenderedPage r = grid("display:grid; grid-template-columns:5ch 5ch; column-gap:1ch",
+                                "<div>A</div><div>B</div><div>C</div><div>D</div>");
+    CHECK(r.lines.size() == 2);
+    if (r.lines.size() == 2) {
+      EXPECT_STR(line_text(r.lines[0]), "A     B");
+      EXPECT_STR(line_text(r.lines[1]), "C     D");
+    }
+  }
+  {
+    const RenderedPage r = grid("display:grid; width:9ch; grid-template-columns:1fr 2fr", "<div>A</div><div>B</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "A  B");
+  }
+  {
+    const RenderedPage r = grid("display:grid; grid-template-columns:repeat(3, 2ch)",
+                                "<div>A</div><div>B</div><div>C</div><div>D</div>");
+    CHECK(r.lines.size() == 2);
+    if (r.lines.size() == 2) {
+      EXPECT_STR(line_text(r.lines[0]), "A B C");
+      EXPECT_STR(line_text(r.lines[1]), "D");
+    }
+  }
+  {
+    const RenderedPage r = grid("display:grid; grid-template-columns:5ch; row-gap:1lh", "<div>A</div><div>B</div>");
+    CHECK(r.lines.size() == 3);
+    if (r.lines.size() == 3) {
+      EXPECT_STR(line_text(r.lines[0]), "A");
+      EXPECT_STR(line_text(r.lines[1]), "");
+      EXPECT_STR(line_text(r.lines[2]), "B");
+    }
+  }
+  {
+    const RenderedPage r = grid(
+        "display:grid; grid-template-columns:4ch 4ch; grid-template-rows:auto auto; "
+        "grid-template-areas:'head head' 'side main'",
+        "<div style=\"grid-area:head\">H</div><div style=\"grid-area:side\">S</div><div style=\"grid-area:main\">M</div>");
+    CHECK(r.lines.size() == 2);
+    if (r.lines.size() == 2) {
+      EXPECT_STR(line_text(r.lines[0]), "H");
+      EXPECT_STR(line_text(r.lines[1]), "S   M");
+    }
+  }
+  {
+    const RenderedPage r = grid("display:grid; grid-template-columns:4ch 4ch 4ch",
+                                "<div style=\"grid-column:2 / 4; grid-row:1\">X</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "    X");
+  }
+  {
+    const RenderedPage r = grid("display:grid; grid-template-columns:repeat(3, 4ch)",
+                                "<div style=\"grid-column:span 2\">X</div><div>Y</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "X       Y");
+  }
+  {
+    const RenderedPage r = grid("display:grid; grid-template-columns:10ch; justify-items:center", "<div>A</div>");
+    CHECK(!r.lines.empty() && line_text(r.lines[0]) == "    A");
+  }
+}
+
+void test_css_boxes_text_visual() {
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"border:1px solid #ff0000; padding:0 1ch; background-color:#0000ff\">hi</div></body>",
+        ps, 20);
+    CHECK(rp.lines.size() == 3);
+    if (rp.lines.size() == 3) {
+      const std::string top = line_text(rp.lines[0]);
+      const std::string mid = line_text(rp.lines[1]);
+      const std::string bot = line_text(rp.lines[2]);
+      CHECK(line_width(rp.lines[0]) == 20 && line_width(rp.lines[1]) == 20 && line_width(rp.lines[2]) == 20);
+      CHECK(top.rfind("\xE2\x94\x8C", 0) == 0 && top.size() >= 6);
+      CHECK(bot.rfind("\xE2\x94\x94", 0) == 0);
+      CHECK(mid.find("\xE2\x94\x82 hi") == 0);
+      CHECK(rp.lines[0].runs[0].style.fg.v == xterm_rgb(255, 0, 0));
+      CHECK(rp.lines[0].runs[0].style.bg.v == xterm_rgb(0, 0, 255));
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:4ch; margin-left:auto; margin-right:auto\">hi</div></body>", ps, 80);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) EXPECT_STR(line_text(rp.lines[0]), std::string(38, ' ') + "hi");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"box-sizing:border-box; width:6ch; padding:0 1ch; border:1px solid red\">ab</div></body>",
+        ps, 40);
+    CHECK(rp.lines.size() == 3);
+    if (rp.lines.size() == 3) {
+      CHECK(line_width(rp.lines[0]) == 6);
+      EXPECT_STR(line_text(rp.lines[1]), "\xE2\x94\x82 ab \xE2\x94\x82");
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css("<!doctype html><body><div style=\"height:2lh\">a<br>b<br>c</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 3);
+    if (rp.lines.size() == 3) {
+      EXPECT_STR(line_text(rp.lines[0]), "a");
+      EXPECT_STR(line_text(rp.lines[1]), "b");
+      EXPECT_STR(line_text(rp.lines[2]), "c");
+    }
+    const RenderedPage clipped = layout_css(
+        "<!doctype html><body><div style=\"height:2lh; overflow:hidden\">a<br>b<br>c</div></body>", ps, 40);
+    CHECK(clipped.lines.size() == 2);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css("<!doctype html><body><div style=\"min-height:3lh\">a</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 3);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css("<!doctype html><body><div style=\"max-height:1lh\">a<br>b</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 2);
+    const RenderedPage clipped = layout_css(
+        "<!doctype html><body><div style=\"max-height:1lh; overflow:hidden\">a<br>b</div></body>", ps, 40);
+    CHECK(clipped.lines.size() == 1);
+    if (!clipped.lines.empty()) EXPECT_STR(line_text(clipped.lines[0]), "a");
+    const RenderedPage shortr = layout_css(
+        "<!doctype html><body><div style=\"max-height:5lh\">x</div></body>", ps, 40);
+    CHECK(shortr.lines.size() == 1);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:5ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap\">abcdefghij</div></body>",
+        ps, 40);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) EXPECT_STR(line_text(rp.lines[0]), "abcd\xE2\x80\xA6");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><p>a<span style=\"visibility:hidden\">secret</span>b</p></body>", ps, 40);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) EXPECT_STR(line_text(rp.lines[0]), "a      b");
+    CHECK(line_with(rp, "secret") == -1);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css("<!doctype html><body><p style=\"opacity:0.3\">faded</p></body>", ps, 40);
+    const PageRun* f = find_run(rp, "faded");
+    CHECK(f && f->style.dim);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"position:relative; left:3ch; top:1lh\">rel</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 2);
+    if (rp.lines.size() == 2) {
+      EXPECT_STR(line_text(rp.lines[0]), "");
+      EXPECT_STR(line_text(rp.lines[1]), "   rel");
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"transform: translate(2ch, 1lh)\">tr</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 2);
+    if (rp.lines.size() == 2) EXPECT_STR(line_text(rp.lines[1]), "  tr");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><p style=\"text-decoration: line-through overline underline; text-transform: uppercase\">abc</p>"
+        "<p style=\"text-transform: capitalize\">hello world</p>"
+        "<p style=\"word-spacing: 2ch\">a b</p><p style=\"letter-spacing: 1ch\">abc</p>"
+        "<p style=\"line-height: 2\">L1<br>L2</p></body>",
+        ps, 40);
+    const PageRun* deco = find_run(rp, "ABC");
+    CHECK(deco && deco->style.strike && deco->style.overline && deco->style.underline);
+    CHECK(find_run(rp, "Hello World") != nullptr);
+    CHECK(find_run(rp, "a   b") != nullptr);
+    CHECK(find_run(rp, "a b c") != nullptr);
+    const int lh = line_with(rp, "L1");
+    CHECK(lh >= 0);
+    if (lh >= 0 && lh + 2 < static_cast<int>(rp.lines.size())) {
+      EXPECT_STR(line_text(rp.lines[static_cast<size_t>(lh + 1)]), "");
+      EXPECT_STR(line_text(rp.lines[static_cast<size_t>(lh + 2)]), "L2");
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><p style=\"white-space:pre-line\">a\nb   c</p>"
+        "<p style=\"width:10ch; text-align:justify\">aa bb cc dd ee ff gg hh</p></body>",
+        ps, 40);
+    const int pl = line_with(rp, "b c");
+    CHECK(pl >= 0);
+    if (pl > 0) EXPECT_STR(line_text(rp.lines[static_cast<size_t>(pl - 1)]), "a");
+    const int j = line_with(rp, "aa");
+    CHECK(j >= 0);
+    if (j >= 0 && j + 2 < static_cast<int>(rp.lines.size())) {
+      EXPECT_STR(line_text(rp.lines[static_cast<size_t>(j)]), "aa  bb  cc");
+      EXPECT_STR(line_text(rp.lines[static_cast<size_t>(j + 1)]), "dd  ee  ff");
+      EXPECT_STR(line_text(rp.lines[static_cast<size_t>(j + 2)]), "gg hh");
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"color:#00ff00; border:1px solid currentColor\">x</div></body>", ps, 20);
+    CHECK(rp.lines.size() == 3);
+    if (rp.lines.size() == 3) {
+      CHECK(rp.lines[0].runs[0].style.fg.v == xterm_rgb(0, 255, 0));
+      const PageRun* x = find_run(rp, "x");
+      CHECK(x && x->style.fg.v == xterm_rgb(0, 255, 0));
+    }
+  }
+  {
+    std::map<std::string, std::string> sheets;
+    sheets["http://e/a.css"] = "@import url('/b.css'); p { color: #ff0000; }";
+    sheets["http://e/b.css"] = "p { color: #0000ff; } span { color: #00ff00; }";
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><link rel=stylesheet href=/a.css><link rel=stylesheet media=print href=/print.css></head>"
+        "<body><p>x <span>y</span></p></body>",
+        ps, 40, 24, &sheets);
+    const PageRun* x = find_run(rp, "x");
+    const PageRun* y = find_run(rp, "y");
+    CHECK(x && x->style.fg.v == xterm_rgb(255, 0, 0));
+    CHECK(y && y->style.fg.v == xterm_rgb(0, 255, 0));
+  }
+  {
+    std::map<std::string, std::string> sheets;
+    sheets["http://e/b.css"] = "p { color: #0000ff; }";
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>@import url('/b.css'); p { color: #ff0000; }</style></head><body><p>x</p></body>",
+        ps, 40, 24, &sheets);
+    const PageRun* x = find_run(rp, "x");
+    CHECK(x && x->style.fg.v == xterm_rgb(255, 0, 0));
+  }
+  {
+    std::map<std::string, std::string> sheets;
+    sheets["http://e/b.css"] = "p { color: #0000ff; }";
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>@import url('/b.css') print; p { color: #ff0000; }</style></head><body><p>x</p></body>",
+        ps, 40, 24, &sheets);
+    const PageRun* x = find_run(rp, "x");
+    CHECK(x && x->style.fg.v == xterm_rgb(255, 0, 0));
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>p { color:#ff0000; & span { color:#0000ff; } "
+        "@media (max-width: 100000px) { font-weight: bold; } }</style></head>"
+        "<body><p>x <span>y</span></p></body>",
+        ps, 40);
+    const PageRun* x = find_run(rp, "x");
+    const PageRun* y = find_run(rp, "y");
+    CHECK(x && x->style.fg.v == xterm_rgb(255, 0, 0));
+    CHECK(x && x->style.bold);
+    CHECK(y && y->style.fg.v == xterm_rgb(0, 0, 255));
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"display:flex\"><div style=\"display:contents\">"
+        "<span>A</span><span>B</span></div></div></body>",
+        ps, 40);
+    CHECK(!rp.lines.empty() && line_text(rp.lines[0]) == "AB");
+  }
+}
+
+void test_css_pseudo_lists_forms() {
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>p::before { content: '[' attr(data-x) '] '; } p::after { content: '!'; }</style></head>"
+        "<body><p data-x=hi>body</p></body>",
+        ps, 40);
+    CHECK(!rp.lines.empty() && line_text(rp.lines[0]) == "[hi] body!");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>q { quotes: '<<' '>>'; } q::before { content: open-quote; } "
+        "q::after { content: close-quote; }</style></head><body><q>x</q></body>",
+        ps, 40);
+    CHECK(!rp.lines.empty() && line_text(rp.lines[0]) == "<<x>>");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>div::before { content: 'B'; } div::after { content: 'A'; }</style></head>"
+        "<body><div>X</div></body>",
+        ps, 40);
+    CHECK(!rp.lines.empty() && line_text(rp.lines[0]) == "BXA");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>body { counter-reset: sec; } h2 { counter-increment: sec; } "
+        "h2::before { content: counter(sec) '. '; }</style></head><body><h2>A</h2><h2>B</h2></body>",
+        ps, 40);
+    CHECK(line_with(rp, "1. A") >= 0);
+    CHECK(line_with(rp, "2. B") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>body { counter-reset: item 4; } span { counter-increment: item; } "
+        "span::before { content: '[' counter(item) '] '; }</style></head><body><span>x</span><span>y</span></body>",
+        ps, 40);
+    const int l = line_with(rp, "[5] x");
+    CHECK(l >= 0);
+    if (l >= 0) CHECK(line_text(rp.lines[static_cast<size_t>(l)]).find("[6] y") != std::string::npos);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><ol style=\"list-style-type: lower-alpha\"><li>a<li>b</ol></body>", ps, 40);
+    CHECK(rp.lines.size() >= 2);
+    if (rp.lines.size() >= 2) {
+      EXPECT_STR(trimmed(line_text(rp.lines[0])), "a. a");
+      EXPECT_STR(trimmed(line_text(rp.lines[1])), "b. b");
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><ol style=\"list-style-type: upper-roman\"><li>o</ol>"
+        "<ul style=\"list-style-type: square\"><li>x</ul></body>", ps, 40);
+    CHECK(line_with(rp, "I. o") >= 0);
+    const int sq = line_with(rp, "\xE2\x96\xAA x");
+    CHECK(sq >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><ol start=3><li>x</ol><ol><li value=5>x<li>y</ol></body>", ps, 40);
+    CHECK(line_with(rp, "3. x") >= 0);
+    CHECK(line_with(rp, "5. x") >= 0);
+    CHECK(line_with(rp, "6. y") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>li::marker { color: #ff0000; }</style></head><body><ul><li>x</ul></body>", ps, 40);
+    const PageRun* mk = find_run(rp, "\xE2\x80\xA2");
+    const PageRun* tx = find_run(rp, "x");
+    CHECK(mk && mk->style.fg.v == xterm_rgb(255, 0, 0));
+    CHECK(tx && tx->style.fg.v == -1);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>li::marker { content: '* '; }</style></head><body><ul><li>x</ul></body>", ps, 40);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) EXPECT_STR(trimmed(line_text(rp.lines[0])), "* x");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>ol { list-style-type: lower-alpha; } li::marker { list-style-type: upper-alpha; }"
+        "</style></head><body><ol><li>x</ol></body>",
+        ps, 40);
+    CHECK(line_with(rp, "A. x") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>input:checked + label { color: #ff0000; } input:placeholder-shown { color: #0000ff; }"
+        "</style></head><body><input type=checkbox checked id=c><label for=c>L</label><input placeholder=p></body>",
+        ps, 40);
+    const PageRun* l = find_run(rp, "L");
+    CHECK(l && l->style.fg.v == xterm_rgb(255, 0, 0));
+    bool blue_field = false;
+    for (const PageLine& line : rp.lines) {
+      for (const PageRun& run : line.runs) {
+        if (run.text.find('p') != std::string::npos && run.style.fg.v == xterm_rgb(0, 0, 255)) blue_field = true;
+      }
+    }
+    CHECK(blue_field);
+  }
+  {
+    PageState ps;
+    const std::string html =
+        "<!doctype html><head><style>div:focus-within { color: #ff0000; }</style></head><body><div><input name=a></div></body>";
+    {
+      const RenderedPage first = layout_css(html, ps, 40);
+      CHECK(ps.values.size() == 1);
+      (void)first;
+    }
+    ps.focus = 0;
+    const RenderedPage rp = layout_css(html, ps, 40);
+    bool red = false;
+    for (const PageLine& line : rp.lines) {
+      for (const PageRun& run : line.runs) {
+        if (run.style.fg.v == xterm_rgb(255, 0, 0)) red = true;
+      }
+    }
+    CHECK(red);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"display:table\"><div style=\"display:table-row\">"
+        "<div style=\"display:table-cell\">A</div><div style=\"display:table-cell\">B</div></div></div></body>",
+        ps, 40);
+    const int row = line_with(rp, "A");
+    CHECK(row >= 0 && line_with(rp, "B") == row);
+    if (row >= 0) {
+      const std::string t = line_text(rp.lines[static_cast<size_t>(row)]);
+      CHECK(t.find("A") != std::string::npos && t.find("B") != std::string::npos);
+      CHECK(t.find("AB") == std::string::npos);
+    }
+  }
+}
+
+void test_css_layout_extras() {
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>ul { padding-left:0; margin:0; } ul { list-style-position: inside; }"
+        "</style></head><body><ul><li>alpha beta</li></ul></body>",
+        ps, 40);
+    CHECK(rp.lines.size() >= 1);
+    if (!rp.lines.empty()) EXPECT_STR(trimmed(line_text(rp.lines[0])), "\xE2\x80\xA2 alpha beta");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"direction:rtl\">abc</div></body>", ps, 10);
+    CHECK(!rp.lines.empty() && line_text(rp.lines[0]) == "       abc");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"display:flex; direction:rtl; width:10ch\"><span>A</span><span>B</span></div></body>",
+        ps, 10);
+    CHECK(!rp.lines.empty() && line_text(rp.lines[0]) == "        BA");
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"display:grid; grid-auto-flow:column; width:6ch\">"
+        "<span style=\"width:2ch\">A</span><span style=\"width:2ch\">B</span><span style=\"width:2ch\">C</span></div></body>",
+        ps, 6);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) CHECK(line_text(rp.lines[0]).find("A") != std::string::npos);
+    if (!rp.lines.empty()) {
+      const std::string t = line_text(rp.lines[0]);
+      CHECK(t.find("A") != std::string::npos && t.find("B") != std::string::npos && t.find("C") != std::string::npos);
+      CHECK(t.find("A") < t.find("B") && t.find("B") < t.find("C"));
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"display:grid; grid-auto-flow:column; grid-template-rows:1lh 1lh; width:6ch\">"
+        "<span>A</span><span>B</span><span>C</span></div></body>",
+        ps, 6);
+    CHECK(rp.lines.size() >= 2);
+    if (rp.lines.size() >= 2) {
+      const std::string r0 = line_text(rp.lines[0]);
+      const std::string r1 = line_text(rp.lines[1]);
+      CHECK(r0.find("A") != std::string::npos && r0.find("C") != std::string::npos);
+      CHECK(r1.find("B") != std::string::npos);
+      CHECK(r0.find("A") < r0.find("C"));
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:10ch; aspect-ratio:1/1; background-color:red\">x</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 5);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"height:4lh; aspect-ratio:2/1; background-color:red\">x</div></body>", ps, 40);
+    // 4 lines * 16 px = 64 px tall -> ratio 2/1 -> 128 px wide -> 16 cells.
+    CHECK(!rp.lines.empty() && line_width(rp.lines[0]) == 16);
+  }
+  {
+    // Inline content before a following block is flushed, not dropped.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><p>before</p><img src=\"/missing.png\" alt=\"alt mid\"><p>after</p></body>", ps, 40);
+    CHECK(line_with(rp, "[alt mid]") >= 0);
+  }
+}
+
+void test_css_and_image_regressions() {
+  {
+    // font-size emphasis: >=1.25em is bold, >=1.75em is bold + uppercase.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><p style=\"font-size:20px\">big</p>"
+        "<p style=\"font-size:32px\">huge</p><p>plain</p></body>", ps, 40);
+    const PageRun* big = find_run(rp, "big");
+    const PageRun* huge = find_run(rp, "HUGE");
+    const PageRun* plain = find_run(rp, "plain");
+    CHECK(big && big->style.bold);
+    CHECK(huge && huge->style.bold);
+    CHECK(plain && !plain->style.bold);
+  }
+  {
+    // Single-line inline-block boxes stay in the inline flow; boxes with
+    // borders stack their border rows and keep background/border styling.
+    PageState ps;
+    const RenderedPage inlinebox = layout_css(
+        "<!doctype html><body><p>x <span style=\"display:inline-block; background-color:#0000ff; padding:0 1ch\">A</span> y</p></body>",
+        ps, 40);
+    CHECK(!inlinebox.lines.empty());
+    if (!inlinebox.lines.empty()) {
+      EXPECT_STR(line_text(inlinebox.lines[0]), "x  A  y");
+      const PageRun* a = find_run(inlinebox, "A");
+      CHECK(a && a->style.bg.v == xterm_rgb(0, 0, 255));
+    }
+    const RenderedPage bordered = layout_css(
+        "<!doctype html><body><span style=\"display:inline-block; border:1px solid #ff0000; padding:0 1ch; width:5ch; background-color:#0000ff\">A</span></body>",
+        ps, 40);
+    CHECK(bordered.lines.size() == 3);
+    if (bordered.lines.size() == 3) {
+      CHECK(line_width(bordered.lines[0]) == 9);
+      CHECK(bordered.lines[0].runs[0].style.fg.v == xterm_rgb(255, 0, 0));
+      CHECK(bordered.lines[0].runs[0].style.bg.v == xterm_rgb(0, 0, 255));
+      const std::string mid = line_text(bordered.lines[1]);
+      CHECK(mid.find('A') != std::string::npos);
+      const PageRun* a = find_run(bordered, "A");
+      CHECK(a && a->style.bg.v == xterm_rgb(0, 0, 255));
+    }
+  }
+  {
+    // Table width, background and border wrap the table grid box.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><table style=\"width:20ch; background-color:#0000ff; border:1px solid #ff0000\">"
+        "<tr><td>A</td><td>B</td></tr></table></body>", ps, 40);
+    CHECK(rp.lines.size() >= 3);
+    if (!rp.lines.empty()) {
+      CHECK(line_width(rp.lines[0]) == 22);
+      CHECK(rp.lines[0].runs[0].style.fg.v == xterm_rgb(255, 0, 0));
+      CHECK(rp.lines[0].runs[0].style.bg.v == xterm_rgb(0, 0, 255));
+    }
+    const int row = line_with(rp, "A");
+    CHECK(row >= 0 && line_with(rp, "B") == row);
+    const PageRun* a = find_run(rp, "A");
+    CHECK(a && a->style.bg.v == xterm_rgb(0, 0, 255));
+  }
+  {
+    // CSS border-spacing widens the gap between table columns.
+    auto b_col = [](const std::string& spacing) {
+      PageState ps;
+      const RenderedPage rp = layout_css(
+          "<!doctype html><body><table style=\"border-spacing:" + spacing + "\"><tr><td>A</td><td>B</td></tr></table></body>",
+          ps, 60);
+      const int l = line_with(rp, "B");
+      if (l < 0) return -1;
+      const std::string t = line_text(rp.lines[static_cast<size_t>(l)]);
+      return static_cast<int>(t.find('B')) - static_cast<int>(t.find('A'));
+    };
+    const int d0 = b_col("0");
+    const int d4 = b_col("4ch");
+    CHECK(d0 > 0 && d4 > d0 + 2);
+    PageState ps;
+    const RenderedPage inherited = layout_css(
+        "<!doctype html><body><div style=\"border-spacing:4ch\"><table><tr><td>A</td><td>B</td></tr></table></div></body>",
+        ps, 60);
+    const int li = line_with(inherited, "B");
+    const int d_inherited = li < 0 ? -1 : [&]() {
+      const std::string t = line_text(inherited.lines[static_cast<size_t>(li)]);
+      return static_cast<int>(t.find('B')) - static_cast<int>(t.find('A'));
+    }();
+    CHECK(d0 > 0 && d_inherited > d0 + 2);
+  }
+  {
+    // Static left has no effect; relative left still offsets the box.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"left:3ch\">x</div><div style=\"position:relative; left:3ch\">y</div></body>",
+        ps, 40);
+    const int lx = line_with(rp, "x");
+    const int ly = line_with(rp, "y");
+    CHECK(lx >= 0 && ly >= 0);
+    if (lx >= 0 && ly >= 0) {
+      EXPECT_STR(line_text(rp.lines[static_cast<size_t>(lx)]), "x");
+      EXPECT_STR(line_text(rp.lines[static_cast<size_t>(ly)]), "   y");
+    }
+  }
+  {
+    // Custom property initial suppresses inheritance; revert-layer restores
+    // the previous layer; an empty var() substitution behaves as unset.
+    auto p_color = [](const std::string& html) {
+      PageState ps;
+      const RenderedPage r = layout_css(html, ps, 60);
+      const PageRun* t = find_run(r, "c");
+      return t != nullptr ? t->style.fg.v : -99;
+    };
+    CHECK(p_color("<!doctype html><body><div style=\"--x:#ff0000\"><span style=\"--x:initial; color:var(--x, #00ff00)\">c</span></div></body>") ==
+          xterm_rgb(0, 255, 0));
+    CHECK(p_color("<!doctype html><head><style>@layer a { p { --c:#ff0000; } } @layer b { p { --c:revert-layer; color:var(--c); } }"
+                  "</style></head><body><p>c</p></body>") == xterm_rgb(255, 0, 0));
+    CHECK(p_color("<!doctype html><head><style>p { color:#0000ff; }</style></head>"
+                  "<body><p style=\"--x: ; color:var(--x)\">c</p></body>") == -1);
+    PageState ps_pr;
+    const RenderedPage pr = layout_css(
+        "<!doctype html><head><style>@layer a { p::before { content:\"A\"; color:#ff0000; } } "
+        "@layer b { p::before { content:revert-layer; color:revert-layer; } }</style></head>"
+        "<body><p>x</p></body>", ps_pr, 40);
+    const PageRun* before = find_run(pr, "A");
+    CHECK(before != nullptr && before->style.fg.v == xterm_rgb(255, 0, 0));
+  }
+  {
+    // An empty inline-block with an explicit width still takes inline space.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body>x<span style=\"display:inline-block; width:4ch\"></span>y</body>", ps, 40);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) {
+      const std::string t = line_text(rp.lines[0]);
+      CHECK(t.find('x') == 0 && t.find('y') == 5);
+    }
+  }
+  {
+    // Huge nth-child values do not overflow; deeply nested at-rules stop safely.
+    PageState ps;
+    const RenderedPage nth = layout_css(
+        "<!doctype html><head><style>p:nth-child(99999999999999999999999999) { color:#ff0000; }</style></head>"
+        "<body><p>x</p></body>", ps, 40);
+    const PageRun* x = find_run(nth, "x");
+    CHECK(x && x->style.fg.v == -1);
+    std::string css;
+    for (int i = 0; i < 100; ++i) css += "@media all {";
+    css += "p { color:#ff0000; }";
+    for (int i = 0; i < 100; ++i) css += "}";
+    const RenderedPage deep = layout_css("<!doctype html><head><style>" + css + "</style></head><body><p>x</p></body>", ps, 40);
+    CHECK(find_run(deep, "x") != nullptr);
+  }
+  {
+    // minmax(5ch, 1fr) keeps its minimum width and shares the rest as fr.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"display:grid; width:8ch; grid-template-columns:minmax(5ch,1fr) 1fr\">"
+        "<span>A</span><span>B</span></div></body>", ps, 8);
+    CHECK(!rp.lines.empty() && line_text(rp.lines[0]) == "A    B");
+  }
+  {
+    // Quadrant art picks two colours: blue diagonal ink over red background.
+    image::Image img;
+    img.width = 2;
+    img.height = 2;
+    img.rgba = {255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255};
+    image::ArtSpec sp;
+    sp.max_cols = 80;
+    sp.cell_w = 2;
+    sp.cell_h = 2;
+    const image::Art art = image::render_ascii(img, sp);
+    CHECK(art.cols == 1 && art.rows == 1);
+    if (!art.empty()) {
+      CHECK(art.at(0, 0).ch == U'\x259E');
+      CHECK(art.at(0, 0).fg == art_rgb(0, 0, 255));
+      CHECK(art.at(0, 0).bg == art_rgb(255, 0, 0));
+    }
   }
 }
 
@@ -3559,6 +4461,12 @@ int main() {
   test_layout_png_img();
   test_layout_remote_images();
   test_fuzz();
+  test_css_selectors_advanced();
+  test_css_layout_flex_grid();
+  test_css_boxes_text_visual();
+  test_css_pseudo_lists_forms();
+  test_css_layout_extras();
+  test_css_and_image_regressions();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

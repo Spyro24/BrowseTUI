@@ -32,6 +32,12 @@ add_executable(btui
   src/html/parser.cpp
   src/html/text.cpp
   src/html/style.cpp
+  src/html/css_base.cpp
+  src/html/css_shorthand.cpp
+  src/html/css_longhand.cpp
+  src/html/css_props.cpp
+  src/html/css_selectors.cpp
+  src/html/css_parse.cpp
   src/html/layout.cpp
   src/html/page.cpp
   src/xml/xml.cpp
@@ -76,6 +82,12 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
     src/html/parser.cpp
     src/html/text.cpp
     src/html/style.cpp
+    src/html/css_base.cpp
+    src/html/css_shorthand.cpp
+    src/html/css_longhand.cpp
+    src/html/css_props.cpp
+    src/html/css_selectors.cpp
+    src/html/css_parse.cpp
     src/html/layout.cpp
     src/html/page.cpp
     src/term/screen.cpp
@@ -106,6 +118,12 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
     src/html/parser.cpp
     src/html/text.cpp
     src/html/style.cpp
+    src/html/css_base.cpp
+    src/html/css_shorthand.cpp
+    src/html/css_longhand.cpp
+    src/html/css_props.cpp
+    src/html/css_selectors.cpp
+    src/html/css_parse.cpp
     src/html/page.cpp
     src/net/url.cpp
     src/xml/xml.cpp

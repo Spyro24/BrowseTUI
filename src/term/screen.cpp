@@ -204,6 +204,8 @@ void append_style(std::string& out, const Style& st) {
   if (st.dim) out += ";2";
   if (st.underline) out += ";4";
   if (st.reverse) out += ";7";
+  if (st.strike) out += ";9";
+  if (st.overline) out += ";53";
   if (st.fg.v >= 0) {
     out += ";38;5;";
     out += std::to_string(st.fg.v);

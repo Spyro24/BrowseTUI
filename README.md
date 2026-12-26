@@ -11,25 +11,39 @@ gzip/deflate, timeouts and size caps) and renders HTML through its own CSS
 and layout engines: charset detection (HTTP header, BOM, `<meta charset>`,
 windows-1252 fallback), HTML entities, a WHATWG tokenizer and full WHATWG
 tree construction (the html5lib tree-construction suite passes: 1792/1792
-tests, 3549/3549 runs). The CSS subset covers the UA sheet, `<style>` sheets
-and inline `style` attributes with type/class/id/attribute/compound,
-descendant, child and comma selectors, specificity and order; display,
-visibility, colours, bold/italic/underline, alignment, white-space, indents
-and margins. Layout produces styled runs with word wrap, centred/right
-alignment, indents, list markers, tables with aligned columns, preformatted
-blocks and inline SVG art blocks. Links are clickable (absolute, relative,
+tests, 3549/3549 runs). The CSS engine covers the UA sheet, `<style>` and
+linked external stylesheets (including recursive `@import`), inline styles,
+`@media` queries, `@supports`, cascade layers and nesting, custom properties
+and `var()`, the selector language (type/class/id/attribute operators,
+combinators, structural and form-state pseudo-classes, `:is()`, `:where()`,
+`:not()`, `:has()`, `::before`, `::after`, `::marker`), specificity,
+importance, CSS-wide keywords, colours, `calc()`/`min()`/`max()`/`clamp()`,
+logical properties, typography (font-size mapping, font shorthand,
+line-height, spacing, transforms, decorations), boxes (width/height/min/max,
+aspect-ratio, margins, padding, borders, background-colour fills,
+box-sizing, overflow clipping and ellipsis, visibility, opacity), lists and
+counters, flex and grid layout (tracks, `fr`, `minmax()`, `repeat()`, areas,
+auto-flow row/column, dense packing), tables, relative offsets, direction
+`rtl` and translate transforms. Layout produces styled runs with word wrap,
+centred/right/justified alignment, indents, box-drawing borders, list
+markers, flex/grid boxes, tables with aligned columns, preformatted blocks
+and inline SVG art blocks. Links are clickable (absolute, relative,
 `javascript:` links ignored) and form controls are live widgets: text,
 password, textarea, checkbox, radio, select, submit, reset, button and
 hidden inputs, driven by mouse or keyboard (Tab, typing, Enter), submitted
-as GET query strings or urlencoded POST bodies. Scripts do not run yet, and
-external stylesheets are not fetched. SVGs (standalone `image/svg+xml` pages
-and inline `<svg>`) are rendered as text-symbol art: braille cells and full
-blocks for shapes, with `<text>` overlaid as literal characters. PNG and GIF
-images (standalone `image/png` / `image/gif` responses and inline `data:`
-`<img>`) are decoded by btui's own decoders and drawn as character art: each
-cell is a glyph from a luminance ramp (`@%#*+=-:. `, dark to light) in the
-image's colour over the terminal background. Images take their real pixel size
-(one image pixel is one screen pixel): the natural grid is
+as GET query strings or urlencoded POST bodies. Scripts do not run yet; floats,
+absolute/fixed/sticky positioning, multicol, subgrid, animations, table
+caption-side/empty-cells and full bidi/writing-mode layout are still open.
+SVGs (standalone `image/svg+xml` pages and inline `<svg>`) are rendered as
+text-symbol art: braille cells and full blocks for shapes, with `<text>`
+overlaid as literal characters. PNG and GIF images (standalone `image/png` /
+`image/gif` responses and inline `data:` `<img>`) are decoded by btui's own
+decoders and drawn as block character art: each cell samples a 2x2 pixel block
+and picks the best two-colour split, drawing it with a Unicode quadrant block
+glyph where the foreground colour paints the set sub-cells and the background
+colour paints the remaining sub-cells (up to four colour samples per cell;
+transparent sub-cells keep the default background). Images take their real
+pixel size (one image pixel is one screen pixel): the natural grid is
 `ceil(px / cell)` cells with a character cell of 8 × 18 screen pixels by
 default, shrunk proportionally only when wider than the available page width.
 HTML `width`/`height` attributes set the display size in CSS pixels (a missing
@@ -171,8 +185,8 @@ an error page. Back/forward reuse the stored document without refetching
   switch POST to GET for 303/301/302 and keep the body for 307/308. Reset
   restores the page's original values.
 - **Not yet:** no cookies (so login sessions cannot persist), no external
-  stylesheets, no scripts, no `multipart/form-data` or file uploads, no
-  keyboard link focus yet.
+  scripts, no `multipart/form-data` or file uploads, no keyboard link focus
+  yet.
 
 ## Page cursor, mouse and input capture
 
@@ -226,8 +240,10 @@ python3 tests/http_real.py ./build/btui           # 13 public HTTPS sites, needs
 - `tests/unit_html.cpp` — HTML engine unit and fuzz checks: entities, charset
 decoding (UTF-8, UTF-16, 26 single-byte encodings), charset sniffing,
 tokenizer states, tree builder, text extraction, XML parser, SVG
-text-symbol renderer, page sniffing, CSS colours/declarations/selectors and
-cascade, layout (styled runs, wrap, alignment, indents, lists, tables,
+text-symbol renderer, page sniffing, CSS colours/declarations/selectors,
+cascade/layers/custom properties/at-rules and nesting, layout (boxes, borders,
+overflow, flex, grid, pseudo-elements, counters, lists, tables, transforms,
+text visual properties, external/imported stylesheets, state pseudo-classes,
 resolved links, form controls, state, focus caret, hidden inputs), and random
 malformed-input fuzzing with invariants.
 - `tests/html5lib_runner.cpp` runs the vendored official html5lib

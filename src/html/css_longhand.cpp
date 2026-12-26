@@ -1,0 +1,1178 @@
+#include "html/style_internal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace btui::html::detail {
+
+namespace {
+
+bool parse_plain_number(std::string_view t, double& v) {
+  t = trim_sv(t);
+  if (t.empty()) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (t[i] == '+' || t[i] == '-') {
+    neg = t[i] == '-';
+    ++i;
+  }
+  bool digits = false;
+  double whole = 0.0;
+  while (i < t.size() && is_digit(t[i])) {
+    whole = whole * 10.0 + static_cast<double>(t[i] - '0');
+    digits = true;
+    ++i;
+  }
+  double frac = 0.0;
+  double scale = 0.1;
+  if (i < t.size() && t[i] == '.') {
+    ++i;
+    while (i < t.size() && is_digit(t[i])) {
+      frac += static_cast<double>(t[i] - '0') * scale;
+      scale *= 0.1;
+      digits = true;
+      ++i;
+    }
+  }
+  if (!digits || i != t.size()) return false;
+  v = whole + frac;
+  if (neg) v = -v;
+  return true;
+}
+
+bool parse_integer(std::string_view t, int& out) {
+  double d = 0;
+  if (!parse_plain_number(t, d)) return false;
+  out = static_cast<int>(std::lround(d));
+  return true;
+}
+
+size_t find_top_comma(std::string_view s) {
+  int paren = 0;
+  char quote = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (quote != 0) {
+      if (c == '\\') { ++i; continue; }
+      if (c == quote) quote = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') quote = c;
+    else if (c == '(') ++paren;
+    else if (c == ')' && paren > 0) --paren;
+    else if (c == ',' && paren == 0) return i;
+  }
+  return std::string_view::npos;
+}
+
+bool parse_simple_track(std::string_view tok, bool horizontal, const PropEnv& env, const ComputedStyle& st,
+                        GridTrack& out) {
+  const std::string lo = lower_str(tok);
+  if (lo == "auto" || lo == "min-content" || lo == "max-content" || lo == "fit-content") {
+    out.kind = GridTrack::Kind::Auto;
+    return true;
+  }
+  if (lo.size() >= 3 && lo.compare(lo.size() - 2, 2, "fr") == 0) {
+    double n = 0;
+    if (!parse_plain_number(tok.substr(0, tok.size() - 2), n) || n < 0) return false;
+    out.kind = GridTrack::Kind::Fraction;
+    out.value = n;
+    return true;
+  }
+  if (!lo.empty() && lo.back() == '%') {
+    double n = 0;
+    if (!parse_plain_number(tok.substr(0, tok.size() - 1), n) || n < 0) return false;
+    out.kind = GridTrack::Kind::Percent;
+    out.value = n;
+    return true;
+  }
+  const auto cells = len_cells(tok, !horizontal, env, st, false);
+  if (!cells) return false;
+  out.kind = GridTrack::Kind::Fixed;
+  out.value = static_cast<double>(*cells);
+  return true;
+}
+
+bool parse_grid_track_token(std::string_view tok, bool horizontal, const PropEnv& env, const ComputedStyle& st,
+                            GridTrack& out) {
+  tok = trim_sv(tok);
+  const std::string lo = lower_str(tok);
+  if (lo.rfind("minmax(", 0) == 0 && lo.back() == ')') {
+    const std::string_view inner = trim_sv(tok.substr(7, tok.size() - 8));
+    const size_t comma = find_top_comma(inner);
+    if (comma == std::string_view::npos) return false;
+    GridTrack mn, mx;
+    if (!parse_simple_track(trim_sv(inner.substr(0, comma)), horizontal, env, st, mn)) return false;
+    if (!parse_simple_track(trim_sv(inner.substr(comma + 1)), horizontal, env, st, mx)) return false;
+    out.kind = GridTrack::Kind::MinMax;
+    out.min_kind = mn.kind;
+    out.min_value = mn.value;
+    out.max_kind = mx.kind;
+    out.max_value = mx.value;
+    return true;
+  }
+  return parse_simple_track(tok, horizontal, env, st, out);
+}
+
+void parse_grid_template(std::string_view value, bool horizontal, const PropEnv& env, const ComputedStyle& st,
+                         GridTemplate& out) {
+  out = GridTemplate{};
+  const std::string_view v = trim_sv(value);
+  const std::string lo = lower_str(v);
+  if (v.empty() || lo == "none") return;
+  out.none = false;
+  std::vector<GridTrack> pattern;
+  bool auto_repeat = false;
+  auto append_tracks = [&](std::string_view list, std::vector<GridTrack>& dst) {
+    for (const std::string_view tok : split_top_level_ws(list)) {
+      if (tok.empty()) continue;
+      if (tok.front() == '[' && tok.back() == ']') continue;  // line names
+      GridTrack tr;
+      if (parse_grid_track_token(tok, horizontal, env, st, tr)) dst.push_back(tr);
+    }
+  };
+  for (const std::string_view tok : split_top_level_ws(v)) {
+    const std::string tlo = lower_str(tok);
+    if (tlo.rfind("repeat(", 0) == 0 && tlo.back() == ')') {
+      const std::string_view inner = trim_sv(tok.substr(7, tok.size() - 8));
+      const size_t comma = find_top_comma(inner);
+      if (comma == std::string_view::npos) continue;
+      const std::string_view count_sv = trim_sv(inner.substr(0, comma));
+      const std::string_view list_sv = inner.substr(comma + 1);
+      const std::string clo = lower_str(count_sv);
+      std::vector<GridTrack> sub;
+      append_tracks(list_sv, sub);
+      if (sub.empty()) continue;
+      if (clo == "auto-fill" || clo == "auto-fit") {
+        auto_repeat = true;
+        if (clo == "auto-fit") out.auto_fit = true;
+        else out.auto_fill = true;
+        pattern = sub;
+        continue;
+      }
+      int n = 0;
+      if (!parse_integer(count_sv, n) || n < 1) continue;
+      n = std::min(n, 64);
+      for (int k = 0; k < n && out.tracks.size() < 128; ++k) {
+        for (const GridTrack& tr : sub) {
+          if (out.tracks.size() < 128) out.tracks.push_back(tr);
+        }
+      }
+      continue;
+    }
+    if (tok.front() == '[' && tok.back() == ']') continue;
+    GridTrack tr;
+    if (parse_grid_track_token(tok, horizontal, env, st, tr)) {
+      if (out.tracks.size() < 128) out.tracks.push_back(tr);
+    }
+  }
+  if (auto_repeat && !pattern.empty()) {
+    out.auto_fill = out.auto_fill || !out.auto_fit;
+    out.tracks = pattern;
+  }
+}
+
+void parse_grid_areas(std::string_view value, std::map<std::string, GridArea>& areas) {
+  areas.clear();
+  int row = 0;
+  size_t i = 0;
+  while (i < value.size()) {
+    while (i < value.size() && is_ws(value[i])) ++i;
+    if (i >= value.size()) break;
+    if (value[i] != '"' && value[i] != '\'') { ++i; continue; }
+    const char q = value[i++];
+    std::string row_text;
+    while (i < value.size() && value[i] != q) {
+      if (value[i] == '\\' && i + 1 < value.size()) {
+        row_text.push_back(value[i + 1]);
+        i += 2;
+        continue;
+      }
+      row_text.push_back(value[i++]);
+    }
+    if (i < value.size()) ++i;
+    int col = 0;
+    for (const std::string_view cell : split_top_level_ws(row_text)) {
+      bool dots = true;
+      for (char c : cell) {
+        if (c != '.' && c != 'x' && c != 'X') { dots = false; break; }
+      }
+      if (dots) {
+        ++col;
+        continue;
+      }
+      const std::string name(cell);
+      auto it = areas.find(name);
+      if (it == areas.end()) {
+        GridArea a;
+        a.row_start = row + 1;
+        a.row_end = row + 2;
+        a.col_start = col + 1;
+        a.col_end = col + 2;
+        areas.emplace(name, a);
+      } else {
+        it->second.row_end = std::max(it->second.row_end, row + 2);
+        it->second.col_end = std::max(it->second.col_end, col + 2);
+      }
+      ++col;
+    }
+    ++row;
+  }
+}
+
+bool parse_quoted_list(std::string_view value, std::vector<std::string>& out) {
+  out.clear();
+  size_t i = 0;
+  bool any = false;
+  while (i < value.size()) {
+    while (i < value.size() && is_ws(value[i])) ++i;
+    if (i >= value.size()) break;
+    const char c = value[i];
+    if (c != '"' && c != '\'') return false;
+    ++i;
+    std::string item;
+    while (i < value.size() && value[i] != c) {
+      if (value[i] == '\\' && i + 1 < value.size()) {
+        item.push_back(value[i + 1]);
+        i += 2;
+        continue;
+      }
+      item.push_back(value[i++]);
+    }
+    if (i >= value.size()) return false;
+    ++i;
+    out.push_back(std::move(item));
+    any = true;
+  }
+  return any;
+}
+
+void parse_counter_ops(std::string_view value, int default_val, std::vector<CounterOp>& out) {
+  out.clear();
+  if (ieq(trim_sv(value), "none")) return;
+  const auto toks = split_top_level_ws(value);
+  size_t i = 0;
+  while (i < toks.size()) {
+    const std::string name(toks[i]);
+    if (name.empty() || is_digit(name[0]) || name[0] == '-' || name[0] == '+') { ++i; continue; }
+    ++i;
+    int val = default_val;
+    if (i < toks.size()) {
+      int parsed = 0;
+      if (parse_integer(toks[i], parsed)) {
+        val = parsed;
+        ++i;
+      }
+    }
+    out.push_back(CounterOp{name, val});
+  }
+}
+
+bool parse_grid_line(std::string_view value, GridLine& out) {
+  const auto toks = split_top_level_ws(value);
+  if (toks.empty()) return false;
+  const std::string first = lower_str(toks[0]);
+  if (first == "auto") {
+    out = GridLine{};
+    return true;
+  }
+  if (first == "span") {
+    int n = 1;
+    if (toks.size() > 1) parse_integer(toks[1], n);
+    if (n < 1) n = 1;
+    out.kind = GridLine::Kind::Span;
+    out.value = n;
+    return true;
+  }
+  int line = 0;
+  if (parse_integer(toks[0], line) && line != 0) {
+    out.kind = GridLine::Kind::Line;
+    out.value = line;
+    return true;
+  }
+  out = GridLine{};
+  return true;
+}
+
+void apply_transform(ComputedStyle& st, std::string_view value, const PropEnv& env) {
+  const std::string lo = lower_str(trim_sv(value));
+  if (lo == "none") {
+    st.translate_x = 0;
+    st.translate_y = 0;
+    return;
+  }
+  size_t i = 0;
+  while (i < value.size()) {
+    while (i < value.size() && (is_ws(value[i]) || value[i] == ',')) ++i;
+    if (i >= value.size()) break;
+    std::string fn;
+    if (!read_css_ident(value, i, fn)) {
+      ++i;
+      continue;
+    }
+    while (i < value.size() && is_ws(value[i])) ++i;
+    if (i >= value.size() || value[i] != '(') continue;
+    ++i;
+    const size_t start = i;
+    int paren = 1;
+    char quote = 0;
+    while (i < value.size() && paren > 0) {
+      const char c = value[i];
+      if (quote != 0) {
+        if (c == '\\') ++i;
+        else if (c == quote) quote = 0;
+      } else if (c == '"' || c == '\'') {
+        quote = c;
+      } else if (c == '(') {
+        ++paren;
+      } else if (c == ')') {
+        --paren;
+        if (paren == 0) break;
+      }
+      ++i;
+    }
+    const std::string_view inner = value.substr(start, i - start);
+    if (i < value.size()) ++i;
+    const std::string fname = lower_str(fn);
+    if (fname != "translate" && fname != "translatex" && fname != "translatey" && fname != "translate3d") continue;
+    auto args = split_top_level(inner, ',');
+    if (args.size() == 1 && fname != "translatex" && fname != "translatey") {
+      const auto wsargs = split_top_level_ws(inner);
+      if (wsargs.size() > 1) args.assign(wsargs.begin(), wsargs.end());
+    }
+    auto get_x = [&](size_t idx) {
+      if (idx >= args.size()) return;
+      const auto c = len_cells(trim_sv(args[idx]), false, env, st, true);
+      if (c) st.translate_x += *c;
+    };
+    auto get_y = [&](size_t idx) {
+      if (idx >= args.size()) return;
+      const auto c = len_cells(trim_sv(args[idx]), true, env, st, true);
+      if (c) st.translate_y += *c;
+    };
+    if (fname == "translatex") get_x(0);
+    else if (fname == "translatey") get_y(0);
+    else {
+      get_x(0);
+      if (args.size() > 1) get_y(1);
+    }
+  }
+}
+
+}  // namespace
+
+bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view value, const PropEnv& env) {
+  const std::string n = normalize_property(name);
+  const std::string_view v = trim_sv(value);
+  if (v.empty()) return false;
+  const std::string lo = lower_str(v);
+
+  auto color_of = [&](term::Color current) -> std::optional<term::Color> { return resolve_color(v, env, current); };
+  auto set_border_side = [&](BorderSide& side, std::string_view which) -> bool {
+    if (which == "width") {
+      double px = 0;
+      if (lo == "thin") px = 1;
+      else if (lo == "medium") px = 3;
+      else if (lo == "thick") px = 5;
+      else {
+        const auto lpx = eval_length_px(v, static_cast<double>(st.font_size_px), 0.0, env.viewport_w_px, env.viewport_h_px);
+        if (!lpx) return false;
+        px = *lpx;
+      }
+      side.width = px > 0.0 ? 1 : 0;  // terminal mapping: any positive width draws one cell
+      return true;
+    }
+    if (which == "style") {
+      BorderStyle bs = BorderStyle::None;
+      if (lo == "none") bs = BorderStyle::None;
+      else if (lo == "hidden") bs = BorderStyle::Hidden;
+      else if (lo == "solid") bs = BorderStyle::Solid;
+      else if (lo == "dashed") bs = BorderStyle::Dashed;
+      else if (lo == "dotted") bs = BorderStyle::Dotted;
+      else if (lo == "double") bs = BorderStyle::Double;
+      else if (lo == "groove") bs = BorderStyle::Groove;
+      else if (lo == "ridge") bs = BorderStyle::Ridge;
+      else if (lo == "inset") bs = BorderStyle::Inset;
+      else if (lo == "outset") bs = BorderStyle::Outset;
+      else return false;
+      side.style = bs;
+      return true;
+    }
+    if (which == "color") {
+      if (ieq(v, "currentcolor")) {
+        side.current_color = true;
+        return true;
+      }
+      const auto c = color_of(st.fg);
+      if (!c) return false;
+      side.current_color = false;
+      side.color = *c;
+      return true;
+    }
+    return false;
+  };
+
+  if (n == "display") {
+    if (lo == "none") st.display = Display::None;
+    else if (lo == "block") st.display = Display::Block;
+    else if (lo == "inline") st.display = Display::Inline;
+    else if (lo == "inline-block") st.display = Display::InlineBlock;
+    else if (lo == "list-item") st.display = Display::ListItem;
+    else if (lo == "flex" || lo == "-webkit-box" || lo == "-ms-flexbox") st.display = Display::Flex;
+    else if (lo == "inline-flex") st.display = Display::InlineFlex;
+    else if (lo == "grid" || lo == "inline-grid") st.display = lo == "grid" ? Display::Grid : Display::InlineGrid;
+    else if (lo == "table" || lo == "inline-table") st.display = Display::Table;
+    else if (lo == "table-row-group" || lo == "table-header-group" || lo == "table-footer-group")
+      st.display = Display::TableRowGroup;
+    else if (lo == "table-row") st.display = Display::TableRow;
+    else if (lo == "table-cell") st.display = Display::TableCell;
+    else if (lo == "table-caption") st.display = Display::TableCaption;
+    else if (lo == "flow-root") st.display = Display::FlowRoot;
+    else if (lo == "contents") st.display = Display::Contents;
+    else if (lo == "ruby" || lo == "ruby-base" || lo == "ruby-text" || lo == "ruby-base-container" ||
+             lo == "ruby-text-container") st.display = Display::Inline;
+    else if (lo == "math") st.display = Display::InlineBlock;
+    else if (lo == "block flow-root" || lo == "flow-root block") st.display = Display::FlowRoot;
+    else if (lo.find("flex") != std::string::npos) st.display = Display::Flex;
+    else if (lo.find("grid") != std::string::npos) st.display = Display::Grid;
+    else if (lo.find("list-item") != std::string::npos) st.display = Display::ListItem;
+    else if (lo.find("inline") != std::string::npos) st.display = Display::Inline;
+    else if (lo.find("block") != std::string::npos) st.display = Display::Block;
+    else return false;
+    return true;
+  }
+  if (n == "visibility") {
+    if (lo == "visible") st.visible = true;
+    else if (lo == "hidden" || lo == "collapse") st.visible = false;
+    else return false;
+    return true;
+  }
+  if (n == "opacity") {
+    double val = 0;
+    if (!parse_plain_number(v, val) && !(v.back() == '%' && parse_plain_number(v.substr(0, v.size() - 1), val))) {
+      return false;
+    }
+    val = std::clamp(val, 0.0, 1.0);
+    if (val <= 0.0) st.visible = false;
+    if (val < 0.5) st.dim = true;
+    else st.dim = false;
+    return true;
+  }
+  if (n == "position") {
+    if (lo == "static") st.position = Position::Static;
+    else if (lo == "relative") st.position = Position::Relative;
+    else if (lo == "absolute") st.position = Position::Absolute;
+    else if (lo == "fixed") st.position = Position::Fixed;
+    else if (lo == "sticky" || lo == "-webkit-sticky") st.position = Position::Sticky;
+    else return false;
+    return true;
+  }
+  if (n == "top" || n == "right" || n == "bottom" || n == "left") {
+    bool& has = n == "top" ? st.has_top : n == "right" ? st.has_right : n == "bottom" ? st.has_bottom : st.has_left;
+    int& dst = n == "top" ? st.top : n == "right" ? st.right : n == "bottom" ? st.bottom : st.left;
+    if (lo == "auto") {
+      has = false;
+      dst = 0;
+      return true;
+    }
+    const bool vertical = n == "top" || n == "bottom";
+    const auto c = len_cells(v, vertical, env, st, true);
+    if (!c) return false;
+    has = true;
+    dst = *c;
+    return true;
+  }
+  if (n == "float") {
+    if (lo == "none") st.float_mode = FloatMode::None;
+    else if (lo == "left" || lo == "inline-start") st.float_mode = FloatMode::Left;
+    else if (lo == "right" || lo == "inline-end") st.float_mode = FloatMode::Right;
+    else return false;
+    return true;
+  }
+  if (n == "clear") {
+    if (lo == "none") st.clear_mode = ClearMode::None;
+    else if (lo == "left" || lo == "inline-start") st.clear_mode = ClearMode::Left;
+    else if (lo == "right" || lo == "inline-end") st.clear_mode = ClearMode::Right;
+    else if (lo == "both") st.clear_mode = ClearMode::Both;
+    else return false;
+    return true;
+  }
+  if (n == "z-index") {
+    if (lo == "auto") {
+      st.z_index_auto = true;
+      st.z_index = 0;
+      return true;
+    }
+    int z = 0;
+    if (!parse_integer(v, z)) return false;
+    st.z_index_auto = false;
+    st.z_index = z;
+    return true;
+  }
+  if (n == "color") {
+    const term::Color base = env.parent != nullptr ? env.parent->fg : st.fg;
+    const auto c = resolve_color(v, env, base);
+    if (!c) return false;
+    st.fg = *c;
+    if (c->v >= 0) st.link = false;
+    return true;
+  }
+  if (n == "background-color") {
+    const auto c = color_of(st.fg);
+    if (!c) return false;
+    st.bg = *c;
+    st.own_bg = true;
+    return true;
+  }
+  if (n == "background-image" || n == "background-position" || n == "background-size" || n == "background-repeat" ||
+      n == "background-attachment" || n == "background-clip" || n == "background-origin" || n == "background-blend-mode") {
+    return true;
+  }
+  if (n == "width" || n == "height" || n == "min-width" || n == "min-height" || n == "max-width" ||
+      n == "max-height") {
+    const bool vertical = n == "height" || n == "min-height" || n == "max-height";
+    const bool is_max = n.rfind("max-", 0) == 0;
+    const bool is_min = n.rfind("min-", 0) == 0;
+    if (lo == "auto" || lo == "min-content" || lo == "max-content" || lo == "fit-content" || lo == "stretch" ||
+        lo == "-webkit-fill-available") {
+      if (n == "width") st.width = -1;
+      else if (n == "height") st.height = -1;
+      else if (is_min) {
+        if (n == "min-width") st.min_width = 0;
+        else st.min_height = 0;
+      } else {
+        if (n == "max-width") st.max_width = -1;
+        else st.max_height = -1;
+      }
+      return true;
+    }
+    if (lo == "none" && is_max) {
+      if (n == "max-width") st.max_width = -1;
+      else st.max_height = -1;
+      return true;
+    }
+    const auto c = len_cells(v, vertical, env, st, false);
+    if (!c) return false;
+    const int val = std::max(0, *c);
+    if (n == "width") st.width = val;
+    else if (n == "height") st.height = val;
+    else if (n == "min-width") st.min_width = val;
+    else if (n == "min-height") st.min_height = val;
+    else if (n == "max-width") st.max_width = val;
+    else st.max_height = val;
+    return true;
+  }
+  if (n == "box-sizing") {
+    if (lo == "content-box") st.box_sizing = BoxSizing::ContentBox;
+    else if (lo == "border-box") st.box_sizing = BoxSizing::BorderBox;
+    else return false;
+    return true;
+  }
+  if (n == "aspect-ratio") {
+    if (lo == "auto") {
+      st.aspect_w = 0;
+      st.aspect_h = 0;
+      return true;
+    }
+    std::string_view t = v;
+    if (t.rfind("auto ", 0) == 0) t = trim_sv(t.substr(5));
+    const auto parts = split_top_level(t, '/');
+    double a = 0, b = 1;
+    if (parts.size() == 1) {
+      if (!parse_plain_number(parts[0], a) || a <= 0) return false;
+    } else if (parts.size() == 2) {
+      if (!parse_plain_number(parts[0], a) || !parse_plain_number(parts[1], b) || a <= 0 || b <= 0) return false;
+    } else {
+      return false;
+    }
+    st.aspect_w = std::max(1, static_cast<int>(std::lround(a * 1000.0)));
+    st.aspect_h = std::max(1, static_cast<int>(std::lround(b * 1000.0)));
+    return true;
+  }
+  if (n == "margin-left" || n == "margin-right") {
+    bool& autof = n == "margin-left" ? st.margin_left_auto : st.margin_right_auto;
+    int& dst = n == "margin-left" ? st.margin_left : st.margin_right;
+    if (lo == "auto") {
+      autof = true;
+      dst = 0;
+      return true;
+    }
+    const auto c = len_cells(v, false, env, st, true);
+    if (!c) return false;
+    autof = false;
+    dst = std::clamp(*c, -500, 5000);
+    return true;
+  }
+  if (n == "margin-top" || n == "margin-bottom") {
+    bool& autof = n == "margin-top" ? st.margin_top_auto : st.margin_bottom_auto;
+    int& flag = n == "margin-top" ? st.margin_before : st.margin_after;
+    if (lo == "auto") {
+      autof = true;
+      flag = 0;
+      return true;
+    }
+    const auto c = len_cells(v, true, env, st, true);
+    if (!c) return false;
+    autof = false;
+    flag = *c > 0 ? 1 : 0;
+    return true;
+  }
+  if (n == "padding-left" || n == "padding-right") {
+    int& dst = n == "padding-left" ? st.padding_left : st.padding_right;
+    const auto c = len_cells(v, false, env, st, false);
+    if (!c) return false;
+    dst = std::clamp(*c, 0, 500);
+    return true;
+  }
+  if (n == "padding-top" || n == "padding-bottom") {
+    int& dst = n == "padding-top" ? st.padding_top : st.padding_bottom;
+    const auto c = len_cells(v, true, env, st, false);
+    if (!c) return false;
+    dst = std::clamp(*c, 0, 50);
+    return true;
+  }
+  if (n == "text-indent") {
+    const auto c = len_cells(v, false, env, st, true);
+    if (!c) return false;
+    st.text_indent = std::clamp(*c, -200, 2000);
+    return true;
+  }
+  if (n == "text-align") {
+    if (lo == "left" || lo == "start" || lo == "-webkit-left" || lo == "match-parent") st.align = TextAlign::Left;
+    else if (lo == "center" || lo == "-webkit-center" || lo == "-moz-center") st.align = TextAlign::Center;
+    else if (lo == "right" || lo == "end" || lo == "-webkit-right" || lo == "-moz-right") st.align = TextAlign::Right;
+    else if (lo == "justify" || lo == "justify-all") st.align = TextAlign::Justify;
+    else return false;
+    return true;
+  }
+  if (n == "text-transform") {
+    if (lo == "none") st.transform = TextTransform::None;
+    else if (lo == "uppercase") st.transform = TextTransform::Uppercase;
+    else if (lo == "lowercase") st.transform = TextTransform::Lowercase;
+    else if (lo == "capitalize") st.transform = TextTransform::Capitalize;
+    else if (lo == "full-width" || lo == "full-size-kana") return true;
+    else return false;
+    return true;
+  }
+  if (n == "letter-spacing") {
+    if (lo == "normal") {
+      st.letter_spacing = 0;
+      return true;
+    }
+    const auto px = eval_length_px(v, static_cast<double>(st.font_size_px), 0.0, env.viewport_w_px, env.viewport_h_px);
+    if (!px) return false;
+    const double ratio = st.font_size_px > 0 ? *px / static_cast<double>(st.font_size_px) : 0.0;
+    int cells = static_cast<int>(std::lround(*px / 8.0));
+    if (cells == 0 && ratio >= 0.2) cells = 1;
+    st.letter_spacing = std::clamp(cells, 0, 4);
+    return true;
+  }
+  if (n == "word-spacing") {
+    if (lo == "normal") {
+      st.word_spacing = 0;
+      return true;
+    }
+    const auto c = len_cells(v, false, env, st, true);
+    if (!c) return false;
+    st.word_spacing = std::clamp(*c, 0, 20);
+    return true;
+  }
+  if (n == "line-height") {
+    if (lo == "normal") {
+      st.line_height = 1;
+      return true;
+    }
+    double ratio = 1.2;
+    double num = 0;
+    if (v.back() == '%') {
+      if (!parse_plain_number(v.substr(0, v.size() - 1), num)) return false;
+      ratio = num / 100.0;
+    } else if (parse_plain_number(v, num)) {
+      ratio = num;
+    } else {
+      const auto px = eval_length_px(v, static_cast<double>(st.font_size_px), static_cast<double>(st.font_size_px) * 1.2,
+                                     env.viewport_w_px, env.viewport_h_px);
+      if (!px) return false;
+      ratio = static_cast<double>(st.font_size_px) > 0 ? *px / static_cast<double>(st.font_size_px) : 1.2;
+    }
+    st.line_height = ratio >= 1.75 ? 2 : 1;
+    return true;
+  }
+  if (n == "white-space") {
+    if (lo == "normal") {
+      st.pre_space = st.pre_line = st.pre_wrap = st.nowrap = false;
+    } else if (lo == "pre") {
+      st.pre_space = true;
+      st.pre_line = st.pre_wrap = st.nowrap = false;
+    } else if (lo == "nowrap") {
+      st.nowrap = true;
+      st.pre_space = st.pre_line = st.pre_wrap = false;
+    } else if (lo == "pre-wrap") {
+      st.pre_space = true;
+      st.pre_wrap = true;
+      st.pre_line = st.nowrap = false;
+    } else if (lo == "break-spaces") {
+      st.pre_space = true;
+      st.pre_wrap = true;
+      st.pre_line = st.nowrap = false;
+    } else if (lo == "pre-line") {
+      st.pre_line = true;
+      st.pre_space = st.pre_wrap = st.nowrap = false;
+    } else {
+      return false;
+    }
+    return true;
+  }
+  if (n == "white-space-collapse") {
+    if (lo == "collapse") st.pre_space = false;
+    else if (lo == "preserve" || lo == "preserve-breaks" || lo == "break-spaces") st.pre_space = true;
+    return true;
+  }
+  if (n == "text-wrap") {
+    if (lo == "nowrap") st.nowrap = true;
+    else if (lo == "wrap" || lo == "balance" || lo == "pretty" || lo == "stable") st.nowrap = false;
+    else return false;
+    return true;
+  }
+  if (n == "word-break") {
+    if (lo == "break-all" || lo == "break-word") st.break_anywhere = true;
+    else if (lo == "normal" || lo == "keep-all" || lo == "auto-phrase") st.break_anywhere = false;
+    else return false;
+    return true;
+  }
+  if (n == "overflow-wrap") {
+    if (lo == "normal") st.break_anywhere = false;
+    else if (lo == "anywhere" || lo == "break-word") st.break_anywhere = true;
+    else return false;
+    return true;
+  }
+  if (n == "hyphens") return true;
+  if (n == "text-overflow") {
+    if (lo == "clip" || lo == "initial" || lo == "unset") st.text_ellipsis = false;
+    else if (lo == "ellipsis") st.text_ellipsis = true;
+    else return false;
+    return true;
+  }
+  if (n == "tab-size") {
+    double num = 0;
+    if (!parse_plain_number(v, num)) return false;
+    st.tab_size = std::clamp(static_cast<int>(std::lround(num)), 1, 16);
+    return true;
+  }
+  if (n == "direction") {
+    if (lo == "ltr") st.rtl = false;
+    else if (lo == "rtl") st.rtl = true;
+    else return false;
+    return true;
+  }
+  if (n == "font-size") {
+    const double parent_px = env.parent != nullptr ? static_cast<double>(env.parent->font_size_px) : 16.0;
+    double px = 0;
+    static const std::pair<const char*, double> kSizes[] = {
+        {"xx-small", 9.0}, {"x-small", 10.0}, {"small", 13.0}, {"medium", 16.0}, {"large", 18.0},
+        {"x-large", 24.0}, {"xx-large", 32.0}, {"xxx-large", 48.0},
+    };
+    bool found = false;
+    for (const auto& kw : kSizes) {
+      if (lo == kw.first) { px = kw.second; found = true; break; }
+    }
+    if (!found) {
+      if (lo == "smaller") { px = parent_px * 0.8; found = true; }
+      else if (lo == "larger") { px = parent_px * 1.2; found = true; }
+      else if (lo == "math") { px = parent_px; found = true; }
+    }
+    if (!found) {
+      const auto parsed = eval_length_px(v, parent_px, parent_px, env.viewport_w_px, env.viewport_h_px);
+      if (!parsed) return false;
+      px = *parsed;
+    }
+    px = std::clamp(px, 1.0, 200.0);
+    st.font_size_px = static_cast<int>(std::lround(px));
+    const double ratio = px / 16.0;
+    if (ratio < 0.85) st.font_level = 1;
+    else if (ratio >= 1.75) st.font_level = 3;
+    else if (ratio >= 1.25) st.font_level = 2;
+    else st.font_level = 0;
+    return true;
+  }
+  if (n == "font-weight") {
+    if (lo == "normal") st.bold = false;
+    else if (lo == "bold") st.bold = true;
+    else if (lo == "bolder") st.bold = true;
+    else if (lo == "lighter") st.bold = false;
+    else {
+      int w = 0;
+      if (!parse_integer(v, w) || w < 1 || w > 1000) return false;
+      st.bold = w >= 600;
+    }
+    return true;
+  }
+  if (n == "font-style") {
+    if (lo == "normal") st.italic = false;
+    else if (lo == "italic" || lo == "oblique" || lo.rfind("oblique ", 0) == 0) st.italic = true;
+    else return false;
+    return true;
+  }
+  if (n == "font-variant-caps" || n == "font-variant") {
+    if (lo == "normal" || lo == "none") st.small_caps = false;
+    else if (lo.find("small-caps") != std::string::npos) st.small_caps = true;
+    else return true;
+    return true;
+  }
+  if (n == "font-family") return true;
+
+  // Borders.
+  if (n.rfind("border-", 0) == 0 && (n.size() > 15 || n == "border-top-width" || n == "border-top-style" ||
+                                     n == "border-top-color")) {
+    struct SideRef { const char* prefix; BorderSide* side; };
+    const SideRef sides[4] = {{"border-top-", &st.border_top}, {"border-right-", &st.border_right},
+                              {"border-bottom-", &st.border_bottom}, {"border-left-", &st.border_left}};
+    for (const SideRef& sr : sides) {
+      const size_t plen = std::char_traits<char>::length(sr.prefix);
+      if (n.size() > plen && n.compare(0, plen, sr.prefix) == 0) {
+        return set_border_side(*sr.side, std::string_view(n).substr(plen));
+      }
+    }
+    if (n == "border-top-left-radius" || n == "border-top-right-radius" || n == "border-bottom-left-radius" ||
+        n == "border-bottom-right-radius") return true;
+  }
+  if (n == "outline-width" || n == "outline-style" || n == "outline-color") {
+    const std::string which = n.substr(8);
+    return set_border_side(st.outline, which);
+  }
+  if (n == "outline-offset") {
+    const auto c = len_cells(v, false, env, st, true);
+    if (!c) return false;
+    st.outline_offset = *c;
+    return true;
+  }
+  if (n == "border-collapse") {
+    if (lo == "collapse") st.border_collapse = true;
+    else if (lo == "separate") st.border_collapse = false;
+    else return false;
+    return true;
+  }
+  if (n == "border-spacing") {
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty() || toks.size() > 2) return false;
+    const auto x = len_cells(toks[0], false, env, st, false);
+    if (!x) return false;
+    st.border_spacing_x = std::clamp(*x, 0, 50);
+    st.border_spacing_y = 0;
+    st.border_spacing_explicit = true;
+    if (toks.size() > 1) {
+      const auto y = len_cells(toks[1], true, env, st, false);
+      if (!y) return false;
+      st.border_spacing_y = std::clamp(*y, 0, 50);
+    }
+    return true;
+  }
+  if (n == "caption-side") {
+    if (lo.rfind("bottom", 0) == 0) st.caption_bottom = true;
+    else if (lo.rfind("top", 0) == 0) st.caption_bottom = false;
+    else return false;
+    return true;
+  }
+  if (n == "table-layout") {
+    if (lo == "fixed") st.table_fixed = true;
+    else if (lo == "auto") st.table_fixed = false;
+    else return false;
+    return true;
+  }
+  if (n == "empty-cells") {
+    if (lo == "hide") st.empty_cells_hide = true;
+    else if (lo == "show") st.empty_cells_hide = false;
+    else return false;
+    return true;
+  }
+  if (n == "vertical-align") {
+    if (lo == "baseline" || lo == "auto") st.vertical_align = VerticalAlign::Baseline;
+    else if (lo == "top") st.vertical_align = VerticalAlign::Top;
+    else if (lo == "middle") st.vertical_align = VerticalAlign::Middle;
+    else if (lo == "bottom") st.vertical_align = VerticalAlign::Bottom;
+    else if (lo == "text-top") st.vertical_align = VerticalAlign::TextTop;
+    else if (lo == "text-bottom") st.vertical_align = VerticalAlign::TextBottom;
+    else if (lo == "sub") st.vertical_align = VerticalAlign::Sub;
+    else if (lo == "super") st.vertical_align = VerticalAlign::Super;
+    else if (eval_length_px(v, static_cast<double>(st.font_size_px), 0.0, env.viewport_w_px, env.viewport_h_px))
+      return true;
+    else return false;
+    return true;
+  }
+  if (n == "overflow-x" || n == "overflow-y") {
+    Overflow ov = Overflow::Visible;
+    if (lo == "visible") ov = Overflow::Visible;
+    else if (lo == "hidden") ov = Overflow::Hidden;
+    else if (lo == "clip") ov = Overflow::Clip;
+    else if (lo == "scroll") ov = Overflow::Scroll;
+    else if (lo == "auto" || lo == "overlay") ov = Overflow::Auto;
+    else return false;
+    if (n == "overflow-x") st.overflow_x = ov;
+    else st.overflow_y = ov;
+    return true;
+  }
+  // Flexbox.
+  if (n == "flex-direction") {
+    if (lo == "row") st.flex_direction = FlexDirection::Row;
+    else if (lo == "row-reverse") st.flex_direction = FlexDirection::RowReverse;
+    else if (lo == "column") st.flex_direction = FlexDirection::Column;
+    else if (lo == "column-reverse") st.flex_direction = FlexDirection::ColumnReverse;
+    else return false;
+    return true;
+  }
+  if (n == "flex-wrap") {
+    if (lo == "nowrap") st.flex_wrap = FlexWrap::NoWrap;
+    else if (lo == "wrap") st.flex_wrap = FlexWrap::Wrap;
+    else if (lo == "wrap-reverse") st.flex_wrap = FlexWrap::WrapReverse;
+    else return false;
+    return true;
+  }
+  if (n == "justify-content" || n == "align-content") {
+    if (lo == "normal" || lo == "stretch") {
+      if (n == "align-content") st.align_content = AlignContent::Stretch;
+      else st.justify_content = JustifyContent::FlexStart;
+      return true;
+    }
+    if (lo == "flex-start" || lo == "start" || lo == "left") {
+      if (n == "align-content") st.align_content = AlignContent::FlexStart;
+      else st.justify_content = JustifyContent::FlexStart;
+    } else if (lo == "flex-end" || lo == "end" || lo == "right") {
+      if (n == "align-content") st.align_content = AlignContent::FlexEnd;
+      else st.justify_content = JustifyContent::FlexEnd;
+    } else if (lo == "center") {
+      if (n == "align-content") st.align_content = AlignContent::Center;
+      else st.justify_content = JustifyContent::Center;
+    } else if (lo == "space-between") {
+      if (n == "align-content") st.align_content = AlignContent::SpaceBetween;
+      else st.justify_content = JustifyContent::SpaceBetween;
+    } else if (lo == "space-around") {
+      if (n == "align-content") st.align_content = AlignContent::SpaceAround;
+      else st.justify_content = JustifyContent::SpaceAround;
+    } else if (lo == "space-evenly") {
+      if (n == "align-content") st.align_content = AlignContent::SpaceEvenly;
+      else st.justify_content = JustifyContent::SpaceEvenly;
+    } else {
+      return false;
+    }
+    return true;
+  }
+  if (n == "align-items" || n == "align-self" || n == "justify-self" || n == "justify-items") {
+    if (lo == "auto") {
+      if (n == "align-self") st.align_self = SelfAlign::Auto;
+      else if (n == "justify-self") st.justify_self = SelfAlign::Auto;
+      else if (n == "justify-items") st.justify_items = SelfAlign::Stretch;
+      else st.align_items = AlignItems::Stretch;
+      return true;
+    }
+    if (lo == "normal" || lo == "stretch") {
+      if (n == "align-self") st.align_self = SelfAlign::Stretch;
+      else if (n == "justify-self") st.justify_self = SelfAlign::Stretch;
+      else if (n == "justify-items") st.justify_items = SelfAlign::Stretch;
+      else st.align_items = AlignItems::Stretch;
+      return true;
+    }
+    SelfAlign sa = SelfAlign::FlexStart;
+    if (lo == "flex-start" || lo == "start" || lo == "self-start" || lo == "left") sa = SelfAlign::FlexStart;
+    else if (lo == "flex-end" || lo == "end" || lo == "self-end" || lo == "right") sa = SelfAlign::FlexEnd;
+    else if (lo == "center") sa = SelfAlign::Center;
+    else if (lo == "baseline" || lo == "first baseline" || lo == "last baseline") sa = SelfAlign::Baseline;
+    else return false;
+    if (n == "align-self") st.align_self = sa;
+    else if (n == "justify-self") st.justify_self = sa;
+    else if (n == "justify-items") st.justify_items = sa;
+    else st.align_items = sa == SelfAlign::FlexStart ? AlignItems::FlexStart
+                          : sa == SelfAlign::FlexEnd ? AlignItems::FlexEnd
+                          : sa == SelfAlign::Center ? AlignItems::Center
+                                                    : AlignItems::Baseline;
+    return true;
+  }
+  if (n == "flex-grow" || n == "flex-shrink") {
+    double num = 0;
+    if (!parse_plain_number(v, num)) return false;
+    num = std::clamp(num, 0.0, 1000.0);
+    if (n == "flex-grow") st.flex_grow = num;
+    else st.flex_shrink = num;
+    return true;
+  }
+  if (n == "flex-basis") {
+    if (lo == "auto" || lo == "content" || lo == "min-content" || lo == "max-content" || lo == "fit-content") {
+      st.flex_basis_auto = true;
+      st.flex_basis = 0;
+      return true;
+    }
+    const auto c = len_cells(v, false, env, st, false);
+    if (!c) return false;
+    st.flex_basis_auto = false;
+    st.flex_basis = std::max(0, *c);
+    return true;
+  }
+  if (n == "order") {
+    int o = 0;
+    if (!parse_integer(v, o)) return false;
+    st.order = o;
+    return true;
+  }
+  if (n == "row-gap" || n == "column-gap") {
+    if (lo == "normal") {
+      if (n == "row-gap") st.row_gap = 0;
+      else st.column_gap = 0;
+      return true;
+    }
+    const bool vertical = n == "row-gap";
+    const auto c = len_cells(v, vertical, env, st, false);
+    if (!c) return false;
+    if (vertical) st.row_gap = std::clamp(*c, 0, 50);
+    else st.column_gap = std::clamp(*c, 0, 500);
+    return true;
+  }
+  // Grid.
+  if (n == "grid-template-columns") {
+    parse_grid_template(v, true, env, st, st.grid_columns);
+    return true;
+  }
+  if (n == "grid-template-rows") {
+    parse_grid_template(v, false, env, st, st.grid_rows);
+    return true;
+  }
+  if (n == "grid-template-areas") {
+    parse_grid_areas(v, st.grid_areas);
+    return true;
+  }
+  if (n == "grid-auto-flow") {
+    const bool dense = lo.find("dense") != std::string::npos;
+    if (lo.find("column") != std::string::npos) st.grid_auto_flow = dense ? GridAutoFlow::ColumnDense : GridAutoFlow::Column;
+    else if (lo.find("row") != std::string::npos || dense) st.grid_auto_flow = dense ? GridAutoFlow::RowDense : GridAutoFlow::Row;
+    else return false;
+    return true;
+  }
+  if (n == "grid-auto-columns" || n == "grid-auto-rows") return true;
+  if (n == "grid-column-start" || n == "grid-column-end" || n == "grid-row-start" || n == "grid-row-end") {
+    GridLine gl;
+    if (!parse_grid_line(v, gl)) return false;
+    if (n == "grid-column-start") st.grid_column_start = gl;
+    else if (n == "grid-column-end") st.grid_column_end = gl;
+    else if (n == "grid-row-start") st.grid_row_start = gl;
+    else st.grid_row_end = gl;
+    return true;
+  }
+  if (n == "grid-area-name") {
+    st.grid_area_name = std::string(trim_sv(v));
+    return true;
+  }
+  if (n == "transform" || n == "translate") {
+    apply_transform(st, v, env);
+    return true;
+  }
+  if (n == "rotate" || n == "scale") return true;
+  if (n == "content") {
+    if (lo == "none" || lo == "normal") {
+      st.has_content = false;
+      st.content.clear();
+    } else {
+      st.has_content = true;
+      st.content = std::string(v);
+    }
+    return true;
+  }
+  if (n == "quotes") {
+    if (lo == "none" || lo == "auto") {
+      st.quotes.clear();
+      return true;
+    }
+    std::vector<std::string> qs;
+    if (!parse_quoted_list(v, qs)) return false;
+    st.quotes = std::move(qs);
+    return true;
+  }
+  if (n == "counter-reset" || n == "counter-increment" || n == "counter-set") {
+    const int def = n == "counter-increment" ? 1 : 0;
+    std::vector<CounterOp> ops;
+    parse_counter_ops(v, def, ops);
+    if (n == "counter-reset") st.counter_reset = std::move(ops);
+    else if (n == "counter-increment") st.counter_increment = std::move(ops);
+    else st.counter_set = std::move(ops);
+    return true;
+  }
+  if (n == "filter") {
+    if (lo.find("grayscale(") != std::string::npos) {
+      const size_t open = lo.find("grayscale(");
+      const size_t close = lo.find(')', open);
+      const std::string_view arg = close == std::string::npos ? std::string_view() : trim_sv(v.substr(open + 10, close - open - 10));
+      if (arg != "0" && arg != "0%" && arg != "0.0") st.dim = true;
+    }
+    return true;
+  }
+  if (n == "list-style-type") {
+    ListStyleType lt = ListStyleType::Disc;
+    if (lo == "disc") lt = ListStyleType::Disc;
+    else if (lo == "circle") lt = ListStyleType::Circle;
+    else if (lo == "square") lt = ListStyleType::Square;
+    else if (lo == "decimal") lt = ListStyleType::Decimal;
+    else if (lo == "decimal-leading-zero") lt = ListStyleType::DecimalLeadingZero;
+    else if (lo == "lower-alpha" || lo == "lower-latin") lt = ListStyleType::LowerAlpha;
+    else if (lo == "upper-alpha" || lo == "upper-latin") lt = ListStyleType::UpperAlpha;
+    else if (lo == "lower-roman") lt = ListStyleType::LowerRoman;
+    else if (lo == "upper-roman") lt = ListStyleType::UpperRoman;
+    else if (lo == "lower-greek") lt = ListStyleType::LowerGreek;
+    else if (lo == "none") lt = ListStyleType::None;
+    else if (lo == "disclosure-open" || lo == "disclosure-closed") lt = ListStyleType::Square;
+    else return false;
+    st.list_type = lt;
+    st.list_none = lt == ListStyleType::None;
+    st.list_style_explicit = true;
+    return true;
+  }
+  if (n == "list-style-position") {
+    if (lo == "inside") st.list_position_inside = true;
+    else if (lo == "outside") st.list_position_inside = false;
+    else return false;
+    return true;
+  }
+  if (n == "list-style-image") return true;
+  if (n == "text-decoration-line") {
+    if (lo == "none") {
+      st.underline = st.overline = st.strike = false;
+      return true;
+    }
+    const auto toks = split_top_level_ws(v);
+    bool any = false;
+    for (const std::string_view t : toks) {
+      const std::string tl = lower_str(t);
+      if (tl == "underline") { st.underline = true; any = true; }
+      else if (tl == "overline") { st.overline = true; any = true; }
+      else if (tl == "line-through") { st.strike = true; any = true; }
+      else if (tl == "blink") { any = true; }
+      else if (tl == "none") { st.underline = st.overline = st.strike = false; any = true; }
+    }
+    return any;
+  }
+  if (n == "text-decoration-color" || n == "text-decoration-style" || n == "text-decoration-thickness") return true;
+  if (n == "background" || n == "border" || n == "outline" || n == "font" || n == "flex" || n == "gap" ||
+      n == "inset" || n == "margin" || n == "padding" || n == "overflow" || n == "list-style" ||
+      n == "text-decoration" || n == "place-items" || n == "place-content" || n == "place-self" ||
+      n == "grid-column" || n == "grid-row" || n == "grid-area" || n == "grid-template" || n == "grid") {
+    return false;  // shorthands are expanded before apply_longhand
+  }
+  // Recognised properties with no cell-grid effect (or a purely visual effect we ignore).
+  static const std::set<std::string> kIgnored = {
+      "border-radius", "box-shadow", "text-shadow", "transition", "transition-property", "transition-duration",
+      "transition-timing-function", "transition-delay", "animation", "animation-name", "animation-duration",
+      "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction",
+      "animation-fill-mode", "animation-play-state", "cursor", "user-select", "pointer-events", "resize",
+      "appearance", "accent-color", "caret-color", "scroll-behavior", "scrollbar-color", "scrollbar-width",
+      "object-fit", "object-position", "columns", "column-count", "column-width", "column-rule", "column-span",
+      "break-before", "break-after", "break-inside", "contain", "content-visibility", "will-change", "isolation",
+      "mix-blend-mode", "clip-path", "mask", "perspective", "backface-visibility", "writing-mode", "unicode-bidi",
+      "zoom", "line-clamp", "box-orient", "box-flex", "box-align", "box-pack", "user-drag", "tap-highlight-color",
+      "text-size-adjust", "touch-action", "overscroll-behavior", "scroll-margin", "scroll-padding", "image-rendering",
+      "overflow-anchor", "forced-color-adjust", "color-scheme", "print-color-adjust", "text-rendering",
+      "font-synthesis", "font-feature-settings", "font-kerning",
+  };
+  return kIgnored.count(n) != 0;
+}
+
+}  // namespace btui::html::detail

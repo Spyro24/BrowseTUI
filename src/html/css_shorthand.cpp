@@ -1,0 +1,660 @@
+#include "html/style_internal.hpp"
+
+#include <algorithm>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace btui::html::detail {
+
+namespace {
+
+std::string strip_vendor(std::string_view name) {
+  std::string s(name);
+  if (s.size() > 2 && s[0] == '-' && s[1] != '-') {
+    const size_t dash = s.find('-', 1);
+    if (dash != std::string::npos && dash > 1) {
+      const std::string prefix = lower_str(std::string_view(s).substr(1, dash - 1));
+      if (prefix == "webkit" || prefix == "moz" || prefix == "ms" || prefix == "o") return s.substr(dash + 1);
+    }
+  }
+  return s;
+}
+
+bool is_border_style_word(std::string_view t) {
+  const std::string s = lower_str(t);
+  return s == "none" || s == "hidden" || s == "solid" || s == "dashed" || s == "dotted" || s == "double" ||
+         s == "groove" || s == "ridge" || s == "inset" || s == "outset";
+}
+
+bool looks_like_width(std::string_view t) {
+  const std::string s = lower_str(t);
+  if (s == "thin" || s == "medium" || s == "thick") return true;
+  return eval_length_px(t, 16.0, 0.0, 640, 384).has_value();
+}
+
+bool looks_like_color(std::string_view t) {
+  if (ieq(t, "currentcolor")) return true;
+  double r = 0, g = 0, b = 0, a = 1;
+  return parse_color_rgb(t, r, g, b, a);
+}
+
+struct BorderParts {
+  bool has_width = false;
+  bool has_style = false;
+  bool has_color = false;
+  std::string width;
+  std::string style;
+  std::string color;
+};
+
+BorderParts parse_border_parts(std::string_view value) {
+  BorderParts bp;
+  for (const std::string_view tok : split_top_level_ws(value)) {
+    if (!bp.has_style && is_border_style_word(tok)) {
+      bp.style = std::string(tok);
+      bp.has_style = true;
+    } else if (!bp.has_width && looks_like_width(tok)) {
+      bp.width = std::string(tok);
+      bp.has_width = true;
+    } else if (!bp.has_color && looks_like_color(tok)) {
+      bp.color = std::string(tok);
+      bp.has_color = true;
+    }
+  }
+  if (!bp.has_width) bp.width = "medium";
+  if (!bp.has_style) bp.style = "none";
+  if (!bp.has_color) bp.color = "currentcolor";
+  return bp;
+}
+
+using Out = std::vector<std::pair<std::string, std::string>>;
+
+void emit_kw(Out& out, std::initializer_list<const char*> names, std::string_view kw) {
+  for (const char* n : names) out.emplace_back(n, std::string(kw));
+}
+
+void emit_sides(Out& out, const char* prefix, std::string_view suffix, std::initializer_list<const char*> sides,
+                std::string_view value) {
+  const auto toks = split_top_level_ws(value);
+  if (toks.empty() || toks.size() > 4) return;
+  auto pick = [&](size_t idx) -> std::string_view {
+    switch (toks.size()) {
+      case 1: return toks[0];
+      case 2: return (idx % 2 == 0) ? toks[0] : toks[1];
+      case 3: return idx == 0 ? toks[0] : idx == 2 ? toks[2] : toks[1];
+      default: return toks[idx];
+    }
+  };
+  size_t si = 0;
+  for (const char* side : sides) {
+    std::string name = std::string(prefix) + side + std::string(suffix);
+    out.emplace_back(std::move(name), std::string(pick(si)));
+    ++si;
+  }
+}
+
+void emit_side_pair(Out& out, const char* prefix, std::string_view suffix, const char* first, const char* second,
+                    std::string_view value) {
+  const auto toks = split_top_level_ws(value);
+  if (toks.empty() || toks.size() > 2) return;
+  out.emplace_back(std::string(prefix) + first + std::string(suffix), std::string(toks[0]));
+  out.emplace_back(std::string(prefix) + second + std::string(suffix),
+                   std::string(toks.size() > 1 ? toks[1] : toks[0]));
+}
+
+void emit_border_all(Out& out, const BorderParts& bp) {
+  for (const char* side : {"top", "right", "bottom", "left"}) {
+    out.emplace_back(std::string("border-") + side + "-width", bp.width);
+    out.emplace_back(std::string("border-") + side + "-style", bp.style);
+    out.emplace_back(std::string("border-") + side + "-color", bp.color);
+  }
+}
+
+void emit_border_sides(Out& out, const BorderParts& bp, std::initializer_list<const char*> sides) {
+  for (const char* side : sides) {
+    out.emplace_back(std::string("border-") + side + "-width", bp.width);
+    out.emplace_back(std::string("border-") + side + "-style", bp.style);
+    out.emplace_back(std::string("border-") + side + "-color", bp.color);
+  }
+}
+
+}  // namespace
+
+std::string normalize_property(std::string_view name) {
+  std::string s = lower_str(trim_sv(name));
+  if (s.size() >= 2 && s[0] == '-' && s[1] == '-') return s;  // custom property: case-sensitive, untouched
+  s = strip_vendor(s);
+  static const std::pair<const char*, const char*> kAliases[] = {
+      {"margin-inline-start", "margin-left"},     {"margin-inline-end", "margin-right"},
+      {"margin-block-start", "margin-top"},       {"margin-block-end", "margin-bottom"},
+      {"padding-inline-start", "padding-left"},   {"padding-inline-end", "padding-right"},
+      {"padding-block-start", "padding-top"},     {"padding-block-end", "padding-bottom"},
+      {"inset-inline-start", "left"},             {"inset-inline-end", "right"},
+      {"inset-block-start", "top"},               {"inset-block-end", "bottom"},
+      {"border-inline-start", "border-left"},     {"border-inline-end", "border-right"},
+      {"border-block-start", "border-top"},       {"border-block-end", "border-bottom"},
+      {"border-inline-start-width", "border-left-width"}, {"border-inline-end-width", "border-right-width"},
+      {"border-block-start-width", "border-top-width"},   {"border-block-end-width", "border-bottom-width"},
+      {"border-inline-start-style", "border-left-style"}, {"border-inline-end-style", "border-right-style"},
+      {"border-block-start-style", "border-top-style"},   {"border-block-end-style", "border-bottom-style"},
+      {"border-inline-start-color", "border-left-color"}, {"border-inline-end-color", "border-right-color"},
+      {"border-block-start-color", "border-top-color"},   {"border-block-end-color", "border-bottom-color"},
+      {"inline-size", "width"},                   {"block-size", "height"},
+      {"min-inline-size", "min-width"},           {"max-inline-size", "max-width"},
+      {"min-block-size", "min-height"},           {"max-block-size", "max-height"},
+      {"overflow-inline", "overflow-x"},          {"overflow-block", "overflow-y"},
+      {"word-wrap", "overflow-wrap"},             {"grid-row-gap", "row-gap"},
+      {"grid-column-gap", "column-gap"},          {"grid-gap", "gap"},
+  };
+  for (const auto& al : kAliases) {
+    if (s == al.first) {
+      s = al.second;
+      break;
+    }
+  }
+  return s;
+}
+
+bool known_property(std::string_view name) {
+  const std::string n = normalize_property(name);
+  static const std::set<std::string> kKnown = {
+      "all", "display", "position", "top", "right", "bottom", "left", "float", "clear", "z-index", "visibility",
+      "opacity", "color", "background-color", "background-image", "background-position", "background-size",
+      "background-repeat", "background-attachment", "background-clip", "background-origin", "background-blend-mode",
+      "width", "height", "min-width", "min-height", "max-width", "max-height", "box-sizing", "aspect-ratio",
+      "margin-top", "margin-right", "margin-bottom", "margin-left", "padding-top", "padding-right", "padding-bottom",
+      "padding-left", "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+      "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "border-top-color",
+      "border-right-color", "border-bottom-color", "border-left-color", "border-radius", "border-top-left-radius",
+      "border-top-right-radius", "border-bottom-left-radius", "border-bottom-right-radius", "border-collapse",
+      "border-spacing", "caption-side", "table-layout", "empty-cells", "vertical-align", "overflow-x", "overflow-y",
+      "text-overflow", "text-align", "text-indent", "text-transform", "text-decoration-line", "text-decoration-color",
+      "text-decoration-style", "text-decoration-thickness", "letter-spacing", "word-spacing", "line-height",
+      "white-space", "white-space-collapse", "text-wrap", "word-break", "overflow-wrap", "hyphens", "font-size",
+      "font-weight", "font-style", "font-variant-caps", "font-family", "font-feature-settings", "font-kerning",
+      "tab-size", "list-style-type", "list-style-position", "list-style-image", "flex-direction", "flex-wrap",
+      "justify-content", "align-items", "align-content", "align-self", "justify-self", "justify-items", "flex-grow",
+      "flex-shrink", "flex-basis", "order", "row-gap", "column-gap", "grid-template-columns", "grid-template-rows",
+      "grid-template-areas", "grid-auto-flow", "grid-auto-columns", "grid-auto-rows", "grid-column-start",
+      "grid-column-end", "grid-row-start", "grid-row-end", "grid-area-name", "transform", "translate", "rotate",
+      "scale", "content", "quotes", "counter-reset", "counter-increment", "counter-set", "direction", "unicode-bidi",
+      "outline-width", "outline-style", "outline-color", "outline-offset", "filter", "box-shadow", "text-shadow",
+      "cursor", "user-select", "pointer-events", "resize", "appearance", "accent-color", "caret-color",
+      "scroll-behavior", "scrollbar-color", "scrollbar-width", "object-fit", "object-position", "columns",
+      "column-count", "column-width", "column-rule", "column-span", "break-before", "break-after", "break-inside",
+      "contain", "content-visibility", "will-change", "isolation", "mix-blend-mode", "clip-path", "mask",
+      "perspective", "backface-visibility", "writing-mode", "transition", "transition-property",
+      "transition-duration", "transition-timing-function", "transition-delay", "animation", "animation-name",
+      "animation-duration", "animation-timing-function", "animation-delay", "animation-iteration-count",
+      "animation-direction", "animation-fill-mode", "animation-play-state", "opacity-filter", "zoom", "line-clamp",
+      "box-orient", "box-flex", "box-align", "box-pack", "user-drag", "tap-highlight-color", "text-size-adjust",
+      "touch-action", "overscroll-behavior", "scroll-margin", "scroll-padding", "image-rendering", "overflow-anchor",
+      "forced-color-adjust", "color-scheme", "print-color-adjust", "text-rendering", "font-synthesis",
+      // shorthands handled by expand_shorthand
+      "margin", "padding", "inset", "border", "border-top", "border-right", "border-bottom", "border-left",
+      "border-width", "border-style", "border-color", "background", "font", "flex", "flex-flow", "gap",
+      "place-items", "place-content", "place-self", "overflow", "list-style", "text-decoration", "outline",
+      "grid-column", "grid-row", "grid-area", "grid-template", "grid", "margin-inline", "margin-block",
+      "padding-inline", "padding-block", "inset-inline", "inset-block", "border-inline", "border-block",
+      "border-inline-width", "border-inline-style", "border-inline-color", "border-block-width",
+      "border-block-style", "border-block-color",
+  };
+  return kKnown.count(n) != 0;
+}
+
+bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
+  std::string nm = lower_str(trim_sv(name));
+  if (nm.size() > 1 && nm[0] == '-' && nm[1] != '-') {
+    // Strip vendor prefix, but keep logical shorthand names intact.
+    const size_t dash = nm.find('-', 1);
+    if (dash != std::string::npos && dash > 1) {
+      const std::string prefix = nm.substr(1, dash - 1);
+      if (prefix == "webkit" || prefix == "moz" || prefix == "ms" || prefix == "o") {
+        const std::string rest = nm.substr(dash + 1);
+        if (rest == "flex") nm = "flex";
+        else if (rest == "flex-flow") nm = "flex-flow";
+        else if (rest == "text-decoration") nm = "text-decoration";
+        else if (rest == "box-sizing") nm = "box-sizing";
+      }
+    }
+  }
+  const std::string_view v = trim_sv(value);
+  if (v.empty()) return false;
+  const int kw = wide_keyword(v);
+  if (nm == "margin" || nm == "padding" || nm == "inset") {
+    if (kw) {
+      if (nm == "margin") emit_kw(out, {"margin-top", "margin-right", "margin-bottom", "margin-left"}, v);
+      else if (nm == "padding") emit_kw(out, {"padding-top", "padding-right", "padding-bottom", "padding-left"}, v);
+      else emit_kw(out, {"top", "right", "bottom", "left"}, v);
+      return true;
+    }
+    emit_sides(out, nm == "margin" ? "margin-" : nm == "padding" ? "padding-" : "", "",
+               {"top", "right", "bottom", "left"}, v);
+    return true;
+  }
+  if (nm == "margin-inline" || nm == "margin-block" || nm == "padding-inline" || nm == "padding-block" ||
+      nm == "inset-inline" || nm == "inset-block") {
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty() || toks.size() > 2) return true;
+    const std::string first = std::string(toks[0]);
+    const std::string second = std::string(toks.size() > 1 ? toks[1] : toks[0]);
+    if (nm == "margin-inline") {
+      out.emplace_back("margin-left", first);
+      out.emplace_back("margin-right", second);
+    } else if (nm == "margin-block") {
+      out.emplace_back("margin-top", first);
+      out.emplace_back("margin-bottom", second);
+    } else if (nm == "padding-inline") {
+      out.emplace_back("padding-left", first);
+      out.emplace_back("padding-right", second);
+    } else if (nm == "padding-block") {
+      out.emplace_back("padding-top", first);
+      out.emplace_back("padding-bottom", second);
+    } else if (nm == "inset-inline") {
+      out.emplace_back("left", first);
+      out.emplace_back("right", second);
+    } else {
+      out.emplace_back("top", first);
+      out.emplace_back("bottom", second);
+    }
+    return true;
+  }
+  if (nm == "border-width" || nm == "border-style" || nm == "border-color") {
+    const std::string_view sfx = nm == "border-width" ? "-width" : nm == "border-style" ? "-style" : "-color";
+    if (kw) {
+      const std::string_view prefix = "border-";
+      for (const char* side : {"top", "right", "bottom", "left"}) {
+        out.emplace_back(std::string(prefix) + side + std::string(sfx), std::string(v));
+      }
+      return true;
+    }
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty() || toks.size() > 4) return true;
+    auto pick = [&](size_t idx) -> std::string_view {
+      switch (toks.size()) {
+        case 1: return toks[0];
+        case 2: return (idx % 2 == 0) ? toks[0] : toks[1];
+        case 3: return idx == 0 ? toks[0] : idx == 2 ? toks[2] : toks[1];
+        default: return toks[idx];
+      }
+    };
+    size_t si = 0;
+    for (const char* side : {"top", "right", "bottom", "left"}) {
+      out.emplace_back(std::string("border-") + side + std::string(sfx), std::string(pick(si)));
+      ++si;
+    }
+    return true;
+  }
+  if (nm == "border" || nm == "border-top" || nm == "border-right" || nm == "border-bottom" || nm == "border-left") {
+    if (kw) {
+      if (nm == "border") {
+        emit_kw(out, {"border-top-width", "border-right-width", "border-bottom-width", "border-left-width"}, v);
+        emit_kw(out, {"border-top-style", "border-right-style", "border-bottom-style", "border-left-style"}, v);
+        emit_kw(out, {"border-top-color", "border-right-color", "border-bottom-color", "border-left-color"}, v);
+      } else {
+        const std::string side = nm.substr(7);
+        out.emplace_back("border-" + side + "-width", std::string(v));
+        out.emplace_back("border-" + side + "-style", std::string(v));
+        out.emplace_back("border-" + side + "-color", std::string(v));
+      }
+      return true;
+    }
+    const BorderParts bp = parse_border_parts(v);
+    if (nm == "border") emit_border_all(out, bp);
+    else if (nm == "border-top") emit_border_sides(out, bp, {"top"});
+    else if (nm == "border-right") emit_border_sides(out, bp, {"right"});
+    else if (nm == "border-bottom") emit_border_sides(out, bp, {"bottom"});
+    else emit_border_sides(out, bp, {"left"});
+    return true;
+  }
+  if (nm == "border-inline" || nm == "border-block") {
+    const bool inline_axis = nm == "border-inline";
+    if (kw) {
+      if (inline_axis) {
+        emit_kw(out, {"border-left-width", "border-right-width"}, v);
+        emit_kw(out, {"border-left-style", "border-right-style"}, v);
+        emit_kw(out, {"border-left-color", "border-right-color"}, v);
+      } else {
+        emit_kw(out, {"border-top-width", "border-bottom-width"}, v);
+        emit_kw(out, {"border-top-style", "border-bottom-style"}, v);
+        emit_kw(out, {"border-top-color", "border-bottom-color"}, v);
+      }
+      return true;
+    }
+    const BorderParts bp = parse_border_parts(v);
+    if (inline_axis) emit_border_sides(out, bp, {"left", "right"});
+    else emit_border_sides(out, bp, {"top", "bottom"});
+    return true;
+  }
+  if (nm == "border-inline-width" || nm == "border-inline-style" || nm == "border-inline-color" ||
+      nm == "border-block-width" || nm == "border-block-style" || nm == "border-block-color") {
+    const bool inline_axis = nm.rfind("border-inline", 0) == 0;
+    const std::string suffix = nm.find("-width") != std::string::npos   ? "-width"
+                               : nm.find("-style") != std::string::npos ? "-style"
+                                                                       : "-color";
+    if (inline_axis) emit_side_pair(out, "border-", suffix, "left", "right", v);
+    else emit_side_pair(out, "border-", suffix, "top", "bottom", v);
+    return true;
+  }
+  if (nm == "background") {
+    if (kw) {
+      out.emplace_back("background-color", std::string(v));
+      return true;
+    }
+    std::string color = "transparent";
+    for (const std::string_view tok : split_top_level_ws(v)) {
+      if (ieq(tok, "currentcolor")) {
+        color = "currentcolor";
+        break;
+      }
+      double r = 0, g = 0, b = 0, a = 1;
+      if (parse_color_rgb(tok, r, g, b, a)) {
+        color = std::string(tok);
+        break;
+      }
+    }
+    out.emplace_back("background-color", color);
+    return true;
+  }
+  if (nm == "font") {
+    if (kw) {
+      emit_kw(out, {"font-style", "font-variant-caps", "font-weight", "font-size", "line-height"}, v);
+      return true;
+    }
+    std::vector<std::string_view> toks = split_top_level_ws(v);
+    std::string style = "normal";
+    std::string variant = "normal";
+    std::string weight = "normal";
+    bool found_size = false;
+    std::string size_val;
+    std::string lh = "normal";
+    auto is_size_word = [](std::string_view t) {
+      const std::string s = lower_str(t);
+      return s == "xx-small" || s == "x-small" || s == "small" || s == "medium" || s == "large" ||
+             s == "x-large" || s == "xx-large" || s == "xxx-large" || s == "smaller" || s == "larger";
+    };
+    for (size_t i = 0; i < toks.size(); ++i) {
+      std::string_view t = toks[i];
+      if (found_size) break;
+      std::string tl = lower_str(t);
+      if (tl == "italic" || tl == "oblique") { style = tl; continue; }
+      if (tl == "small-caps") { variant = "small-caps"; continue; }
+      if (tl == "bold" || tl == "bolder" || tl == "lighter" ||
+          (!tl.empty() && std::all_of(tl.begin(), tl.end(), is_digit) && tl.size() == 3)) {
+        weight = tl;
+        continue;
+      }
+      if (tl == "normal") continue;
+      // Size token, possibly with "/line-height".
+      std::string_view cand = t;
+      std::string_view tail;
+      const size_t slash = t.find('/');
+      if (slash != std::string_view::npos) {
+        cand = t.substr(0, slash);
+        tail = trim_sv(t.substr(slash + 1));
+      }
+      const bool is_len = eval_length_px(cand, 16.0, 16.0, 640, 384).has_value();
+      if (!is_size_word(cand) && !is_len) {
+        // Unknown token before the size: keep scanning (family only appears after).
+        continue;
+      }
+      size_val = std::string(cand);
+      found_size = true;
+      if (!tail.empty()) {
+        lh = std::string(tail);
+      } else if (i + 1 < toks.size()) {
+        std::string_view next = toks[i + 1];
+        if (!next.empty() && next[0] == '/') {
+          if (next.size() > 1) {
+            lh = std::string(trim_sv(next.substr(1)));
+            ++i;
+          } else if (i + 2 < toks.size()) {
+            lh = std::string(toks[i + 2]);
+            i += 2;
+          }
+        }
+      }
+    }
+    if (!found_size) return true;
+    out.emplace_back("font-style", style);
+    out.emplace_back("font-variant-caps", variant);
+    out.emplace_back("font-weight", weight);
+    out.emplace_back("font-size", size_val);
+    out.emplace_back("line-height", lh);
+    return true;
+  }
+  if (nm == "flex") {
+    if (kw) {
+      emit_kw(out, {"flex-grow", "flex-shrink", "flex-basis"}, v);
+      return true;
+    }
+    const std::string lo = lower_str(v);
+    if (lo == "none") {
+      out.emplace_back("flex-grow", "0");
+      out.emplace_back("flex-shrink", "0");
+      out.emplace_back("flex-basis", "auto");
+      return true;
+    }
+    if (lo == "auto") {
+      out.emplace_back("flex-grow", "1");
+      out.emplace_back("flex-shrink", "1");
+      out.emplace_back("flex-basis", "auto");
+      return true;
+    }
+    std::string grow, shrink, basis;
+    int numbers = 0;
+    bool saw_basis = false;
+    for (const std::string_view tok : split_top_level_ws(v)) {
+      bool oknum = !tok.empty();
+      bool dot = false;
+      for (char c : tok) {
+        if (c == '.') {
+          if (dot) oknum = false;
+          dot = true;
+        } else if (!is_digit(c)) {
+          oknum = false;
+        }
+      }
+      if (oknum) {
+        if (numbers == 0) grow = std::string(tok);
+        else if (numbers == 1) shrink = std::string(tok);
+        else saw_basis = true;
+        ++numbers;
+        continue;
+      }
+      if (!saw_basis) {
+        basis = std::string(tok);
+        saw_basis = true;
+      }
+    }
+    if (numbers == 0 && !saw_basis) return true;
+    if (numbers == 0) grow = "1";
+    if (numbers <= 1) shrink = "1";
+    if (!saw_basis) basis = "0";
+    out.emplace_back("flex-grow", grow);
+    out.emplace_back("flex-shrink", shrink);
+    out.emplace_back("flex-basis", basis);
+    return true;
+  }
+  if (nm == "flex-flow") {
+    if (kw) {
+      emit_kw(out, {"flex-direction", "flex-wrap"}, v);
+      return true;
+    }
+    std::string dir = "row";
+    std::string wrap = "nowrap";
+    for (const std::string_view tok : split_top_level_ws(v)) {
+      const std::string lo = lower_str(tok);
+      if (lo == "row" || lo == "row-reverse" || lo == "column" || lo == "column-reverse") dir = lo;
+      else if (lo == "nowrap" || lo == "wrap" || lo == "wrap-reverse") wrap = lo;
+    }
+    out.emplace_back("flex-direction", dir);
+    out.emplace_back("flex-wrap", wrap);
+    return true;
+  }
+  if (nm == "gap") {
+    if (kw) {
+      emit_kw(out, {"row-gap", "column-gap"}, v);
+      return true;
+    }
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty() || toks.size() > 2) return true;
+    out.emplace_back("row-gap", std::string(toks[0]));
+    out.emplace_back("column-gap", std::string(toks.size() > 1 ? toks[1] : toks[0]));
+    return true;
+  }
+  if (nm == "place-items" || nm == "place-content" || nm == "place-self") {
+    const char* first = nm == "place-items" ? "align-items" : nm == "place-content" ? "align-content" : "align-self";
+    const char* second = nm == "place-items" ? "justify-items" : nm == "place-content" ? "justify-content" : "justify-self";
+    if (kw) {
+      out.emplace_back(first, std::string(v));
+      out.emplace_back(second, std::string(v));
+      return true;
+    }
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty() || toks.size() > 2) return true;
+    out.emplace_back(first, std::string(toks[0]));
+    out.emplace_back(second, std::string(toks.size() > 1 ? toks[1] : toks[0]));
+    return true;
+  }
+  if (nm == "overflow") {
+    if (kw) {
+      emit_kw(out, {"overflow-x", "overflow-y"}, v);
+      return true;
+    }
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty() || toks.size() > 2) return true;
+    out.emplace_back("overflow-x", std::string(toks[0]));
+    out.emplace_back("overflow-y", std::string(toks.size() > 1 ? toks[1] : toks[0]));
+    return true;
+  }
+  if (nm == "list-style") {
+    if (kw) {
+      emit_kw(out, {"list-style-type", "list-style-position"}, v);
+      return true;
+    }
+    std::string type = "disc";
+    std::string pos = "outside";
+    const auto toks = split_top_level_ws(v);
+    bool any_type = false;
+    for (const std::string_view tok : toks) {
+      const std::string lo = lower_str(tok);
+      if (lo == "inside" || lo == "outside") { pos = lo; continue; }
+      if (lo.rfind("url(", 0) == 0) continue;
+      if (lo == "none") {
+        if (toks.size() == 1) { type = "none"; any_type = true; }
+        continue;
+      }
+      if (lo == "disc" || lo == "circle" || lo == "square" || lo == "decimal" || lo == "decimal-leading-zero" ||
+          lo == "lower-alpha" || lo == "upper-alpha" || lo == "lower-latin" || lo == "upper-latin" ||
+          lo == "lower-roman" || lo == "upper-roman" || lo == "lower-greek") {
+        type = lo;
+        any_type = true;
+      }
+    }
+    (void)any_type;
+    out.emplace_back("list-style-type", type);
+    out.emplace_back("list-style-position", pos);
+    return true;
+  }
+  if (nm == "text-decoration") {
+    if (kw) {
+      out.emplace_back("text-decoration-line", std::string(v));
+      return true;
+    }
+    std::vector<std::string> lines;
+    for (const std::string_view tok : split_top_level_ws(v)) {
+      const std::string lo = lower_str(tok);
+      if (lo == "underline" || lo == "overline" || lo == "line-through" || lo == "blink") {
+        if (std::find(lines.begin(), lines.end(), lo) == lines.end()) lines.push_back(lo);
+      } else if (lo == "none") {
+        lines.clear();
+        lines.push_back("none");
+      }
+    }
+    std::string joined;
+    for (const std::string& l : lines) {
+      if (!joined.empty()) joined.push_back(' ');
+      joined += l;
+    }
+    if (joined.empty()) joined = "none";
+    out.emplace_back("text-decoration-line", joined);
+    return true;
+  }
+  if (nm == "outline") {
+    if (kw) {
+      emit_kw(out, {"outline-width", "outline-style", "outline-color"}, v);
+      return true;
+    }
+    const BorderParts bp = parse_border_parts(v);
+    out.emplace_back("outline-width", bp.width);
+    out.emplace_back("outline-style", bp.style);
+    out.emplace_back("outline-color", bp.color);
+    return true;
+  }
+  if (nm == "grid-column" || nm == "grid-row") {
+    const std::string_view prefix = nm == "grid-column" ? "grid-column-" : "grid-row-";
+    if (kw) {
+      out.emplace_back(std::string(prefix) + "start", std::string(v));
+      out.emplace_back(std::string(prefix) + "end", std::string(v));
+      return true;
+    }
+    const auto parts = split_top_level(v, '/');
+    if (parts.empty() || parts.size() > 2) return true;
+    out.emplace_back(std::string(prefix) + "start", std::string(trim_sv(parts[0])));
+    out.emplace_back(std::string(prefix) + "end", std::string(parts.size() > 1 ? trim_sv(parts[1]) : "auto"));
+    return true;
+  }
+  if (nm == "grid-area") {
+    if (kw) {
+      emit_kw(out, {"grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"}, v);
+      return true;
+    }
+    const auto parts = split_top_level(v, '/');
+    const std::string first = std::string(trim_sv(parts[0]));
+    const bool is_ident = !first.empty() && first[0] != '-' && first[0] != '+' &&
+                          (first[0] < '0' || first[0] > '9');
+    if (parts.size() == 1 && is_ident) {
+      out.emplace_back("grid-area-name", first);
+      out.emplace_back("grid-row-start", "auto");
+      out.emplace_back("grid-column-start", "auto");
+      out.emplace_back("grid-row-end", "auto");
+      out.emplace_back("grid-column-end", "auto");
+      return true;
+    }
+    auto at = [&](size_t idx) -> std::string {
+      return idx < parts.size() ? std::string(trim_sv(parts[idx])) : std::string("auto");
+    };
+    out.emplace_back("grid-row-start", at(0));
+    out.emplace_back("grid-column-start", at(1));
+    out.emplace_back("grid-row-end", at(2));
+    out.emplace_back("grid-column-end", at(3));
+    return true;
+  }
+  if (nm == "grid-template" || nm == "grid") {
+    if (kw) {
+      out.emplace_back("grid-template-rows", std::string(v));
+      out.emplace_back("grid-template-columns", std::string(v));
+      return true;
+    }
+    const auto parts = split_top_level(v, '/');
+    if (parts.size() == 1) {
+      if (ieq(trim_sv(parts[0]), "none")) {
+        out.emplace_back("grid-template-rows", "none");
+        out.emplace_back("grid-template-columns", "none");
+      }
+      return true;
+    }
+    if (parts.size() == 2) {
+      out.emplace_back("grid-template-rows", std::string(trim_sv(parts[0])));
+      out.emplace_back("grid-template-columns", std::string(trim_sv(parts[1])));
+    }
+    return true;
+  }
+  return false;
+}
+
+}  // namespace btui::html::detail

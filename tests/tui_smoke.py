@@ -210,6 +210,14 @@ def check(cond, msg):
 def menu_dump(s):
     return s.g.dump(rows=range(2, 14))
 
+def wait_until(s, pred, timeout=2.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        s.read(0.05)
+        if pred():
+            return True
+    return pred()
+
 def is_example_tab(t):
     # example.com's <title> is "Example Domain"; without a title (or offline)
     # the tab falls back to the host name.
@@ -285,13 +293,13 @@ check('Theme' in d and 'Default' in d, 'menu shows theme row')
 check('Character width' in d and '8 px' in d and 'Character height' in d and '18 px' in d, 'menu shows character calibration rows')
 check('Set home to current page' in d and 'About btui' in d and 'Close' in d, 'menu shows action rows')
 s.send('\r', 0.2)                           # cycle search engine forward
-check('Google' in menu_dump(s), 'Enter cycles the search engine to Google')
+check(wait_until(s, lambda: 'Google' in menu_dump(s)), 'Enter cycles the search engine to Google')
 s.send('\x1b[B', 0.12)                      # Down -> Theme
 s.send('\r', 0.25)                          # High contrast
-check('High contrast' in menu_dump(s), 'Enter on Theme switches to High contrast')
-check(b'48;5;226' in s.raw[-4096:], 'theme change emits the high-contrast palette')
+check(wait_until(s, lambda: 'High contrast' in menu_dump(s)), 'Enter on Theme switches to High contrast')
+check(wait_until(s, lambda: b'48;5;226' in s.raw[-8192:]), 'theme change emits the high-contrast palette')
 s.send('\x1b[D', 0.2)                       # Left -> back to Default
-check('Default' in menu_dump(s), 'Left cycles the theme back to Default')
+check(wait_until(s, lambda: 'Default' in menu_dump(s)), 'Left cycles the theme back to Default')
 for _ in range(3):
     s.send('\x1b[B', 0.12)                  # Down past the calibration rows
 s.send('\r', 0.25)                          # Set home row
@@ -569,6 +577,18 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             body = (b'<html><head><title>bad \x1b[31m title</title></head>'
                     b'<body><p>safe \x1b[31mRED\x1b[0m end</p></body></html>')
             self.reply(200, body, 'text/html')
+        elif path == '/csspage':
+            body = ('<!doctype html><html><head><title>CSS</title><base href="/cssbase/">'
+                    '<link rel="stylesheet" href="/ext.css">'
+                    '<style>@import url("imp.css");</style></head><body>'
+                    '<p class="ext">External</p><p class="imp">Imported</p></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/ext.css':
+            body = '.ext { color: #ff0000; } .ext::before { content: "["; } .ext::after { content: "]"; }'
+            self.reply(200, body, 'text/css; charset=utf-8')
+        elif path == '/cssbase/imp.css':
+            body = '.imp { color: #00ff00; }'
+            self.reply(200, body, 'text/css; charset=utf-8')
         elif path == '/png':
             self.reply(200, PNG_4X2, 'image/png')
         elif path == '/png1x2':
@@ -741,6 +761,14 @@ check('not text' not in ht and 'color: red' not in ht and 'a comment' not in ht,
 check('Local & HTML' in s.g.text(0), 'tab title comes from the <title> element')
 check('Local & HTML' not in ht, 'the title is not repeated in the page body')
 
+# g2a) external stylesheets, inline style @import and pseudo-element content
+goto(s, '%s/csspage' % BASE)
+check(wait_for(s, lambda: '[External]' in page_text(s) and 'Imported' in page_text(s)), 'external and imported CSS apply in the browser')
+pos = find_text(s, '[External]')
+check(pos is not None and s.g.fg[pos[1]][pos[0] + 1] == 9, 'linked stylesheet colours text red')
+posi = find_text(s, 'Imported')
+check(posi is not None and s.g.fg[posi[1]][posi[0]] == 10, 'inline style @import colours text green')
+
 # g2b) links, CSS hiding, clicking through history, form controls
 goto(s, '%s/links' % BASE)
 check(wait_for(s, lambda: 'Go to page two' in page_text(s)), 'links page is laid out and shown')
@@ -876,9 +904,9 @@ os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 
 # PNG/GIF images: own decoders, coloured character art, decode errors
 s = Session(); s.read(0.5)
-RAMP = '@%#*+=-:.'
+BLOCKS = '█▀▄▌▐▖▗▘▝▚▞▙▛▜▟'
 def is_art(y, x):
-    return s.g.cells[y][x] in RAMP and s.g.fg[y][x] is not None
+    return s.g.cells[y][x] in BLOCKS and (s.g.fg[y][x] is not None or s.g.bg[y][x] is not None)
 
 # Default calibration is 8 x 18 screen pixels per character cell, so images
 # occupy their real pixel size (one image pixel is one screen pixel).
@@ -892,18 +920,21 @@ check(art_xs and max(art_xs) - min(art_xs) + 1 <= 22, '174x80 logo takes 22 colu
 check(art_xs and min(art_xs) >= 29, 'logo is centred for its 22-cell width')
 
 goto(s, '%s/centerimg' % BASE)
-check(wait_for(s, lambda: '*' in page_text(s) and 'centred gif fallback' not in page_text(s)), 'centred 4x2 GIF collapses to one cell with default cells')
+check(wait_for(s, lambda: any(is_art(y, x) for y in range(2, 23) for x in range(80)) and 'centred gif fallback' not in page_text(s)), 'centred 4x2 GIF collapses to one cell with default cells')
 cx = None
 for y in range(2, 23):
-    if '*' in s.g.text(y):
-        cx = s.g.text(y).index('*')
+    for x in range(80):
+        if is_art(y, x):
+            cx = x
+            break
+    if cx is not None:
         break
 check(cx == 39, 'one-cell centred image starts at column 39 in an 80-column terminal')
 
 goto(s, '%s/png' % BASE)
-check(wait_for(s, lambda: s.g.text(5).startswith('%')), '4x2 PNG averages into one cell with default cells')
-check(s.g.fg[5][0] == 5 and s.g.bg[5][0] is None, 'averaged PNG cell uses the purple foreground over the default background')
-check(all(c is None for c in s.g.fg[5][1:]), 'an averaged one-column image leaves the rest of the row unstyled')
+check(wait_for(s, lambda: s.g.cells[5][0] == '▌'), '4x2 PNG samples two colours in one cell with default cells')
+check(s.g.fg[5][0] == 9 and s.g.bg[5][0] == 12, 'PNG cell uses red ink and blue background')
+check(all(c is None for c in s.g.fg[5][1:]) and all(c is None for c in s.g.bg[5][1:]), 'a one-column image leaves the rest of the row unstyled')
 
 # Calibrate the character cell to 1 x 2 px through the settings menu so the
 # remaining image checks can inspect individual pixel cells.
@@ -922,56 +953,60 @@ s.send('\x1b', 0.2)
 check('Settings' not in menu_dump(s), 'Esc closes the settings menu after calibrating')
 
 goto(s, '%s/png' % BASE)
-check(wait_for(s, lambda: s.g.text(5).startswith('##%%')), 'PNG page renders character art')
+check(wait_for(s, lambda: s.g.text(5).startswith('████')), 'PNG page renders block character art')
 check('HTTP 200 OK' in s.g.text(2) and 'image/png' in s.g.text(2), 'PNG response header shows status and content type')
-check([s.g.fg[5][x] for x in range(4)] == [9, 9, 12, 12], 'PNG pixel colours map to red and blue glyphs')
-check(all(c is None for c in s.g.bg[5]), 'character art leaves the background at its default')
-check(all(c is None for c in s.g.fg[5][4:]), 'cells to the right of the image stay unstyled')
+check([s.g.fg[5][x] for x in range(4)] == [9, 9, 12, 12], 'PNG pixel colours map to red and blue ink')
+check([s.g.bg[5][x] for x in range(4)] == [9, 9, 12, 12], 'PNG cells fill the background with the pixel colour')
+check(all(c is None for c in s.g.fg[5][4:]) and all(c is None for c in s.g.bg[5][4:]), 'cells to the right of the image stay unstyled')
 
 goto(s, '%s/badpng' % BASE)
 check(wait_for(s, lambda: "couldn't be decoded" in page_text(s)), 'invalid PNG shows a decode error')
 check('unknown image format' in page_text(s), 'PNG decode error names the problem')
-check(not any(s.g.cells[y][x] in '@%#*+=-:.' and s.g.fg[y][x] is not None for y in range(5, 23) for x in range(80)), 'invalid PNG draws no image cells')
+check(not any(is_art(y, x) for y in range(5, 23) for x in range(80)), 'invalid PNG draws no image cells')
 
 goto(s, '%s/imgdata' % BASE)
-check(wait_for(s, lambda: 'before' in page_text(s) and 'after' in page_text(s) and '%' in page_text(s)), 'inline data:image/png is drawn in an HTML page')
+check(wait_for(s, lambda: 'before' in page_text(s) and 'after' in page_text(s) and any(is_art(y, x) for y in range(2, 23) for x in range(80))), 'inline data:image/png is drawn in an HTML page')
 check('fallback' not in page_text(s), 'inline PNG alt text is not shown when the image decodes')
 ix = iy = None
 for y in range(2, 23):
-    if '%' in s.g.cells[y]:
-        ix, iy = s.g.cells[y].index('%'), y
+    for x in range(80):
+        if is_art(y, x):
+            ix, iy = x, y
+            break
+    if ix is not None:
         break
-check(ix is not None and s.g.fg[iy][ix] == 5 and s.g.bg[iy][ix] is None, 'inline PNG cell is a glyph in the averaged xterm colour')
+check(ix is not None and s.g.fg[iy][ix] == 9 and s.g.bg[iy][ix] == 12, 'inline PNG cell uses the red foreground and blue background')
 
 goto(s, '%s/gif' % BASE)
-check(wait_for(s, lambda: s.g.text(5).startswith('%-%-')), 'GIF page renders character art')
+check(wait_for(s, lambda: s.g.text(5).startswith('▀▀█▀')), 'GIF page renders quadrant block character art')
 check('HTTP 200 OK' in s.g.text(2) and 'image/gif' in s.g.text(2), 'GIF response header shows status and content type')
-check([s.g.fg[5][x] for x in range(4)] == [88, 118, 12, 118], 'GIF cell colours map to averaged xterm colours')
-check(all(c is None for c in s.g.bg[5]), 'GIF art leaves the background at its default')
-check(all(c is None for c in s.g.fg[5][4:]), 'cells to the right of the GIF stay unstyled')
+check([s.g.fg[5][x] for x in range(4)] == [9, 10, 12, 11], 'GIF ink colours map to xterm colours')
+check([s.g.bg[5][x] for x in range(4)] == [233, 11, 12, 10], 'GIF background colours map to xterm colours')
+check(all(c is None for c in s.g.fg[5][4:]) and all(c is None for c in s.g.bg[5][4:]), 'cells to the right of the GIF stay unstyled')
 
 goto(s, '%s/badgif' % BASE)
 check(wait_for(s, lambda: "couldn't be decoded" in page_text(s)), 'invalid GIF shows a decode error')
 check('unknown image format' in page_text(s), 'GIF decode error names the problem')
-check(not any(s.g.cells[y][x] in '@%#*+=-:.' and s.g.fg[y][x] is not None for y in range(5, 23) for x in range(80)), 'invalid GIF draws no image cells')
+check(not any(is_art(y, x) for y in range(5, 23) for x in range(80)), 'invalid GIF draws no image cells')
 
 goto(s, '%s/imgpage' % BASE)
-check(wait_for(s, lambda: 'before' in page_text(s) and 'after' in page_text(s) and '%-%-' in page_text(s)), 'remote <img src> GIF is fetched and drawn in an HTML page')
+check(wait_for(s, lambda: 'before' in page_text(s) and 'after' in page_text(s) and '▀▀█▀' in page_text(s)), 'remote <img src> GIF is fetched and drawn in an HTML page')
 check('remote gif fallback' not in page_text(s), 'remote GIF alt text is not shown when the image loads')
 ix = iy = None
 for y in range(2, 23):
-    if '%-%-' in s.g.text(y):
-        ix, iy = s.g.text(y).index('%-%-'), y
+    if '▀▀█▀' in s.g.text(y):
+        ix, iy = s.g.text(y).index('▀▀█▀'), y
         break
-check(ix is not None and [s.g.fg[iy][ix + k] for k in range(4)] == [88, 118, 12, 118], 'remote GIF uses the averaged GIF colours')
+check(ix is not None and [s.g.fg[iy][ix + k] for k in range(4)] == [9, 10, 12, 11], 'remote GIF uses the GIF ink colours')
+check(ix is not None and [s.g.bg[iy][ix + k] for k in range(4)] == [233, 11, 12, 10], 'remote GIF uses the GIF background colours')
 check('[remote broken fallback]' in page_text(s), 'remote image that fails to decode falls back to alt text')
 
 goto(s, '%s/centerimg' % BASE)
-check(wait_for(s, lambda: '%-%-' in page_text(s) and 'centred gif fallback' not in page_text(s)), 'centred remote GIF is drawn without alt text')
+check(wait_for(s, lambda: '▀▀█▀' in page_text(s) and 'centred gif fallback' not in page_text(s)), 'centred remote GIF is drawn without alt text')
 cx = None
 for y in range(2, 23):
-    if '%-%-' in s.g.text(y):
-        cx = s.g.text(y).index('%-%-')
+    if '▀▀█▀' in s.g.text(y):
+        cx = s.g.text(y).index('▀▀█▀')
         break
 check(cx == 38, 'centred 4-cell image starts at column 38 in an 80-column terminal')
 
@@ -985,7 +1020,7 @@ check(art_xs and max(art_xs) - min(art_xs) + 1 <= 80, 'calibrated 1x2 px FrogFin
 
 goto(s, '%s/img404' % BASE)
 check(wait_for(s, lambda: 'remote missing fallback' in page_text(s)), 'missing remote image falls back to alt text')
-check(not any(s.g.cells[y][x] in '@%#*+=-:.' and s.g.fg[y][x] is not None for y in range(5, 23) for x in range(80)), 'missing remote image draws no image cells')
+check(not any(is_art(y, x) for y in range(5, 23) for x in range(80)), 'missing remote image draws no image cells')
 os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 
 

@@ -28,6 +28,7 @@ struct PageContent {
   std::shared_ptr<image::Image> image;  // decoded pixels when is_image and decoding succeeded
   std::string image_error;              // why the image failed to decode, when is_image and !image
   std::map<std::string, ImageResource> images;  // remote <img src> subresources (HTML only)
+  std::map<std::string, std::string> stylesheets;  // remote CSS: absolute URL -> stylesheet text
   Document doc;         // parsed DOM when is_html; empty otherwise
   std::string text;     // visible text (HTML) or rendered text art (SVG braille/blocks, PNG/GIF braille); empty otherwise
   std::string title;    // <title> text when is_html/is_svg (may be empty)

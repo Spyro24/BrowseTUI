@@ -79,6 +79,16 @@ term::Color xterm_of(const uint8_t* rgb) {
   return term::Color{html::rgb_to_xterm(rgb[0], rgb[1], rgb[2])};
 }
 
+// One quadrant-block glyph for each of the 16 possible 2x2 bit patterns.
+// Bit 0 = top-left, bit 1 = top-right, bit 2 = bottom-left, bit 3 = bottom-right.
+char32_t quadrant_glyph(unsigned mask) {
+  static constexpr char32_t kGlyphs[16] = {
+      U' ',     U'\x2598', U'\x259D', U'\x2580', U'\x2596', U'\x258C', U'\x259E', U'\x259B',
+      U'\x2597', U'\x259A', U'\x2590', U'\x259C', U'\x2584', U'\x2599', U'\x259F', U'\x2588',
+  };
+  return kGlyphs[mask & 15u];
+}
+
 }  // namespace
 
 Art render_ascii(const Image& img, const ArtSpec& spec) {
@@ -98,22 +108,117 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
   const int cols = std::clamp(static_cast<int>(std::lround(nat_cols * scale)), 1, spec.max_cols);
   int rows = std::max(1, static_cast<int>(std::lround(nat_rows * scale)));
   if (spec.max_rows > 0) rows = std::min(rows, spec.max_rows);
+  // Two samples per cell horizontally and vertically for the quadrant glyph.
+  const int sw = cols * 2;
+  const int sh = rows * 2;
   std::vector<uint8_t> scaled;
-  scale_rgba(img, cols, rows, scaled);
-  static constexpr char kRamp[] = "@%#*+=-:. ";  // dark (dense) to light (sparse)
-  constexpr int kRampLen = 10;
+  scale_rgba(img, sw, sh, scaled);
   art.cols = cols;
   art.rows = rows;
   art.cells.resize(static_cast<size_t>(cols) * static_cast<size_t>(rows));
   for (int y = 0; y < rows; ++y) {
     for (int x = 0; x < cols; ++x) {
-      const uint8_t* p = &scaled[(static_cast<size_t>(y) * static_cast<size_t>(cols) + static_cast<size_t>(x)) * 4];
       ArtCell& cell = art.cells[static_cast<size_t>(y) * static_cast<size_t>(cols) + static_cast<size_t>(x)];
-      if (p[3] < 128) continue;  // transparent: default blank cell
-      const uint32_t lum = (299u * p[0] + 587u * p[1] + 114u * p[2]) / 1000u;
-      const int idx = static_cast<int>(lum * static_cast<uint32_t>(kRampLen - 1) / 255u);
-      cell.ch = static_cast<char32_t>(static_cast<unsigned char>(kRamp[idx]));
-      if (cell.ch != U' ') cell.fg = xterm_of(p);
+      // Sub-pixel order: top-left, top-right, bottom-left, bottom-right.
+      int rgb[4][3] = {};
+      bool opaque[4] = {};
+      int opaque_mask = 0;
+      int opaque_count = 0;
+      long sum_r = 0, sum_g = 0, sum_b = 0;
+      for (int sy = 0; sy < 2; ++sy) {
+        for (int sx = 0; sx < 2; ++sx) {
+          const int i = sy * 2 + sx;
+          const uint8_t* p = &scaled[(static_cast<size_t>(y * 2 + sy) * static_cast<size_t>(sw) +
+                                      static_cast<size_t>(x * 2 + sx)) * 4];
+          rgb[i][0] = p[0];
+          rgb[i][1] = p[1];
+          rgb[i][2] = p[2];
+          opaque[i] = p[3] >= 128;
+          if (opaque[i]) {
+            opaque_mask |= 1 << i;
+            ++opaque_count;
+            sum_r += p[0];
+            sum_g += p[1];
+            sum_b += p[2];
+          }
+        }
+      }
+      if (opaque_count == 0) continue;  // fully transparent: default blank cell
+      if (opaque_count < 4) {
+        // Keep transparent quadrants on the default background; all opaque
+        // quadrants share one averaged ink colour.
+        cell.ch = quadrant_glyph(static_cast<unsigned>(opaque_mask));
+        const uint8_t avg[3] = {static_cast<uint8_t>(sum_r / opaque_count), static_cast<uint8_t>(sum_g / opaque_count),
+                                static_cast<uint8_t>(sum_b / opaque_count)};
+        cell.fg = xterm_of(avg);
+        cell.bg = term::Color{-1};
+        continue;
+      }
+      const bool same = rgb[0][0] == rgb[1][0] && rgb[0][0] == rgb[2][0] && rgb[0][0] == rgb[3][0] &&
+                        rgb[0][1] == rgb[1][1] && rgb[0][1] == rgb[2][1] && rgb[0][1] == rgb[3][1] &&
+                        rgb[0][2] == rgb[1][2] && rgb[0][2] == rgb[2][2] && rgb[0][2] == rgb[3][2];
+      if (same) {
+        cell.ch = quadrant_glyph(15);
+        const uint8_t same_rgb[3] = {static_cast<uint8_t>(rgb[0][0]), static_cast<uint8_t>(rgb[0][1]),
+                                     static_cast<uint8_t>(rgb[0][2])};
+        cell.fg = xterm_of(same_rgb);
+        cell.bg = cell.fg;
+        continue;
+      }
+      // Pick the quadrant mask whose two colour groups (ink/foreground vs
+      // background) minimise squared RGB error over the four samples.
+      double best_err = 1e300;
+      unsigned best_mask = 15;
+      int best_fg[3] = {rgb[0][0], rgb[0][1], rgb[0][2]};
+      int best_bg[3] = {rgb[0][0], rgb[0][1], rgb[0][2]};
+      for (unsigned mask = 1; mask < 15; ++mask) {
+        long fr = 0, fg = 0, fb = 0, br = 0, bg = 0, bb = 0;
+        int nf = 0;
+        for (int i = 0; i < 4; ++i) {
+          if (mask & (1u << i)) {
+            fr += rgb[i][0];
+            fg += rgb[i][1];
+            fb += rgb[i][2];
+            ++nf;
+          } else {
+            br += rgb[i][0];
+            bg += rgb[i][1];
+            bb += rgb[i][2];
+          }
+        }
+        const int nb = 4 - nf;
+        const double fmr = static_cast<double>(fr) / nf;
+        const double fmg = static_cast<double>(fg) / nf;
+        const double fmb = static_cast<double>(fb) / nf;
+        const double bmr = static_cast<double>(br) / nb;
+        const double bmg = static_cast<double>(bg) / nb;
+        const double bmb = static_cast<double>(bb) / nb;
+        double err = 0.0;
+        for (int i = 0; i < 4; ++i) {
+          const bool on = (mask & (1u << i)) != 0;
+          const double dr = static_cast<double>(rgb[i][0]) - (on ? fmr : bmr);
+          const double dg = static_cast<double>(rgb[i][1]) - (on ? fmg : bmg);
+          const double db = static_cast<double>(rgb[i][2]) - (on ? fmb : bmb);
+          err += dr * dr + dg * dg + db * db;
+        }
+        if (err < best_err - 1e-9) {
+          best_err = err;
+          best_mask = mask;
+          best_fg[0] = static_cast<int>(std::lround(fmr));
+          best_fg[1] = static_cast<int>(std::lround(fmg));
+          best_fg[2] = static_cast<int>(std::lround(fmb));
+          best_bg[0] = static_cast<int>(std::lround(bmr));
+          best_bg[1] = static_cast<int>(std::lround(bmg));
+          best_bg[2] = static_cast<int>(std::lround(bmb));
+        }
+      }
+      const uint8_t fg_rgb[3] = {static_cast<uint8_t>(best_fg[0]), static_cast<uint8_t>(best_fg[1]),
+                                 static_cast<uint8_t>(best_fg[2])};
+      const uint8_t bg_rgb[3] = {static_cast<uint8_t>(best_bg[0]), static_cast<uint8_t>(best_bg[1]),
+                                 static_cast<uint8_t>(best_bg[2])};
+      cell.ch = quadrant_glyph(best_mask);
+      cell.fg = xterm_of(fg_rgb);
+      cell.bg = xterm_of(bg_rgb);
     }
   }
   return art;

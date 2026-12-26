@@ -84,6 +84,7 @@ struct HistoryEntry {
   mutable std::shared_ptr<html::PageState> state;
   mutable std::shared_ptr<html::RenderedPage> rendered;
   mutable int rendered_w = -1;
+  mutable int rendered_h = -1;
   mutable bool rendered_dirty = true;
   // Index of the first laid-out HTML line in the browser's page lines (the
   // response header lines come before it).
@@ -181,7 +182,7 @@ class Browser {
   void navigate_to(const std::string& url, bool use_post, const std::string& post_body);
   void start_entry_load(HistoryEntry& e);
   // Lays out the entry's HTML document for tw cells (cached per entry).
-  void ensure_rendered(const HistoryEntry& e, int tw) const;
+  void ensure_rendered(const HistoryEntry& e, int tw, int rows) const;
   html::PageState* entry_state(const HistoryEntry& e) const;
   // Interaction with a laid-out page.
   const html::PageRun* run_at(int line, int col) const;

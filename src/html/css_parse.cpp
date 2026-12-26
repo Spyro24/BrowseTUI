@@ -1,0 +1,1274 @@
+#include "html/style_internal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "net/url.hpp"
+
+namespace btui::html {
+
+using namespace detail;
+
+namespace {
+
+std::string resolve_ref(std::string_view base, std::string_view rel) {
+  const std::string_view r = trim_sv(rel);
+  if (r.empty()) return std::string(base);
+  btui::net::Url b;
+  const btui::net::Url* bp = nullptr;
+  if (!base.empty()) {
+    auto parsed = btui::net::parse_url(base);
+    if (parsed) {
+      b = *parsed;
+      bp = &b;
+    }
+  }
+  auto res = btui::net::parse_url(r, bp);
+  if (!res) return std::string(r);
+  return res->serialize(false);
+}
+
+// Finds the closing '}' of a block whose '{' is at `open`. Returns s.size() when unterminated.
+size_t find_block_end(std::string_view s, size_t open) {
+  int depth = 0;
+  char quote = 0;
+  for (size_t i = open; i < s.size(); ++i) {
+    const char c = s[i];
+    if (quote != 0) {
+      if (c == '\\') ++i;
+      else if (c == quote) quote = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') quote = c;
+    else if (c == '{') ++depth;
+    else if (c == '}') {
+      --depth;
+      if (depth == 0) return i;
+    }
+  }
+  return s.size();
+}
+
+// Finds the next top-level '{' or ';' (outside quotes/parens/brackets).
+size_t find_next_delim(std::string_view s, size_t pos, char& kind) {
+  int paren = 0;
+  int bracket = 0;
+  char quote = 0;
+  for (size_t i = pos; i < s.size(); ++i) {
+    const char c = s[i];
+    if (quote != 0) {
+      if (c == '\\') ++i;
+      else if (c == quote) quote = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') quote = c;
+    else if (c == '(') ++paren;
+    else if (c == ')' && paren > 0) --paren;
+    else if (c == '[') ++bracket;
+    else if (c == ']' && bracket > 0) --bracket;
+    else if (paren == 0 && bracket == 0 && (c == '{' || c == ';')) {
+      kind = c;
+      return i;
+    }
+  }
+  kind = 0;
+  return s.size();
+}
+
+size_t matching_paren(std::string_view s, size_t open) {
+  int depth = 0;
+  char quote = 0;
+  for (size_t i = open; i < s.size(); ++i) {
+    const char c = s[i];
+    if (quote != 0) {
+      if (c == '\\') ++i;
+      else if (c == quote) quote = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') quote = c;
+    else if (c == '(') ++depth;
+    else if (c == ')') {
+      --depth;
+      if (depth == 0) return i;
+    }
+  }
+  return std::string_view::npos;
+}
+
+bool parse_double_val(std::string_view t, double& out) {
+  t = trim_sv(t);
+  if (t.empty()) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (t[i] == '+' || t[i] == '-') {
+    neg = t[i] == '-';
+    ++i;
+  }
+  bool digits = false;
+  double v = 0;
+  while (i < t.size() && is_digit(t[i])) {
+    v = v * 10 + static_cast<double>(t[i] - '0');
+    digits = true;
+    ++i;
+  }
+  if (i < t.size() && t[i] == '.') {
+    ++i;
+    double scale = 0.1;
+    while (i < t.size() && is_digit(t[i])) {
+      v += static_cast<double>(t[i] - '0') * scale;
+      scale *= 0.1;
+      digits = true;
+      ++i;
+    }
+  }
+  if (!digits || i != t.size()) return false;
+  out = neg ? -v : v;
+  return true;
+}
+
+bool parse_ratio_val(std::string_view t, double& out) {
+  const auto parts = split_top_level(t, '/');
+  double a = 0, b = 1;
+  if (parts.empty() || parts.size() > 2) return false;
+  if (!parse_double_val(parts[0], a) || a < 0) return false;
+  if (parts.size() == 2 && (!parse_double_val(parts[1], b) || b <= 0)) return false;
+  out = a / b;
+  return true;
+}
+
+bool parse_resolution_dpi(std::string_view t, double& out) {
+  t = trim_sv(t);
+  if (t.empty()) return false;
+  size_t i = 0;
+  while (i < t.size() && (is_digit(t[i]) || t[i] == '.' || t[i] == '+' || t[i] == '-')) ++i;
+  double n = 0;
+  if (!parse_double_val(t.substr(0, i), n) || n < 0) return false;
+  const std::string unit = lower_str(trim_sv(t.substr(i)));
+  if (unit == "dpi") out = n;
+  else if (unit == "dpcm") out = n * 2.54;
+  else if (unit == "dppx" || unit == "x") out = n * 96.0;
+  else if (unit.empty()) out = n * 96.0;
+  else return false;
+  return true;
+}
+
+bool media_type_matches(std::string_view type) {
+  const std::string lo = lower_str(type);
+  return lo == "all" || lo == "screen";
+}
+
+bool is_known_media_type(std::string_view type) {
+  const std::string lo = lower_str(type);
+  return lo == "all" || lo == "screen" || lo == "print" || lo == "speech" || lo == "aural" || lo == "braille" ||
+         lo == "embossed" || lo == "handheld" || lo == "projection" || lo == "tty" || lo == "tv";
+}
+
+bool eval_range_feature(std::string_view t, const MediaContext& m) {
+  // Determine the metric used by the feature name inside the range expression.
+  bool has_width = t.find("width") != std::string_view::npos;
+  bool has_height = t.find("height") != std::string_view::npos;
+  bool has_ratio = t.find("aspect-ratio") != std::string_view::npos;
+  bool has_res = t.find("resolution") != std::string_view::npos;
+  bool has_color = t.find("color") != std::string_view::npos;
+  bool has_mono = t.find("monochrome") != std::string_view::npos;
+  double metric = 0;
+  enum Kind { W, H, Ratio, Res, Color, Mono } kind;
+  if (has_width) { kind = W; metric = m.viewport_w_px; }
+  else if (has_height) { kind = H; metric = m.viewport_h_px; }
+  else if (has_ratio) { kind = Ratio; metric = m.viewport_h_px > 0 ? static_cast<double>(m.viewport_w_px) / m.viewport_h_px : 1.0; }
+  else if (has_res) { kind = Res; metric = 96.0; }
+  else if (has_color) { kind = Color; metric = m.color_bits; }
+  else if (has_mono) { kind = Mono; metric = m.monochrome ? 1 : 0; }
+  else return false;
+  std::vector<double> vals;
+  std::vector<std::string> ops;
+  size_t start = 0;
+  auto parse_operand = [&](std::string_view op) {
+    op = trim_sv(op);
+    double v = 0;
+    if (op.find("width") != std::string_view::npos || op.find("height") != std::string_view::npos ||
+        op.find("aspect-ratio") != std::string_view::npos || op.find("resolution") != std::string_view::npos ||
+        op.find("color") != std::string_view::npos || op.find("monochrome") != std::string_view::npos) {
+      v = metric;
+      return true;
+    }
+    if (kind == Ratio) return parse_ratio_val(op, v);
+    if (kind == Res) return parse_resolution_dpi(op, v);
+    if (kind == Color || kind == Mono) {
+      if (op.empty() || op.back() == '%') return false;
+      if (parse_double_val(op, v)) return true;
+      return false;
+    }
+    const auto px = eval_length_px(op, 16.0, 16.0, m.viewport_w_px, m.viewport_h_px);
+    if (!px) return false;
+    v = *px;
+    return true;
+  };
+  for (size_t i = 0; i < t.size(); ++i) {
+    const char c = t[i];
+    if (c == '<' || c == '>' || c == '=') {
+      if (!parse_operand(t.substr(start, i - start))) return false;
+      vals.push_back(0);  // placeholder overwritten below
+      // Re-parse operand properly into vals.back().
+      double v = 0;
+      const std::string_view opnd = trim_sv(t.substr(start, i - start));
+      bool is_feature = opnd.find("width") != std::string_view::npos || opnd.find("height") != std::string_view::npos ||
+                        opnd.find("aspect-ratio") != std::string_view::npos ||
+                        opnd.find("resolution") != std::string_view::npos ||
+                        opnd.find("color") != std::string_view::npos || opnd.find("monochrome") != std::string_view::npos;
+      if (is_feature) {
+        v = metric;
+      } else if (kind == Ratio) {
+        parse_ratio_val(opnd, v);
+      } else if (kind == Res) {
+        parse_resolution_dpi(opnd, v);
+      } else if (kind == Color || kind == Mono) {
+        parse_double_val(opnd, v);
+      } else {
+        const auto px = eval_length_px(opnd, 16.0, 16.0, m.viewport_w_px, m.viewport_h_px);
+        v = px.value_or(0.0);
+      }
+      vals.back() = v;
+      std::string op;
+      op.push_back(c);
+      if (c != '=' && i + 1 < t.size() && t[i + 1] == '=') {
+        op.push_back('=');
+        ++i;
+      }
+      ops.push_back(op);
+      start = i + 1;
+    }
+  }
+  if (!parse_operand(t.substr(start))) return false;
+  {
+    const std::string_view opnd = trim_sv(t.substr(start));
+    double v = 0;
+    bool is_feature = opnd.find("width") != std::string_view::npos || opnd.find("height") != std::string_view::npos ||
+                      opnd.find("aspect-ratio") != std::string_view::npos ||
+                      opnd.find("resolution") != std::string_view::npos ||
+                      opnd.find("color") != std::string_view::npos || opnd.find("monochrome") != std::string_view::npos;
+    if (is_feature) v = metric;
+    else if (kind == Ratio) parse_ratio_val(opnd, v);
+    else if (kind == Res) parse_resolution_dpi(opnd, v);
+    else if (kind == Color || kind == Mono) parse_double_val(opnd, v);
+    else v = eval_length_px(opnd, 16.0, 16.0, m.viewport_w_px, m.viewport_h_px).value_or(0.0);
+    vals.push_back(v);
+  }
+  if (ops.empty() || vals.size() != ops.size() + 1) return false;
+  for (size_t k = 0; k < ops.size(); ++k) {
+    const double a = vals[k];
+    const double b = vals[k + 1];
+    const std::string& op = ops[k];
+    bool ok = false;
+    if (op == "<") ok = a < b - 1e-9;
+    else if (op == "<=") ok = a <= b + 1e-9;
+    else if (op == ">") ok = a > b + 1e-9;
+    else if (op == ">=") ok = a >= b - 1e-9;
+    else if (op == "=" || op == "==") ok = std::fabs(a - b) < 1e-9;
+    if (!ok) return false;
+  }
+  return true;
+}
+
+bool eval_media_feature(std::string_view inner, const MediaContext& m) {
+  const std::string t = lower_str(trim_sv(inner));
+  if (t.empty()) return false;
+  if (t.find('<') != std::string::npos || t.find('>') != std::string::npos || t.find('=') != std::string::npos) {
+    return eval_range_feature(t, m);
+  }
+  const size_t colon = t.find(':');
+  if (colon == std::string::npos) {
+    const std::string name = t;
+    if (name == "color") return m.color_bits > 0;
+    if (name == "monochrome") return m.monochrome;
+    if (name == "grid") return true;
+    if (name == "hover" || name == "any-hover") return true;
+    if (name == "pointer" || name == "any-pointer") return true;
+    if (name == "prefers-reduced-motion") return m.prefers_reduced_motion;
+    if (name == "prefers-contrast") return m.prefers_contrast_more;
+    if (name == "prefers-color-scheme") return true;
+    if (name == "prefers-reduced-transparency") return true;
+    if (name == "forced-colors") return false;
+    if (name == "inverted-colors") return false;
+    if (name == "scripting") return true;
+    if (name == "update") return true;
+    if (name == "overflow-block" || name == "overflow-inline") return true;
+    if (name == "dynamic-range" || name == "video-dynamic-range") return true;
+    if (name == "color-gamut") return true;
+    if (name == "environment-blending") return true;
+    if (name == "nav-controls") return true;
+    return false;
+  }
+  const std::string_view tv(t);
+  const std::string_view name = trim_sv(tv.substr(0, colon));
+  std::string_view val = trim_sv(tv.substr(colon + 1));
+  if (val.size() >= 2 && (val.front() == '"' || val.front() == '\'') && val.back() == val.front())
+    val = val.substr(1, val.size() - 2);
+  auto px_of = [&](std::string_view v) -> std::optional<double> {
+    return eval_length_px(v, 16.0, 16.0, m.viewport_w_px, m.viewport_h_px);
+  };
+  const double w = m.viewport_w_px;
+  const double h = m.viewport_h_px;
+  {
+    std::string base_name = std::string(name);
+    int mode = 0;  // 0 exact, 1 min, 2 max
+    if (base_name.rfind("min-", 0) == 0) {
+      mode = 1;
+      base_name = base_name.substr(4);
+    } else if (base_name.rfind("max-", 0) == 0) {
+      mode = 2;
+      base_name = base_name.substr(4);
+    }
+    if (base_name == "width" || base_name == "device-width" || base_name == "height" ||
+        base_name == "device-height") {
+      const auto px = px_of(val);
+      if (!px) return false;
+      const double cur = (base_name == "width" || base_name == "device-width") ? w : h;
+      if (mode == 1) return cur >= *px - 1e-9;
+      if (mode == 2) return cur <= *px + 1e-9;
+      return std::fabs(cur - *px) < 1e-9;
+    }
+  }
+  if (name == "orientation") {
+    if (val == "portrait") return h >= w;
+    if (val == "landscape") return w > h;
+    return false;
+  }
+  if (name == "aspect-ratio" || name == "device-aspect-ratio" || name == "min-aspect-ratio" ||
+      name == "max-aspect-ratio") {
+    double r = 0;
+    if (!parse_ratio_val(val, r)) return false;
+    const double cur = h > 0 ? w / h : 1.0;
+    if (name.rfind("min-", 0) == 0) return cur >= r - 1e-9;
+    if (name.rfind("max-", 0) == 0) return cur <= r + 1e-9;
+    return std::fabs(cur - r) < 1e-9;
+  }
+  if (name == "resolution" || name == "min-resolution" || name == "max-resolution") {
+    double dpi = 0;
+    if (!parse_resolution_dpi(val, dpi)) return false;
+    if (name.rfind("min-", 0) == 0) return 96.0 >= dpi - 1e-9;
+    if (name.rfind("max-", 0) == 0) return 96.0 <= dpi + 1e-9;
+    return std::fabs(96.0 - dpi) < 1e-9;
+  }
+  if (name == "color" || name == "min-color" || name == "max-color") {
+    double bits = 0;
+    if (!parse_double_val(val, bits)) return false;
+    if (name.rfind("min-", 0) == 0) return m.color_bits >= bits;
+    if (name.rfind("max-", 0) == 0) return m.color_bits <= bits;
+    return m.color_bits == static_cast<int>(bits);
+  }
+  if (name == "color-index" || name == "min-color-index" || name == "max-color-index") {
+    double ci = 0;
+    if (!parse_double_val(val, ci)) return false;
+    if (name.rfind("min-", 0) == 0) return ci <= 0;
+    if (name.rfind("max-", 0) == 0) return ci >= 0;
+    return ci == 0;
+  }
+  if (name == "monochrome" || name == "min-monochrome" || name == "max-monochrome") {
+    double mo = 0;
+    if (!parse_double_val(val, mo)) return false;
+    const double cur = m.monochrome ? 1.0 : 0.0;
+    if (name.rfind("min-", 0) == 0) return cur >= mo;
+    if (name.rfind("max-", 0) == 0) return cur <= mo;
+    return cur == mo;
+  }
+  if (name == "grid") {
+    double g = 0;
+    if (parse_double_val(val, g)) return g != 0;
+    return val == "1";
+  }
+  if (name == "color-gamut") return val == "srgb";
+  if (name == "hover" || name == "any-hover") return val == "hover";
+  if (name == "pointer" || name == "any-pointer") return val == "fine";
+  if (name == "prefers-color-scheme") {
+    if (val == "dark") return m.prefers_dark;
+    if (val == "light") return !m.prefers_dark;
+    return false;
+  }
+  if (name == "prefers-reduced-motion") {
+    if (val == "reduce") return m.prefers_reduced_motion;
+    if (val == "no-preference") return !m.prefers_reduced_motion;
+    return false;
+  }
+  if (name == "prefers-contrast") {
+    if (val == "more") return m.prefers_contrast_more;
+    if (val == "less" || val == "custom") return false;
+    if (val == "no-preference") return !m.prefers_contrast_more;
+    return false;
+  }
+  if (name == "prefers-reduced-transparency") return val == "no-preference";
+  if (name == "forced-colors") return val == "none";
+  if (name == "inverted-colors") return val == "none";
+  if (name == "scripting") return val == "enabled";
+  if (name == "update") return val == "fast";
+  if (name == "display-mode") return val == "browser";
+  if (name == "overflow-block" || name == "overflow-inline") return val == "scroll" || val == "optional-paged";
+  if (name == "dynamic-range" || name == "video-dynamic-range") return val == "standard";
+  if (name == "environment-blending") return val == "opaque";
+  if (name == "nav-controls") return val == "none";
+  if (name == "device-posture") return val == "continuous";
+  if (name == "prefers-reduced-data") return val == "no-preference";
+  return false;
+}
+
+struct MediaCondParser {
+  std::string_view s;
+  const MediaContext& m;
+  size_t i = 0;
+
+  void ws() {
+    while (i < s.size() && is_ws(s[i])) ++i;
+  }
+  bool peek_word(std::string_view w) {
+    ws();
+    if (i + w.size() > s.size()) return false;
+    if (!ieq(s.substr(i, w.size()), w)) return false;
+    if (i + w.size() < s.size()) {
+      const char c = s[i + w.size()];
+      if (!(is_ws(c) || c == '(')) return false;
+    }
+    return true;
+  }
+  bool consume_word(std::string_view w) {
+    if (!peek_word(w)) return false;
+    i += w.size();
+    return true;
+  }
+  bool parse_or() {
+    bool left = parse_and();
+    for (;;) {
+      if (!consume_word("or")) break;
+      const bool right = parse_and();
+      left = left || right;
+    }
+    return left;
+  }
+  bool parse_and() {
+    bool left = parse_not();
+    for (;;) {
+      if (!consume_word("and")) break;
+      const bool right = parse_not();
+      left = left && right;
+    }
+    return left;
+  }
+  bool parse_not() {
+    if (consume_word("not")) {
+      const bool v = parse_not();
+      return !v;
+    }
+    return parse_unit();
+  }
+  bool parse_unit() {
+    ws();
+    if (i >= s.size()) return false;
+    if (s[i] == '(') {
+      const size_t close = matching_paren(s, i);
+      if (close == std::string_view::npos) return false;
+      const std::string_view inner = trim_sv(s.substr(i + 1, close - i - 1));
+      i = close + 1;
+      const std::string lo = lower_str(inner);
+      bool nested = false;
+      if (!lo.empty() && lo.front() == '(') nested = true;
+      int depth = 0;
+      for (size_t k = 0; k < lo.size(); ++k) {
+        const char c = lo[k];
+        if (c == '(') ++depth;
+        else if (c == ')' && depth > 0) --depth;
+        else if (depth == 0 && k + 4 <= lo.size() && lo.compare(k, 4, " and") == 0) nested = true;
+        else if (depth == 0 && k + 3 <= lo.size() && lo.compare(k, 3, " or") == 0) nested = true;
+      }
+      if (lo.rfind("not ", 0) == 0 || lo.rfind("not(", 0) == 0) nested = true;
+      if (nested) {
+        MediaCondParser sub{inner, m, 0};
+        return sub.parse_or();
+      }
+      return eval_media_feature(inner, m);
+    }
+    // Bare word inside a condition: only media types are accepted by callers; here treat as type.
+    size_t start = i;
+    while (i < s.size() && (is_ident_char(s[i]))) ++i;
+    if (i == start) return false;
+    const std::string_view word = s.substr(start, i - start);
+    return is_known_media_type(word) && media_type_matches(word);
+  }
+};
+
+bool eval_condition_str(std::string_view s, const MediaContext& m) {
+  MediaCondParser p{s, m, 0};
+  const bool r = p.parse_or();
+  p.ws();
+  return r && p.i == s.size();
+}
+
+bool eval_single_media_query(std::string_view q, const MediaContext& m) {
+  std::string_view t = trim_sv(q);
+  if (t.empty()) return false;
+  bool negate = false;
+  for (;;) {
+    if (t.size() > 4 && ieq(t.substr(0, 4), "only") && is_ws(t[4])) {
+      t = trim_sv(t.substr(4));
+      continue;
+    }
+    if (t.size() > 3 && ieq(t.substr(0, 3), "not") && is_ws(t[3])) {
+      // "not (..." is a negated media condition; "not print" negates the type.
+      std::string_view rest = trim_sv(t.substr(3));
+      if (!rest.empty() && rest.front() != '(') {
+        negate = !negate;
+        t = rest;
+        continue;
+      }
+      return eval_condition_str(t, m);
+    }
+    break;
+  }
+  if (t.empty()) return false;
+  if (t.front() == '(') {
+    MediaCondParser p{t, m, 0};
+    const bool r = p.parse_or();
+    p.ws();
+    return r && p.i == t.size();
+  }
+  // Media type, optionally followed by "and <condition>".
+  size_t j = 0;
+  while (j < t.size() && is_ident_char(t[j])) ++j;
+  const std::string_view type = t.substr(0, j);
+  if (type.empty()) return false;
+  const bool type_ok = is_known_media_type(type) && media_type_matches(type);
+  const std::string_view rest = trim_sv(t.substr(j));
+  bool result = type_ok;
+  if (!rest.empty()) {
+    if (rest.size() > 3 && ieq(rest.substr(0, 3), "and") && (rest.size() == 3 || is_ws(rest[3]))) {
+      const std::string_view cond = trim_sv(rest.substr(3));
+      result = type_ok && eval_condition_str(cond, m);
+    } else if (rest.size() > 2 && ieq(rest.substr(0, 2), "or") && (rest.size() == 2 || is_ws(rest[2]))) {
+      const std::string_view cond = trim_sv(rest.substr(2));
+      result = type_ok || eval_condition_str(cond, m);
+    } else {
+      result = false;
+    }
+  }
+  return negate ? !result : result;
+}
+
+struct SupportsParser {
+  std::string_view s;
+  const MediaContext& media;
+  size_t i = 0;
+
+  void ws() {
+    while (i < s.size() && is_ws(s[i])) ++i;
+  }
+  bool peek_word(std::string_view w) {
+    ws();
+    if (i + w.size() > s.size()) return false;
+    if (!ieq(s.substr(i, w.size()), w)) return false;
+    if (i + w.size() < s.size()) {
+      const char c = s[i + w.size()];
+      if (!(is_ws(c) || c == '(')) return false;
+    }
+    return true;
+  }
+  bool consume_word(std::string_view w) {
+    if (!peek_word(w)) return false;
+    i += w.size();
+    return true;
+  }
+  bool parse_or() {
+    bool left = parse_and();
+    for (;;) {
+      if (!consume_word("or")) break;
+      const bool right = parse_and();
+      left = left || right;
+    }
+    return left;
+  }
+  bool parse_and() {
+    bool left = parse_not();
+    for (;;) {
+      if (!consume_word("and")) break;
+      const bool right = parse_not();
+      left = left && right;
+    }
+    return left;
+  }
+  bool parse_not() {
+    if (consume_word("not")) return !parse_not();
+    return parse_unit();
+  }
+  bool parse_unit() {
+    ws();
+    if (i >= s.size()) return false;
+    if (s[i] != '(') return false;
+    const size_t close = matching_paren(s, i);
+    if (close == std::string_view::npos) return false;
+    const std::string_view inner = trim_sv(s.substr(i + 1, close - i - 1));
+    i = close + 1;
+    const std::string lo = lower_str(inner);
+    if (!lo.empty() && (lo.front() == '(' || lo.rfind("not ", 0) == 0 || lo.rfind("not(", 0) == 0)) {
+      SupportsParser sub{inner, media, 0};
+      const bool r = sub.parse_or();
+      sub.ws();
+      return r && sub.i == inner.size();
+    }
+    int depth = 0;
+    char quote = 0;
+    for (size_t k = 0; k < inner.size(); ++k) {
+      const char c = inner[k];
+      if (quote != 0) {
+        if (c == '\\') ++k;
+        else if (c == quote) quote = 0;
+        continue;
+      }
+      if (c == '"' || c == '\'') quote = c;
+      else if (c == '(') ++depth;
+      else if (c == ')' && depth > 0) --depth;
+      else if (depth == 0 && k + 4 <= inner.size() && ieq(inner.substr(k, 4), " and")) {
+        SupportsParser sub{inner, media, 0};
+        const bool r = sub.parse_or();
+        sub.ws();
+        return r && sub.i == inner.size();
+      } else if (depth == 0 && k + 3 <= inner.size() && ieq(inner.substr(k, 3), " or")) {
+        SupportsParser sub{inner, media, 0};
+        const bool r = sub.parse_or();
+        sub.ws();
+        return r && sub.i == inner.size();
+      }
+    }
+    if (lo.rfind("selector(", 0) == 0 && lo.back() == ')') {
+      SelectorList list;
+      if (!parse_selector_list(inner.substr(9, inner.size() - 10), false, false, list)) return false;
+      return !list.selectors.empty();
+    }
+    if (lo.rfind("font-tech(", 0) == 0 || lo.rfind("font-format(", 0) == 0) return false;
+    // Declaration test.
+    int paren = 0;
+    char qc = 0;
+    size_t colon = std::string_view::npos;
+    for (size_t k = 0; k < inner.size(); ++k) {
+      const char c = inner[k];
+      if (qc != 0) {
+        if (c == '\\') ++k;
+        else if (c == qc) qc = 0;
+        continue;
+      }
+      if (c == '"' || c == '\'') qc = c;
+      else if (c == '(') ++paren;
+      else if (c == ')' && paren > 0) --paren;
+      else if (c == ':' && paren == 0) {
+        colon = k;
+        break;
+      }
+    }
+    if (colon == std::string_view::npos) return false;
+    const std::string_view prop_sv = trim_sv(inner.substr(0, colon));
+    const std::string_view val_sv = trim_sv(inner.substr(colon + 1));
+    if (prop_sv.size() >= 2 && prop_sv[0] == '-' && prop_sv[1] == '-') return true;
+    const std::string pname = lower_str(prop_sv);
+    if (val_sv.empty() || !known_property(pname)) return false;
+    ComputedStyle st;
+    PropEnv env;
+    env.viewport_w_px = media.viewport_w_px;
+    env.viewport_h_px = media.viewport_h_px;
+    env.prefers_dark = media.prefers_dark;
+    const ComputedStyle base = st;
+    return apply_declaration(st, pname, val_sv, env, base, nullptr, nullptr);
+  }
+};
+
+std::string extract_import_url(std::string_view rest, size_t& consumed) {
+  rest = trim_sv(rest);
+  consumed = 0;
+  std::string url;
+  if (rest.empty()) return url;
+  if (rest[0] == '"' || rest[0] == '\'') {
+    const char q = rest[0];
+    size_t i = 1;
+    while (i < rest.size() && rest[i] != q) {
+      if (rest[i] == '\\' && i + 1 < rest.size()) {
+        url.push_back(rest[i + 1]);
+        i += 2;
+        continue;
+      }
+      url.push_back(rest[i++]);
+    }
+    if (i >= rest.size()) return std::string();
+    consumed = i + 1;
+    return url;
+  }
+  if (rest.size() >= 4 && ieq(rest.substr(0, 4), "url(")) {
+    const size_t close = matching_paren(rest, 3);
+    if (close == std::string_view::npos) return std::string();
+    std::string_view inner = trim_sv(rest.substr(4, close - 4));
+    if (inner.size() >= 2 && (inner.front() == '"' || inner.front() == '\'') && inner.back() == inner.front())
+      inner = inner.substr(1, inner.size() - 2);
+    url = std::string(inner);
+    consumed = close + 1;
+    return url;
+  }
+  return url;
+}
+
+std::string css_text_of(const Node* n) {
+  std::string out;
+  if (n == nullptr) return out;
+  for (const auto& ch : n->children) {
+    if (!ch) continue;
+    if (ch->type == NodeType::Text) out += ch->text;
+    else if (ch->type == NodeType::Element || ch->type == NodeType::Fragment) out += css_text_of(ch.get());
+  }
+  return out;
+}
+
+void walk_elements(const Node* n, const std::function<void(const Node&)>& fn) {
+  if (n == nullptr) return;
+  for (const auto& ch : n->children) {
+    if (!ch) continue;
+    if (ch->type == NodeType::Element) fn(*ch);
+    walk_elements(ch.get(), fn);
+  }
+}
+
+bool rel_has_stylesheet(const Node& el) {
+  const std::string* rel = el.attr("rel");
+  if (rel == nullptr) return false;
+  for (const std::string_view tok : split_top_level_ws(*rel)) {
+    if (ieq(tok, "stylesheet")) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+// ------------------------------------------------------------- media/supports
+
+bool media_query_matches(std::string_view query, const MediaContext& media) {
+  const std::string_view q = trim_sv(query);
+  if (q.empty()) return true;
+  for (const std::string_view part : split_top_level(q, ',')) {
+    if (eval_single_media_query(part, media)) return true;
+  }
+  return false;
+}
+
+namespace detail {
+bool supports_condition_matches(std::string_view cond, const MediaContext& media) {
+  const std::string_view c = trim_sv(cond);
+  if (c.empty()) return false;
+  SupportsParser p{c, media, 0};
+  const bool r = p.parse_or();
+  p.ws();
+  return r && p.i == c.size();
+}
+}  // namespace detail
+
+// --------------------------------------------------------------- CssParser
+
+struct CssParser {
+  StyleSheet& sheet;
+  MediaContext media;
+  std::string base_url;
+  const std::map<std::string, std::string>* external;
+  int parse_depth;
+  std::set<std::string>* seen;
+  int initial_layer = -2;  // -2 = none; otherwise layer id for @import layer(...)
+  int initial_layer_order = 0;
+
+  struct LayerCtx {
+    int id = -1;  // -1 unlayered, >= 0 layer id
+    int primary_order = 0;
+    std::string prefix;
+    struct Entry {
+      int id;
+      int order;
+    };
+    std::vector<Entry> layers;
+  };
+
+  CssParser(StyleSheet& s, const MediaContext& m, std::string base,
+            const std::map<std::string, std::string>* ext, int d, std::set<std::string>* seen_set)
+      : sheet(s), media(m), base_url(std::move(base)), external(ext), parse_depth(d), seen(seen_set) {}
+
+  void parse_stylesheet(std::string_view css) {
+    std::string clean = strip_css_comments(css);
+    LayerCtx ctx;
+    ctx.id = initial_layer == -2 ? -1 : initial_layer;
+    ctx.primary_order = initial_layer_order;
+    int order_counter = 0;
+    parse_block(clean, ctx, {}, PseudoElement::None, order_counter, 0);
+  }
+
+  void parse_block(std::string_view css, LayerCtx& ctx, const std::vector<ComplexSelector>& parent_selectors,
+                   PseudoElement parent_pseudo, int& order_counter, int depth) {
+    if (depth > 64) return;
+    if (!parent_selectors.empty()) {
+      parse_style_body(css, parent_selectors, parent_pseudo, ctx, sheet.next_order_++, depth);
+      return;
+    }
+    size_t pos = 0;
+    while (pos < css.size()) {
+      while (pos < css.size() && (is_ws(css[pos]) || css[pos] == ';')) ++pos;
+      if (pos >= css.size()) break;
+      char kind = 0;
+      const size_t delim = find_next_delim(css, pos, kind);
+      if (kind == 0) {
+        const std::string_view prelude = trim_sv(css.substr(pos));
+        if (!prelude.empty()) handle_statement(prelude, ctx, order_counter);
+        break;
+      }
+      if (kind == ';') {
+        const std::string_view prelude = trim_sv(css.substr(pos, delim - pos));
+        if (!prelude.empty()) handle_statement(prelude, ctx, order_counter);
+        pos = delim + 1;
+        continue;
+      }
+      const std::string_view prelude = trim_sv(css.substr(pos, delim - pos));
+      const size_t close = find_block_end(css, delim);
+      const std::string_view block = css.substr(delim + 1, close > delim + 1 ? close - delim - 1 : 0);
+      pos = close < css.size() ? close + 1 : css.size();
+      if (prelude.empty()) continue;
+      handle_rule(prelude, block, ctx, parent_selectors, parent_pseudo, order_counter, depth);
+    }
+  }
+
+  void handle_statement(std::string_view prelude, LayerCtx& ctx, int& order_counter) {
+    if (prelude.empty() || prelude[0] != '@') return;
+    size_t i = 1;
+    std::string name;
+    if (!read_css_ident(prelude, i, name)) return;
+    const std::string lo = lower_str(name);
+    const std::string_view rest = trim_sv(prelude.substr(i));
+    if (lo == "layer") {
+      // Layer order statement: @layer a, b;
+      for (const std::string_view part : split_top_level(rest, ',')) {
+        const std::string nm = std::string(trim_sv(part));
+        if (nm.empty()) continue;
+        const std::string full = ctx.prefix.empty() ? nm : ctx.prefix + "." + nm;
+        const int lid = sheet.intern_layer(full);
+        ++order_counter;
+        bool exists = false;
+        for (const auto& e : ctx.layers) {
+          if (e.id == lid) exists = true;
+        }
+        if (!exists) {
+          ctx.layers.push_back({lid, ctx.primary_order + order_counter});
+          sheet.note_layer_order(lid, ctx.primary_order + order_counter);
+        }
+      }
+      return;
+    }
+    if (lo == "import") handle_import(rest, ctx, order_counter);
+  }
+
+  void handle_import(std::string_view rest, LayerCtx& ctx, int& order_counter) {
+    if (parse_depth >= 8) return;
+    size_t consumed = 0;
+    const std::string raw = extract_import_url(rest, consumed);
+    if (raw.empty()) return;
+    const std::string url = resolve_ref(base_url, raw);
+    std::string_view tail = trim_sv(rest.substr(consumed));
+    LayerCtx inner = ctx;
+    // Optional layer(...) / layer keyword.
+    bool is_layered = false;
+    std::string layer_name;
+    if (tail.size() >= 5 && ieq(tail.substr(0, 5), "layer")) {
+      if (tail.size() == 5 || is_ws(tail[5]) || tail[5] == '(') {
+        if (tail.size() > 5 && tail[5] == '(') {
+          const size_t close = matching_paren(tail, 5);
+          if (close != std::string_view::npos) {
+            layer_name = std::string(trim_sv(tail.substr(6, close - 6)));
+            tail = trim_sv(tail.substr(close + 1));
+            is_layered = true;
+          }
+        } else {
+          tail = trim_sv(tail.substr(5));
+          is_layered = true;
+        }
+      }
+    }
+    bool supports_ok = true;
+    if (tail.size() >= 8 && ieq(tail.substr(0, 8), "supports") && (tail.size() > 8 && tail[8] == '(')) {
+      const size_t close = matching_paren(tail, 8);
+      if (close != std::string_view::npos) {
+        supports_ok = supports_condition_matches(tail.substr(9, close - 9), media);
+        tail = trim_sv(tail.substr(close + 1));
+      }
+    }
+    if (!supports_ok) return;
+    if (!tail.empty() && !media_query_matches(tail, media)) return;
+    if (external == nullptr) return;
+    const auto it = external->find(url);
+    if (it == external->end()) return;
+    LayerCtx* use_ctx = &inner;
+    LayerCtx layered_ctx;
+    if (is_layered) {
+      const std::string nm = layer_name.empty() ? std::string("anon") : layer_name;
+      const std::string full = ctx.prefix.empty() ? nm : ctx.prefix + "." + nm;
+      int lid = 0;
+      if (layer_name.empty()) {
+        lid = sheet.anonymous_layer();
+        ++order_counter;
+        layered_ctx.id = lid;
+        layered_ctx.primary_order = ctx.primary_order + order_counter;
+        layered_ctx.prefix = ctx.prefix;
+        ctx.layers.push_back({lid, layered_ctx.primary_order});
+        sheet.note_layer_order(lid, layered_ctx.primary_order);
+      } else {
+        lid = sheet.intern_layer(full);
+        ++order_counter;
+        layered_ctx.id = lid;
+        layered_ctx.primary_order = ctx.primary_order + order_counter;
+        layered_ctx.prefix = full;
+        bool exists = false;
+        for (const auto& e : ctx.layers) {
+          if (e.id == lid) exists = true;
+        }
+        if (!exists) {
+          ctx.layers.push_back({lid, layered_ctx.primary_order});
+          sheet.note_layer_order(lid, layered_ctx.primary_order);
+        }
+      }
+      use_ctx = &layered_ctx;
+    }
+    std::set<std::string> local_seen;
+    std::set<std::string>& seen_set = seen != nullptr ? *seen : local_seen;
+    if (!seen_set.insert(url).second) return;
+    CssParser sub(sheet, media, url, external, parse_depth + 1, &seen_set);
+    sub.initial_layer = use_ctx->id;
+    sub.initial_layer_order = use_ctx->primary_order;
+    sub.parse_stylesheet(it->second);
+  }
+
+  void handle_rule(std::string_view prelude, std::string_view block, LayerCtx& ctx,
+                   const std::vector<ComplexSelector>& parent_selectors, PseudoElement parent_pseudo,
+                   int& order_counter, int depth) {
+    if (depth > 64) return;
+    if (!prelude.empty() && prelude[0] == '@') {
+      size_t i = 1;
+      std::string name;
+      if (!read_css_ident(prelude, i, name)) return;
+      const std::string lo = lower_str(name);
+      const std::string_view rest = trim_sv(prelude.substr(i));
+      if (lo == "media") {
+        if (media_query_matches(rest, media))
+          parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);
+        return;
+      }
+      if (lo == "supports") {
+        if (supports_condition_matches(rest, media))
+          parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);
+        return;
+      }
+      if (lo == "layer") {
+        if (rest.empty()) {
+          const int lid = sheet.anonymous_layer();
+          ++order_counter;
+          LayerCtx inner;
+          inner.id = lid;
+          inner.primary_order = ctx.primary_order + order_counter;
+          inner.prefix = ctx.prefix;
+          ctx.layers.push_back({lid, inner.primary_order});
+          sheet.note_layer_order(lid, inner.primary_order);
+          int sub_counter = 0;
+          parse_block(block, inner, parent_selectors, parent_pseudo, sub_counter, depth + 1);
+        } else {
+          for (const std::string_view part : split_top_level(rest, ',')) {
+            const std::string nm = std::string(trim_sv(part));
+            if (nm.empty()) continue;
+            const std::string full = ctx.prefix.empty() ? nm : ctx.prefix + "." + nm;
+            const int lid = sheet.intern_layer(full);
+            ++order_counter;
+            LayerCtx inner;
+            inner.id = lid;
+            inner.primary_order = ctx.primary_order + order_counter;
+            inner.prefix = full;
+            bool exists = false;
+            for (const auto& e : ctx.layers) {
+              if (e.id == lid) exists = true;
+            }
+            if (!exists) {
+              ctx.layers.push_back({lid, inner.primary_order});
+              sheet.note_layer_order(lid, inner.primary_order);
+            }
+            int sub_counter = 0;
+            parse_block(block, inner, parent_selectors, parent_pseudo, sub_counter, depth + 1);
+          }
+        }
+        return;
+      }
+      if (lo == "keyframes" || lo == "-webkit-keyframes" || lo == "-moz-keyframes" || lo == "-o-keyframes") {
+        std::string kname = std::string(trim_sv(rest));
+        if (kname.size() >= 2 && (kname.front() == '"' || kname.front() == '\'') && kname.back() == kname.front())
+          kname = kname.substr(1, kname.size() - 2);
+        if (!kname.empty()) sheet.register_keyframes(kname);
+        return;
+      }
+      if (lo == "scope" || lo == "starting-style" || lo == "document" || lo == "-moz-document") {
+        parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);
+        return;
+      }
+      if (lo == "container") {
+        return;  // no container query evaluation: skip to avoid over-applying
+      }
+      // @font-face, @page, @property, @counter-style, @font-feature-values, ... ignored.
+      return;
+    }
+    // Style rule.
+    if (parse_depth > 8) return;
+    SelectorList list;
+    if (!parse_selector_list(prelude, false, false, list)) return;
+    std::vector<ComplexSelector> combined;
+    if (parent_selectors.empty()) {
+      for (ComplexSelector& c : list.selectors) {
+        if (c.pseudo == PseudoElement::None && parent_pseudo != PseudoElement::None) c.pseudo = parent_pseudo;
+        combined.push_back(std::move(c));
+      }
+    } else {
+      for (const ComplexSelector& parent : parent_selectors) {
+        for (const ComplexSelector& child : list.selectors) combined.push_back(combine_nested(parent, child));
+      }
+    }
+    if (combined.empty()) return;
+    parse_style_body(block, combined, PseudoElement::None, ctx, sheet.next_order_++, depth + 1);
+  }
+
+  static bool compound_has_parent_ref(const CompoundSelector& c) {
+    for (const SimpleSelector& ss : c.parts) {
+      if (ss.kind == SimpleSelector::Kind::ParentRef) return true;
+    }
+    return false;
+  }
+
+  static ComplexSelector combine_nested(const ComplexSelector& parent, const ComplexSelector& child) {
+    ComplexSelector out;
+    if (!child.compounds.empty() && compound_has_parent_ref(child.compounds[0])) {
+      out.compounds = parent.compounds;
+      CompoundSelector merged = out.compounds.back();
+      for (const SimpleSelector& ss : child.compounds[0].parts) {
+        if (ss.kind != SimpleSelector::Kind::ParentRef) merged.parts.push_back(ss);
+      }
+      out.compounds.back() = merged;
+      out.combinators = parent.combinators;
+      for (size_t k = 1; k < child.compounds.size(); ++k) {
+        if (k - 1 < child.combinators.size()) out.combinators.push_back(child.combinators[k - 1]);
+        out.compounds.push_back(child.compounds[k]);
+      }
+    } else {
+      out.compounds = parent.compounds;
+      out.combinators = parent.combinators;
+      out.combinators.push_back(child.leading != 0 ? child.leading : ' ');
+      for (const CompoundSelector& c : child.compounds) out.compounds.push_back(c);
+    }
+    out.pseudo = child.pseudo != PseudoElement::None ? child.pseudo : parent.pseudo;
+    return out;
+  }
+
+  void parse_style_body(std::string_view block, const std::vector<ComplexSelector>& selectors_in,
+                        PseudoElement inherited_pseudo, LayerCtx& ctx, uint32_t rule_order, int depth) {
+    if (depth > 10) return;
+    std::vector<ComplexSelector> selectors = selectors_in;
+    for (ComplexSelector& c : selectors) {
+      if (c.pseudo == PseudoElement::None) c.pseudo = inherited_pseudo;
+    }
+    std::vector<Declaration> decls;
+    size_t pos = 0;
+    while (pos < block.size()) {
+      while (pos < block.size() && (is_ws(block[pos]) || block[pos] == ';')) ++pos;
+      if (pos >= block.size()) break;
+      char kind = 0;
+      const size_t delim = find_next_delim(block, pos, kind);
+      if (kind == '{') {
+        const std::string_view prelude = trim_sv(block.substr(pos, delim - pos));
+        const size_t close = find_block_end(block, delim);
+        const std::string_view inner = block.substr(delim + 1, close > delim + 1 ? close - delim - 1 : 0);
+        pos = close < block.size() ? close + 1 : block.size();
+        if (prelude.empty()) continue;
+        if (prelude[0] == '@') {
+          int local_counter = 0;
+          handle_rule(prelude, inner, ctx, selectors, PseudoElement::None, local_counter, depth + 1);
+        } else {
+          SelectorList child_list;
+          if (!parse_selector_list(prelude, true, false, child_list)) continue;
+          std::vector<ComplexSelector> combined;
+          for (const ComplexSelector& parent : selectors) {
+            for (const ComplexSelector& child : child_list.selectors) {
+              combined.push_back(combine_nested(parent, child));
+            }
+          }
+          if (combined.empty()) continue;
+          parse_style_body(inner, combined, PseudoElement::None, ctx, sheet.next_order_++, depth + 1);
+        }
+        continue;
+      }
+      const std::string_view segment =
+          trim_sv(kind == ';' ? block.substr(pos, delim < block.size() ? delim - pos : std::string_view::npos)
+                              : block.substr(pos));
+      pos = kind == ';' && delim < block.size() ? delim + 1 : block.size();
+      if (segment.empty()) continue;
+      if (segment[0] == '@') {
+        int local_counter = 0;
+        handle_statement(segment, ctx, local_counter);
+        continue;
+      }
+      Declaration d;
+      if (parse_declaration(segment, d)) decls.push_back(std::move(d));
+    }
+    if (decls.empty()) return;
+    // Group selectors by pseudo-element so each rule targets one kind.
+    std::map<int, std::vector<ComplexSelector>> groups;
+    for (ComplexSelector& c : selectors) {
+      groups[static_cast<int>(c.pseudo)].push_back(std::move(c));
+    }
+    for (auto& g : groups) {
+      StyleRule rule;
+      rule.pseudo = static_cast<PseudoElement>(g.first);
+      rule.declarations = decls;
+      rule.order = rule_order;
+      rule.layer = ctx.id >= 0 ? ctx.id : -1;
+      for (const ComplexSelector& c : g.second) {
+        rule.specificity.push_back(specificity_of(c));
+        rule.selectors.push_back(c);
+      }
+      sheet.rules_.push_back(std::move(rule));
+    }
+  }
+};
+
+void StyleSheet::add_css(std::string_view css) {
+  MediaContext media;
+  add_css(css, media, std::string(), nullptr);
+}
+
+void StyleSheet::add_css(std::string_view css, const MediaContext& media, const std::string& base_url,
+                         const std::map<std::string, std::string>* external) {
+  CssParser parser(*this, media, base_url, external, 0, nullptr);
+  parser.parse_stylesheet(css);
+}
+
+// --------------------------------------------------------------- collection
+
+std::string document_base_url(const Document& doc, std::string_view document_url) {
+  std::string base(document_url);
+  bool found = false;
+  walk_elements(doc.root.get(), [&](const Node& el) {
+    if (found) return;
+    if (ieq(el.name, "base") && el.ns == Namespace::Html) {
+      const std::string* href = el.attr("href");
+      if (href != nullptr && !href->empty()) {
+        base = resolve_ref(document_url, *href);
+        found = true;
+      }
+    }
+  });
+  return base;
+}
+
+void collect_style_sheets(const Document& doc, StyleSheet& sheet) {
+  const MediaContext media;
+  collect_style_sheets(doc, sheet, media, std::string(), nullptr);
+}
+
+void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaContext& media,
+                          const std::string& base_url, const std::map<std::string, std::string>* external) {
+  const std::string base = document_base_url(doc, base_url);
+  std::set<std::string> seen;
+  walk_elements(doc.root.get(), [&](const Node& el) {
+    if (el.ns != Namespace::Html) return;
+    const std::string tag = lower_str(el.name);
+    if (tag == "link" && rel_has_stylesheet(el) && !el.has_attr("disabled")) {
+      const std::string* href = el.attr("href");
+      if (href == nullptr || trim_sv(*href).empty()) return;
+      const std::string* m = el.attr("media");
+      if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, media)) return;
+      if (external == nullptr) return;
+      const std::string url = resolve_ref(base, *href);
+      if (!seen.insert(url).second) return;
+      const auto it = external->find(url);
+      if (it == external->end()) return;
+      CssParser parser(sheet, media, url, external, 0, nullptr);
+      parser.parse_stylesheet(it->second);
+      return;
+    }
+    if (tag == "style") {
+      const std::string* m = el.attr("media");
+      if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, media)) return;
+      const std::string css = css_text_of(&el);
+      if (trim_sv(css).empty()) return;
+      CssParser parser(sheet, media, base, external, 0, nullptr);
+      parser.parse_stylesheet(css);
+    }
+  });
+}
+
+std::vector<std::string> collect_stylesheet_links(const Document& doc, std::string_view document_url) {
+  std::vector<std::string> out;
+  const std::string base = document_base_url(doc, document_url);
+  const MediaContext media;
+  walk_elements(doc.root.get(), [&](const Node& el) {
+    if (el.ns != Namespace::Html || !ieq(el.name, "link") || !rel_has_stylesheet(el) || el.has_attr("disabled"))
+      return;
+    const std::string* href = el.attr("href");
+    if (href == nullptr || trim_sv(*href).empty()) return;
+    const std::string* m = el.attr("media");
+    if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, media)) return;
+    const std::string url = resolve_ref(base, *href);
+    auto parsed = btui::net::parse_url(url);
+    if (!parsed || !parsed->is_http()) return;
+    if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
+  });
+  return out;
+}
+
+std::vector<std::string> collect_inline_css_texts(const Document& doc) {
+  std::vector<std::string> out;
+  walk_elements(doc.root.get(), [&](const Node& el) {
+    if (el.ns == Namespace::Html && ieq(el.name, "style")) out.push_back(css_text_of(&el));
+  });
+  return out;
+}
+
+std::vector<std::string> collect_import_urls(std::string_view css, std::string_view base_url) {
+  std::vector<std::string> out;
+  const std::string clean = strip_css_comments(css);
+  int depth = 0;
+  char quote = 0;
+  for (size_t i = 0; i < clean.size(); ++i) {
+    const char c = clean[i];
+    if (quote != 0) {
+      if (c == '\\') ++i;
+      else if (c == quote) quote = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      quote = c;
+      continue;
+    }
+    if (c == '{') {
+      ++depth;
+      continue;
+    }
+    if (c == '}') {
+      if (depth > 0) --depth;
+      continue;
+    }
+    if (depth == 0 && c == '@' && i + 7 <= clean.size() && ieq(std::string_view(clean).substr(i + 1, 6), "import") &&
+        (i + 7 == clean.size() || !is_ident_char(clean[i + 7]))) {
+      size_t consumed = 0;
+      const std::string raw = extract_import_url(std::string_view(clean).substr(i + 7), consumed);
+      if (!raw.empty()) {
+        const std::string url = resolve_ref(base_url, raw);
+        if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
+      }
+      i += 7;
+    }
+  }
+  return out;
+}
+
+}  // namespace btui::html

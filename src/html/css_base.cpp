@@ -1,0 +1,1045 @@
+#include "html/style_internal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace btui::html::detail {
+
+bool is_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
+bool is_digit(char c) { return c >= '0' && c <= '9'; }
+char ascii_lower(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; }
+
+std::string lower_str(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) out.push_back(ascii_lower(c));
+  return out;
+}
+
+bool ieq(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
+  }
+  return true;
+}
+
+std::string_view trim_sv(std::string_view s) {
+  size_t a = 0;
+  size_t b = s.size();
+  while (a < b && is_ws(s[a])) ++a;
+  while (b > a && is_ws(s[b - 1])) --b;
+  return s.substr(a, b - a);
+}
+
+std::string strip_css_comments(std::string_view css) {
+  std::string out;
+  out.reserve(css.size());
+  size_t i = 0;
+  while (i < css.size()) {
+    const char c = css[i];
+    if (c == '"' || c == '\'') {
+      const char q = c;
+      out.push_back(c);
+      ++i;
+      while (i < css.size()) {
+        const char d = css[i++];
+        out.push_back(d);
+        if (d == '\\' && i < css.size()) {
+          out.push_back(css[i++]);
+          continue;
+        }
+        if (d == q) break;
+      }
+      continue;
+    }
+    if (c == '/' && i + 1 < css.size() && css[i + 1] == '*') {
+      const size_t end = css.find("*/", i + 2);
+      if (end == std::string_view::npos) break;
+      i = end + 2;
+      out.push_back(' ');
+      continue;
+    }
+    out.push_back(c);
+    ++i;
+  }
+  return out;
+}
+
+std::vector<std::string_view> split_top_level(std::string_view s, char sep) {
+  std::vector<std::string_view> out;
+  int paren = 0;
+  int bracket = 0;
+  int brace = 0;
+  char quote = 0;
+  size_t start = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (quote != 0) {
+      if (c == '\\' && i + 1 < s.size()) {
+        ++i;
+        continue;
+      }
+      if (c == quote) quote = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') quote = c;
+    else if (c == '(') ++paren;
+    else if (c == ')' && paren > 0) --paren;
+    else if (c == '[') ++bracket;
+    else if (c == ']' && bracket > 0) --bracket;
+    else if (c == '{') ++brace;
+    else if (c == '}' && brace > 0) --brace;
+    else if (c == sep && paren == 0 && bracket == 0 && brace == 0) {
+      out.push_back(s.substr(start, i - start));
+      start = i + 1;
+    }
+  }
+  out.push_back(s.substr(start));
+  return out;
+}
+
+std::vector<std::string_view> split_top_level_ws(std::string_view s) {
+  std::vector<std::string_view> out;
+  int paren = 0;
+  int bracket = 0;
+  char quote = 0;
+  size_t i = 0;
+  while (i < s.size()) {
+    while (i < s.size() && is_ws(s[i])) ++i;
+    if (i >= s.size()) break;
+    const size_t a = i;
+    paren = 0;
+    bracket = 0;
+    while (i < s.size()) {
+      const char c = s[i];
+      if (quote != 0) {
+        if (c == '\\' && i + 1 < s.size()) {
+          i += 2;
+          continue;
+        }
+        if (c == quote) quote = 0;
+        ++i;
+        continue;
+      }
+      if (c == '"' || c == '\'') quote = c;
+      else if (c == '(') ++paren;
+      else if (c == ')' && paren > 0) --paren;
+      else if (c == '[') ++bracket;
+      else if (c == ']' && bracket > 0) --bracket;
+      else if (paren == 0 && bracket == 0 && is_ws(c)) break;
+      ++i;
+    }
+    out.push_back(s.substr(a, i - a));
+  }
+  return out;
+}
+
+void append_utf8_cp(std::string& out, char32_t cp) {
+  if (cp <= 0x7F) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FF) {
+    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp <= 0xFFFF) {
+    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+}
+
+static int hex_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static bool is_ident_start(char c) {
+  const unsigned char u = static_cast<unsigned char>(c);
+  return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || c == '_' || u >= 0x80 || c == '\\';
+}
+
+bool is_ident_char(char c) {
+  const unsigned char u = static_cast<unsigned char>(c);
+  return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || c == '-' || c == '_' ||
+         u >= 0x80 || c == '\\';
+}
+
+bool read_css_ident(std::string_view s, size_t& i, std::string& out) {
+  out.clear();
+  size_t p = i;
+  if (p >= s.size()) return false;
+  if (s[p] == '-') {
+    if (p + 1 >= s.size()) return false;
+    const char n = s[p + 1];
+    if (!(is_ident_start(n) || n == '-')) return false;
+    out.push_back('-');
+    ++p;
+  } else if (!is_ident_start(s[p])) {
+    return false;
+  }
+  while (p < s.size()) {
+    const char c = s[p];
+    if (c == '\\' && p + 1 < s.size()) {
+      ++p;
+      const int h = hex_val(s[p]);
+      if (h >= 0) {
+        char32_t cp = 0;
+        int n = 0;
+        while (p < s.size() && n < 6) {
+          const int hv = hex_val(s[p]);
+          if (hv < 0) break;
+          cp = cp * 16 + static_cast<char32_t>(hv);
+          ++p;
+          ++n;
+        }
+        if (p < s.size() && is_ws(s[p])) ++p;
+        if (cp == 0 || cp > 0x10FFFF) cp = 0xFFFD;
+        append_utf8_cp(out, cp);
+      } else {
+        out.push_back(s[p]);
+        ++p;
+      }
+      continue;
+    }
+    if (!is_ident_char(c)) break;
+    out.push_back(c);
+    ++p;
+  }
+  if (out.empty()) return false;
+  i = p;
+  return true;
+}
+
+// ------------------------------------------------------------------ colours
+
+struct NamedColor {
+  const char* name;
+  uint32_t rgb;
+};
+
+static const NamedColor kNamedColors[] = {
+    {"aliceblue", 0xF0F8FF},       {"antiquewhite", 0xFAEBD7},    {"aqua", 0x00FFFF},
+    {"aquamarine", 0x7FFFD4},      {"azure", 0xF0FFFF},           {"beige", 0xF5F5DC},
+    {"bisque", 0xFFE4C4},          {"black", 0x000000},           {"blanchedalmond", 0xFFEBCD},
+    {"blue", 0x0000FF},            {"blueviolet", 0x8A2BE2},      {"brown", 0xA52A2A},
+    {"burlywood", 0xDEB887},       {"cadetblue", 0x5F9EA0},       {"chartreuse", 0x7FFF00},
+    {"chocolate", 0xD2691E},       {"coral", 0xFF7F50},           {"cornflowerblue", 0x6495ED},
+    {"cornsilk", 0xFFF8DC},        {"crimson", 0xDC143C},         {"cyan", 0x00FFFF},
+    {"darkblue", 0x00008B},        {"darkcyan", 0x008B8B},        {"darkgoldenrod", 0xB8860B},
+    {"darkgray", 0xA9A9A9},        {"darkgreen", 0x006400},       {"darkgrey", 0xA9A9A9},
+    {"darkkhaki", 0xBDB76B},       {"darkmagenta", 0x8B008B},     {"darkolivegreen", 0x556B2F},
+    {"darkorange", 0xFF8C00},      {"darkorchid", 0x9932CC},      {"darkred", 0x8B0000},
+    {"darksalmon", 0xE9967A},      {"darkseagreen", 0x8FBC8F},    {"darkslateblue", 0x483D8B},
+    {"darkslategray", 0x2F4F4F},   {"darkslategrey", 0x2F4F4F},   {"darkturquoise", 0x00CED1},
+    {"darkviolet", 0x9400D3},      {"deeppink", 0xFF1493},        {"deepskyblue", 0x00BFFF},
+    {"dimgray", 0x696969},         {"dimgrey", 0x696969},         {"dodgerblue", 0x1E90FF},
+    {"firebrick", 0xB22222},       {"floralwhite", 0xFFFAF0},     {"forestgreen", 0x228B22},
+    {"fuchsia", 0xFF00FF},         {"gainsboro", 0xDCDCDC},       {"ghostwhite", 0xF8F8FF},
+    {"gold", 0xFFD700},            {"goldenrod", 0xDAA520},       {"gray", 0x808080},
+    {"green", 0x008000},           {"greenyellow", 0xADFF2F},     {"grey", 0x808080},
+    {"honeydew", 0xF0FFF0},        {"hotpink", 0xFF69B4},         {"indianred", 0xCD5C5C},
+    {"indigo", 0x4B0082},          {"ivory", 0xFFFFF0},           {"khaki", 0xF0E68C},
+    {"lavender", 0xE6E6FA},        {"lavenderblush", 0xFFF0F5},   {"lawngreen", 0x7CFC00},
+    {"lemonchiffon", 0xFFFACD},    {"lightblue", 0xADD8E6},       {"lightcoral", 0xF08080},
+    {"lightcyan", 0xE0FFFF},       {"lightgoldenrodyellow", 0xFAFAD2}, {"lightgray", 0xD3D3D3},
+    {"lightgreen", 0x90EE90},      {"lightgrey", 0xD3D3D3},       {"lightpink", 0xFFB6C1},
+    {"lightsalmon", 0xFFA07A},     {"lightseagreen", 0x20B2AA},   {"lightskyblue", 0x87CEFA},
+    {"lightslategray", 0x778899},  {"lightslategrey", 0x778899},  {"lightsteelblue", 0xB0C4DE},
+    {"lightyellow", 0xFFFFE0},     {"lime", 0x00FF00},            {"limegreen", 0x32CD32},
+    {"linen", 0xFAF0E6},           {"magenta", 0xFF00FF},         {"maroon", 0x800000},
+    {"mediumaquamarine", 0x66CDAA}, {"mediumblue", 0x0000CD},     {"mediumorchid", 0xBA55D3},
+    {"mediumpurple", 0x9370DB},    {"mediumseagreen", 0x3CB371},  {"mediumslateblue", 0x7B68EE},
+    {"mediumspringgreen", 0x00FA9A}, {"mediumturquoise", 0x48D1CC}, {"mediumvioletred", 0xC71585},
+    {"midnightblue", 0x191970},    {"mintcream", 0xF5FFFA},       {"mistyrose", 0xFFE4E1},
+    {"moccasin", 0xFFE4B5},        {"navajowhite", 0xFFDEAD},     {"navy", 0x000080},
+    {"oldlace", 0xFDF5E6},         {"olive", 0x808000},           {"olivedrab", 0x6B8E23},
+    {"orange", 0xFFA500},          {"orangered", 0xFF4500},       {"orchid", 0xDA70D6},
+    {"palegoldenrod", 0xEEE8AA},   {"palegreen", 0x98FB98},       {"paleturquoise", 0xAFEEEE},
+    {"palevioletred", 0xDB7093},   {"papayawhip", 0xFFEFD5},      {"peachpuff", 0xFFDAB9},
+    {"peru", 0xCD853F},            {"pink", 0xFFC0CB},            {"plum", 0xDDA0DD},
+    {"powderblue", 0xB0E0E6},      {"purple", 0x800080},          {"rebeccapurple", 0x663399},
+    {"red", 0xFF0000},             {"rosybrown", 0xBC8F8F},       {"royalblue", 0x4169E1},
+    {"saddlebrown", 0x8B4513},     {"salmon", 0xFA8072},          {"sandybrown", 0xF4A460},
+    {"seagreen", 0x2E8B57},        {"seashell", 0xFFF5EE},        {"sienna", 0xA0522D},
+    {"silver", 0xC0C0C0},          {"skyblue", 0x87CEEB},         {"slateblue", 0x6A5ACD},
+    {"slategray", 0x708090},       {"slategrey", 0x708090},       {"snow", 0xFFFAFA},
+    {"springgreen", 0x00FF7F},     {"steelblue", 0x4682B4},       {"tan", 0xD2B48C},
+    {"teal", 0x008080},            {"thistle", 0xD8BFD8},         {"tomato", 0xFF6347},
+    {"turquoise", 0x40E0D0},       {"violet", 0xEE82EE},          {"wheat", 0xF5DEB3},
+    {"white", 0xFFFFFF},           {"whitesmoke", 0xF5F5F5},      {"yellow", 0xFFFF00},
+    {"yellowgreen", 0x9ACD32},
+};
+
+static bool lookup_named(std::string_view lo, double& r, double& g, double& b) {
+  // CSS system colours approximated with the terminal palette.
+  struct Sys {
+    const char* name;
+    int rgb;  // -1 = terminal default text, -2 = terminal default background
+  };
+  static const Sys kSys[] = {
+      {"canvas", -2},       {"canvastext", -1},  {"linktext", 0x0000ee},   {"visitedtext", 0x551a8b},
+      {"activetext", 0xee0000}, {"buttonface", -2}, {"buttontext", -1},    {"field", -2},
+      {"fieldtext", -1},    {"highlight", 0xffff00}, {"highlighttext", 0x000000}, {"graytext", 0x808080},
+      {"mark", 0xffff00},   {"marktext", 0x000000}, {"selecteditem", 0xffff00}, {"selecteditemtext", 0x000000},
+  };
+  for (const Sys& s : kSys) {
+    if (lo == s.name) {
+      if (s.rgb == -1) { r = -1; g = 0; b = 0; return true; }
+      if (s.rgb == -2) { r = -2; g = -2; b = -2; return true; }
+      r = static_cast<double>((s.rgb >> 16) & 0xFF);
+      g = static_cast<double>((s.rgb >> 8) & 0xFF);
+      b = static_cast<double>(s.rgb & 0xFF);
+      return true;
+    }
+  }
+  for (const NamedColor& n : kNamedColors) {
+    if (lo == n.name) {
+      r = static_cast<double>((n.rgb >> 16) & 0xFF);
+      g = static_cast<double>((n.rgb >> 8) & 0xFF);
+      b = static_cast<double>(n.rgb & 0xFF);
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool parse_number(std::string_view t, double& v) {
+  t = trim_sv(t);
+  if (t.empty()) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (t[i] == '+' || t[i] == '-') {
+    neg = t[i] == '-';
+    ++i;
+  }
+  bool digits = false;
+  double whole = 0.0;
+  while (i < t.size() && is_digit(t[i])) {
+    whole = whole * 10.0 + static_cast<double>(t[i] - '0');
+    digits = true;
+    ++i;
+  }
+  double frac = 0.0;
+  double scale = 0.1;
+  if (i < t.size() && t[i] == '.') {
+    ++i;
+    while (i < t.size() && is_digit(t[i])) {
+      frac += static_cast<double>(t[i] - '0') * scale;
+      scale *= 0.1;
+      digits = true;
+      ++i;
+    }
+  }
+  if (!digits) return false;
+  double exp_part = 1.0;
+  if (i < t.size() && (t[i] == 'e' || t[i] == 'E')) {
+    ++i;
+    bool eneg = false;
+    if (i < t.size() && (t[i] == '+' || t[i] == '-')) {
+      eneg = t[i] == '-';
+      ++i;
+    }
+    int e = 0;
+    bool edig = false;
+    while (i < t.size() && is_digit(t[i])) {
+      edig = true;
+      if (e < 1000) e = e * 10 + (t[i] - '0');
+      ++i;
+    }
+    if (!edig) return false;
+    exp_part = std::pow(10.0, static_cast<double>(eneg ? -e : e));
+  }
+  if (i != t.size()) return false;
+  v = (whole + frac) * exp_part;
+  if (neg) v = -v;
+  return true;
+}
+
+static bool eval_calc_number(std::string_view t, double& out);
+
+static bool parse_pct_or_num(std::string_view t, double pct_scale, double& val) {
+  t = trim_sv(t);
+  if (t.empty()) return false;
+  if (t.back() == '%') {
+    double n = 0.0;
+    if (!parse_number(t.substr(0, t.size() - 1), n)) return false;
+    val = n * pct_scale / 100.0;
+    return true;
+  }
+  if (parse_number(t, val)) return true;
+  if (t.find('(') != std::string_view::npos) return eval_calc_number(t, val);
+  return false;
+}
+
+static bool parse_angle_deg(std::string_view t, double& deg) {
+  t = trim_sv(t);
+  if (t.empty()) return false;
+  double n = 0.0;
+  if (parse_number(t, n)) {
+    deg = n;
+    return true;
+  }
+  size_t i = 0;
+  while (i < t.size() && (is_digit(t[i]) || t[i] == '.' || t[i] == '+' || t[i] == '-' || t[i] == 'e' || t[i] == 'E')) ++i;
+  if (i == 0 || i >= t.size()) return false;
+  if (!parse_number(t.substr(0, i), n)) return false;
+  const std::string unit = lower_str(trim_sv(t.substr(i)));
+  if (unit == "deg") deg = n;
+  else if (unit == "rad") deg = n * 180.0 / 3.14159265358979323846;
+  else if (unit == "grad") deg = n * 0.9;
+  else if (unit == "turn") deg = n * 360.0;
+  else return false;
+  return true;
+}
+
+static void clamp_rgb(double& r, double& g, double& b) {
+  r = std::clamp(r, 0.0, 255.0);
+  g = std::clamp(g, 0.0, 255.0);
+  b = std::clamp(b, 0.0, 255.0);
+}
+
+static void hsl_to_rgb(double h, double s, double l, double& r, double& g, double& b) {
+  h = std::fmod(h, 360.0);
+  if (h < 0) h += 360.0;
+  s = std::clamp(s, 0.0, 1.0);
+  l = std::clamp(l, 0.0, 1.0);
+  const double c = (1.0 - std::fabs(2.0 * l - 1.0)) * s;
+  const double hp = h / 60.0;
+  const double x = c * (1.0 - std::fabs(std::fmod(hp, 2.0) - 1.0));
+  double r1 = 0, g1 = 0, b1 = 0;
+  if (hp < 1) { r1 = c; g1 = x; }
+  else if (hp < 2) { r1 = x; g1 = c; }
+  else if (hp < 3) { g1 = c; b1 = x; }
+  else if (hp < 4) { g1 = x; b1 = c; }
+  else if (hp < 5) { r1 = x; b1 = c; }
+  else { r1 = c; b1 = x; }
+  const double m = l - c / 2.0;
+  r = (r1 + m) * 255.0;
+  g = (g1 + m) * 255.0;
+  b = (b1 + m) * 255.0;
+}
+
+static double srgb_encode(double c) {
+  c = std::clamp(c, 0.0, 1.0);
+  const double v = c <= 0.0031308 ? 12.92 * c : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055;
+  return std::clamp(v, 0.0, 1.0) * 255.0;
+}
+
+static bool split_color_args(std::string_view inner, std::vector<std::string_view>& comps, std::string_view& alpha) {
+  std::string_view alpha_part;
+  // Find a top-level slash.
+  int paren = 0;
+  char quote = 0;
+  size_t slash = std::string_view::npos;
+  for (size_t i = 0; i < inner.size(); ++i) {
+    const char c = inner[i];
+    if (quote != 0) {
+      if (c == '\\') { ++i; continue; }
+      if (c == quote) quote = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') quote = c;
+    else if (c == '(') ++paren;
+    else if (c == ')' && paren > 0) --paren;
+    else if (c == '/' && paren == 0) {
+      slash = i;
+      break;
+    }
+  }
+  if (slash != std::string_view::npos) {
+    alpha_part = trim_sv(inner.substr(slash + 1));
+    inner = inner.substr(0, slash);
+  }
+  const auto commas = split_top_level(inner, ',');
+  if (commas.size() > 1) {
+    for (std::string_view p : commas) comps.push_back(trim_sv(p));
+  } else {
+    for (std::string_view p : split_top_level_ws(inner)) comps.push_back(p);
+  }
+  if (!alpha_part.empty()) alpha = alpha_part;
+  else if (comps.size() == 4) {
+    alpha = comps[3];
+    comps.pop_back();
+  }
+  return !comps.empty();
+}
+
+static bool parse_alpha(std::string_view t, double& a) {
+  if (t.empty()) return true;
+  double v = 1.0;
+  if (!parse_pct_or_num(t, 1.0, v)) return false;
+  a = std::clamp(v, 0.0, 1.0);
+  return true;
+}
+
+static bool color_function(std::string_view name, std::string_view inner, double& r, double& g, double& b, double& a);
+
+bool parse_color_rgb(std::string_view text, double& r, double& g, double& b, double& a) {
+  r = g = b = 0.0;
+  a = 1.0;
+  std::string_view t = trim_sv(text);
+  if (t.empty()) return false;
+  if (t[0] == '#') {
+    int hv[8];
+    const size_t n = t.size() - 1;
+    if (n != 3 && n != 4 && n != 6 && n != 8) return false;
+    for (size_t i = 0; i < n; ++i) {
+      hv[i] = hex_val(t[1 + i]);
+      if (hv[i] < 0) return false;
+    }
+    auto dup = [&](int v) { return static_cast<double>(v * 16 + v); };
+    if (n == 3 || n == 4) {
+      r = dup(hv[0]);
+      g = dup(hv[1]);
+      b = dup(hv[2]);
+      if (n == 4) a = dup(hv[3]) / 255.0;
+    } else {
+      r = static_cast<double>(hv[0] * 16 + hv[1]);
+      g = static_cast<double>(hv[2] * 16 + hv[3]);
+      b = static_cast<double>(hv[4] * 16 + hv[5]);
+      if (n == 8) a = static_cast<double>(hv[6] * 16 + hv[7]) / 255.0;
+    }
+    return true;
+  }
+  const std::string lo = lower_str(t);
+  if (lo == "transparent") {
+    a = 0.0;
+    return true;
+  }
+  if (lookup_named(lo, r, g, b)) {
+    if (r == -1.0 || r == -2.0) {
+      r = -1.0; g = 0.0; b = 0.0;  // caller treats negative as terminal default
+    }
+    return true;
+  }
+  if (t.back() != ')') return false;
+  const size_t open = t.find('(');
+  if (open == std::string_view::npos || open == 0) return false;
+  const std::string fname = lower_str(trim_sv(t.substr(0, open)));
+  const std::string_view inner = trim_sv(t.substr(open + 1, t.size() - open - 2));
+  return color_function(fname, inner, r, g, b, a);
+}
+
+static bool gradient_avg_color(std::string_view inner, double& r, double& g, double& b, double& a) {
+  double sr = 0, sg = 0, sb = 0;
+  int n = 0;
+  for (const std::string_view stop : split_top_level(inner, ',')) {
+    const auto toks = split_top_level_ws(stop);
+    if (toks.empty()) continue;
+    double cr = 0, cg = 0, cb = 0, ca = 1;
+    if (parse_color_rgb(toks[0], cr, cg, cb, ca) && cr >= 0) {
+      sr += cr; sg += cg; sb += cb; ++n;
+    }
+  }
+  if (n == 0) return false;
+  r = sr / n; g = sg / n; b = sb / n; a = 1.0;
+  return true;
+}
+
+static bool color_function(std::string_view name, std::string_view inner, double& r, double& g, double& b, double& a) {
+  if (name == "light-dark") {
+    const auto parts = split_top_level(inner, ',');
+    if (parts.size() < 2) return false;
+    return parse_color_rgb(parts[0], r, g, b, a);
+  }
+  if (name == "color-mix") {
+    const auto parts = split_top_level(inner, ',');
+    if (parts.size() < 3) return false;
+    auto parse_part = [](std::string_view p, double& cr, double& cg, double& cb, double& ca, double& weight, bool& has_w) {
+      const auto toks = split_top_level_ws(p);
+      has_w = false;
+      weight = 0;
+      if (toks.empty()) return false;
+      if (toks.size() >= 2) {
+        double w = 0;
+        if (toks.back().back() == '%' && parse_number(toks.back().substr(0, toks.back().size() - 1), w)) {
+          has_w = true;
+          weight = std::clamp(w / 100.0, 0.0, 1.0);
+          p = trim_sv(p.substr(0, p.size() - toks.back().size()));
+        }
+      }
+      return parse_color_rgb(p, cr, cg, cb, ca);
+    };
+    double r1 = 0, g1 = 0, b1 = 0, a1 = 1, w1 = 0;
+    double r2 = 0, g2 = 0, b2 = 0, a2 = 1, w2 = 0;
+    bool h1 = false, h2 = false;
+    if (!parse_part(parts[1], r1, g1, b1, a1, w1, h1)) return false;
+    if (!parse_part(parts[2], r2, g2, b2, a2, w2, h2)) return false;
+    if (!h1 && !h2) { w1 = 0.5; w2 = 0.5; }
+    else if (!h1) w1 = 1.0 - w2;
+    else if (!h2) w2 = 1.0 - w1;
+    const double sum = w1 + w2;
+    if (sum <= 0) return false;
+    w1 /= sum;
+    w2 /= sum;
+    r = r1 * w1 + r2 * w2;
+    g = g1 * w1 + g2 * w2;
+    b = b1 * w1 + b2 * w2;
+    a = a1 * w1 + a2 * w2;
+    clamp_rgb(r, g, b);
+    return true;
+  }
+  if (name == "linear-gradient" || name == "radial-gradient" || name == "conic-gradient" ||
+      name == "repeating-linear-gradient" || name == "repeating-radial-gradient") {
+    return gradient_avg_color(inner, r, g, b, a);
+  }
+  std::vector<std::string_view> comps;
+  std::string_view alpha_sv;
+  if (!split_color_args(inner, comps, alpha_sv)) return false;
+  if (!parse_alpha(alpha_sv, a)) return false;
+  if (name == "rgb" || name == "rgba") {
+    if (comps.size() != 3) return false;
+    double cr = 0, cg = 0, cb = 0;
+    if (!parse_pct_or_num(comps[0], 255.0, cr) || !parse_pct_or_num(comps[1], 255.0, cg) ||
+        !parse_pct_or_num(comps[2], 255.0, cb)) return false;
+    r = cr; g = cg; b = cb;
+    clamp_rgb(r, g, b);
+    return true;
+  }
+  if (name == "hsl" || name == "hsla") {
+    if (comps.size() != 3) return false;
+    double h = 0, s = 0, l = 0;
+    if (!parse_angle_deg(comps[0], h)) return false;
+    if (!parse_pct_or_num(comps[1], 1.0, s) || !parse_pct_or_num(comps[2], 1.0, l)) return false;
+    if (s > 1.0) s = s / 100.0;
+    if (l > 1.0) l = l / 100.0;
+    hsl_to_rgb(h, s, l, r, g, b);
+    return true;
+  }
+  if (name == "hwb") {
+    if (comps.size() != 3) return false;
+    double h = 0, w = 0, bl = 0;
+    if (!parse_angle_deg(comps[0], h)) return false;
+    if (!parse_pct_or_num(comps[1], 1.0, w) || !parse_pct_or_num(comps[2], 1.0, bl)) return false;
+    if (w > 1.0) w /= 100.0;
+    if (bl > 1.0) bl /= 100.0;
+    if (w + bl >= 1.0) {
+      const double gray = w / (w + bl) * 255.0;
+      r = g = b = gray;
+      return true;
+    }
+    hsl_to_rgb(h, 1.0, 0.5, r, g, b);
+    r = r * (1.0 - w - bl) + w * 255.0;
+    g = g * (1.0 - w - bl) + w * 255.0;
+    b = b * (1.0 - w - bl) + w * 255.0;
+    return true;
+  }
+  if (name == "lab" || name == "lch" || name == "oklab" || name == "oklch") {
+    if (comps.size() != 3) return false;
+    const bool lchlike = name == "lch" || name == "oklch";
+    const bool oklab_space = name == "oklab" || name == "oklch";
+    double c1 = 0, c2 = 0, c3 = 0;
+    if (!parse_pct_or_num(comps[0], oklab_space ? 1.0 : 100.0, c1)) return false;
+    if (lchlike) {
+      if (!parse_pct_or_num(comps[1], oklab_space ? 0.4 : 150.0, c2)) return false;
+      if (!parse_angle_deg(comps[2], c3)) return false;
+    } else {
+      if (!parse_pct_or_num(comps[1], oklab_space ? 0.4 : 125.0, c2)) return false;
+      if (!parse_pct_or_num(comps[2], oklab_space ? 0.4 : 125.0, c3)) return false;
+    }
+    if (oklab_space) {
+      double L = c1, aa = 0, bb = 0;
+      if (c1 > 1.0) L /= 100.0;
+      if (lchlike) {
+        const double rad = c3 * 3.14159265358979323846 / 180.0;
+        aa = c2 * std::cos(rad);
+        bb = c2 * std::sin(rad);
+      } else {
+        aa = c2;
+        bb = c3;
+      }
+      const double l_ = L + 0.3963377774 * aa + 0.2158037573 * bb;
+      const double m_ = L - 0.1055613458 * aa - 0.0638541728 * bb;
+      const double s_ = L - 0.0894841775 * aa - 1.2914855480 * bb;
+      const double l3 = l_ * l_ * l_;
+      const double m3 = m_ * m_ * m_;
+      const double s3 = s_ * s_ * s_;
+      const double lr = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+      const double lg = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+      const double lb = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+      r = srgb_encode(lr);
+      g = srgb_encode(lg);
+      b = srgb_encode(lb);
+      return true;
+    }
+    double L = c1, aa = 0, bb = 0;
+    if (c1 > 100.0) L = 100.0;
+    if (lchlike) {
+      const double rad = c3 * 3.14159265358979323846 / 180.0;
+      aa = c2 * std::cos(rad);
+      bb = c2 * std::sin(rad);
+    } else {
+      aa = c2;
+      bb = c3;
+    }
+    const double fy = (L + 16.0) / 116.0;
+    const double fx = fy + aa / 500.0;
+    const double fz = fy - bb / 200.0;
+    auto finv = [](double t) {
+      const double t3 = t * t * t;
+      return t3 > 0.008856 ? t3 : (t - 16.0 / 116.0) / 7.787;
+    };
+    const double X = 0.96422 * finv(fx);
+    const double Y = 1.0 * finv(fy);
+    const double Z = 0.82521 * finv(fz);
+    const double X2 = 0.9555766 * X - 0.0230393 * Y + 0.0631636 * Z;
+    const double Y2 = -0.0282895 * X + 1.0099416 * Y + 0.0210077 * Z;
+    const double Z2 = 0.0122982 * X - 0.0204830 * Y + 1.3299098 * Z;
+    const double lr = 3.2404542 * X2 - 1.5371385 * Y2 - 0.4985314 * Z2;
+    const double lg = -0.9692660 * X2 + 1.8760108 * Y2 + 0.0415560 * Z2;
+    const double lb = 0.0556434 * X2 - 0.2040259 * Y2 + 1.0572252 * Z2;
+    r = srgb_encode(lr);
+    g = srgb_encode(lg);
+    b = srgb_encode(lb);
+    return true;
+  }
+  if (name == "color") {
+    if (comps.size() < 4) return false;
+    const std::string space = lower_str(comps[0]);
+    double v1 = 0, v2 = 0, v3 = 0;
+    if (!parse_pct_or_num(comps[1], 1.0, v1) || !parse_pct_or_num(comps[2], 1.0, v2) ||
+        !parse_pct_or_num(comps[3], 1.0, v3)) return false;
+    if (v1 > 1.0) v1 /= 255.0;
+    if (v2 > 1.0) v2 /= 255.0;
+    if (v3 > 1.0) v3 /= 255.0;
+    if (space == "srgb-linear") {
+      r = srgb_encode(v1);
+      g = srgb_encode(v2);
+      b = srgb_encode(v3);
+    } else if (space == "display-p3") {
+      const double lr = v1 <= 0.04045 ? v1 / 12.92 : std::pow((v1 + 0.055) / 1.055, 2.4);
+      const double lg = v2 <= 0.04045 ? v2 / 12.92 : std::pow((v2 + 0.055) / 1.055, 2.4);
+      const double lb = v3 <= 0.04045 ? v3 / 12.92 : std::pow((v3 + 0.055) / 1.055, 2.4);
+      const double xr = 1.2249401 * lr - 0.2249404 * lg;
+      const double xg = -0.0420569 * lr + 1.0420571 * lg;
+      const double xb = -0.0196376 * lr - 0.0786361 * lg + 1.0982735 * lb;
+      r = srgb_encode(xr);
+      g = srgb_encode(xg);
+      b = srgb_encode(xb);
+    } else {
+      r = std::clamp(v1, 0.0, 1.0) * 255.0;
+      g = std::clamp(v2, 0.0, 1.0) * 255.0;
+      b = std::clamp(v3, 0.0, 1.0) * 255.0;
+    }
+    clamp_rgb(r, g, b);
+    return true;
+  }
+  return false;
+}
+
+std::optional<term::Color> resolve_color(std::string_view value, const PropEnv& env, term::Color current_color) {
+  std::string_view v = trim_sv(value);
+  if (v.empty()) return std::nullopt;
+  if (ieq(v, "currentcolor")) return current_color;
+  // light-dark() picks its branch from the colour scheme.
+  if (v.size() > 11 && ieq(v.substr(0, 11), "light-dark(") && v.back() == ')') {
+    const auto parts = split_top_level(v.substr(11, v.size() - 12), ',');
+    if (parts.size() == 2) return resolve_color(env.prefers_dark ? parts[1] : parts[0], env, current_color);
+  }
+  double r = 0, g = 0, b = 0, a = 1;
+  if (!parse_color_rgb(v, r, g, b, a)) return std::nullopt;
+  if (a <= 0.0 || r < 0.0) return term::Color{-1};
+  if (!env.prefers_dark && (v.find('(') == std::string_view::npos)) {
+    term::Color preferred;
+    if (parse_css_color(v, preferred)) return preferred;
+  }
+  return term::Color{rgb_to_xterm(static_cast<int>(std::lround(r)), static_cast<int>(std::lround(g)),
+                                  static_cast<int>(std::lround(b)))};
+}
+
+// ------------------------------------------------------------------ lengths
+
+namespace {
+
+struct CalcVal {
+  double v = 0.0;
+  bool num = true;
+};
+
+struct CalcParser {
+  std::string_view s;
+  size_t i = 0;
+  double em_px = 16.0;
+  double base_px = 0.0;
+  int vw = 640;
+  int vh = 384;
+  bool ok = true;
+
+  void skip_ws() {
+    while (i < s.size() && is_ws(s[i])) ++i;
+  }
+
+  bool starts_ident() const {
+    if (i >= s.size()) return false;
+    const char c = s[i];
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+  }
+
+  CalcVal parse_expr() {
+    CalcVal left = parse_term();
+    for (;;) {
+      skip_ws();
+      if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+        const bool add = s[i] == '+';
+        ++i;
+        CalcVal right = parse_term();
+        if (!ok) return left;
+        if (left.num != right.num) {
+          // Allow a unitless zero on either side.
+          if (left.num && left.v == 0.0) left.num = right.num;
+          else if (right.num && right.v == 0.0) right.num = left.num;
+          else { ok = false; return left; }
+        }
+        left.v = add ? left.v + right.v : left.v - right.v;
+      } else {
+        return left;
+      }
+    }
+  }
+
+  CalcVal parse_term() {
+    CalcVal left = parse_factor();
+    for (;;) {
+      skip_ws();
+      if (i < s.size() && (s[i] == '*' || s[i] == '/')) {
+        const bool mul = s[i] == '*';
+        ++i;
+        CalcVal right = parse_factor();
+        if (!ok) return left;
+        if (mul) {
+          if (left.num) {
+            left.v *= right.v;
+            left.num = right.num;
+          } else if (right.num) {
+            left.v *= right.v;
+          } else {
+            ok = false;
+          }
+        } else {
+          if (right.v == 0.0) { ok = false; return left; }
+          if (right.num) left.v /= right.v;
+          else if (left.num) { left.v /= right.v; left.num = false; }
+          else ok = false;
+        }
+      } else {
+        return left;
+      }
+    }
+  }
+
+  CalcVal parse_factor() {
+    skip_ws();
+    if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+      const bool neg = s[i] == '-';
+      ++i;
+      CalcVal v = parse_factor();
+      if (neg) v.v = -v.v;
+      return v;
+    }
+    CalcVal v = parse_primary();
+    return v;
+  }
+
+  bool parse_args(std::vector<CalcVal>& out) {
+    for (;;) {
+      out.push_back(parse_expr());
+      if (!ok) return false;
+      skip_ws();
+      if (i < s.size() && s[i] == ',') {
+        ++i;
+        continue;
+      }
+      if (i < s.size() && s[i] == ')') {
+        ++i;
+        return true;
+      }
+      ok = false;
+      return false;
+    }
+  }
+
+  static bool unify(std::vector<CalcVal>& args) {
+    bool any_len = false;
+    bool any_num = false;
+    for (const CalcVal& a : args) {
+      if (a.num) any_num = true;
+      else any_len = true;
+    }
+    if (any_len && any_num) {
+      for (CalcVal& a : args) {
+        if (a.num && a.v != 0.0) return false;
+        a.num = false;
+      }
+    }
+    return true;
+  }
+
+  CalcVal parse_primary() {
+    skip_ws();
+    if (i >= s.size()) {
+      ok = false;
+      return {};
+    }
+    const char c = s[i];
+    if (c == '(') {
+      ++i;
+      CalcVal v = parse_expr();
+      skip_ws();
+      if (i >= s.size() || s[i] != ')') {
+        ok = false;
+        return {};
+      }
+      ++i;
+      return v;
+    }
+    if (starts_ident()) {
+      const size_t a = i;
+      while (i < s.size() && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '-')) ++i;
+      const std::string fn = lower_str(s.substr(a, i - a));
+      skip_ws();
+      if (i < s.size() && s[i] == '(') {
+        ++i;
+        if (fn == "calc") {
+          CalcVal v = parse_expr();
+          skip_ws();
+          if (i >= s.size() || s[i] != ')') { ok = false; return {}; }
+          ++i;
+          return v;
+        }
+        std::vector<CalcVal> args;
+        if (!parse_args(args)) { ok = false; return {}; }
+        if (args.empty() || !unify(args)) { ok = false; return {}; }
+        CalcVal out = args[0];
+        if (fn == "min") {
+          for (const CalcVal& v : args) out.v = std::min(out.v, v.v);
+        } else if (fn == "max") {
+          for (const CalcVal& v : args) out.v = std::max(out.v, v.v);
+        } else if (fn == "clamp") {
+          if (args.size() != 3) { ok = false; return {}; }
+          out.v = std::max(args[0].v, std::min(args[1].v, args[2].v));
+        } else if (fn == "abs") {
+          if (args.size() != 1) { ok = false; return {}; }
+          out.v = std::fabs(out.v);
+        } else {
+          ok = false;
+          return {};
+        }
+        return out;
+      }
+      ok = false;
+      return {};
+    }
+    // Number with optional unit.
+    const size_t start = i;
+    bool digits = false;
+    while (i < s.size() && is_digit(s[i])) { digits = true; ++i; }
+    if (i < s.size() && s[i] == '.') {
+      ++i;
+      while (i < s.size() && is_digit(s[i])) { digits = true; ++i; }
+    }
+    if (!digits) { ok = false; return {}; }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+      const size_t save = i;
+      ++i;
+      if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+      bool ed = false;
+      while (i < s.size() && is_digit(s[i])) { ed = true; ++i; }
+      if (!ed) i = save;
+    }
+    double num = 0.0;
+    if (!parse_number(s.substr(start, i - start), num)) { ok = false; return {}; }
+    std::string unit;
+    if (i < s.size() && s[i] == '%') {
+      unit = "%";
+      ++i;
+    } else {
+      const size_t ua = i;
+      while (i < s.size() && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z'))) ++i;
+      unit = lower_str(s.substr(ua, i - ua));
+    }
+    CalcVal out;
+    if (unit.empty()) {
+      out.v = num;
+      out.num = true;
+      return out;
+    }
+    out.num = false;
+    if (unit == "px") out.v = num;
+    else if (unit == "em" || unit == "lh" || unit == "rlh") out.v = num * em_px;
+    else if (unit == "rem") out.v = num * 16.0;
+    else if (unit == "ch" || unit == "ex" || unit == "ic" || unit == "cap") out.v = num * 8.0;
+    else if (unit == "pt") out.v = num * (4.0 / 3.0);
+    else if (unit == "pc") out.v = num * 16.0;
+    else if (unit == "in") out.v = num * 96.0;
+    else if (unit == "cm") out.v = num * 96.0 / 2.54;
+    else if (unit == "mm") out.v = num * 96.0 / 25.4;
+    else if (unit == "q") out.v = num * 96.0 / 101.6;
+    else if (unit == "vw" || unit == "vi" || unit == "svw" || unit == "lvw" || unit == "dvw") out.v = num * vw / 100.0;
+    else if (unit == "vh" || unit == "vb" || unit == "svh" || unit == "lvh" || unit == "dvh") out.v = num * vh / 100.0;
+    else if (unit == "vmin" || unit == "svmin" || unit == "lvmin" || unit == "dvmin") out.v = num * std::min(vw, vh) / 100.0;
+    else if (unit == "vmax" || unit == "svmax" || unit == "lvmax" || unit == "dvmax") out.v = num * std::max(vw, vh) / 100.0;
+    else if (unit == "%") out.v = num * base_px / 100.0;
+    else {
+      ok = false;
+      return {};
+    }
+    return out;
+  }
+};
+
+}  // namespace
+
+static bool eval_calc_number(std::string_view t, double& out) {
+  CalcParser p;
+  p.s = trim_sv(t);
+  if (p.s.empty()) return false;
+  CalcVal v = p.parse_expr();
+  p.skip_ws();
+  if (!p.ok || p.i != p.s.size() || !v.num) return false;
+  out = v.v;
+  return true;
+}
+
+std::optional<double> eval_length_px(std::string_view text, double em_px, double base_px, int vw_px, int vh_px) {
+  const std::string_view t = trim_sv(text);
+  if (t.empty()) return std::nullopt;
+  CalcParser p;
+  p.s = t;
+  p.em_px = em_px;
+  p.base_px = base_px;
+  p.vw = vw_px;
+  p.vh = vh_px;
+  CalcVal v = p.parse_expr();
+  p.skip_ws();
+  if (!p.ok || p.i != t.size()) return std::nullopt;
+  if (v.num && v.v != 0.0) return std::nullopt;
+  return v.v;
+}
+
+std::optional<int> len_cells(std::string_view text, bool vertical, const PropEnv& env, const ComputedStyle& st,
+                             bool allow_negative) {
+  const double base_px = vertical ? static_cast<double>(env.percent_rows) * 16.0
+                                  : static_cast<double>(env.percent_cols) * 8.0;
+  const auto px = eval_length_px(text, static_cast<double>(st.font_size_px), base_px, env.viewport_w_px, env.viewport_h_px);
+  if (!px) return std::nullopt;
+  const double cells = vertical ? *px / 16.0 : *px / 8.0;
+  long v = std::lround(cells);
+  if (!allow_negative && v < 0) v = 0;
+  if (v < -5000) v = -5000;
+  if (v > 100000) v = 100000;
+  return static_cast<int>(v);
+}
+
+}  // namespace btui::html::detail

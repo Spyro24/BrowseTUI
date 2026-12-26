@@ -1,7 +1,11 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,8 +15,9 @@
 
 namespace btui::html {
 
-// How an element generates boxes. The layout engine understands this small
-// subset of CSS display; everything else maps onto these values.
+// ---------------------------------------------------------------- properties
+
+// How an element generates boxes.
 enum class Display {
   None,
   Block,
@@ -24,32 +29,234 @@ enum class Display {
   TableRow,
   TableCell,
   TableCaption,
+  Flex,
+  InlineFlex,
+  Grid,
+  InlineGrid,
+  Contents,
+  FlowRoot,
 };
 
-enum class TextAlign { Left, Center, Right };
+enum class TextAlign { Left, Center, Right, Justify };
+enum class Position { Static, Relative, Absolute, Fixed, Sticky };
+enum class FloatMode { None, Left, Right };
+enum class ClearMode { None, Left, Right, Both };
+enum class BoxSizing { ContentBox, BorderBox };
+enum class FlexDirection { Row, RowReverse, Column, ColumnReverse };
+enum class FlexWrap { NoWrap, Wrap, WrapReverse };
+enum class JustifyContent { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly };
+enum class AlignItems { Stretch, FlexStart, FlexEnd, Center, Baseline };
+enum class AlignContent { Stretch, FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly };
+enum class SelfAlign { Auto, Stretch, FlexStart, FlexEnd, Center, Baseline };
+enum class Overflow { Visible, Hidden, Clip, Scroll, Auto };
+enum class TextTransform { None, Uppercase, Lowercase, Capitalize };
+enum class ListStyleType {
+  Disc,
+  Circle,
+  Square,
+  Decimal,
+  DecimalLeadingZero,
+  LowerAlpha,
+  UpperAlpha,
+  LowerRoman,
+  UpperRoman,
+  LowerGreek,
+  None,
+};
+enum class BorderStyle { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset };
+enum class GridAutoFlow { Row, Column, RowDense, ColumnDense };
+enum class VerticalAlign { Baseline, Top, Middle, Bottom, TextTop, TextBottom, Sub, Super };
 
-// The computed style of one element for the subset of CSS btui renders.
+struct BorderSide {
+  BorderStyle style = BorderStyle::None;
+  int width = 1;              // cells; any positive width draws 1 cell (terminal mapping)
+  term::Color color{-1};
+  bool current_color = true;  // border-color defaults to currentColor
+  bool visible() const { return style != BorderStyle::None && style != BorderStyle::Hidden && width > 0; }
+};
+
+struct GridTrack {
+  enum class Kind { Auto, Fixed, Percent, Fraction, MinMax };
+  Kind kind = Kind::Auto;
+  double value = 0.0;  // cells (Fixed), percent (Percent), fr (Fraction)
+  Kind min_kind = Kind::Auto;
+  double min_value = 0.0;
+  Kind max_kind = Kind::Auto;
+  double max_value = 0.0;
+};
+
+struct GridTemplate {
+  bool none = true;
+  bool auto_fill = false;
+  bool auto_fit = false;
+  std::vector<GridTrack> tracks;
+};
+
+struct GridArea {
+  int row_start = 0;
+  int row_end = 0;
+  int col_start = 0;
+  int col_end = 0;
+};
+
+struct GridLine {
+  enum class Kind { Auto, Line, Span };
+  Kind kind = Kind::Auto;
+  int value = 0;  // line number (negative counts from the end) or span count
+};
+
+struct CounterOp {
+  std::string name;
+  int value = 0;
+};
+
+// The computed style of one element for the parts of CSS btui renders.
 struct ComputedStyle {
+  // display and visibility
   Display display = Display::Inline;
   bool visible = true;
+  bool dim = false;  // opacity < 0.5, grayscale filter
+
+  // text
   bool bold = false;
   bool italic = false;
   bool underline = false;
+  bool strike = false;
+  bool overline = false;
   term::Color fg{-1};  // -1 = terminal default
   term::Color bg{-1};
   TextAlign align = TextAlign::Left;
-  bool pre_space = false;  // white-space: pre / pre-wrap (keeps spaces and newlines)
-  bool pre_line = false;   // white-space: pre-line (keeps newlines, collapses spaces)
+  bool pre_space = false;  // white-space: pre / pre-wrap / break-spaces
+  bool pre_line = false;   // white-space: pre-line
+  bool pre_wrap = false;   // pre-wrap / break-spaces (preserved spaces still wrap)
   bool nowrap = false;     // white-space: nowrap
-  int indent = 0;          // left margin + padding of a block, in cells
-  int text_indent = 0;     // first-line indent of a block, in cells
-  int margin_before = 0;   // blank lines before the block (0 or 1)
-  int margin_after = 0;    // blank lines after the block (0 or 1)
-  bool link = false;       // an <a href> in its default (link-coloured) look
-  bool list_none = false;  // list-style(-type): none — hide list markers
+  bool break_anywhere = false;  // overflow-wrap: anywhere/break-word, word-break: break-all
+  TextTransform transform = TextTransform::None;
+  bool small_caps = false;
+  int font_size_px = 16;
+  int font_level = 0;  // 0 normal, 1 small, 2 large (1.25em), 3 display (1.75em)
+  int line_height = 1;     // extra line spacing level (1 normal, 2 when ratio >= 1.75)
+  int letter_spacing = 0;  // extra cells between characters (approximation)
+  int word_spacing = 0;    // extra cells added to word separators
+  int tab_size = 8;
+
+  // block / inline flow (legacy fields kept in sync)
+  int indent = 0;         // margin_left + padding_left + border_left, in cells
+  int margin_left = 0;
+  int margin_right = 0;
+  int padding_left = 0;
+  int padding_right = 0;
+  int text_indent = 0;
+  int margin_before = 0;  // blank line before the block (0 or 1)
+  int margin_after = 0;   // blank line after the block (0 or 1)
+  int padding_top = 0;    // blank lines of padding inside the box
+  int padding_bottom = 0;
+  bool margin_left_auto = false;
+  bool margin_right_auto = false;
+  bool margin_top_auto = false;
+  bool margin_bottom_auto = false;
+
+  bool link = false;
+  bool list_none = false;
+  ListStyleType list_type = ListStyleType::Disc;
+  bool list_style_explicit = false;
+  bool list_position_inside = false;
+
+  // sizing (cells / lines; -1 = auto, max -1 = none)
+  int width = -1;
+  int height = -1;
+  int min_width = 0;
+  int max_width = -1;
+  int min_height = 0;
+  int max_height = -1;
+  BoxSizing box_sizing = BoxSizing::ContentBox;
+  int aspect_w = 0;
+  int aspect_h = 0;
+
+  // borders and outline
+  BorderSide border_top{};
+  BorderSide border_right{};
+  BorderSide border_bottom{};
+  BorderSide border_left{};
+  BorderSide outline{};
+  int outline_offset = 0;
+
+  // positioning and floats
+  Position position = Position::Static;
+  int top = 0;
+  int right = 0;
+  int bottom = 0;
+  int left = 0;
+  bool has_top = false;
+  bool has_right = false;
+  bool has_bottom = false;
+  bool has_left = false;
+  FloatMode float_mode = FloatMode::None;
+  ClearMode clear_mode = ClearMode::None;
+  int z_index = 0;
+  bool z_index_auto = true;
+  Overflow overflow_x = Overflow::Visible;
+  Overflow overflow_y = Overflow::Visible;
+  bool text_ellipsis = false;
+
+  // flex containers and items
+  FlexDirection flex_direction = FlexDirection::Row;
+  FlexWrap flex_wrap = FlexWrap::NoWrap;
+  JustifyContent justify_content = JustifyContent::FlexStart;
+  AlignItems align_items = AlignItems::Stretch;
+  AlignContent align_content = AlignContent::Stretch;
+  SelfAlign align_self = SelfAlign::Auto;
+  SelfAlign justify_self = SelfAlign::Auto;
+  SelfAlign justify_items = SelfAlign::Stretch;
+  double flex_grow = 0.0;
+  double flex_shrink = 1.0;
+  bool flex_basis_auto = true;
+  int flex_basis = 0;
+  int order = 0;
+  int row_gap = 0;
+  int column_gap = 0;
+
+  // grid containers and items
+  GridTemplate grid_columns{};
+  GridTemplate grid_rows{};
+  GridAutoFlow grid_auto_flow = GridAutoFlow::Row;
+  GridLine grid_column_start{};
+  GridLine grid_column_end{};
+  GridLine grid_row_start{};
+  GridLine grid_row_end{};
+  std::string grid_area_name;
+  std::map<std::string, GridArea> grid_areas;
+
+  // tables
+  bool border_collapse = false;
+  int border_spacing_x = 1;
+  int border_spacing_y = 0;
+  bool border_spacing_explicit = false;
+  bool caption_bottom = false;
+  bool table_fixed = false;
+  bool empty_cells_hide = false;
+
+  VerticalAlign vertical_align = VerticalAlign::Baseline;
+
+  bool own_bg = false;  // background declared on this element (box painting)
+  bool has_content = false;
+  std::string content;
+  std::vector<std::string> quotes;
+  std::vector<CounterOp> counter_reset;
+  std::vector<CounterOp> counter_increment;
+  std::vector<CounterOp> counter_set;
+
+  // transform approximation (cell offsets)
+  int translate_x = 0;
+  int translate_y = 0;
+  bool rtl = false;
+
+  // custom properties resolved on this element (inherited)
+  std::map<std::string, std::string> custom_props;
 };
 
-// One CSS declaration after parsing, as a patch on a ComputedStyle.
+// One CSS declaration after parsing, as a patch on a ComputedStyle. Kept for
+// the legacy parse_declarations()/apply_to() API used by tests and tools.
 struct StylePatch {
   std::optional<Display> display;
   std::optional<bool> visible;
@@ -67,11 +274,14 @@ struct StylePatch {
   std::optional<int> margin_before; // blank lines (0 or 1)
   std::optional<int> margin_after;  // blank lines (0 or 1)
   std::optional<int> margin_top_cells;
-  std::optional<bool> list_none;    // list-style(-type): none
+  std::optional<bool> list_none;
+  std::optional<int> margin_right;
+  std::optional<int> padding_right;
+  std::optional<int> width;
+  std::optional<int> height;
+  bool any_set = false;  // at least one recognised declaration was parsed
 
-  // Merges the properties set in p on top of st. left_flags tracks whether
-  // this element already got a margin-left / padding-left from a stronger
-  // source (inline style beats author rules, author rules beat the UA sheet).
+  // Merges the properties set in p on top of st.
   void apply_to(ComputedStyle& st) const;
 };
 
@@ -79,55 +289,232 @@ struct StylePatch {
 // and merges it into patch. Unknown properties and invalid values are ignored.
 void parse_declarations(std::string_view text, StylePatch& patch);
 
-// True when patch sets at least one property (used for inline style priority).
+// True when patch sets at least one property.
 bool patch_empty(const StylePatch& patch);
 
-// Parses a CSS colour: #rgb, #rrggbb, rgb()/rgba(), or a named colour.
-// Returns false for invalid values (transparent is reported as -1).
+// Parses a CSS colour: hex, rgb()/rgba(), hsl()/hsla(), hwb(), lab(), lch(),
+// oklab(), oklch(), color(), color-mix(), light-dark(), a named colour,
+// currentColor or transparent. Returns false for invalid values (transparent
+// is reported as -1).
 bool parse_css_color(std::string_view text, term::Color& out);
 
 // Nearest xterm-256 index for an RGB triple.
 int rgb_to_xterm(int r, int g, int b);
 
-// One rule of an author style sheet.
-struct StyleRule {
-  struct Simple {
-    enum class Kind { Tag, Universal, Class, Id, Attr, AttrEquals, AttrWord };
-    Kind kind = Kind::Tag;
-    std::string name;
-    std::string value;
-  };
-  struct Compound {
-    std::vector<Simple> parts;
-  };
-  struct Complex {
-    std::vector<Compound> compounds;  // left to right
-    std::vector<char> combinators;    // between compounds: ' ' or '>'
-  };
-  std::vector<Complex> selectors;     // comma-separated list (each with own specificity)
-  std::vector<uint32_t> specificity;  // (ids << 20) | (classes << 10) | tags
-  StylePatch patch;
-  uint32_t order = 0;
+// ---------------------------------------------------------------- selectors
+
+enum class PseudoElement {
+  None,
+  Before,
+  After,
+  FirstLine,
+  FirstLetter,
+  Marker,
+  Placeholder,
+  Selection,
+  Backdrop,
+  FileSelectorButton,
+  Unknown,
 };
 
-// An author style sheet collected from the document's <style> elements.
+enum class PseudoClassKind {
+  Root,
+  Empty,
+  FirstChild,
+  LastChild,
+  OnlyChild,
+  FirstOfType,
+  LastOfType,
+  OnlyOfType,
+  NthChild,
+  NthLastChild,
+  NthOfType,
+  NthLastOfType,
+  Not,
+  Is,
+  Where,
+  Has,
+  Link,
+  AnyLink,
+  Visited,
+  Checked,
+  Indeterminate,
+  Disabled,
+  Enabled,
+  Required,
+  Optional,
+  ReadOnly,
+  ReadWrite,
+  PlaceholderShown,
+  Default,
+  Valid,
+  Invalid,
+  InRange,
+  OutOfRange,
+  UserValid,
+  UserInvalid,
+  Autofill,
+  Defined,
+  Fullscreen,
+  Modal,
+  PopoverOpen,
+  Open,
+  Playing,
+  Paused,
+  Muted,
+  Focus,
+  FocusWithin,
+  FocusVisible,
+  Hover,
+  Active,
+  Target,
+  Lang,
+  Dir,
+  Scope,
+  Unknown,
+};
+
+enum class AttrOp { Exists, Equals, Includes, DashMatch, Prefix, Suffix, Substring };
+
+struct SelectorList;
+
+struct SimpleSelector {
+  enum class Kind { Universal, Tag, Id, Class, Attr, PseudoClass, PseudoElement, ParentRef };
+  Kind kind = Kind::Universal;
+  std::string name;   // tag / id / class / attribute name (lowercase) / pseudo name
+  std::string value;  // attribute value, lang, dir
+  AttrOp attr_op = AttrOp::Exists;
+  bool attr_ci = false;
+  PseudoClassKind pseudo = PseudoClassKind::Unknown;
+  PseudoElement pseudo_el = PseudoElement::None;
+  std::shared_ptr<SelectorList> list_arg;  // :is/:where/:not/:has/:nth-child of
+  int nth_a = 0;
+  int nth_b = 0;
+};
+
+struct CompoundSelector {
+  std::vector<SimpleSelector> parts;
+};
+
+struct ComplexSelector {
+  std::vector<CompoundSelector> compounds;  // left to right
+  std::vector<char> combinators;            // between compounds: ' ', '>', '+', '~'
+  char leading = 0;                         // relative selector leading combinator (:has)
+  PseudoElement pseudo = PseudoElement::None;
+};
+
+struct SelectorList {
+  std::vector<ComplexSelector> selectors;
+};
+
+struct Declaration {
+  std::string name;
+  std::string value;
+  bool important = false;
+};
+
+// One style rule of a stylesheet (or an inline rule produced by nesting).
+struct StyleRule {
+  std::vector<ComplexSelector> selectors;
+  std::vector<uint32_t> specificity;  // (ids << 20) | (classes << 10) | tags
+  std::vector<Declaration> declarations;
+  uint32_t order = 0;
+  int layer = -1;  // -1 = unlayered
+  PseudoElement pseudo = PseudoElement::None;
+};
+
+// The conditional environment used while parsing/collecting stylesheets.
+struct MediaContext {
+  int viewport_w_px = 640;  // 80 cells x 8 px
+  int viewport_h_px = 384;  // 24 lines x 16 px
+  bool prefers_dark = false;
+  bool prefers_reduced_motion = false;
+  bool prefers_contrast_more = false;
+  bool monochrome = false;
+  int color_bits = 8;
+};
+
+// Dynamic element state used by pseudo-classes while matching selectors.
+struct MatchState {
+  std::string target_id;          // fragment of the document URL (:target)
+  const Node* hovered = nullptr;  // element under the mouse pointer, if any
+  const Node* active = nullptr;   // element being activated, if any
+  const Node* focused = nullptr;  // focused element, if known
+  // Live form state; return -1 to fall back to the DOM attribute.
+  std::function<int(const Node&)> live_checked;
+  std::function<int(const Node&)> live_selected;
+  std::function<int(const Node&)> live_text_empty;  // 1 empty, 0 non-empty, -1 unknown
+  std::function<int(const Node&)> live_focus_within;  // 1/0/-1
+};
+
+// Everything the cascade needs to compute one element's style.
+struct CascadeContext {
+  const ComputedStyle* parent = nullptr;
+  const MatchState* state = nullptr;
+  int percent_base_cols = 80;
+  int percent_base_rows = 24;
+  bool prefers_dark = false;
+};
+
+// An author stylesheet: parsed rules, @layer order and keyframe names.
 class StyleSheet {
  public:
-  // Parses css and appends its rules (skipping at-rules such as @media).
+  // Parses css and appends its rules. Uses a default 80x24 media context.
   void add_css(std::string_view css);
-  // Applies all rules matching element to st, in specificity/order order.
+  // Parses css with an explicit media context; @import rules resolve through
+  // external (absolute URL -> CSS text), relative to base_url.
+  void add_css(std::string_view css, const MediaContext& media, const std::string& base_url = {},
+               const std::map<std::string, std::string>* external = nullptr);
+  // Legacy entry point: applies matching rules on top of st (no parent style).
   void apply(const Node& element, ComputedStyle& st) const;
+  // Full cascade for one element: matched author rules, inline style, layers,
+  // !important, CSS-wide keywords, custom properties and var().
+  void apply_cascade(const Node& element, ComputedStyle& st, const CascadeContext& ctx,
+                     std::string_view inline_style = {}) const;
+  // Applies rules that target a pseudo-element on top of st (already the
+  // element's computed style, with parent = &st).
+  void apply_pseudo(const Node& element, ComputedStyle& st, PseudoElement pe, const CascadeContext& ctx) const;
   bool empty() const { return rules_.empty(); }
   size_t rule_count() const { return rules_.size(); }
 
  private:
+  friend struct CssParser;
+  int intern_layer(const std::string& name);
+  int anonymous_layer();
+  void register_keyframes(const std::string& name) { keyframes_.insert(name); }
+  void note_layer_order(int id, int order) {
+    if (layer_order_.find(id) == layer_order_.end()) layer_order_[id] = order;
+  }
+
   std::vector<StyleRule> rules_;
+  std::vector<std::string> layer_names_;
+  std::map<std::string, int> layer_ids_;
+  std::map<int, int> layer_order_;
+  std::set<std::string> keyframes_;
   uint32_t next_order_ = 0;
+  int anonymous_layers_ = 0;
 };
 
-// Collects the text of every <style> element (non-scripting, media "all" /
-// screen) in document order into sheet.
+// Collects the rules of every <style> element (screen/all media) in document
+// order into sheet. Legacy signature: default 80x24 media, no external sheets.
 void collect_style_sheets(const Document& doc, StyleSheet& sheet);
+// Full collection in document order: <link rel=stylesheet> (from external)
+// and <style> elements, including @import resolution.
+void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaContext& media, const std::string& base_url,
+                          const std::map<std::string, std::string>* external = nullptr);
+
+// Absolute http(s) URLs of <link rel=stylesheet> elements in tree order,
+// resolved against the document base URL (<base href> honoured).
+std::vector<std::string> collect_stylesheet_links(const Document& doc, std::string_view document_url);
+// Resolves the document base URL, honouring a <base href> element.
+std::string document_base_url(const Document& doc, std::string_view document_url);
+// Text contents of every <style> element in document order.
+std::vector<std::string> collect_inline_css_texts(const Document& doc);
+// Absolute URLs of @import rules in css, resolved against base_url.
+std::vector<std::string> collect_import_urls(std::string_view css, std::string_view base_url);
+
+// Evaluates a media query list ("screen and (min-width: 600px), print").
+bool media_query_matches(std::string_view query, const MediaContext& media);
 
 // Base style for an element: inherited properties from parent, then the
 // user-agent defaults for its tag. Call before applying author rules.

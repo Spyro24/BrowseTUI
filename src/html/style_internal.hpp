@@ -1,0 +1,121 @@
+#pragma once
+
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "html/style.hpp"
+
+namespace btui::html::detail {
+
+// Environment for resolving property values relative to one element.
+struct PropEnv {
+  const ComputedStyle* parent = nullptr;
+  int percent_cols = 80;
+  int percent_rows = 24;
+  bool prefers_dark = false;
+  int viewport_w_px = 640;
+  int viewport_h_px = 384;
+};
+
+// ---------------------------------------------------------------- utilities
+
+bool is_ws(char c);
+bool is_digit(char c);
+char ascii_lower(char c);
+std::string lower_str(std::string_view s);
+bool ieq(std::string_view a, std::string_view b);
+std::string_view trim_sv(std::string_view s);
+std::string strip_css_comments(std::string_view css);
+// Splits s at every top-level occurrence of sep (outside (), [], strings).
+std::vector<std::string_view> split_top_level(std::string_view s, char sep);
+// Splits s at top-level whitespace, keeping parenthesised groups together.
+std::vector<std::string_view> split_top_level_ws(std::string_view s);
+void append_utf8_cp(std::string& out, char32_t cp);
+bool read_css_ident(std::string_view s, size_t& i, std::string& out);
+bool is_ident_char(char c);
+
+// ------------------------------------------------------------------ colours
+
+// Parses a CSS colour into RGB (0..255) and alpha (0..1). currentColor and
+// light-dark()'s dark branch are handled by resolve_color().
+bool parse_color_rgb(std::string_view text, double& r, double& g, double& b, double& a);
+// Resolves a colour value for a property; empty optional means invalid.
+// current_color is the element's colour for currentColor.
+std::optional<term::Color> resolve_color(std::string_view value, const PropEnv& env, term::Color current_color);
+
+// ------------------------------------------------------------------ lengths
+
+// Evaluates a CSS length (px, em, rem, ch, ex, pt, pc, in, cm, mm, %, vw,
+// vh, vmin, vmax, calc(), min(), max(), clamp(), abs()) to CSS pixels.
+// em_px is the font size used for em; base_px is the base for percentages.
+std::optional<double> eval_length_px(std::string_view text, double em_px, double base_px, int vw_px, int vh_px);
+// Converts a length to whole cells (horizontal) or lines (vertical).
+std::optional<int> len_cells(std::string_view text, bool vertical, const PropEnv& env, const ComputedStyle& st,
+                             bool allow_negative);
+
+// --------------------------------------------------------------- properties
+
+std::string normalize_property(std::string_view name);
+bool known_property(std::string_view name);
+// Expands a shorthand into longhand (name, value) pairs. Returns false when
+// name is not a shorthand handled here.
+bool expand_shorthand(std::string_view name, std::string_view value, std::vector<std::pair<std::string, std::string>>& out);
+// Applies one longhand declaration value to st. Returns true when the property
+// is recognised and the value was valid/applied (ignored-but-known properties
+// return true as well).
+bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view value, const PropEnv& env);
+// Applies a longhand value, honouring CSS-wide keywords.
+bool apply_longhand_or_keyword(ComputedStyle& st, std::string_view name, std::string_view value, const PropEnv& env,
+                               const ComputedStyle& base, const ComputedStyle* parent);
+// Copies one longhand property (and any fields it owns) from src to dst.
+void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_view prop);
+bool is_inherited(std::string_view prop);
+// 0 none, 1 inherit, 2 initial, 3 unset, 4 revert, 5 revert-layer.
+int wide_keyword(std::string_view value);
+void recompute_indent(ComputedStyle& st);
+
+// Parses a declaration list (used by rules, inline style and the legacy API).
+std::vector<Declaration> parse_declaration_list(std::string_view text);
+// Parses one "name: value [!important]" segment.
+bool parse_declaration(std::string_view segment, Declaration& out);
+// Parses a declaration list into (name, value) pairs with !important removed.
+// Handles nested braces in custom property values conservatively.
+std::string_view strip_important(std::string_view value, bool& important);
+// Substitutes var(--x, fallback) references using props (already resolved);
+// returns false when a reference cannot be resolved and has no fallback.
+bool expand_vars(std::string_view value, const std::map<std::string, std::string>& props, std::string& out);
+// Generic var() substitution: resolve(name, out) returns the value of --name.
+// Fallbacks are substituted recursively with the same resolver.
+bool substitute_vars(std::string_view value, const std::function<bool(std::string_view, std::string&)>& resolve,
+                     std::string& out);
+
+// Applies one declaration (after var substitution is handled by the caller)
+// including shorthands and CSS-wide keywords. Returns true when it had an
+// effect or was a recognised no-op.
+bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string_view value, const PropEnv& env,
+                       const ComputedStyle& base, const ComputedStyle* parent,
+                       const std::map<std::string, std::string>* custom);
+// Applies every longhand of the `all` shorthand.
+void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const ComputedStyle* parent);
+
+// Parses "An+B" (whitespace allowed). Returns false on invalid syntax.
+bool parse_an_plus_b(std::string_view text, int& a, int& b);
+
+// ---------------------------------------------------------------- selectors
+
+// Parses a comma-separated selector list. forgiving ignores invalid entries
+// (used by :is()/:where()/:has()); otherwise one invalid selector fails all.
+bool parse_selector_list(std::string_view text, bool allow_relative, bool forgiving, SelectorList& out);
+uint32_t specificity_of(const ComplexSelector& sel);
+bool matches_selector_list(const SelectorList& list, const Node& el, const MatchState& state);
+bool matches_complex(const ComplexSelector& sel, const Node& el, const MatchState& state);
+
+// ------------------------------------------------------------------ supports
+
+bool supports_condition_matches(std::string_view cond, const MediaContext& media);
+
+}  // namespace btui::html::detail

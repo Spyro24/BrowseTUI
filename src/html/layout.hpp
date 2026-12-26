@@ -95,7 +95,9 @@ struct ImageCellPixels {
 // physical size of a character cell, which turns image pixels into cells.
 RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
                              const std::map<std::string, ImageResource>* images = nullptr,
-                             ImageCellPixels cell_pixels = {});
+                             ImageCellPixels cell_pixels = {},
+                             const std::map<std::string, std::string>* stylesheets = nullptr,
+                             int viewport_rows = 24);
 
 // Plain UTF-8 text of a line's runs (no trailing spaces stripped).
 std::string line_text(const PageLine& line);

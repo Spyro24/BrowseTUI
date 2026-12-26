@@ -630,6 +630,7 @@ void Browser::start_entry_load(HistoryEntry& e) {
   e.state.reset();
   e.rendered.reset();
   e.rendered_w = -1;
+  e.rendered_h = -1;
   e.rendered_dirty = true;
   if (is_network_url(e.url)) {
     e.loading = true;
@@ -668,15 +669,16 @@ void Browser::navigate_to(const std::string& url, bool use_post, const std::stri
   }
 }
 
-void Browser::ensure_rendered(const HistoryEntry& e, int tw) const {
+void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) return;
   if (e.state == nullptr) e.state = std::make_shared<html::PageState>();
-  if (e.rendered != nullptr && e.rendered_w == tw && !e.rendered_dirty) return;
+  if (e.rendered != nullptr && e.rendered_w == tw && e.rendered_h == rows && !e.rendered_dirty) return;
   const std::string final_url = e.doc->response.url.serialize();
   e.rendered = std::make_shared<html::RenderedPage>(html::layout_document(
       e.doc->page.doc, *e.state, final_url, std::max(8, tw), &e.doc->page.images,
-      html::ImageCellPixels{cell_w_px_, cell_h_px_}));
+      html::ImageCellPixels{cell_w_px_, cell_h_px_}, &e.doc->page.stylesheets, std::max(1, rows)));
   e.rendered_w = tw;
+  e.rendered_h = rows;
   e.rendered_dirty = false;
 }
 
@@ -782,6 +784,7 @@ void Browser::tick() {
       e.state.reset();
       e.rendered.reset();
       e.rendered_w = -1;
+  e.rendered_h = -1;
       e.rendered_dirty = true;
       e.view = PageView{};
       if (ti != cur_ || ei != tab.hist) continue;  // background tab or old entry
@@ -2357,8 +2360,8 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
           ++xe;
         }
         html::PageRun run;
-        run.style.fg = c0.fg;
-        run.style.bg = c0.bg;
+        if (c0.fg.v >= 0) run.style.fg = c0.fg;
+        if (c0.bg.v >= 0) run.style.bg = c0.bg;
         run.text.reserve(static_cast<size_t>(xe - x) * 3);
         for (int k = x; k < xe; ++k) term::append_utf8(run.text, c0.ch);
         pl.text += run.text;
@@ -2374,7 +2377,7 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
   if (d.page.is_html) {
     // HTML documents render through the style + layout engine: styled runs,
     // aligned blocks and tables, and interactive links and form controls.
-    ensure_rendered(e, std::max(8, tw));
+    ensure_rendered(e, std::max(8, tw), std::max(1, layout_.h));
     if (e.rendered == nullptr || e.rendered->lines.empty()) {
       add("The page has no visible text.", p.page_dim);
       return;
