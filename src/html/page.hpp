@@ -1,10 +1,12 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <string_view>
 
 #include "html/charset.hpp"
 #include "html/dom.hpp"
+#include "image/png.hpp"
 
 namespace btui::html {
 
@@ -12,8 +14,11 @@ namespace btui::html {
 struct PageContent {
   bool is_html = false;
   bool is_svg = false;  // standalone image/svg+xml (or sniffed <svg> document)
+  bool is_png = false;  // standalone image/png (decoded into image when valid)
+  std::shared_ptr<image::Image> image;  // decoded pixels when is_png and decoding succeeded
+  std::string image_error;              // why a PNG failed to decode, when is_png and !image
   Document doc;         // parsed DOM when is_html; empty otherwise
-  std::string text;     // visible text (HTML) or rendered text art (SVG); empty otherwise
+  std::string text;     // visible text (HTML) or rendered text art (SVG braille/blocks, PNG braille); empty otherwise
   std::string title;    // <title> text when is_html/is_svg (may be empty)
   std::string charset;  // canonical name of the encoding used (HTML/SVG only)
 };
@@ -27,6 +32,10 @@ bool looks_like_html(std::string_view body, std::string_view content_type);
 // the body starts like an SVG document (optional XML declaration, comments
 // and DOCTYPE followed by an <svg> root element).
 bool looks_like_svg(std::string_view body, std::string_view content_type);
+
+// True when Content-Type is image/png, or when it is missing/generic and the
+// body starts with the PNG signature.
+bool looks_like_png(std::string_view body, std::string_view content_type);
 
 // Decodes and parses an HTML body: charset sniff (BOM, Content-Type charset,
 // <meta> prescan, windows-1252 fallback), a single re-decode + reparse when a

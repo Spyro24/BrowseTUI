@@ -5,6 +5,8 @@
 
 #include "html/parser.hpp"
 #include "html/text.hpp"
+#include "image/art.hpp"
+#include "image/png.hpp"
 #include "svg/svg.hpp"
 #include "xml/xml.hpp"
 
@@ -154,8 +156,30 @@ bool looks_like_svg(std::string_view body, std::string_view content_type) {
   return after == body.size() || tag_boundary(body[after]);
 }
 
+bool looks_like_png(std::string_view body, std::string_view content_type) {
+  std::string_view ct = content_type;
+  const size_t semi = ct.find(';');
+  if (semi != std::string_view::npos) ct = ct.substr(0, semi);
+  const std::string mime = lower_trim(ct);
+  if (mime == "image/png") return true;
+  if (!mime.empty() && mime != "application/octet-stream") return false;
+  return image::looks_like_png(body);
+}
+
 PageContent parse_page(std::string_view body, std::string_view content_type) {
   PageContent out;
+  if (looks_like_png(body, content_type)) {
+    out.is_png = true;
+    auto img = std::make_shared<image::Image>();
+    std::string err;
+    if (image::decode_png(body, *img, err)) {
+      out.text = image::render_braille(*img, 60);
+      out.image = std::move(img);
+    } else {
+      out.image_error = err;
+    }
+    return out;
+  }
   if (looks_like_svg(body, content_type)) {
     out.is_svg = true;
     out.charset = "UTF-8";

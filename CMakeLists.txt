@@ -36,6 +36,8 @@ add_executable(btui
   src/html/page.cpp
   src/xml/xml.cpp
   src/svg/svg.cpp
+  src/image/png.cpp
+  src/image/art.cpp
   src/app/loader.cpp
   src/app/browser.cpp
 )
@@ -78,7 +80,10 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
     src/net/url.cpp
     src/xml/xml.cpp
     src/svg/svg.cpp
+    src/image/png.cpp
+    src/image/art.cpp
   )
+  target_link_libraries(btui_html_test PRIVATE ZLIB::ZLIB)
   target_include_directories(btui_html_test PRIVATE src)
   target_compile_options(btui_html_test PRIVATE
     -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
@@ -96,10 +101,15 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
     src/html/tokenizer.cpp
     src/html/parser.cpp
     src/html/text.cpp
+    src/html/style.cpp
     src/html/page.cpp
     src/xml/xml.cpp
     src/svg/svg.cpp
+    src/image/png.cpp
+    src/image/art.cpp
+    src/term/screen.cpp
   )
+  target_link_libraries(btui_html5lib_test PRIVATE ZLIB::ZLIB)
   target_include_directories(btui_html5lib_test PRIVATE src)
   target_compile_definitions(btui_html5lib_test PRIVATE
     BTUI_HTML5LIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/html5lib-tests/tree-construction")

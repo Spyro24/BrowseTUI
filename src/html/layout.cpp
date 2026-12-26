@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "html/text.hpp"
+#include "image/art.hpp"
+#include "image/png.hpp"
 #include "net/url.hpp"
 #include "svg/svg.hpp"
 #include "term/screen.hpp"
@@ -626,7 +628,57 @@ class Engine {
     }
   }
 
+  // Draws half-block art for an image as a block at the current flow position.
+  void render_image_art(const image::Image& img, const ComputedStyle& st) {
+    const Flow f = cur_flow_;
+    const image::Art art = image::render_halfblock(img, std::min(std::max(1, f.avail), 400), 400);
+    if (art.empty()) return;
+    flush();
+    const term::Style base = run_style(st);
+    for (int y = 0; y < art.rows; ++y) {
+      PageLine line;
+      if (f.base > 0) {
+        PageRun pad;
+        pad.text.assign(static_cast<size_t>(f.base), ' ');
+        line.runs.push_back(std::move(pad));
+      }
+      for (int x = 0; x < art.cols;) {
+        const image::ArtCell& c0 = art.at(x, y);
+        int xe = x + 1;
+        while (xe < art.cols) {
+          const image::ArtCell& c1 = art.at(xe, y);
+          if (c1.ch != c0.ch || c1.fg.v != c0.fg.v || c1.bg.v != c0.bg.v) break;
+          ++xe;
+        }
+        PageRun run;
+        run.style = base;
+        run.style.fg = c0.fg;
+        run.style.bg = c0.bg;
+        run.text.reserve(static_cast<size_t>(xe - x) * 3);
+        for (int k = x; k < xe; ++k) term::append_utf8(run.text, c0.ch);
+        line.runs.push_back(std::move(run));
+        x = xe;
+      }
+      out_->push_back(std::move(line));
+    }
+    space_after(st.margin_after);
+  }
+
   void render_image(const Node* el, const ComputedStyle& st) {
+    // A data:image/png URI is decoded and drawn inline as half-block art.
+    if (st.visible) {
+      if (const std::string* src = el->attr("src"); src != nullptr && src->size() >= 5 && src->size() <= 8u * 1024u * 1024u) {
+        const std::string head = to_lower(src->substr(0, 5));
+        if (head == "data:") {
+          image::Image img;
+          std::string err;
+          if (image::decode_png_data_uri(*src, img, err)) {
+            render_image_art(img, st);
+            return;
+          }
+        }
+      }
+    }
     const std::string* alt = el->attr("alt");
     if (alt == nullptr || alt->empty() || !st.visible) return;
     push_atom("[" + collapse_ws(*alt) + "]", run_style(st), -1, -1, false, false);

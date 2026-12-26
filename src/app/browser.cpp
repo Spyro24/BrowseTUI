@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include "image/art.hpp"
+#include "image/png.hpp"
 #include "version.hpp"
 
 namespace btui::app {
@@ -2310,6 +2312,39 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
   }
   constexpr size_t kMaxDocLines = 20000;
   bool truncated = false;
+  if (d.page.is_png) {
+    // PNG image: own decoder + coloured half-block cells sized to the page width.
+    if (!d.page.image || d.page.image->empty()) {
+      add("This PNG image couldn't be decoded", p.page_heading);
+      if (!d.page.image_error.empty()) add(d.page.image_error, p.page_dim);
+      return;
+    }
+    const int cols = std::max(1, std::min(tw, 400));
+    const image::Art art = image::render_halfblock(*d.page.image, cols, 1000);
+    for (int y = 0; y < art.rows; ++y) {
+      PageLine pl;
+      pl.style = p.page;
+      for (int x = 0; x < art.cols;) {
+        const image::ArtCell& c0 = art.at(x, y);
+        int xe = x + 1;
+        while (xe < art.cols) {
+          const image::ArtCell& c1 = art.at(xe, y);
+          if (c1.ch != c0.ch || c1.fg.v != c0.fg.v || c1.bg.v != c0.bg.v) break;
+          ++xe;
+        }
+        html::PageRun run;
+        run.style.fg = c0.fg;
+        run.style.bg = c0.bg;
+        run.text.reserve(static_cast<size_t>(xe - x) * 3);
+        for (int k = x; k < xe; ++k) term::append_utf8(run.text, c0.ch);
+        pl.text += run.text;
+        pl.runs.push_back(std::move(run));
+        x = xe;
+      }
+      lines.push_back(std::move(pl));
+    }
+    return;
+  }
   const bool page_content = d.page.is_html || d.page.is_svg;
   const std::string_view shown = page_content ? std::string_view(d.page.text) : std::string_view(r.body);
   if (d.page.is_html) {

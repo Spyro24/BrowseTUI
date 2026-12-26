@@ -9,6 +9,7 @@ responses must still come out raw. Run via CTest or directly:
     python3 tests/html_smoke.py ./build/btui
 """
 
+import base64
 import http.server
 import os
 import subprocess
@@ -178,6 +179,11 @@ route(
     '<svg xmlns="http://www.w3.org/2000/svg"><defs><rect width="8" height="8"/></defs></svg>',
     "image/svg+xml",
 )
+PNG_4X2_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAE0lEQVR4nGP4z8AARGDiPwMyBwBnsgf5Q2OaZwAAAABJRU5ErkJggg=='
+PNG_1X2_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAADUlEQVR4nGP4zwAC/wEIAAH/2ZC7NQAAAABJRU5ErkJggg=='
+route("/png", base64.b64decode(PNG_4X2_B64), "image/png")
+route("/png-sniffed", base64.b64decode(PNG_1X2_B64), None)
+route("/png-bad", b"this is not a png", "image/png")
 route("/inline-svg", '<p>before</p><svg viewBox="0 0 8 8"><rect width="8" height="8"/></svg><p>after</p>')
 route("/inline-svg-hidden", '<p>a</p><svg display="none"><rect width="8" height="8"/></svg><p>b</p>')
 
@@ -320,6 +326,14 @@ def main():
     check("inline SVG in HTML is rendered as an art block between text", code == 0 and it.startswith("before\n\n") and "\n\nafter\n" in it and "\u2588" in it, repr(it[:80]))
     code, out, err, _ = dump("/inline-svg-hidden")
     check("display:none inline SVG is skipped", code == 0 and out == b"a\n\nb\n", f"code={code} out={out[:80]!r}")
+
+    # ---- PNG decoded by btui's own decoder and dumped as braille art
+    code, out, err, _ = dump("/png")
+    check("image/png dumps braille art", code == 0 and err.strip() == "" and out == "\u281b\u281b\n".encode(), f"code={code} out={out!r} err={err.strip()!r}")
+    code, out, err, _ = dump("/png-sniffed")
+    check("PNG without a Content-Type is sniffed and dumped as braille", code == 0 and out == "\u2803\n".encode(), f"code={code} out={out!r}")
+    code, out, err, _ = dump("/png-bad")
+    check("broken PNG dumps nothing and reports the decode error on stderr", code == 0 and out == b"" and "PNG decode failed: not a PNG file" in err, f"code={code} out={out!r} err={err.strip()!r}")
 
     srv.shutdown()
     print(f"{passed} passed, {failed} failed")

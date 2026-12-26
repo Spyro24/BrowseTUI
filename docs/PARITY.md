@@ -26,8 +26,8 @@ Status values: `todo` · `partial` · `done`
 | Web APIs: fetch, XHR, streams, WebSocket, SSE, WebTransport | complete | todo | v0.4 → v0.9 | |
 | Web APIs: workers, service workers, IndexedDB, storage | complete | todo | v0.5 → v0.7 | SAB only under cross-origin isolation |
 | Web APIs: Canvas 2D, SVG, Web Animations | complete | partial | v0.8 | text-symbol SVG renderer already in M3 (shapes, paths, transforms, `use`, viewBox, fill/stroke, overlaid `<text>`; standalone `image/svg+xml` and inline `<svg>` rendered as braille / full-block character art); SVG DOM, gradients as colours, real font stack (TTF/OTF parser, rasterizer, shaper), Canvas 2D and Web Animations at v0.8 |
-| Graphics: images (PNG/JPEG/GIF/WebP/BMP/ICO/AVIF) | own decoders + pixel layers | todo | v0.8 | AV1/intra decoder for AVIF is own code |
-| Graphics: terminal output | kitty / sixel / iTerm2 / half-block | todo | v0.8 | resolution/fps bounded by the terminal link |
+| Graphics: images (PNG/JPEG/GIF/WebP/BMP/ICO/AVIF) | own decoders + pixel layers | partial | v0.8 | M5 (early): own PNG decoder (zlib inflate; colour types 0/2/3/4/6, depths 1/2/4/8/16, PLTE, tRNS, all five filters, Adam7 interlacing, CRC checks, size caps) for standalone `image/png` responses and inline `data:image/png` `<img>`; decoders for JPEG/GIF/WebP/BMP/ICO/AVIF (AV1/intra decoder is own code) and pixel layers still open; remote image subresources are not fetched yet |
+| Graphics: terminal output | kitty / sixel / iTerm2 / half-block | partial | v0.8 | M5 (early): coloured half-block cells (U+2580/U+2584, xterm-256 fg/bg, box-filter downscale keeping aspect) for PNG pages and data-URI images, plus monochrome braille art for `--dump`; kitty graphics, sixel and iTerm2 inline images still open |
 | Graphics: WebGL 1/2 | own CPU software rasterizer | todo | v0.9 | GLSL ES compiler, shaders, textures, FBOs, extensions |
 | Graphics: WebGPU | own CPU software backend | todo | v0.9 | WGSL compiler, render + compute, adapters report CPU adapter |
 | Fonts & shaping | TrueType/OpenType, shaping, fallback, subsetting | todo | v0.8 | full stack; Indic tier 2 |

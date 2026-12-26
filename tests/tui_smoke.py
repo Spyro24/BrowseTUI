@@ -21,13 +21,15 @@ class Grid:
         self.cells = [[' '] * self.w for _ in range(self.h)]
         self.rev = [[False] * self.w for _ in range(self.h)]
         self.bg = [[None] * self.w for _ in range(self.h)]
-    def put(self, ch, rev=False, bg=None):
+        self.fg = [[None] * self.w for _ in range(self.h)]
+    def put(self, ch, rev=False, bg=None, fg=None):
         if self.cy < 0 or self.cy >= self.h or self.cx < 0 or self.cx >= self.w:
             self.cx += 1
             return
         self.cells[self.cy][self.cx] = ch
         self.rev[self.cy][self.cx] = rev
         self.bg[self.cy][self.cx] = bg
+        self.fg[self.cy][self.cx] = fg
         self.cx += 1
     def text(self, row):
         return ''.join(self.cells[row]).rstrip()
@@ -48,6 +50,7 @@ class Ansi:
         self.csi = b''
         self.rev = False
         self.bg = None
+        self.fg = None
     def feed(self, data):
         b = self.buf + data
         i = 0
@@ -75,9 +78,9 @@ class Ansi:
                     except Exception:
                         ch = '?'; ln = 1
                     wide = unicodedata.east_asian_width(ch[0]) in ('W', 'F')
-                    self.g.put(ch, self.rev, self.bg)
+                    self.g.put(ch, self.rev, self.bg, self.fg)
                     if wide:
-                        self.g.put('', self.rev, self.bg)
+                        self.g.put('', self.rev, self.bg, self.fg)
                     i += ln
             elif self.state == 1:
                 if c == ord('['):
@@ -118,13 +121,18 @@ class Ansi:
             while k < len(ps):
                 q = ps[k]
                 if q == 0:
-                    self.rev = False; self.bg = None
+                    self.rev = False; self.bg = None; self.fg = None
+                elif q == 39:
+                    self.fg = None
+                elif q == 49:
+                    self.bg = None
                 elif q == 7:
                     self.rev = True
                 elif q == 27:
                     self.rev = False
                 elif q in (38, 48) and k + 2 < len(ps) and ps[k + 1] == 5:
                     if q == 48: self.bg = ps[k + 2]
+                    else: self.fg = ps[k + 2]
                     k += 2
                 k += 1
 
@@ -443,6 +451,10 @@ os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
 import urllib.parse
 
 hits = {}
+PNG_4X2_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAE0lEQVR4nGP4z8AARGDiPwMyBwBnsgf5Q2OaZwAAAABJRU5ErkJggg=='
+PNG_1X2_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAADUlEQVR4nGP4zwAC/wEIAAH/2ZC7NQAAAABJRU5ErkJggg=='
+PNG_4X2 = base64.b64decode(PNG_4X2_B64)
+PNG_1X2 = base64.b64decode(PNG_1X2_B64)
 class PageHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self, *a):
@@ -551,6 +563,17 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             body = (b'<html><head><title>bad \x1b[31m title</title></head>'
                     b'<body><p>safe \x1b[31mRED\x1b[0m end</p></body></html>')
             self.reply(200, body, 'text/html')
+        elif path == '/png':
+            self.reply(200, PNG_4X2, 'image/png')
+        elif path == '/png1x2':
+            self.reply(200, PNG_1X2, 'image/png')
+        elif path == '/badpng':
+            self.reply(200, b'this is not a png file at all', 'image/png')
+        elif path == '/imgdata':
+            body = ('<!doctype html><html><head><title>Inline PNG</title></head><body>'
+                    '<p>before</p><img src="data:image/png;base64,' + PNG_1X2_B64 + '" alt="fallback">'
+                    '<p>after</p></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/chunked':
             self.send_response(200)
             self.send_header('Content-Type', 'text/plain')
@@ -815,6 +838,32 @@ check(wait_for(s, lambda: 'RED' in page_text(s) and 'safe' in page_text(s)), 'HT
 check('end' in page_text(s), 'text after a control byte survives')
 check(b'\x1b[31m' not in s.raw[raw_mark:] and b'\x07' not in s.raw[raw_mark:], 'raw escape bytes in HTML title/body never reach the terminal')
 check('bad' in s.g.text(0), 'tab title containing an escape byte still renders as text')
+os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
+
+# PNG images: own decoder, coloured half-block cells, decode errors
+s = Session(); s.read(0.5)
+goto(s, '%s/png' % BASE)
+check(wait_for(s, lambda: s.g.cells[5][0] == '\u2580' and s.g.cells[5][3] == '\u2580'), 'PNG page renders half-block cells')
+check('HTTP 200 OK' in s.g.text(2) and 'image/png' in s.g.text(2), 'PNG response header shows status and content type')
+check(s.g.text(5).startswith('\u2580\u2580\u2580\u2580'), '4x2 PNG fills four cells wide')
+check([s.g.fg[5][x] for x in range(4)] == [9, 9, 12, 12], 'PNG pixel colours map to red and blue foreground cells')
+check([s.g.bg[5][x] for x in range(4)] == [9, 9, 12, 12], 'PNG pixel colours map to red and blue background cells')
+check(all(c is None for c in s.g.fg[5][4:]), 'cells to the right of the image stay unstyled')
+
+goto(s, '%s/badpng' % BASE)
+check(wait_for(s, lambda: "couldn't be decoded" in page_text(s)), 'invalid PNG shows a decode error')
+check('not a PNG file' in page_text(s), 'PNG decode error names the problem')
+check('\u2580' not in page_text(s), 'invalid PNG draws no image cells')
+
+goto(s, '%s/imgdata' % BASE)
+check(wait_for(s, lambda: 'before' in page_text(s) and 'after' in page_text(s) and '\u2580' in page_text(s)), 'inline data:image/png is drawn in an HTML page')
+check('fallback' not in page_text(s), 'inline PNG alt text is not shown when the image decodes')
+ix = iy = None
+for y in range(2, 23):
+    if '\u2580' in s.g.cells[y]:
+        ix, iy = s.g.cells[y].index('\u2580'), y
+        break
+check(ix is not None and s.g.fg[iy][ix] == 9 and s.g.bg[iy][ix] == 12, 'inline PNG cell uses red foreground and blue background')
 os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 
 # h) URL given on the command line loads at startup

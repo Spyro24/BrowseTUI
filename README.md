@@ -24,7 +24,12 @@ hidden inputs, driven by mouse or keyboard (Tab, typing, Enter), submitted
 as GET query strings or urlencoded POST bodies. Scripts do not run yet, and
 external stylesheets are not fetched. SVGs (standalone `image/svg+xml` pages
 and inline `<svg>`) are rendered as text-symbol art: braille cells and full
-blocks for shapes, with `<text>` overlaid as literal characters. Other
+blocks for shapes, with `<text>` overlaid as literal characters. PNG images
+(standalone `image/png` responses and inline `data:image/png` `<img>`) are
+decoded by btui's own PNG decoder (zlib inflate; all colour types and bit
+depths, palettes, tRNS transparency, all scanline filters, Adam7 interlacing)
+and drawn as coloured half-block cells; `--dump` prints them as braille art.
+Other image formats and remote `<img src>` URLs are not loaded yet; other
 non-HTML responses are shown raw. The tab bar, toolbar (back / forward /
 reload), address + search bar, settings menu, keyboard/mouse page cursor with
 text selection and clipboard copy, wheel scrolling and the page input-capture
@@ -69,8 +74,8 @@ smoke-test prerequisites are left out. Without the script, the equivalent is
 
 `--dump URL` fetches a URL and writes the page to stdout: visible text for
 HTML/XHTML (decoded, entities expanded, hidden elements dropped), text-symbol
-art for SVG (braille cells / full blocks, `<text>` overlaid), and the raw
-response bytes for anything else. A bare host gets `https://`; `localhost`,
+art for SVG (braille cells / full blocks, `<text>` overlaid), braille art for
+PNG images, and the raw response bytes for anything else. A bare host gets `https://`; `localhost`,
 `127.x` and `[::1]` get `http://`. It exits 0 for any HTTP response (including
 4xx/5xx) and 1 for network or URL errors, printing `btui: <message>` to stderr.
 `--timeout SEC` (1–3600) sets the connect, idle and total timeouts for `--dump`.

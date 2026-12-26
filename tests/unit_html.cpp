@@ -1,5 +1,7 @@
 // Unit tests for the HTML module (entities, charset, tokenizer, tree builder,
 // text extraction, page sniffing). Built as btui_html_test, run via CTest.
+#include <zlib.h>
+
 #include <clocale>
 #include <cstdint>
 #include <cstdio>
@@ -18,10 +20,13 @@
 #include "html/style.hpp"
 #include "html/text.hpp"
 #include "html/tokenizer.hpp"
+#include "image/art.hpp"
+#include "image/png.hpp"
 #include "svg/svg.hpp"
 #include "xml/xml.hpp"
 
 using namespace btui::html;
+namespace image = btui::image;
 
 namespace {
 
@@ -1864,8 +1869,8 @@ void test_page_svg() {
   CHECK(empty.text.empty());
 
   // A non-markup Content-Type keeps raw bytes.
-  const PageContent png = parse_page(doc, "image/png");
-  CHECK(!png.is_svg && !png.is_html && png.text.empty());
+  const PageContent raw = parse_page(doc, "text/plain");
+  CHECK(!raw.is_svg && !raw.is_html && !raw.is_png && raw.text.empty());
 
   // SVG served as text/html goes through the HTML parser and is drawn inline.
   const PageContent served_html = parse_page(
@@ -1877,6 +1882,416 @@ void test_page_svg() {
   CHECK(served_html.text.find(block) != std::string::npos);
 }
 
+
+// ------------------------------------------------------------------ PNG images
+
+std::string png_u32(uint32_t v) {
+  std::string s;
+  s.push_back(static_cast<char>((v >> 24) & 0xffu));
+  s.push_back(static_cast<char>((v >> 16) & 0xffu));
+  s.push_back(static_cast<char>((v >> 8) & 0xffu));
+  s.push_back(static_cast<char>(v & 0xffu));
+  return s;
+}
+
+std::string png_chunk(std::string_view type, std::string_view payload) {
+  std::string out = png_u32(static_cast<uint32_t>(payload.size()));
+  out.append(type);
+  out.append(payload);
+  uLong crc = crc32(0L, Z_NULL, 0);
+  crc = crc32(crc, reinterpret_cast<const Bytef*>(type.data()), static_cast<uInt>(type.size()));
+  if (!payload.empty()) {
+    crc = crc32(crc, reinterpret_cast<const Bytef*>(payload.data()), static_cast<uInt>(payload.size()));
+  }
+  out += png_u32(static_cast<uint32_t>(crc));
+  return out;
+}
+
+// Builds a PNG around already-filtered scanlines (raw), with optional PLTE and
+// tRNS payloads, so tests can describe exact bytes.
+std::string make_png(uint32_t w, uint32_t h, int color, int depth, std::string_view raw,
+                     std::string_view plte = {}, std::string_view trns = {}, int interlace = 0) {
+  std::string ihdr = png_u32(w) + png_u32(h);
+  ihdr.push_back(static_cast<char>(depth));
+  ihdr.push_back(static_cast<char>(color));
+  ihdr.push_back('\0');
+  ihdr.push_back('\0');
+  ihdr.push_back(static_cast<char>(interlace));
+  std::string idat(static_cast<size_t>(compressBound(static_cast<uLong>(raw.size()))), '\0');
+  uLongf n = static_cast<uLongf>(idat.size());
+  if (compress2(reinterpret_cast<Bytef*>(idat.data()), &n, reinterpret_cast<const Bytef*>(raw.data()),
+                static_cast<uLong>(raw.size()), 9) != Z_OK) {
+    return {};
+  }
+  idat.resize(static_cast<size_t>(n));
+  std::string out("\x89PNG\r\n\x1a\n", 8);
+  out += png_chunk("IHDR", ihdr);
+  if (!plte.empty()) out += png_chunk("PLTE", plte);
+  if (!trns.empty()) out += png_chunk("tRNS", trns);
+  out += png_chunk("IDAT", idat);
+  out += png_chunk("IEND", {});
+  return out;
+}
+
+std::string hex_rgba(const image::Image& img) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(img.rgba.size() * 2);
+  for (uint8_t b : img.rgba) {
+    out.push_back(kHex[(b >> 4) & 0xf]);
+    out.push_back(kHex[b & 0xf]);
+  }
+  return out;
+}
+
+std::string percent_encode(std::string_view s) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  for (char ch : s) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+        c == '.' || c == '~') {
+      out.push_back(static_cast<char>(c));
+    } else {
+      out.push_back('%');
+      out.push_back(kHex[(c >> 4) & 0xf]);
+      out.push_back(kHex[c & 0xf]);
+    }
+  }
+  return out;
+}
+
+// 1x2 RGB PNG: top pixel red, bottom pixel blue.
+constexpr const char* kPng1x2B64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAADUlEQVR4nGP4zwAC/wEIAAH/2ZC7NQAAAABJRU5ErkJggg==";
+// 4x2 RGB PNG: the left two columns red, the right two blue.
+constexpr const char* kPng4x2B64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAE0lEQVR4nGP4z8AARGDiPwMyBwBnsgf5Q2OaZwAAAABJRU5ErkJggg==";
+// Adam7 interlaced, palette (1-bit) 11x5 PNG.
+constexpr const char* kAdam7PalB64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAsAAAAFAQMAAAHeb7SDAAAABlBMVEUKFB7w5twT3zICAAAAHklEQVR42mNwYGhgWMDAACQ3MPxgOAGkeRYwTHQAAEX2Bk53YY4zAAAAAElFTkSuQmCC";
+constexpr const char* kAdam7PalHex =
+    "0a141efff0e6dcff0a141efff0e6dcfff0e6dcfff0e6dcff0a141efff0e6dcfff0e6dcfff0e6dcff0a141eff0a141eff0a141eff0a141eff0a141efff0e6dcfff0e6dcff0a141eff0a141efff0e6dcff0a141efff0e6dcfff0e6dcfff0e6dcff0a141efff0e6dcfff0e6dcff0a141efff0e6dcff0a141eff0a141efff0e6dcff0a141efff0e6dcff0a141eff0a141efff0e6dcff0a141eff0a141eff0a141efff0e6dcff0a141efff0e6dcff0a141efff0e6dcfff0e6dcfff0e6dcff0a141eff0a141eff0a141eff0a141eff0a141efff0e6dcff0a141eff0a141eff";
+
+void test_png_decode() {
+  image::Image img;
+  std::string err;
+
+  // RGB8 2x1.
+  {
+    const std::string png = make_png(2, 1, 2, 8, bytes({0, 255, 0, 0, 10, 20, 30}));
+    CHECK(!png.empty());
+    CHECK(image::looks_like_png(png));
+    CHECK(!image::looks_like_png("not a png"));
+    CHECK(!image::looks_like_png("\x89PNG"));
+    CHECK(image::decode_png(png, img, err));
+    CHECK(img.width == 2 && img.height == 1);
+    EXPECT_STR(hex_rgba(img), "ff0000ff0a141eff");
+  }
+  // RGBA8 2x2: first row unfiltered, second row Sub-filtered.
+  {
+    const std::string png = make_png(2, 2, 6, 8, bytes({0, 100, 150, 200, 255, 50, 60, 70, 128, 1, 0, 0, 0, 0, 255, 255,
+                                                        255, 255}));
+    CHECK(image::decode_png(png, img, err));
+    CHECK(img.width == 2 && img.height == 2);
+    EXPECT_STR(hex_rgba(img), "6496c8ff323c468000000000ffffffff");
+  }
+  // Palette 2-bit 4x1 with tRNS alpha for the first three entries.
+  {
+    const std::string plte = bytes({255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255});
+    const std::string png = make_png(4, 1, 3, 2, bytes({0, 0x1b}), plte, bytes({255, 128, 0}));
+    CHECK(image::decode_png(png, img, err));
+    EXPECT_STR(hex_rgba(img), "ff0000ff00ff00800000ff00ffffffff");
+  }
+  // Gray 1-bit with tRNS making sample 0 transparent.
+  {
+    const std::string png = make_png(8, 1, 0, 1, bytes({0, 0xb2}), {}, bytes({0, 0}));
+    CHECK(image::decode_png(png, img, err));
+    EXPECT_STR(hex_rgba(img), "ffffffff00000000ffffffffffffffff0000000000000000ffffffff00000000");
+  }
+  // RGB16 1x1 with tRNS matching the 16-bit sample values.
+  {
+    const std::string png = make_png(1, 1, 2, 16, bytes({0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc}), {},
+                                     bytes({0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc}));
+    CHECK(image::decode_png(png, img, err));
+    EXPECT_STR(hex_rgba(img), "12569a00");
+  }
+  // Gray+alpha 8-bit 2x1.
+  {
+    const std::string png = make_png(2, 1, 4, 8, bytes({0, 100, 255, 200, 0}));
+    CHECK(image::decode_png(png, img, err));
+    EXPECT_STR(hex_rgba(img), "646464ffc8c8c800");
+  }
+  // Adam7 interlaced palette 1-bit 11x5, checked pixel-for-pixel.
+  {
+    std::vector<uint8_t> raw;
+    CHECK(image::decode_base64(kAdam7PalB64, raw));
+    const std::string png(raw.begin(), raw.end());
+    CHECK(image::decode_png(png, img, err));
+    CHECK(img.width == 11 && img.height == 5);
+    EXPECT_STR(hex_rgba(img), kAdam7PalHex);
+  }
+  // Ancillary chunks (lower-case first letter) are skipped.
+  {
+    const std::string good = make_png(1, 1, 2, 8, bytes({0, 1, 2, 3}));
+    const std::string with_aux = good.substr(0, good.size() - 12) + png_chunk("tEXt", std::string_view("k\0v", 3)) +
+                                 png_chunk("IEND", {});
+    CHECK(image::decode_png(with_aux, img, err));
+    EXPECT_STR(hex_rgba(img), "010203ff");
+  }
+  // Data URIs: base64, upper-case metadata, percent-encoded payload.
+  {
+    const std::string b64uri = std::string("data:image/png;base64,") + kPng1x2B64;
+    CHECK(image::decode_png_data_uri(b64uri, img, err));
+    EXPECT_STR(hex_rgba(img), "ff0000ff0000ffff");
+    CHECK(image::decode_png_data_uri("DATA:IMAGE/PNG;BASE64," + std::string(kPng1x2B64), img, err));
+    EXPECT_STR(hex_rgba(img), "ff0000ff0000ffff");
+    // Whitespace inside base64 payloads is ignored.
+    CHECK(image::decode_png_data_uri("data:image/png;base64, " + std::string(kPng1x2B64) + "\n", img, err));
+    EXPECT_STR(hex_rgba(img), "ff0000ff0000ffff");
+
+    std::vector<uint8_t> raw;
+    CHECK(image::decode_base64(kPng1x2B64, raw));
+    const std::string png(raw.begin(), raw.end());
+    CHECK(image::decode_png_data_uri("data:image/png," + percent_encode(png), img, err));
+    EXPECT_STR(hex_rgba(img), "ff0000ff0000ffff");
+
+    CHECK(!image::decode_png_data_uri("data:image/gif;base64," + std::string(kPng1x2B64), img, err));
+    EXPECT_STR(err, "not a PNG data URI");
+    CHECK(img.empty());
+    CHECK(!image::decode_png_data_uri("data:image/png;base64,!!!!", img, err));
+    EXPECT_STR(err, "bad base64 data");
+    CHECK(!image::decode_png_data_uri("data:image/png;base64", img, err));
+    EXPECT_STR(err, "malformed data URI");
+    CHECK(!image::decode_png_data_uri("http://example.com/a.png", img, err));
+    EXPECT_STR(err, "not a data URI");
+    CHECK(!image::decode_base64("A", raw));
+    CHECK(!image::decode_base64("****", raw));
+    CHECK(image::decode_base64("Zm9v", raw));
+    CHECK(raw.size() == 3 && raw[0] == 'f' && raw[1] == 'o' && raw[2] == 'o');
+  }
+  // Malformed files are rejected with a short reason and leave the image empty.
+  {
+    const std::string good = make_png(1, 1, 2, 8, bytes({0, 1, 2, 3}));
+    image::Image bad;
+    std::string e;
+    CHECK(!image::decode_png("hello", bad, e));
+    EXPECT_STR(e, "not a PNG file");
+    CHECK(!image::decode_png(good.substr(0, good.size() - 4), bad, e));
+    EXPECT_STR(e, "truncated file");
+    CHECK(!image::decode_png(good.substr(0, 20), bad, e));
+    EXPECT_STR(e, "truncated file");
+    CHECK(!image::decode_png(good.substr(0, good.size() - 12), bad, e));  // no IEND
+    EXPECT_STR(e, "truncated file");
+    std::string badcrc = good;
+    badcrc[29] = static_cast<char>(badcrc[29] ^ 0x01);
+    CHECK(!image::decode_png(badcrc, bad, e));
+    EXPECT_STR(e, "bad chunk CRC");
+    CHECK(!image::decode_png(make_png(1, 1, 1, 8, bytes({0, 0})), bad, e));  // colour type 1
+    EXPECT_STR(e, "unsupported header");
+    CHECK(!image::decode_png(make_png(1, 1, 2, 4, bytes({0, 0})), bad, e));  // RGB depth 4
+    EXPECT_STR(e, "unsupported header");
+    CHECK(!image::decode_png(make_png(0, 1, 2, 8, {}), bad, e));
+    EXPECT_STR(e, "image too large");
+    CHECK(!image::decode_png(make_png(8193, 1, 2, 8, {}), bad, e));
+    EXPECT_STR(e, "image too large");
+    CHECK(!image::decode_png(make_png(8192, 8192, 2, 8, {}), bad, e));  // 64M pixels > cap
+    EXPECT_STR(e, "image too large");
+    const std::string unk = good.substr(0, good.size() - 12) + png_chunk("ABCD", std::string_view("x", 1)) +
+                            png_chunk("IEND", {});
+    CHECK(!image::decode_png(unk, bad, e));
+    EXPECT_STR(e, "unknown critical chunk");
+    std::string noidat("\x89PNG\r\n\x1a\n", 8);
+    noidat += png_chunk("IHDR", png_u32(1) + png_u32(1) + std::string("\x08\x02\x00\x00\x00", 5));
+    noidat += png_chunk("IEND", {});
+    CHECK(!image::decode_png(noidat, bad, e));
+    EXPECT_STR(e, "missing image data");
+    CHECK(!image::decode_png(make_png(1, 1, 3, 8, bytes({0, 0})), bad, e));  // palette without PLTE
+    EXPECT_STR(e, "missing palette");
+    CHECK(!image::decode_png(make_png(1, 1, 2, 8, bytes({5, 0, 0, 0})), bad, e));  // filter type 5
+    EXPECT_STR(e, "bad scanline filter");
+    CHECK(!image::decode_png(make_png(1, 1, 2, 8, bytes({0})), bad, e));  // not enough scanline bytes
+    EXPECT_STR(e, "not enough image data");
+    CHECK(!image::decode_png(make_png(1, 1, 2, 8, bytes({0, 1, 2, 3, 0})), bad, e));  // one extra byte
+    EXPECT_STR(e, "too much image data");
+    const std::string tiny_pal = bytes({255, 0, 0});
+    CHECK(!image::decode_png(make_png(4, 1, 3, 2, bytes({0, 0xc0}), tiny_pal), bad, e));  // index 3 >= 1 entry
+    EXPECT_STR(e, "bad image data");
+    CHECK(bad.empty() && bad.rgba.empty());
+  }
+}
+
+btui::term::Color art_rgb(int r, int g, int b) { return btui::term::Color{rgb_to_xterm(r, g, b)}; }
+
+void test_image_art() {
+  const btui::term::Color red = art_rgb(255, 0, 0);
+  const btui::term::Color blue = art_rgb(0, 0, 255);
+
+  // Two opaque pixels in one cell: upper half block with top fg and bottom bg.
+  {
+    image::Image img;
+    img.width = 1;
+    img.height = 2;
+    img.rgba = {255, 0, 0, 255, 0, 0, 255, 255};
+    const image::Art art = image::render_halfblock(img, 80);
+    CHECK(art.cols == 1 && art.rows == 1);
+    if (!art.empty()) {
+      CHECK(art.at(0, 0).ch == U'\u2580');
+      CHECK(art.at(0, 0).fg == red);
+      CHECK(art.at(0, 0).bg == blue);
+    }
+  }
+  // An odd height leaves the lower half transparent and uses the default bg.
+  {
+    image::Image img;
+    img.width = 1;
+    img.height = 1;
+    img.rgba = {255, 0, 0, 255};
+    const image::Art art = image::render_halfblock(img, 80);
+    CHECK(art.cols == 1 && art.rows == 1);
+    if (!art.empty()) {
+      CHECK(art.at(0, 0).ch == U'\u2580');
+      CHECK(art.at(0, 0).fg == red);
+      CHECK(art.at(0, 0).bg.v == -1);
+    }
+  }
+  // Only the lower pixel opaque: lower half block in fg, default bg.
+  {
+    image::Image img;
+    img.width = 1;
+    img.height = 2;
+    img.rgba = {0, 0, 0, 0, 0, 0, 255, 255};
+    const image::Art art = image::render_halfblock(img, 80);
+    CHECK(art.cols == 1 && art.rows == 1);
+    if (!art.empty()) {
+      CHECK(art.at(0, 0).ch == U'\u2584');
+      CHECK(art.at(0, 0).fg == blue);
+      CHECK(art.at(0, 0).bg.v == -1);
+    }
+  }
+  // Both halves transparent: a blank cell.
+  {
+    image::Image img;
+    img.width = 2;
+    img.height = 2;
+    img.rgba.assign(16, 0);
+    const image::Art art = image::render_halfblock(img, 80);
+    CHECK(art.cols == 2 && art.rows == 1);
+    if (!art.empty()) {
+      CHECK(art.at(0, 0).ch == U' ');
+      CHECK(art.at(0, 0).fg.v == -1 && art.at(0, 0).bg.v == -1);
+    }
+  }
+  // Downscaling: 4x4 with red left half and blue right half to 2 columns.
+  {
+    image::Image img;
+    img.width = 4;
+    img.height = 4;
+    for (int y = 0; y < 4; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        const uint8_t c[4] = {static_cast<uint8_t>(x < 2 ? 255 : 0), 0, static_cast<uint8_t>(x < 2 ? 0 : 255), 255};
+        img.rgba.insert(img.rgba.end(), c, c + 4);
+      }
+    }
+    const image::Art art = image::render_halfblock(img, 2);
+    CHECK(art.cols == 2 && art.rows == 1);
+    if (art.cols == 2 && art.rows == 1) {
+      CHECK(art.at(0, 0).ch == U'\u2580' && art.at(0, 0).fg == red && art.at(0, 0).bg == red);
+      CHECK(art.at(1, 0).ch == U'\u2580' && art.at(1, 0).fg == blue && art.at(1, 0).bg == blue);
+    }
+    // Never upscaled.
+    const image::Art big = image::render_halfblock(img, 80);
+    CHECK(big.cols == 4 && big.rows == 2);
+    // max_rows limits the height (max_rows=2 → at most 4 pixel rows).
+    image::Image sq;
+    sq.width = 10;
+    sq.height = 10;
+    sq.rgba.assign(static_cast<size_t>(10 * 10 * 4), 255);
+    const image::Art fit = image::render_halfblock(sq, 80, 2);
+    CHECK(fit.cols == 4 && fit.rows == 2);
+    // Zero columns yields empty art.
+    CHECK(image::render_halfblock(sq, 0).empty());
+  }
+  // Braille art: all dark 2x4 becomes a single full braille cell plus newline.
+  {
+    image::Image black;
+    black.width = 2;
+    black.height = 4;
+    black.rgba.assign(static_cast<size_t>(2 * 4 * 4), 0);
+    for (size_t i = 3; i < black.rgba.size(); i += 4) black.rgba[i] = 255;
+    EXPECT_STR(image::render_braille(black, 60), "\xE2\xA3\xBF\n");
+    image::Image white = black;
+    for (size_t i = 0; i < white.rgba.size(); i += 4) {
+      white.rgba[i] = white.rgba[i + 1] = white.rgba[i + 2] = 255;
+    }
+    CHECK(image::render_braille(white, 60).empty());
+    image::Image clear = black;
+    for (size_t i = 3; i < clear.rgba.size(); i += 4) clear.rgba[i] = 0;
+    CHECK(image::render_braille(clear, 60).empty());
+  }
+}
+
+void test_page_png() {
+  std::vector<uint8_t> raw;
+  CHECK(image::decode_base64(kPng4x2B64, raw));
+  const std::string png(raw.begin(), raw.end());
+
+  // Sniffing: explicit mime, or a missing/generic type with the signature.
+  CHECK(looks_like_png(png, "image/png"));
+  CHECK(looks_like_png(png, "IMAGE/PNG; charset=binary"));
+  CHECK(looks_like_png(png, ""));
+  CHECK(looks_like_png(png, "application/octet-stream"));
+  CHECK(!looks_like_png(png, "text/plain"));
+  CHECK(!looks_like_png(png, "text/html"));
+  CHECK(!looks_like_png("hello", ""));
+  CHECK(looks_like_png("hello", "image/png"));  // wrong bytes, but mime says PNG
+
+  // A valid PNG parses into pixels and braille text for --dump.
+  {
+    const PageContent pc = parse_page(png, "image/png");
+    CHECK(pc.is_png && !pc.is_html && !pc.is_svg);
+    CHECK(pc.image != nullptr && !pc.image->empty());
+    CHECK(pc.image_error.empty());
+    if (pc.image != nullptr) {
+      CHECK(pc.image->width == 4 && pc.image->height == 2);
+      EXPECT_STR(hex_rgba(*pc.image), "ff0000ffff0000ff0000ffff0000ffffff0000ffff0000ff0000ffff0000ffff");
+    }
+    // 4x2 dark pixels → two side-by-side cells, each with top+bottom dots.
+    CHECK(!pc.text.empty());
+    CHECK(utf8_valid(pc.text));
+  }
+  {
+    const PageContent sniffed = parse_page(png, "");
+    CHECK(sniffed.is_png && sniffed.image != nullptr && sniffed.image_error.empty());
+    const PageContent octet = parse_page(png, "application/octet-stream");
+    CHECK(octet.is_png && octet.image != nullptr);
+  }
+  // A non-PNG Content-Type keeps the raw bytes.
+  {
+    const PageContent plain = parse_page(png, "text/plain");
+    CHECK(!plain.is_png && !plain.is_html && !plain.is_svg && plain.image == nullptr);
+    CHECK(plain.text.empty());
+  }
+  // Broken PNG bodies keep is_png, have no image and explain the failure.
+  {
+    const PageContent notpng = parse_page("hello", "image/png");
+    CHECK(notpng.is_png && notpng.image == nullptr && notpng.text.empty());
+    EXPECT_STR(notpng.image_error, "not a PNG file");
+    const PageContent corrupt = parse_page(png.substr(0, png.size() - 20), "image/png");
+    CHECK(corrupt.is_png && corrupt.image == nullptr && corrupt.text.empty());
+    CHECK(!corrupt.image_error.empty());
+  }
+  // A real 1x2 red/blue PNG yields two braille dots in one cell.
+  {
+    std::vector<uint8_t> r2;
+    CHECK(image::decode_base64(kPng1x2B64, r2));
+    const std::string one(r2.begin(), r2.end());
+    const PageContent pc = parse_page(one, "image/png");
+    CHECK(pc.is_png && pc.image != nullptr);
+    EXPECT_STR(hex_rgba(*pc.image), "ff0000ff0000ffff");
+    EXPECT_STR(pc.text, "\xE2\xA0\x83\n");  // U+2803
+  }
+}
 
 // ------------------------------------------------------------------ CSS + layout
 
@@ -2560,6 +2975,52 @@ void test_layout_html_legacy() {
   }
 }
 
+void test_layout_png_img() {
+  PageState st;
+  {
+    // Inline data:image/png <img> draws coloured half-block art, not the alt text.
+    const std::string html = std::string("<!doctype html><body><img src=\"data:image/png;base64,") + kPng1x2B64 +
+                             "\" alt=\"fallback\"></body>";
+    const RenderedPage rp = layout_html(html, st, "http://example.com/", 40);
+    const PageRun* run = find_run(rp, "\xE2\x96\x80");
+    CHECK(run != nullptr);
+    if (run != nullptr) {
+      CHECK(run->style.fg.v == xterm_rgb(255, 0, 0));
+      CHECK(run->style.bg.v == xterm_rgb(0, 0, 255));
+    }
+    CHECK(find_run(rp, "fallback") == nullptr);
+  }
+  {
+    // A 4x2 PNG becomes one row of two cells per colour group (red then blue).
+    const std::string html = std::string("<!doctype html><body><img src=\"data:image/png;base64,") + kPng4x2B64 +
+                             "\"></body>";
+    const RenderedPage rp = layout_html(html, st, "http://example.com/", 40);
+    int upper = 0, red_cells = 0, blue_cells = 0;
+    for (const PageLine& l : rp.lines) {
+      for (const PageRun& r : l.runs) {
+        int cells = 0;
+        for (size_t i = 0; i + 2 < r.text.size(); i += 3) {
+          if (r.text.compare(i, 3, "\xE2\x96\x80") == 0) ++cells;
+        }
+        if (cells == 0) continue;
+        upper += cells;
+        if (r.style.fg.v == xterm_rgb(255, 0, 0) && r.style.bg.v == xterm_rgb(255, 0, 0)) red_cells += cells;
+        if (r.style.fg.v == xterm_rgb(0, 0, 255) && r.style.bg.v == xterm_rgb(0, 0, 255)) blue_cells += cells;
+      }
+    }
+    CHECK(upper == 4);
+    CHECK(red_cells == 2 && blue_cells == 2);
+  }
+  {
+    // An invalid data URI falls back to the alt text.
+    const RenderedPage rp = layout_html(
+        "<!doctype html><body><img src=\"data:image/png;base64,AAAA\" alt=\"broken picture\"></body>", st,
+        "http://example.com/", 40);
+    CHECK(find_run(rp, "[broken picture]") != nullptr);
+    CHECK(find_run(rp, "\xE2\x96\x80") == nullptr);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2583,6 +3044,9 @@ int main() {
   test_xml_parser();
   test_svg_render();
   test_page_svg();
+  test_png_decode();
+  test_image_art();
+  test_page_png();
   test_css_colors();
   test_css_declarations();
   test_css_selectors();
@@ -2592,6 +3056,7 @@ int main() {
   test_layout_links();
   test_layout_controls();
   test_layout_html_legacy();
+  test_layout_png_img();
   test_fuzz();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
