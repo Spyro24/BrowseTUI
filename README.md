@@ -38,12 +38,15 @@ SVGs (standalone `image/svg+xml` pages and inline `<svg>`) are rendered as
 text-symbol art: braille cells and full blocks for shapes, with `<text>`
 overlaid as literal characters. PNG and GIF images (standalone `image/png` /
 `image/gif` responses and inline `data:` `<img>`) are decoded by btui's own
-decoders and drawn as block character art: each cell samples an 8x8 block of
-the image, tries every Unicode block-element glyph (quadrants, halves,
-one-eighth bars and shades), assigns the best foreground and background
-colours to that glyph, and keeps the glyph that best recreates the samples.
-Semi-transparent cells match glyph ink and colour to the samples (shades give
-partial coverage) and transparent areas keep the default background. Shade
+decoders and drawn as coloured character art: each cell samples an 8x8 block
+of the image, tries every Unicode block-element glyph (quadrants, halves,
+one-eighth bars and shades) and every printable ASCII glyph (0x21–0x7E,
+matched with 4-bit fractional coverage masks that approximate a common
+monospace terminal font), assigns the best foreground and background colours
+to that glyph, and keeps the glyph that best recreates the samples.
+Semi-transparent cells match fractional glyph ink and colour to the samples
+(shades give uniform 25/50/75% coverage) and transparent areas keep the
+default background. Shade
 glyphs are matched as 25/50/75% dither patterns; their exact dot shape varies
 by terminal font. Images take their real pixel size (one image pixel is one
 screen pixel): the natural grid is

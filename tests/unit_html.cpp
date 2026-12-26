@@ -2294,6 +2294,21 @@ void test_image_art() {
     image::Image half = cell_img(255, 0, 0, [](int, int, uint8_t* c) { c[3] = 128; });
     const image::Art h = image::render_ascii(half, cell_spec());
     CHECK(!h.empty() && h.at(0, 0).ch == U'\x2592' && h.at(0, 0).fg == red && h.at(0, 0).bg.v == -1);
+    // A thin anti-diagonal line red over blue picks the ASCII slash glyph with
+    // fractional coverage instead of a coarse block split.
+    const image::Image diagonal = cell_img(0, 0, 255, [](int x, int y, uint8_t* c) {
+      if (x + y == 7) c[0] = 255, c[2] = 0;
+    });
+    const image::Art dg = image::render_ascii(diagonal, cell_spec());
+    CHECK(!dg.empty() && dg.at(0, 0).ch == U'/' && dg.at(0, 0).fg == red && dg.at(0, 0).bg == blue);
+    // A partially transparent diagonal keeps the default background and uses
+    // the ASCII glyph's fractional coverage for the semi-transparent path.
+    const image::Image partial = cell_img(0, 0, 0, [](int x, int y, uint8_t* c) {
+      c[3] = 0;
+      if (x + y == 7) c[0] = 255, c[3] = 255;
+    });
+    const image::Art pd = image::render_ascii(partial, cell_spec());
+    CHECK(!pd.empty() && pd.at(0, 0).ch == U'/' && pd.at(0, 0).fg == red && pd.at(0, 0).bg.v == -1);
   }
   // Downscaling: 4x4 with red left half and blue right half to 2 columns.
   {
@@ -4311,6 +4326,46 @@ void test_css_layout_extras() {
 }
 
 void test_css_and_image_regressions() {
+  {
+    // Resizing re-runs layout: percentage widths follow the new viewport.
+    const std::string page =
+        "<!doctype html><head><style>body{margin:0}.half{width:50%;background-color:#0000ff}</style></head>"
+        "<body><div class=\"half\">x</div></body>";
+    PageState ps;
+    const RenderedPage wide = layout_css(page, ps, 80);
+    const RenderedPage narrow = layout_css(page, ps, 40);
+    CHECK(wide.lines.size() == 1 && line_width(wide.lines[0]) == 40);
+    CHECK(narrow.lines.size() == 1 && line_width(narrow.lines[0]) == 20);
+  }
+  {
+    // Media-qualified link stylesheets are fetched so a later viewport can
+    // apply them when its width matches the query.
+    const PageContent pc = parse_page(
+        "<!doctype html><head><link rel=\"stylesheet\" href=\"/narrow.css\" media=\"(max-width: 600px)\">"
+        "</head><body>x</body></html>",
+        "text/html");
+    const std::vector<std::string> links = collect_stylesheet_links(pc.doc, "http://example.test/a/page");
+    CHECK(links.size() == 1 && links[0] == "http://example.test/narrow.css");
+  }
+  {
+    // Repeated link hrefs still apply once per element in document order, so a
+    // second link can override an inline <style> that followed the first.
+    const PageContent pc = parse_page(
+        "<!doctype html><head><link rel=\"stylesheet\" href=\"/a.css\">"
+        "<style>.x { color: #00ff00 }</style>"
+        "<link rel=\"stylesheet\" href=\"/a.css\"></head><body><p class=\"x\">x</p></body></html>",
+        "text/html");
+    StyleSheet sheet;
+    const std::map<std::string, std::string> ext{{"http://example.test/a.css", ".x { color: #ff0000 }"}};
+    collect_style_sheets(pc.doc, sheet, MediaContext{}, "http://example.test/", &ext);
+    const Node* p = find_first(pc.doc.root.get(), "p");
+    CHECK(p != nullptr && sheet.rule_count() == 3);
+    if (p != nullptr) {
+      ComputedStyle st = ua_style(*p, root_style());
+      sheet.apply(*p, st);
+      CHECK(st.fg.v == xterm_rgb(255, 0, 0));
+    }
+  }
   {
     // font-size emphasis: >=1.25em is bold, >=1.75em is bold + uppercase.
     PageState ps;

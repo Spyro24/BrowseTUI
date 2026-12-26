@@ -1,7 +1,10 @@
 #include "image/art.hpp"
 
+#include "image/ascii_font.hpp"
+
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -81,8 +84,49 @@ void scale_rgba(const Image& img, int tw, int th, std::vector<uint8_t>& out) {
 constexpr int kSamples = 8;
 constexpr int kSampleCount = kSamples * kSamples;
 
+// Exact nearest xterm-256 palette entry with the same weighted metric and
+// lowest-index tie-break as rgb_to_xterm, but without scanning the 256-entry
+// table for every glyph fit: the 6x6x6 colour cube minimises independently per
+// channel, so only the 16 base colours, that one cube entry and the 24 greys
+// need checking. Candidates are still visited in ascending palette index.
 int quantize_color(int r, int g, int b) {
-  return html::rgb_to_xterm(std::clamp(r, 0, 255), std::clamp(g, 0, 255), std::clamp(b, 0, 255));
+  r = std::clamp(r, 0, 255);
+  g = std::clamp(g, 0, 255);
+  b = std::clamp(b, 0, 255);
+  const auto& table = html::xterm_palette();
+  int best = 0;
+  long long best_d = LLONG_MAX;
+  auto consider = [&](int idx) {
+    const long long d = html::xterm_color_error(r, g, b, table[static_cast<size_t>(idx)]);
+    if (d < best_d) {
+      best_d = d;
+      best = idx;
+    }
+  };
+  for (int i = 0; i < 16; ++i) consider(i);
+  static constexpr int kLevels[6] = {0, 95, 135, 175, 215, 255};
+  auto nearest_level = [](int v) {
+    int best_i = 0;
+    long long level_best = LLONG_MAX;
+    for (int i = 0; i < 6; ++i) {
+      const long long d = static_cast<long long>(v - kLevels[i]) * static_cast<long long>(v - kLevels[i]);
+      if (d < level_best) {
+        level_best = d;
+        best_i = i;
+      }
+    }
+    return best_i;
+  };
+  consider(16 + 36 * nearest_level(r) + 6 * nearest_level(g) + nearest_level(b));
+  // Grey ramp: minimises 9v^2 - 2(2r+4g+3b)v, so with v = 8 + 10i the best
+  // index is one of the two integers around (2r+4g+3b-72)/90. Checking the
+  // floor and next index in ascending order keeps the lowest-index tie-break.
+  const int s = 2 * r + 4 * g + 3 * b;
+  int gi = s <= 72 ? 0 : (s - 72) / 90;
+  if (gi > 23) gi = 23;
+  consider(232 + gi);
+  if (gi < 23) consider(232 + gi + 1);
+  return best;
 }
 
 int quantize_mean(long long sr, long long sg, long long sb, int n) {
@@ -94,9 +138,21 @@ int quantize_mean(long long sr, long long sg, long long sb, int n) {
 
 struct Glyph {
   char32_t ch = U' ';
-  std::array<uint8_t, kSampleCount> ink{};
-  double shade = -1.0;  // uniform coverage for shade glyphs; -1 = binary mask
+  std::array<uint8_t, kSampleCount> ink{};  // 0..255 ink coverage per sample
+  double shade = -1.0;  // uniform coverage for shade glyphs in alpha matching
+  bool fractional = false;  // true for antialiased ASCII glyph masks
+  // Precomputed per-glyph coverage statistics for fractional glyphs, plus the
+  // sample indices with nonzero coverage so fits and sums skip blank samples.
+  double sum_w = 0.0;
+  double sum_ww = 0.0;
+  std::array<uint8_t, kSampleCount> active_idx{};
+  int active_count = 0;
 };
+
+double glyph_coverage(const Glyph& g, int i) {
+  if (g.shade >= 0.0) return g.shade;
+  return static_cast<double>(g.ink[static_cast<size_t>(i)]) / 255.0;
+}
 
 std::vector<Glyph> make_glyphs() {
   std::vector<Glyph> glyphs;
@@ -105,7 +161,7 @@ std::vector<Glyph> make_glyphs() {
     g.ch = ch;
     for (int y = 0; y < kSamples; ++y) {
       for (int x = 0; x < kSamples; ++x) {
-        g.ink[static_cast<size_t>(y * kSamples + x)] = inside(x, y) ? 1 : 0;
+        g.ink[static_cast<size_t>(y * kSamples + x)] = inside(x, y) ? 255 : 0;
       }
     }
     glyphs.push_back(g);
@@ -170,7 +226,7 @@ std::vector<Glyph> make_glyphs() {
         } else {
           inked = !((x % 2 == 0) && (y % 2 == 0));  // 75% dense dots
         }
-        g.ink[static_cast<size_t>(y * kSamples + x)] = inked ? 1 : 0;
+        g.ink[static_cast<size_t>(y * kSamples + x)] = inked ? 255 : 0;
       }
     }
     glyphs.push_back(g);
@@ -178,10 +234,31 @@ std::vector<Glyph> make_glyphs() {
   add_shade(U'\x2591', 0.25, 0);
   add_shade(U'\x2592', 0.5, 1);
   add_shade(U'\x2593', 0.75, 2);
+
+  // Printable ASCII glyphs, after the block glyphs so exact block matches win
+  // ties. Their 4-bit coverage masks give antialiased edges for finer shapes.
+  for (size_t gi = 0; gi < kAsciiGlyphMasks.size(); ++gi) {
+    Glyph g;
+    g.ch = static_cast<char32_t>(0x21) + static_cast<char32_t>(gi);
+    g.fractional = true;
+    for (int i = 0; i < kSampleCount; ++i) {
+      const uint64_t word = kAsciiGlyphMasks[gi][static_cast<size_t>(i / 16)];
+      const unsigned q = static_cast<unsigned>((word >> (4 * (i % 16))) & 0xFu);
+      const uint8_t cov = static_cast<uint8_t>(q * 17u);
+      g.ink[static_cast<size_t>(i)] = cov;
+      if (cov != 0) {
+        g.active_idx[static_cast<size_t>(g.active_count++)] = static_cast<uint8_t>(i);
+        const double w = static_cast<double>(cov) / 255.0;
+        g.sum_w += w;
+        g.sum_ww += w * w;
+      }
+    }
+    glyphs.push_back(std::move(g));
+  }
   return glyphs;
 }
 
-const std::vector<Glyph>& block_glyphs() {
+const std::vector<Glyph>& all_glyphs() {
   static const std::vector<Glyph> glyphs = make_glyphs();
   return glyphs;
 }
@@ -214,7 +291,7 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
   art.cols = cols;
   art.rows = rows;
   art.cells.resize(static_cast<size_t>(cols) * static_cast<size_t>(rows));
-  const std::vector<Glyph>& glyphs = block_glyphs();
+  const std::vector<Glyph>& glyphs = all_glyphs();
   const std::array<html::XtermRgb, 256>& palette = html::xterm_palette();
   for (int y = 0; y < rows; ++y) {
     for (int x = 0; x < cols; ++x) {
@@ -241,14 +318,85 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
       if (max_alpha == 0) continue;  // fully transparent: default blank cell
 
       if (min_alpha >= 250) {
-        // Fully opaque cell: try every block glyph as a two-colour split. The
-        // glyph's inked samples use the foreground colour, the rest use the
-        // background colour. Pick the split with the smallest palette error.
+        // Fully opaque cell: try every block glyph as a two-colour split and
+        // every ASCII glyph as a fractional-coverage fit. The glyph's inked
+        // samples use the foreground colour, the rest the background colour.
+        // Pick the split with the smallest palette error.
+        double s1_r = 0.0, s1_g = 0.0, s1_b = 0.0;
+        double s2_r = 0.0, s2_g = 0.0, s2_b = 0.0;
+        for (int i = 0; i < kSampleCount; ++i) {
+          const double r = static_cast<double>(sr[i]);
+          const double g = static_cast<double>(sg[i]);
+          const double b = static_cast<double>(sb[i]);
+          s1_r += r;
+          s1_g += g;
+          s1_b += b;
+          s2_r += r * r;
+          s2_g += g * g;
+          s2_b += b * b;
+        }
         double best_err = 1e300;
         char32_t best_ch = U' ';
         int best_fg = -1;
         int best_bg = -1;
         for (const Glyph& g : glyphs) {
+          if (g.fractional) {
+            // Least-squares fit of sample = bg + coverage * (fg - bg) per
+            // channel, then score the palette-quantized colours with the same
+            // expanded squared-error sum as the binary block path.
+            double sw_r = 0.0, sw_g = 0.0, sw_b = 0.0;
+            for (int ai = 0; ai < g.active_count; ++ai) {
+              const int i = g.active_idx[static_cast<size_t>(ai)];
+              const double w = static_cast<double>(g.ink[static_cast<size_t>(i)]) / 255.0;
+              sw_r += w * static_cast<double>(sr[i]);
+              sw_g += w * static_cast<double>(sg[i]);
+              sw_b += w * static_cast<double>(sb[i]);
+            }
+            if (g.sum_w <= 1e-9) continue;
+            const double n = static_cast<double>(kSampleCount);
+            const double denom = n * g.sum_ww - g.sum_w * g.sum_w;
+            int fg_idx = 0;
+            int bg_idx = 0;
+            if (denom > 1e-9) {
+              const double dr = (n * sw_r - g.sum_w * s1_r) / denom;
+              const double dg = (n * sw_g - g.sum_w * s1_g) / denom;
+              const double db = (n * sw_b - g.sum_w * s1_b) / denom;
+              const double bg_r = (s1_r - g.sum_w * dr) / n;
+              const double bg_g = (s1_g - g.sum_w * dg) / n;
+              const double bg_b = (s1_b - g.sum_w * db) / n;
+              fg_idx = quantize_color(static_cast<int>(std::lround(bg_r + dr)),
+                                      static_cast<int>(std::lround(bg_g + dg)),
+                                      static_cast<int>(std::lround(bg_b + db)));
+              bg_idx = quantize_color(static_cast<int>(std::lround(bg_r)),
+                                      static_cast<int>(std::lround(bg_g)),
+                                      static_cast<int>(std::lround(bg_b)));
+            } else {
+              fg_idx = quantize_mean(static_cast<long long>(std::llround(s1_r)),
+                                     static_cast<long long>(std::llround(s1_g)),
+                                     static_cast<long long>(std::llround(s1_b)), kSampleCount);
+              bg_idx = fg_idx;
+            }
+            const html::XtermRgb& fgc = palette[static_cast<size_t>(fg_idx)];
+            const html::XtermRgb& bgc = palette[static_cast<size_t>(bg_idx)];
+            const double b_r = static_cast<double>(bgc.r), d_r = static_cast<double>(fgc.r - bgc.r);
+            const double b_g = static_cast<double>(bgc.g), d_g = static_cast<double>(fgc.g - bgc.g);
+            const double b_b = static_cast<double>(bgc.b), d_b = static_cast<double>(fgc.b - bgc.b);
+            auto channel_error = [n, &g](double s1, double s2, double b, double d, double sw_s) {
+              const double e = s2 - 2.0 * b * s1 - 2.0 * d * sw_s + n * b * b +
+                               2.0 * b * d * g.sum_w + d * d * g.sum_ww;
+              return std::max(0.0, e);
+            };
+            const double err = 2.0 * channel_error(s1_r, s2_r, b_r, d_r, sw_r) +
+                               4.0 * channel_error(s1_g, s2_g, b_g, d_g, sw_g) +
+                               3.0 * channel_error(s1_b, s2_b, b_b, d_b, sw_b);
+            if (err < best_err) {
+              best_err = err;
+              best_ch = g.ch;
+              best_fg = fg_idx;
+              best_bg = bg_idx;
+            }
+            continue;
+          }
           long long fr = 0, fg = 0, fb = 0, br = 0, bg = 0, bb = 0;
           int nf = 0;
           for (int i = 0; i < kSampleCount; ++i) {
@@ -295,8 +443,9 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
       }
 
       // Partially transparent cell: keep the default background and choose the
-      // glyph whose ink coverage and ink colour best match the samples. Shades
-      // supply uniform 25/50/75% coverage for semi-transparent cells.
+      // glyph whose ink coverage and ink colour best match the samples. ASCII
+      // glyphs use fractional per-sample coverage; shades supply uniform
+      // 25/50/75% coverage for semi-transparent cells.
       constexpr double kMaxColorError = 9.0 * 255.0 * 255.0;
       double best_err = 1e300;
       const Glyph* best_glyph = nullptr;
@@ -307,7 +456,7 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
         double color_r = 0.0, color_g = 0.0, color_b = 0.0;
         for (int i = 0; i < kSampleCount; ++i) {
           const double a = static_cast<double>(sa[i]) / 255.0;
-          const double c = g.shade >= 0.0 ? g.shade : static_cast<double>(g.ink[static_cast<size_t>(i)]);
+          const double c = glyph_coverage(g, i);
           const double diff = a - c;
           coverage_err += diff * diff;
           const double w = a * c;
@@ -329,7 +478,7 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
           double color_err = 0.0;
           for (int i = 0; i < kSampleCount; ++i) {
             const double a = static_cast<double>(sa[i]) / 255.0;
-            const double c = g.shade >= 0.0 ? g.shade : static_cast<double>(g.ink[static_cast<size_t>(i)]);
+            const double c = glyph_coverage(g, i);
             color_err += a * c * static_cast<double>(html::xterm_color_error(sr[i], sg[i], sb[i], fgc));
           }
           color_loss = color_err / (ink_weight * kMaxColorError);

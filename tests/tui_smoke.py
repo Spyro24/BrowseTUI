@@ -583,6 +583,19 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
                     '<style>@import url("imp.css");</style></head><body>'
                     '<p class="ext">External</p><p class="imp">Imported</p></body></html>')
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/cssresize':
+            body = ('<!doctype html><html><head><title>Resize CSS</title>'
+                    '<style>body{margin:0}.half{width:50%;background-color:#0000ff}</style></head>'
+                    '<body><div class="half">Half</div></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/cssmedia':
+            body = ('<!doctype html><html><head><title>Media CSS</title>'
+                    '<link rel="stylesheet" href="/narrow.css" media="(max-width: 600px)">'
+                    '<style>body{margin:0}</style></head>'
+                    '<body><div class="m">Media</div></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/narrow.css':
+            self.reply(200, '.m { background-color: #00ff00; }', 'text/css; charset=utf-8')
         elif path == '/ext.css':
             body = '.ext { color: #ff0000; } .ext::before { content: "["; } .ext::after { content: "]"; }'
             self.reply(200, body, 'text/css; charset=utf-8')
@@ -769,6 +782,35 @@ check(pos is not None and s.g.fg[pos[1]][pos[0] + 1] == 9, 'linked stylesheet co
 posi = find_text(s, 'Imported')
 check(posi is not None and s.g.fg[posi[1]][posi[0]] == 10, 'inline style @import colours text green')
 
+# g2a2) CSS keeps up with terminal resize: percentage widths reflow and
+# media-qualified linked stylesheets apply when the viewport matches.
+goto(s, '%s/cssresize' % BASE)
+check(wait_for(s, lambda: 'Half' in page_text(s)), 'CSS resize test page is shown')
+def half_blue_width():
+    for y in range(2, s.g.h - 1):
+        if 'Half' in s.g.text(y):
+            return sum(1 for x in range(s.g.w) if s.g.bg[y][x] == 12)
+    return -1
+check(half_blue_width() == 40, '50% width is 40 columns at 80 columns')
+s.resize(40, 24)
+check(wait_for(s, lambda: half_blue_width() == 20), 'CSS width reflows to 20 columns after narrowing to 40')
+s.resize(80, 24)
+check(wait_for(s, lambda: half_blue_width() == 40), 'CSS width reflows back to 40 columns after widening to 80')
+
+goto(s, '%s/cssmedia' % BASE)
+check(wait_for(s, lambda: 'Media' in page_text(s)), 'CSS media test page is shown')
+def media_is_green():
+    for y in range(2, s.g.h - 1):
+        x = s.g.text(y).find('Media')
+        if x >= 0:
+            return s.g.bg[y][x] == 10
+    return False
+check(not media_is_green(), 'media-qualified stylesheet is inactive at 80 columns')
+s.resize(40, 24)
+check(wait_for(s, lambda: media_is_green()), 'media-qualified stylesheet applies after narrowing to 40 columns')
+s.resize(80, 24)
+check(wait_for(s, lambda: 'Media' in page_text(s) and not media_is_green()), 'media-qualified stylesheet stops applying after widening back')
+
 # g2b) links, CSS hiding, clicking through history, form controls
 goto(s, '%s/links' % BASE)
 check(wait_for(s, lambda: 'Go to page two' in page_text(s)), 'links page is laid out and shown')
@@ -905,8 +947,12 @@ os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 # PNG/GIF images: own decoders, coloured character art, decode errors
 s = Session(); s.read(0.5)
 BLOCKS = '█▀▄▌▐▖▗▘▝▚▞▙▛▜▟▁▂▃▅▆▇▉▊▋▍▎▏▔▕░▒▓'
+ASCII_GLYPHS = ''.join(chr(c) for c in range(33, 127))
 def is_art(y, x):
-    return s.g.cells[y][x] in BLOCKS and (s.g.fg[y][x] is not None or s.g.bg[y][x] is not None)
+    ch = s.g.cells[y][x]
+    if ch in BLOCKS:
+        return s.g.fg[y][x] is not None or s.g.bg[y][x] is not None
+    return ch in ASCII_GLYPHS and s.g.bg[y][x] is not None
 
 # Default calibration is 8 x 18 screen pixels per character cell, so images
 # occupy their real pixel size (one image pixel is one screen pixel).

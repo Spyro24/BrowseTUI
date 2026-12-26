@@ -1469,6 +1469,8 @@ void Browser::release_page_lock() {
 bool Browser::handle(const term::Event& ev, bool& quit) {
   switch (ev.type) {
     case term::EventType::Resize:
+      // Force a fresh layout with the new viewport dimensions next render.
+      mark_all_rendered_dirty();
       return true;
     case term::EventType::Eof:
       quit = true;

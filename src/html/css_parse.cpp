@@ -1177,7 +1177,6 @@ void collect_style_sheets(const Document& doc, StyleSheet& sheet) {
 void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaContext& media,
                           const std::string& base_url, const std::map<std::string, std::string>* external) {
   const std::string base = document_base_url(doc, base_url);
-  std::set<std::string> seen;
   walk_elements(doc.root.get(), [&](const Node& el) {
     if (el.ns != Namespace::Html) return;
     const std::string tag = lower_str(el.name);
@@ -1188,7 +1187,8 @@ void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaCon
       if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, media)) return;
       if (external == nullptr) return;
       const std::string url = resolve_ref(base, *href);
-      if (!seen.insert(url).second) return;
+      // Apply every matching <link> in document order, even when two links
+      // share an href, so later rules win the cascade as in a browser.
       const auto it = external->find(url);
       if (it == external->end()) return;
       CssParser parser(sheet, media, url, external, 0, nullptr);
@@ -1209,14 +1209,13 @@ void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaCon
 std::vector<std::string> collect_stylesheet_links(const Document& doc, std::string_view document_url) {
   std::vector<std::string> out;
   const std::string base = document_base_url(doc, document_url);
-  const MediaContext media;
   walk_elements(doc.root.get(), [&](const Node& el) {
     if (el.ns != Namespace::Html || !ieq(el.name, "link") || !rel_has_stylesheet(el) || el.has_attr("disabled"))
       return;
     const std::string* href = el.attr("href");
     if (href == nullptr || trim_sv(*href).empty()) return;
-    const std::string* m = el.attr("media");
-    if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, media)) return;
+    // Fetch media-qualified stylesheets too; the layout engine evaluates each
+    // link's media query against the current viewport on every layout pass.
     const std::string url = resolve_ref(base, *href);
     auto parsed = btui::net::parse_url(url);
     if (!parsed || !parsed->is_http()) return;

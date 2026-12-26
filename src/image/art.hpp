@@ -11,9 +11,10 @@ namespace btui::image {
 
 // One terminal cell of character art. The renderer samples each cell on an
 // 8x8 grid, tries every Unicode block-element glyph (quadrants, halves,
-// one-eighth bars and shades) and keeps the glyph plus foreground/background
-// colours that best recreate the samples. Transparent cells stay blank with
-// the terminal default colours.
+// one-eighth bars and shades) plus every printable ASCII glyph (0x21..0x7E
+// with fractional coverage masks) and keeps the glyph plus foreground and
+// background colours that best recreate the samples. Transparent cells stay
+// blank with the terminal default colours.
 struct ArtCell {
   char32_t ch = U' ';
   term::Color fg{};  // foreground (ink) colour
@@ -46,10 +47,11 @@ struct ArtSpec {
 
 // Renders img on a character grid of ceil(px_w / cell_w) columns by
 // ceil(px_h / cell_h) rows (before any shrink to fit). Each cell samples an
-// 8x8 block of the image (box-filtered), tests every block-element glyph with
-// its best foreground/background colours, and draws the lowest-error glyph.
-// Partially transparent cells match the glyph ink coverage to the alpha mask
-// and keep the default background; fully transparent cells stay blank.
+// 8x8 block of the image (box-filtered), tests every block-element and
+// printable ASCII glyph with its best foreground/background colours, and
+// draws the lowest-error glyph. Partially transparent cells match the glyph
+// ink coverage to the alpha mask and keep the default background; fully
+// transparent cells stay blank.
 Art render_ascii(const Image& img, const ArtSpec& spec);
 
 // Monochrome braille art (2x4 dots per cell) for plain-text output such as
