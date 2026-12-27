@@ -40,7 +40,7 @@ Missing or not honoured:
 
 - Column combinator (`||`) and shadow-piercing selectors.
 - `:host`, `:host()`, `:host-context()`, `::slotted()`, `::part()`, `:state()`, `:blank`, `:local-link`, `:target-within`, `:active-view-transition`, `:has-slotted`.
-- Pseudo-elements only partially rendered: `::first-line`, `::first-letter`, `::placeholder`, `::before`, `::after`, `::marker` are applied; `::selection`, `::backdrop`, `::file-selector-button` are parsed but not rendered.
+- Pseudo-elements only partially rendered: `::first-line`, `::first-letter`, `::placeholder`, `::before`, `::after`, `::marker`, and `::file-selector-button` are applied; `::selection` and `::backdrop` are parsed but not rendered. File inputs show a styled button and a plain “No file selected” label; choosing files is not supported.
 - `:nth-col()`, `:nth-last-col()`.
 - `@scope` proximity and `:scope` semantics beyond the root element.
 - Selector nesting inside `:is()`/`:where()` with relative selectors is limited to the supported subset.

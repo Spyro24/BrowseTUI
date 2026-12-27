@@ -4786,6 +4786,22 @@ class Engine {
       record_control(el, add_control(std::move(c), def));
       return;
     }
+    if (type == "file") {
+      ControlInfo c;
+      c.kind = ControlInfo::Kind::Text;
+      if (const std::string* n = el->attr("name")) c.name = *n;
+      c.form = cur_form_;
+      c.disabled = el->has_attr("disabled");
+      c.field_size = dim_attr(el, "size", kFieldDefaultCells, 1, 200);
+      const int idx = add_control(std::move(c), PageState::Value{});
+      record_control(el, idx);
+      if (idx < 0 || !st.visible) return;
+      ComputedStyle button = pseudo_style(*el, st, PseudoElement::FileSelectorButton);
+      const term::Style bs = run_style(button);
+      push_atom("[ Choose File ]", bs, -1, idx, true, false);
+      push_atom(" No file selected", run_style(st), -1, idx, false, false);
+      return;
+    }
     if (type == "checkbox" || type == "radio") {
       ControlInfo c;
       c.kind = type == "checkbox" ? ControlInfo::Kind::Checkbox : ControlInfo::Kind::Radio;
