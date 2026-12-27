@@ -749,6 +749,9 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(s.list_none ? 1u : 0u);
   add(static_cast<uint64_t>(s.list_type));
   for (char ch : s.list_style_name) add(static_cast<unsigned char>(ch));
+  if (s.list_style_inline) {
+    for (char ch : serialize_symbols_counter_style(*s.list_style_inline)) add(static_cast<unsigned char>(ch));
+  }
   add(s.list_style_explicit ? 1u : 0u);
   add(s.list_position_inside ? 1u : 0u);
   add_i(s.width);
@@ -2005,6 +2008,16 @@ class Engine {
     return gst;
   }
 
+  std::string format_counter_argument(std::string_view style_text, int value) {
+    const std::string style_name(detail::trim_sv(style_text));
+    const std::string lo = detail::lower_str(style_name);
+    if (lo.rfind("symbols(", 0) == 0) {
+      auto parsed = parse_symbols_counter_style(style_name);
+      if (parsed) return format_inline_counter_style(*parsed, value, sheet_.counter_styles());
+    }
+    return format_counter_name(style_name, value, sheet_.counter_styles());
+  }
+
   std::string resolve_content(const Node& el, const ComputedStyle& gst) {
     const std::string& c = gst.content;
     std::string out;
@@ -2109,13 +2122,13 @@ class Engine {
         const std::string cname(parts.empty() ? std::string() : std::string(detail::trim_sv(parts[0])));
         const std::string style_name = parts.size() > 1 ? std::string(detail::trim_sv(parts[1])) : "decimal";
         const auto it = counters_.find(cname);
-        out += format_counter_name(style_name, it != counters_.end() ? it->second : 0, sheet_.counter_styles());
+        out += format_counter_argument(style_name, it != counters_.end() ? it->second : 0);
       } else if (lo == "counters" && has_arg) {
         const auto parts = detail::split_top_level(arg, ',');
         const std::string cname(parts.empty() ? std::string() : std::string(detail::trim_sv(parts[0])));
         const std::string style_name = parts.size() > 2 ? std::string(detail::trim_sv(parts[2])) : "decimal";
         const auto it = counters_.find(cname);
-        out += format_counter_name(style_name, it != counters_.end() ? it->second : 0, sheet_.counter_styles());
+        out += format_counter_argument(style_name, it != counters_.end() ? it->second : 0);
       } else if (lo == "open-quote") {
         out += quote_mark(true);
         ++quote_depth_;
@@ -5660,6 +5673,8 @@ class Engine {
                                                                                    : list_depth_ == 2 ? ListStyleType::Circle
                                                                                                       : ListStyleType::Square));
         std::string mcustom = (!has_attr_type && cs.list_style_explicit) ? cs.list_style_name : std::string();
+        const CounterStyle* minline =
+            (!has_attr_type && cs.list_style_explicit) ? cs.list_style_inline.get() : nullptr;
         if (const std::string* lt = child->attr("type"); lt != nullptr) {
           const std::string raw(detail::trim_sv(*lt));
           const std::string low = to_lower(trim_view(*lt));
@@ -5673,15 +5688,17 @@ class Engine {
         const int ordinal = index;
         const bool no_marker = cs.list_none || mt == ListStyleType::None;
         std::string marker = no_marker ? std::string()
-                                       : format_list_marker(mt, mcustom, ordinal, sheet_.counter_styles());
-        if (ordered && !no_marker) index += step;
+                                       : format_list_marker(mt, mcustom, ordinal, sheet_.counter_styles(), minline);
+        // Every list item increments the list-item counter, including ul items.
+        index += step;
         ComputedStyle mst = pseudo_style(*child, cs, PseudoElement::Marker);
         if (mst.has_content) {
           marker = mst.display == Display::None ? std::string() : resolve_content(*child, mst);
         } else if (mst.list_none || mst.list_type == ListStyleType::None) {
           marker.clear();
         } else if (mst.list_style_explicit) {
-          marker = format_list_marker(mst.list_type, mst.list_style_name, ordinal, sheet_.counter_styles());
+          marker = format_list_marker(mst.list_type, mst.list_style_name, ordinal, sheet_.counter_styles(),
+                                      mst.list_style_inline.get());
         }
         if (cs.float_mode != FloatMode::None && cs.position != Position::Absolute &&
             cs.position != Position::Fixed) {

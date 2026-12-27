@@ -478,6 +478,24 @@ int main() {
     const std::string* ov = o ? o->attr("data-o") : nullptr;
     CHECK(ov && *ov == "upper-roman");
   }
+  {
+    // getComputedStyle serializes anonymous symbols() list-style-type and inherits it.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "ol { list-style-type: symbols(cyclic \"*\" \"+\"); }"
+        "</style></head><body><ol id='o'><li id='li'>x</li></ol><script>"
+        "var o=getComputedStyle(document.getElementById('o'));"
+        "document.getElementById('o').setAttribute('data-o', o.listStyleType+'|'+o.getPropertyValue('list-style-type'));"
+        "var li=getComputedStyle(document.getElementById('li'));"
+        "document.getElementById('li').setAttribute('data-li', li.listStyleType);"
+        "</script></body></html>", "https://example.test/");
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* ov = o ? o->attr("data-o") : nullptr;
+    CHECK(ov && *ov == "symbols(cyclic \"*\" \"+\")|symbols(cyclic \"*\" \"+\")");
+    auto* li = by_id(sp->document()->root.get(), "li");
+    const std::string* lv = li ? li->attr("data-li") : nullptr;
+    CHECK(lv && *lv == "symbols(cyclic \"*\" \"+\")");
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

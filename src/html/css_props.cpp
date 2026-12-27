@@ -172,6 +172,7 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "list-style-type") {
     dst.list_type = src.list_type;
     dst.list_style_name = src.list_style_name;
+    dst.list_style_inline = src.list_style_inline;
     dst.list_none = src.list_none;
     dst.list_style_explicit = src.list_style_explicit;
   }

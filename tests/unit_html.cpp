@@ -3893,6 +3893,89 @@ int line_with(const RenderedPage& rp, std::string_view needle) {
   return -1;
 }
 
+void test_css_symbols_function() {
+  const std::map<std::string, CounterStyle> no_custom;
+  {
+    auto def = parse_symbols_counter_style("symbols(\"a\" \"b\")");
+    CHECK(def.has_value());
+    if (def) {
+      CHECK(def->system == CounterSystem::Symbolic);
+      CHECK(def->prefix.empty() && def->suffix == " ");
+      CHECK(format_inline_counter_style(*def, 1, no_custom) == "a");
+      CHECK(format_inline_counter_style(*def, 2, no_custom) == "b");
+      CHECK(format_inline_counter_style(*def, 3, no_custom) == "aa");
+      CHECK(format_inline_counter_style(*def, 4, no_custom) == "bb");
+      CHECK(format_list_marker(ListStyleType::Custom, "", 2, no_custom, &*def) == "b ");
+    }
+    auto cyc = parse_symbols_counter_style("symbols(cyclic \"*\" \"\\2020\")");
+    CHECK(cyc.has_value());
+    if (cyc) {
+      CHECK(format_inline_counter_style(*cyc, 1, no_custom) == "*");
+      CHECK(format_inline_counter_style(*cyc, 2, no_custom) == "\xE2\x80\xA0");
+      CHECK(format_inline_counter_style(*cyc, 3, no_custom) == "*");
+      CHECK(serialize_symbols_counter_style(*cyc) == "symbols(cyclic \"*\" \"\xE2\x80\xA0\")");
+    }
+    auto num = parse_symbols_counter_style("symbols(numeric \"0\" \"1\")");
+    CHECK(num.has_value());
+    if (num) {
+      CHECK(format_inline_counter_style(*num, 0, no_custom) == "0");
+      CHECK(format_inline_counter_style(*num, 5, no_custom) == "101");
+      CHECK(format_inline_counter_style(*num, -2, no_custom) == "-10");
+    }
+    auto fixed = parse_symbols_counter_style("symbols(fixed \"a\" \"b\")");
+    CHECK(fixed.has_value());
+    if (fixed) {
+      CHECK(format_inline_counter_style(*fixed, 1, no_custom) == "a");
+      CHECK(format_inline_counter_style(*fixed, 2, no_custom) == "b");
+      CHECK(format_inline_counter_style(*fixed, 3, no_custom) == "3");
+    }
+    auto spaced = parse_symbols_counter_style("symbols(cyclic \"a b\")");
+    CHECK(spaced.has_value());
+    if (spaced) {
+      CHECK(format_inline_counter_style(*spaced, 1, no_custom) == "a b");
+      CHECK(serialize_symbols_counter_style(*spaced) == "symbols(cyclic \"a b\")");
+    }
+    auto upper = parse_symbols_counter_style("SYMBOLS(CYCLIC \"x\")");
+    CHECK(upper.has_value() && format_inline_counter_style(*upper, 1, no_custom) == "x");
+    CHECK(!parse_symbols_counter_style("symbols(numeric \"0\")").has_value());
+    CHECK(!parse_symbols_counter_style("symbols(symbolic a b)").has_value());
+    CHECK(!parse_symbols_counter_style("symbols()").has_value());
+    CHECK(!parse_symbols_counter_style("symbols(cyclic \"a\"").has_value());
+    CHECK(!parse_symbols_counter_style("symbols(cyclic url(x))").has_value());
+    CHECK(!parse_symbols_counter_style("foo(cyclic \"a\")").has_value());
+    CHECK(!parse_symbols_counter_style("symbols(cyclic \"a\") extra").has_value());
+  }
+  {
+    // symbols() works in list-style-type, the list-style shorthand and counter().
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "ul.a { list-style-type: symbols(cyclic \"+\"); }"
+        "ul.b { list-style-type: symbols(\"x\" \"y\"); }"
+        "ol.c { list-style: symbols(numeric \"0\" \"1\") inside; }"
+        "body { counter-reset: c 1; }"
+        "p::before { counter-increment: c; content: counter(c, symbols(numeric \"0\" \"1\")) \":\"; }"
+        "</style></head><body>"
+        "<ul class='a'><li>one</li><li>two</li></ul>"
+        "<ul class='b'><li>first</li><li>second</li></ul>"
+        "<ol class='c'><li>alpha</li><li>beta</li></ol>"
+        "<p>item</p></body>", ps, 40);
+    auto has_line = [&](std::string_view needle) {
+      for (const PageLine& l : rp.lines) {
+        if (line_text(l).find(needle) != std::string::npos) return true;
+      }
+      return false;
+    };
+    CHECK(has_line("+ one"));
+    CHECK(has_line("+ two"));
+    CHECK(has_line("x first"));
+    CHECK(has_line("y second"));
+    CHECK(has_line("1 alpha"));
+    CHECK(has_line("10 beta"));
+    CHECK(has_line("10:item"));
+  }
+}
+
 void test_css_counter_style() {
   {
     StyleSheet sheet;
@@ -6742,6 +6825,7 @@ int main() {
   test_css_object_fit_position();
   test_fuzz();
   test_css_selectors_advanced();
+  test_css_symbols_function();
   test_css_counter_style();
   test_css_filter_opacity();
   test_css_layout_flex_grid();

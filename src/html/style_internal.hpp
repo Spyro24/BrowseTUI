@@ -39,6 +39,9 @@ std::vector<std::string_view> split_top_level(std::string_view s, char sep);
 // Splits s at top-level whitespace, keeping parenthesised groups together.
 std::vector<std::string_view> split_top_level_ws(std::string_view s);
 void append_utf8_cp(std::string& out, char32_t cp);
+// Parses one <string> token (or a <custom-ident> when allow_ident is true),
+// decoding CSS escapes; returns false for trailing tokens.
+bool parse_css_symbol_token(std::string_view tok, bool allow_ident, std::string& out);
 bool read_css_ident(std::string_view s, size_t& i, std::string& out);
 bool is_ident_char(char c);
 

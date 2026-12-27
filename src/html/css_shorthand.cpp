@@ -645,6 +645,10 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
       const std::string lo = lower_str(tok);
       if (lo == "inside" || lo == "outside") { pos = lo; continue; }
       if (lo.rfind("url(", 0) == 0) continue;
+      if (lo.rfind("symbols(", 0) == 0) {
+        if (!any_type) { type = std::string(tok); any_type = true; }
+        continue;
+      }
       if (lo == "none") {
         if (!any_type) { type = "none"; any_type = true; }
         continue;

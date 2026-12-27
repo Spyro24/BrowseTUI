@@ -1788,6 +1788,16 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "list-style-type") {
+    if (lo.rfind("symbols(", 0) == 0) {
+      auto parsed = parse_symbols_counter_style(v);
+      if (!parsed) return false;
+      st.list_type = ListStyleType::Custom;
+      st.list_style_name.clear();
+      st.list_style_inline = std::make_shared<const CounterStyle>(std::move(*parsed));
+      st.list_none = false;
+      st.list_style_explicit = true;
+      return true;
+    }
     ListStyleType lt = ListStyleType::Disc;
     std::string custom_name;
     if (lo == "disc") lt = ListStyleType::Disc;
@@ -1811,6 +1821,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     }
     st.list_type = lt;
     st.list_style_name = std::move(custom_name);
+    st.list_style_inline.reset();
     st.list_none = lt == ListStyleType::None;
     st.list_style_explicit = true;
     return true;

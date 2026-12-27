@@ -57,6 +57,8 @@ enum class AlignContent { Stretch, FlexStart, FlexEnd, Center, SpaceBetween, Spa
 enum class SelfAlign { Auto, Stretch, FlexStart, FlexEnd, Center, Baseline };
 enum class Overflow { Visible, Hidden, Clip, Scroll, Auto };
 enum class TextTransform { None, Uppercase, Lowercase, Capitalize };
+struct CounterStyle;
+
 enum class ListStyleType {
   Disc,
   Circle,
@@ -222,6 +224,7 @@ struct ComputedStyle {
   bool list_none = false;
   ListStyleType list_type = ListStyleType::Disc;
   std::string list_style_name;  // custom ident when list_type is Custom
+  std::shared_ptr<const CounterStyle> list_style_inline;  // symbols() anonymous style
   bool list_style_explicit = false;
   bool list_position_inside = false;
 
@@ -706,9 +709,17 @@ bool resolve_counter_style(std::string_view name, const std::map<std::string, Co
 // following range/representation fallback chains. Unknown names use decimal.
 std::string format_counter_name(std::string_view name, int value,
                                 const std::map<std::string, CounterStyle>& custom);
+// Parses the anonymous symbols() counter-style function.
+std::optional<CounterStyle> parse_symbols_counter_style(std::string_view text);
+// Serializes an anonymous symbols() style back to CSS text.
+std::string serialize_symbols_counter_style(const CounterStyle& style);
+// Formats an anonymous symbols() style representation (without prefix/suffix).
+std::string format_inline_counter_style(const CounterStyle& style, int value,
+                                        const std::map<std::string, CounterStyle>& custom);
 // Marker text for a list marker: custom style prefix + representation + suffix.
 std::string format_list_marker(ListStyleType type, std::string_view custom_name, int value,
-                               const std::map<std::string, CounterStyle>& custom);
+                               const std::map<std::string, CounterStyle>& custom,
+                               const CounterStyle* inline_style = nullptr);
 
 struct PropertyRegistration {
   std::string name;
