@@ -359,22 +359,85 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
   }
   if (nm == "background") {
     if (kw) {
-      out.emplace_back("background-color", std::string(v));
+      emit_kw(out, {"background-color", "background-image", "background-position", "background-size",
+                    "background-repeat"}, v);
       return true;
     }
+    // Only the first (bottom-most) layer can be painted as a single image;
+    // the remaining layers are mostly gradients that act as background colours.
+    const std::string_view layer = split_top_level(v, ',').empty() ? v : split_top_level(v, ',')[0];
     std::string color = "transparent";
-    for (const std::string_view tok : split_top_level_ws(v)) {
-      if (ieq(tok, "currentcolor")) {
-        color = "currentcolor";
-        break;
+    std::string image = "none";
+    std::string pos;
+    std::string size;
+    std::string repeat = "repeat";
+    bool slash = false;
+    auto looks_len_or_pct = [](std::string_view t) {
+      if (t.empty()) return false;
+      const std::string s = lower_str(t);
+      if (s == "auto" || s == "cover" || s == "contain") return true;
+      const char last = s.back();
+      if (last == '%' || (last >= '0' && last <= '9')) return true;
+      return eval_length_px(t, 16.0, 0.0, 640, 384).has_value();
+    };
+    for (const std::string_view tok : split_top_level_ws(layer)) {
+      const std::string tl = lower_str(tok);
+      const size_t u = tl.find("url(");
+      if (u != std::string_view::npos) {
+        size_t a = u + 4;
+        while (a < tok.size() && is_ws(tok[a])) ++a;
+        size_t b = a;
+        if (b < tok.size() && (tok[b] == '"' || tok[b] == '\'')) {
+          const char q = tok[b++];
+          a = b;
+          while (b < tok.size() && tok[b] != q) ++b;
+        } else {
+          while (b < tok.size() && tok[b] != ')') ++b;
+        }
+        const std::string_view raw = trim_sv(tok.substr(a, b - a));
+        if (!raw.empty() && !ieq(raw, "none")) image = "url(\"" + std::string(raw) + "\")";
+        continue;
       }
-      double r = 0, g = 0, b = 0, a = 1;
-      if (parse_color_rgb(tok, r, g, b, a)) {
-        color = std::string(tok);
-        break;
+      if (tl == "none") { image = "none"; continue; }
+      if (tl == "no-repeat" || tl == "repeat" || tl == "repeat-x" || tl == "repeat-y" || tl == "space" || tl == "round") {
+        repeat = tl == "no-repeat" ? "no-repeat" : "repeat";
+        continue;
+      }
+      if (ieq(tok, "currentcolor")) { color = "currentcolor"; continue; }
+      double cr = 0, cg = 0, cb = 0, ca = 1;
+      if (parse_color_rgb(tok, cr, cg, cb, ca)) { color = std::string(tok); continue; }
+      if (tl == "/") { slash = true; continue; }
+      const size_t sp = tok.find('/');
+      if (sp != std::string_view::npos) {
+        const std::string_view before = trim_sv(tok.substr(0, sp));
+        const std::string_view after = trim_sv(tok.substr(sp + 1));
+        if (!before.empty()) pos += (pos.empty() ? "" : " ") + std::string(before);
+        if (!after.empty()) size += (size.empty() ? "" : " ") + std::string(after);
+        slash = true;
+        continue;
+      }
+      if (slash) {
+        if (!size.empty()) size += ' ';
+        size += std::string(tok);
+        continue;
+      }
+      if (tl == "left" || tl == "right" || tl == "top" || tl == "bottom" || tl == "center" || looks_len_or_pct(tok)) {
+        if (!pos.empty()) pos += ' ';
+        pos += std::string(tok);
+        continue;
+      }
+      if (tl.rfind("linear-gradient(", 0) == 0 || tl.rfind("radial-gradient(", 0) == 0 ||
+          tl.rfind("repeating-linear-gradient(", 0) == 0 || tl.rfind("repeating-radial-gradient(", 0) == 0) {
+        continue;
       }
     }
+    if (pos.empty()) pos = "0% 0%";
+    if (size.empty()) size = "auto";
     out.emplace_back("background-color", color);
+    out.emplace_back("background-image", image);
+    out.emplace_back("background-position", pos);
+    out.emplace_back("background-size", size);
+    out.emplace_back("background-repeat", repeat);
     return true;
   }
   if (nm == "font") {

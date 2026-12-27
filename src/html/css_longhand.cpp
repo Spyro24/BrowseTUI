@@ -526,7 +526,19 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     const term::Color base = env.parent != nullptr ? env.parent->fg : st.fg;
     const auto c = resolve_color(v, env, base);
     if (!c) return false;
+    bool transparent = ieq(v, "transparent");
+    double cr = 0, cg = 0, cb = 0, ca = 1;
+    if (!transparent && parse_color_rgb(v, cr, cg, cb, ca) && ca <= 0.0) transparent = true;
+    if (!transparent && v.size() > 11 && ieq(v.substr(0, 11), "light-dark(") && v.back() == ')') {
+      const auto parts = split_top_level(v.substr(11, v.size() - 12), ',');
+      if (parts.size() == 2) {
+        const std::string_view pick = trim_sv(env.prefers_dark ? parts[1] : parts[0]);
+        transparent = ieq(pick, "transparent");
+        if (!transparent && parse_color_rgb(pick, cr, cg, cb, ca) && ca <= 0.0) transparent = true;
+      }
+    }
     st.fg = *c;
+    st.fg_transparent = transparent;
     if (c->v >= 0) st.link = false;
     return true;
   }
@@ -537,8 +549,51 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     st.own_bg = true;
     return true;
   }
-  if (n == "background-image" || n == "background-position" || n == "background-size" || n == "background-repeat" ||
-      n == "background-attachment" || n == "background-clip" || n == "background-origin" || n == "background-blend-mode") {
+  if (n == "background-image") {
+    if (ieq(lo, "none")) {
+      st.has_bg_image = false;
+      st.bg_image_url.clear();
+      return true;
+    }
+    const size_t u = lo.find("url(");
+    if (u != std::string::npos) {
+      size_t a = u + 4;
+      while (a < v.size() && is_ws(v[a])) ++a;
+      size_t b = a;
+      if (b < v.size() && (v[b] == '"' || v[b] == '\'')) {
+        const char q = v[b++];
+        a = b;
+        while (b < v.size() && v[b] != q) ++b;
+      } else {
+        while (b < v.size() && v[b] != ')') ++b;
+      }
+      const std::string_view raw = trim_sv(v.substr(a, b - a));
+      if (!raw.empty() && !ieq(raw, "none")) {
+        st.bg_image_url = std::string(raw);
+        st.has_bg_image = true;
+      } else {
+        st.has_bg_image = false;
+        st.bg_image_url.clear();
+      }
+      return true;
+    }
+    st.has_bg_image = false;
+    st.bg_image_url.clear();
+    return true;
+  }
+  if (n == "background-position") {
+    st.bg_position = lower_str(trim_sv(v));
+    return true;
+  }
+  if (n == "background-size") {
+    st.bg_size = lower_str(trim_sv(v));
+    return true;
+  }
+  if (n == "background-repeat") {
+    st.bg_repeat = lo.find("no-repeat") == std::string::npos;
+    return true;
+  }
+  if (n == "background-attachment" || n == "background-clip" || n == "background-origin" || n == "background-blend-mode") {
     return true;
   }
   if (n == "width" || n == "height" || n == "min-width" || n == "min-height" || n == "max-width" ||
@@ -807,10 +862,11 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       if (!parsed) return false;
       px = *parsed;
     }
-    px = std::clamp(px, 1.0, 200.0);
+    px = std::clamp(px, 0.0, 200.0);
     st.font_size_px = static_cast<int>(std::lround(px));
     const double ratio = px / 16.0;
-    if (ratio < 0.85) st.font_level = 1;
+    if (px <= 0.0) st.font_level = 0;
+    else if (ratio < 0.85) st.font_level = 1;
     else if (ratio >= 1.9) st.font_level = 3;
     else if (ratio >= 1.25) st.font_level = 2;
     else st.font_level = 0;

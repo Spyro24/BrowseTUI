@@ -1064,6 +1064,7 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   ComputedStyle st;
   // Inherited properties.
   st.fg = parent.fg;
+  st.fg_transparent = parent.fg_transparent;
   st.bg = parent.bg;
   st.bold = parent.bold;
   st.italic = parent.italic;

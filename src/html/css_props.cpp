@@ -71,10 +71,14 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "opacity") { dst.visible = src.visible; dst.dim = src.dim; }
   else if (n == "color") {
     dst.fg = src.fg;
+    dst.fg_transparent = src.fg_transparent;
     if (src.fg.v >= 0) dst.link = false;
   } else if (n == "background-color") { dst.bg = src.bg; dst.own_bg = src.own_bg; }
-  else if (n == "background-image" || n == "background-position" || n == "background-size" ||
-           n == "background-repeat" || n == "background-attachment" || n == "background-clip" ||
+  else if (n == "background-image") { dst.has_bg_image = src.has_bg_image; dst.bg_image_url = src.bg_image_url; }
+  else if (n == "background-position") { dst.bg_position = src.bg_position; }
+  else if (n == "background-size") { dst.bg_size = src.bg_size; }
+  else if (n == "background-repeat") { dst.bg_repeat = src.bg_repeat; }
+  else if (n == "background-attachment" || n == "background-clip" ||
            n == "background-origin" || n == "background-blend-mode") {}
   else if (n == "width") dst.width = src.width;
   else if (n == "height") dst.height = src.height;
@@ -433,7 +437,8 @@ bool apply_longhand_or_keyword(ComputedStyle& st, std::string_view name, std::st
 
 void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const ComputedStyle* parent) {
   static const char* const kAll[] = {
-      "display", "visibility", "opacity", "color", "background-color", "width", "height", "min-width", "min-height",
+      "display", "visibility", "opacity", "color", "background-color", "background-image", "background-position",
+      "background-size", "background-repeat", "width", "height", "min-width", "min-height",
       "max-width", "max-height", "box-sizing", "aspect-ratio", "margin-top", "margin-right", "margin-bottom",
       "margin-left", "padding-top", "padding-right", "padding-bottom", "padding-left", "border-top-width",
       "border-top-style", "border-top-color", "border-right-width", "border-right-style", "border-right-color",

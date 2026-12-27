@@ -374,6 +374,36 @@ void glyphs_to_line(std::vector<CellGlyph> cells, PageLine& line) {
   }
 }
 
+// Paints content over a base line at a horizontal cell offset, replacing any
+// background glyphs under the content while keeping background visible in gaps.
+void overlay_line_content(PageLine& base, const PageLine& content, int col_shift) {
+  if (content.runs.empty()) return;
+  std::vector<CellGlyph> bg;
+  line_to_glyphs(base, bg);
+  std::vector<CellGlyph> fg;
+  line_to_glyphs(content, fg);
+  std::vector<CellGlyph> outg;
+  outg.reserve(bg.size() + fg.size());
+  for (CellGlyph& g : bg) {
+    const int gw = std::max(1, cells_of(g.text));
+    bool hidden_by_content = false;
+    for (const CellGlyph& c : fg) {
+      const int cs = c.col + col_shift;
+      const int cw = std::max(1, cells_of(c.text));
+      if (g.col < cs + cw && g.col + gw > cs) {
+        hidden_by_content = true;
+        break;
+      }
+    }
+    if (!hidden_by_content) outg.push_back(std::move(g));
+  }
+  for (CellGlyph& c : fg) {
+    c.col += col_shift;
+    outg.push_back(std::move(c));
+  }
+  glyphs_to_line(std::move(outg), base);
+}
+
 void bidi_reorder_runs(std::vector<PageRun>& runs, bool base_rtl) {
   if (runs.empty()) return;
   if (!base_rtl) {
@@ -788,6 +818,12 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(s.clip_hidden ? 1u : 0u);
   add(s.has_mask ? 1u : 0u);
   for (char ch : s.mask_url) add(static_cast<unsigned char>(ch));
+  add(s.has_bg_image ? 1u : 0u);
+  for (char ch : s.bg_image_url) add(static_cast<unsigned char>(ch));
+  for (char ch : s.bg_position) add(static_cast<unsigned char>(ch));
+  for (char ch : s.bg_size) add(static_cast<unsigned char>(ch));
+  add(s.bg_repeat ? 1u : 0u);
+  add(s.fg_transparent ? 1u : 0u);
   add(s.border_collapse ? 1u : 0u);
   add_i(s.border_spacing_x);
   add_i(s.border_spacing_y);
@@ -1133,7 +1169,8 @@ class Engine {
   // ------------------------------------------------------------ text nodes
   void add_text(const std::string& raw, const ComputedStyle& st) {
     if (raw.empty()) return;
-    if (!st.visible) {
+    if (st.font_size_px <= 0) return;
+    if (!st.visible || st.fg_transparent) {
       // visibility:hidden keeps the text's advance (layout) but paints nothing.
       if (st.pre_space) {
         size_t i = 0;
@@ -2095,7 +2132,7 @@ class Engine {
     }
     const bool clip_y = st.overflow_y != Overflow::Visible || st.overflow_x != Overflow::Visible;
     const bool simple_box = !bl && !br && !bt && !bb && pad_l == 0 && pad_r == 0 && pad_t == 0 && pad_b == 0 &&
-                            !own_bg && target_h < 0 && !clip_y && !st.outline.painted();
+                            !own_bg && !st.has_bg_image && !st.has_mask && target_h < 0 && !clip_y && !st.outline.painted();
     if (simple_box) return content;
     if (st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible) {
       for (PageLine& ln : content) clip_line_cells(ln, content_w, st.text_ellipsis);
@@ -2108,10 +2145,25 @@ class Engine {
     if (inline_level && target_h >= 0 && !clip_y && target_h < static_cast<int>(content.size())) {
       target_h = static_cast<int>(content.size());
     }
+    // A fixed border-box height measured in CSS pixels can map to fewer rows
+    // than its 1-cell terminal borders need, leaving no content row. Let the
+    // box grow to hold its content instead of spilling it below the border.
+    if (target_h >= 0 && !clip_y && target_h < 1 && !content.empty() &&
+        ((bt || bb || pad_t || pad_b) && st.height >= 0)) {
+      target_h = std::max(static_cast<int>(content.size()), st.height);
+    }
     if (target_h >= 0 && clip_y && static_cast<int>(content.size()) > target_h) {
       content.resize(static_cast<size_t>(target_h));
     }
     const int content_rows = target_h >= 0 ? target_h : static_cast<int>(content.size());
+
+    std::vector<PageLine> bg_lines;
+    if (st.visible && st.has_bg_image && !st.has_mask) {
+      if (const image::Image* bimg = find_bg_image(st)) {
+        bg_lines = background_art_lines(st, *bimg, pad_l + content_w + pad_r, pad_t + content_rows + pad_b, false,
+                                        cur_link_, -1, false);
+      }
+    }
 
     auto make_border_row = [&](const BorderSide& side, bool top, bool paint) -> PageLine {
       PageLine row;
@@ -2157,18 +2209,31 @@ class Engine {
         }
         add_run_pl(line, r);
       }
-      if (pad_l > 0) {
-        PageRun r;
-        r.text.assign(static_cast<size_t>(pad_l), ' ');
-        r.style = space_style;
-        add_run_pl(line, r);
-      }
       const int ci = ri - pad_t;
       const bool has_content = ci >= 0 && ci < content_rows && ci < static_cast<int>(content.size());
-      if (has_content) {
-        for (PageRun r : content[static_cast<size_t>(ci)].runs) {
-          if (own_bg && r.style.bg.v < 0) r.style.bg = st.bg;
+      if (!bg_lines.empty() && ri >= 0 && ri < static_cast<int>(bg_lines.size())) {
+        PageLine body = bg_lines[static_cast<size_t>(ri)];
+        if (has_content) {
+          PageLine content_line;
+          for (PageRun r : content[static_cast<size_t>(ci)].runs) {
+            if (own_bg && r.style.bg.v < 0) r.style.bg = st.bg;
+            content_line.runs.push_back(std::move(r));
+          }
+          overlay_line_content(body, content_line, pad_l);
+        }
+        for (PageRun& r : body.runs) add_run_pl(line, r);
+      } else {
+        if (pad_l > 0) {
+          PageRun r;
+          r.text.assign(static_cast<size_t>(pad_l), ' ');
+          r.style = space_style;
           add_run_pl(line, r);
+        }
+        if (has_content) {
+          for (PageRun r : content[static_cast<size_t>(ci)].runs) {
+            if (own_bg && r.style.bg.v < 0) r.style.bg = st.bg;
+            add_run_pl(line, r);
+          }
         }
       }
       const int used = line_cells_used(line);
@@ -2275,12 +2340,7 @@ class Engine {
     if (st.width >= 0) {
       if (st.box_sizing == BoxSizing::BorderBox) content_w = std::max(1, st.width - pad_h);
       else content_w = std::max(1, st.width);
-    }
-    if (content_w >= 0) {
-      if (st.min_width > 0) content_w = std::max(content_w, st.min_width);
-      if (st.max_width >= 0) content_w = std::min(content_w, std::max(1, st.max_width));
-    }
-    if (content_w < 0 && st.width < 0 && st.height >= 0 && st.aspect_w > 0 && st.aspect_h > 0) {
+    } else if (st.height >= 0 && st.aspect_w > 0 && st.aspect_h > 0) {
       const double w_cells = static_cast<double>(st.height) * 2.0 * static_cast<double>(st.aspect_w) /
                              static_cast<double>(st.aspect_h);
       int derived = std::max(1, static_cast<int>(std::lround(w_cells)));
@@ -2288,16 +2348,15 @@ class Engine {
       content_w = std::max(1, parent_flow.avail - ml - mr - pad_h);
       content_w = std::min(content_w, derived);
     }
+    if (content_w < 0) content_w = std::max(1, parent_flow.avail - ml - mr - pad_h);
+    if (st.max_width >= 0) content_w = std::min(content_w, std::max(1, st.max_width));
+    if (st.min_width > 0) content_w = std::max(content_w, st.min_width);
     int left_rel = ml;
-    if (content_w >= 0) {
+    {
       const int outer = content_w + pad_h;
       const int extra = std::max(0, parent_flow.avail - ml - mr - outer);
       if (st.margin_left_auto && st.margin_right_auto) left_rel += extra / 2;
       else if (st.margin_left_auto) left_rel += extra;
-    } else {
-      content_w = std::max(1, parent_flow.avail - ml - mr - pad_h);
-      if (st.max_width >= 0) content_w = std::min(content_w, std::max(1, st.max_width));
-      if (st.min_width > 0) content_w = std::max(content_w, st.min_width);
     }
     if (st.position == Position::Relative) {
       if (st.has_left) left_rel += st.left;
@@ -2655,6 +2714,177 @@ class Engine {
     const auto it = images_->find(resolved);
     if (it == images_->end() || it->second.image == nullptr || it->second.image->empty()) return nullptr;
     return it->second.image.get();
+  }
+
+  const image::Image* find_bg_image(const ComputedStyle& st) const {
+    if (!st.has_bg_image || st.bg_image_url.empty() || images_ == nullptr) return nullptr;
+    std::string resolved;
+    if (const auto u = net::parse_url(trim_view(st.bg_image_url), base_ok_ ? &base_obj_ : nullptr)) {
+      resolved = u->serialize();
+    }
+    if (resolved.empty()) return nullptr;
+    const auto it = images_->find(resolved);
+    if (it == images_->end() || it->second.image == nullptr || it->second.image->empty()) return nullptr;
+    return it->second.image.get();
+  }
+
+  // Renders a CSS background image as coloured character art placed inside a
+  // box of area_w x area_h cells according to background-size/position. When
+  // grow_from_art is set (form widgets), a zero dimension follows the art.
+  std::vector<PageLine> background_art_lines(const ComputedStyle& st, const image::Image& img, int area_w,
+                                             int area_h, bool grow_from_art, int link, int control,
+                                             bool widget) const {
+    using namespace detail;
+    if (img.width <= 0 || img.height <= 0) return {};
+    if (!grow_from_art && (area_w <= 0 || area_h <= 0)) return {};
+    const double em_px = st.font_size_px > 0 ? static_cast<double>(st.font_size_px) : 16.0;
+    const int vw_px = width_ * 8;
+    const int vh_px = viewport_rows_ * 16;
+    auto box_px = [&](bool vert) {
+      return static_cast<double>(std::max(1, vert ? area_h : area_w)) * (vert ? 16.0 : 8.0);
+    };
+    auto eval_dim = [&](std::string_view tok, bool vert) -> double {
+      const std::string t = lower_str(trim_sv(tok));
+      if (t == "auto") return -1.0;
+      if (t == "cover") return -2.0;
+      if (t == "contain") return -3.0;
+      const auto px = eval_length_px(tok, em_px, box_px(vert), vw_px, vh_px);
+      return px ? *px : -1.0;
+    };
+    double dw = -1.0, dh = -1.0;
+    const auto sz = split_top_level_ws(st.bg_size);
+    if (!sz.empty()) {
+      const double v0 = eval_dim(sz[0], false);
+      if (v0 == -2.0 || v0 == -3.0) {
+        const double bw = box_px(false), bh = box_px(true);
+        const double sx = bw / static_cast<double>(img.width);
+        const double sy = bh / static_cast<double>(img.height);
+        const double scale = v0 == -2.0 ? std::max(sx, sy) : std::min(sx, sy);
+        dw = static_cast<double>(img.width) * scale;
+        dh = static_cast<double>(img.height) * scale;
+      } else {
+        dw = v0;
+        if (sz.size() > 1) {
+          const double v1 = eval_dim(sz[1], true);
+          if (v1 == -2.0 || v1 == -3.0) {
+            const double bw = box_px(false), bh = box_px(true);
+            const double sx = bw / static_cast<double>(img.width);
+            const double sy = bh / static_cast<double>(img.height);
+            const double scale = v1 == -2.0 ? std::max(sx, sy) : std::min(sx, sy);
+            dw = static_cast<double>(img.width) * scale;
+            dh = static_cast<double>(img.height) * scale;
+          } else {
+            dh = v1;
+          }
+        }
+      }
+    }
+    if (dw <= 0.0 && dh <= 0.0) {
+      dw = static_cast<double>(img.width);
+      dh = static_cast<double>(img.height);
+    } else if (dw <= 0.0) {
+      dw = dh * static_cast<double>(img.width) / static_cast<double>(img.height);
+    } else if (dh <= 0.0) {
+      dh = dw * static_cast<double>(img.height) / static_cast<double>(img.width);
+    }
+    image::ArtSpec spec;
+    spec.max_cols = std::max(1, area_w > 0 ? area_w : 2000);
+    spec.max_rows = (!grow_from_art && area_h > 0) ? area_h : 0;
+    spec.cell_w = cell_px_.w;
+    spec.cell_h = cell_px_.h;
+    spec.disp_w = std::max(1, static_cast<int>(std::lround(dw)));
+    spec.disp_h = std::max(1, static_cast<int>(std::lround(dh)));
+    const image::Art art = image::render_ascii(img, spec);
+    if (art.empty()) return {};
+    if (area_w <= 0) area_w = art.cols;
+    if (area_h <= 0) area_h = art.rows;
+
+    auto is_vert_keyword = [](std::string_view tok) {
+      const std::string t = lower_str(trim_sv(tok));
+      return t == "top" || t == "bottom";
+    };
+    auto eval_pos = [&](std::string_view tok, bool vert, bool& ok) -> double {
+      ok = true;
+      const std::string t = lower_str(trim_sv(tok));
+      if (t == "left" || t == "top") return 0.0;
+      if (t == "right" || t == "bottom") return 1.0;
+      if (t == "center") return 0.5;
+      const double bp = box_px(vert);
+      const auto px = eval_length_px(tok, em_px, bp, vw_px, vh_px);
+      if (!px) {
+        ok = false;
+        return 0.0;
+      }
+      return *px / bp;
+    };
+    double fx = 0.0, fy = 0.0;
+    const auto ptoks = split_top_level_ws(st.bg_position.empty() ? std::string_view("0% 0%") : std::string_view(st.bg_position));
+    if (ptoks.size() == 1) {
+      bool ok = false;
+      if (is_vert_keyword(ptoks[0])) {
+        fy = eval_pos(ptoks[0], true, ok);
+        fx = 0.5;
+      } else {
+        fx = eval_pos(ptoks[0], false, ok);
+        fy = 0.5;
+      }
+    } else if (ptoks.size() >= 2) {
+      bool ok = false;
+      if (is_vert_keyword(ptoks[0])) {
+        fy = eval_pos(ptoks[0], true, ok);
+        fx = eval_pos(ptoks[1], false, ok);
+      } else {
+        fx = eval_pos(ptoks[0], false, ok);
+        fy = eval_pos(ptoks[1], true, ok);
+      }
+    }
+    fx = std::clamp(fx, 0.0, 1.0);
+    fy = std::clamp(fy, 0.0, 1.0);
+    const int ox = std::clamp(static_cast<int>(std::lround(static_cast<double>(area_w - art.cols) * fx)), 0,
+                              std::max(0, area_w - art.cols));
+    const int oy = std::clamp(static_cast<int>(std::lround(static_cast<double>(area_h - art.rows) * fy)), 0,
+                              std::max(0, area_h - art.rows));
+
+    term::Style base;
+    base.bg = st.own_bg ? st.bg : term::Color{-1};
+    std::vector<PageLine> lines(static_cast<size_t>(area_h));
+    for (int ry = 0; ry < area_h; ++ry) {
+      PageLine line;
+      PageRun pad;
+      pad.text.assign(static_cast<size_t>(area_w), ' ');
+      pad.style = base;
+      pad.link = link;
+      pad.control = control;
+      pad.widget = widget;
+      line.runs.push_back(std::move(pad));
+      const int ay = ry - oy;
+      if (ay >= 0 && ay < art.rows) {
+        PageLine artline;
+        for (int x = 0; x < art.cols;) {
+          const image::ArtCell& c0 = art.at(x, ay);
+          int xe = x + 1;
+          while (xe < art.cols) {
+            const image::ArtCell& c1 = art.at(xe, ay);
+            if (c1.ch != c0.ch || c1.fg.v != c0.fg.v || c1.bg.v != c0.bg.v) break;
+            ++xe;
+          }
+          PageRun run;
+          run.style = base;
+          if (c0.fg.v >= 0) run.style.fg = c0.fg;
+          if (c0.bg.v >= 0) run.style.bg = c0.bg;
+          run.link = link;
+          run.control = control;
+          run.widget = widget;
+          run.text.reserve(static_cast<size_t>(xe - x) * 3);
+          for (int k = x; k < xe; ++k) term::append_utf8(run.text, c0.ch);
+          artline.runs.push_back(std::move(run));
+          x = xe;
+        }
+        overlay_line_content(line, artline, ox);
+      }
+      lines[static_cast<size_t>(ry)] = std::move(line);
+    }
+    return lines;
   }
 
   // Braille-art grid for a CSS mask image: one foreground-coloured dot per
@@ -4462,14 +4692,36 @@ class Engine {
       if (const std::string* n = el->attr("name")) c.name = *n;
       const std::string* v = el->attr("value");
       std::string label;
-      if (v != nullptr && !v->empty()) label = collapse_ws(*v);
-      else label = c.kind == ControlInfo::Kind::Reset ? "Reset" : "Submit";
+      if (v != nullptr) label = collapse_ws(*v);
+      else if (c.kind == ControlInfo::Kind::Reset) label = "Reset";
+      else if (c.kind == ControlInfo::Kind::Submit) label = "Submit";
       c.value = label;
       c.form = cur_form_;
       c.disabled = el->has_attr("disabled");
       const int idx = add_control(std::move(c), PageState::Value{});
       record_control(el, idx);
       if (idx < 0 || !st.visible) return;
+      if (label.empty() && st.has_bg_image && !st.has_mask) {
+        if (const image::Image* bimg = find_bg_image(st)) {
+          const int pad_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
+                            (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
+          const int pad_v = std::max(0, st.padding_top) + std::max(0, st.padding_bottom) +
+                            (st.border_top.visible() ? 1 : 0) + (st.border_bottom.visible() ? 1 : 0);
+          int area_w = 0;
+          if (st.width >= 0) area_w = st.width + (st.box_sizing == BoxSizing::BorderBox ? 0 : pad_h);
+          if (st.min_width > 0) area_w = std::max(area_w, st.min_width);
+          int area_h = 0;
+          if (st.height >= 0) area_h = st.height + (st.box_sizing == BoxSizing::BorderBox ? 0 : pad_v);
+          if (st.min_height > 0) area_h = std::max(area_h, st.min_height);
+          std::vector<PageLine> art_lines =
+              background_art_lines(st, *bimg, area_w, area_h, true, cur_link_, idx, true);
+          if (!art_lines.empty()) {
+            flush();
+            for (PageLine& ln : art_lines) out_->push_back(std::move(ln));
+            return;
+          }
+        }
+      }
       push_atom("[ " + label + " ]", run_style(st), -1, idx, true, false);
       return;
     }

@@ -5279,6 +5279,123 @@ void test_wikipedia_rendering_fixes() {
   }
 }
 
+
+void test_css_background_images_and_shorthands() {
+  const std::string png = base64_str(kPng4x2B64);
+  // background shorthand expands into longhands with a usable url() token,
+  // relative URLs resolve against the stylesheet URL, and only URLs from rules
+  // that match an element are collected.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><body><div class=\"logo\">About DuckDuckGo</div></body>", "text/html");
+    const std::string css =
+        ".unused{background-image:url(unused.png)}"
+        ".logo{width:4ch;height:1ch;background:no-repeat center/100% url(img/logo.png),linear-gradient(transparent,transparent);"
+        "color:rgba(0,0,0,0);font-size:0px}";
+    StyleSheet sheet;
+    sheet.add_css(css, MediaContext{}, "http://e/css/site.css", nullptr);
+    const std::vector<std::string> urls = sheet.used_background_urls(pc.doc);
+    CHECK(urls.size() == 1);
+    if (urls.size() == 1) EXPECT_STR(urls[0], "http://e/css/img/logo.png");
+  }
+  // Transparent colour and font-size:0 reserve no painted text; transparent
+  // text keeps its advance while font-size:0 collapses.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><span style=\"color:transparent\">ab</span>y"
+        "<span style=\"font-size:0px\">zz</span>w</body>", ps, 30);
+    CHECK(find_run(rp, "ab") == nullptr);
+    CHECK(find_run(rp, "zz") == nullptr);
+    const PageRun* y = find_run(rp, "y");
+    const PageRun* w = find_run(rp, "w");
+    CHECK(y != nullptr && w != nullptr);
+    if (y != nullptr && w != nullptr) {
+      CHECK(col_of(rp, 0, "y") == 2);
+      CHECK(col_of(rp, 0, "w") == 3);
+    }
+  }
+  // An explicit empty value="" on a submit input is not replaced by "Submit".
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><input type=\"submit\" value=\"\"></body>", ps, 30);
+    CHECK(find_run(rp, "Submit") == nullptr);
+    CHECK(find_run(rp, "[  ]") != nullptr);
+  }
+  // A stylesheet background-image paints coloured character art behind the box
+  // and the URL resolved against the stylesheet base is looked up in images.
+  {
+    PageState ps;
+    const PageContent pc = parse_page(
+        "<!doctype html><head><link rel=\"stylesheet\" href=\"/css/site.css\"></head>"
+        "<body><div class=\"logo\">hidden</div></body>", "text/html");
+    std::map<std::string, std::string> sheets;
+    sheets["http://e/css/site.css"] =
+        ".logo{width:4ch;height:1ch;background:no-repeat center/100% url(img/logo.png);color:rgba(0,0,0,0);font-size:0px}";
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://e/css/img/logo.png", make_resource(png));
+    const RenderedPage rp = layout_document(pc.doc, ps, "http://e/", 20, &images, ImageCellPixels{1, 2}, &sheets, 10);
+    CHECK(find_run(rp, "hidden") == nullptr);
+    bool art = false;
+    for (const PageLine& l : rp.lines) {
+      for (const PageRun& r : l.runs) {
+        if (r.style.fg.v != -1 || r.style.bg.v != -1) art = true;
+      }
+    }
+    CHECK(art);
+  }
+  // An empty submit label with a background image renders the image as the
+  // widget instead of literal brackets.
+  {
+    PageState ps;
+    const PageContent pc = parse_page(
+        "<!doctype html><head><link rel=\"stylesheet\" href=\"/css/site.css\"></head>"
+        "<body><input type=\"submit\" value=\"\" class=\"btn\"></body>", "text/html");
+    std::map<std::string, std::string> sheets;
+    sheets["http://e/css/site.css"] =
+        ".btn{width:4ch;min-height:1ch;padding:0;background:no-repeat center url(img/btn.png)}";
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://e/css/img/btn.png", make_resource(png));
+    const RenderedPage rp = layout_document(pc.doc, ps, "http://e/", 20, &images, ImageCellPixels{1, 2}, &sheets, 10);
+    CHECK(!rp.controls.empty());
+    CHECK(find_run(rp, "[  ]") == nullptr);
+    bool art = false;
+    for (const PageLine& l : rp.lines) {
+      for (const PageRun& r : l.runs) {
+        if (r.widget && (r.style.fg.v != -1 || r.style.bg.v != -1)) art = true;
+      }
+    }
+    CHECK(art);
+  }
+  // A border-box fixed height that leaves no content row grows so the input
+  // stays inside the border rather than spilling below it.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><form style=\"box-sizing:border-box;height:2lh;"
+        "border:1px solid #fff\"><input></form></body>", ps, 40);
+    int top = -1, bottom = -1, field = -1;
+    for (size_t i = 0; i < rp.lines.size(); ++i) {
+      const std::string t = line_text(rp.lines[i]);
+      if (t.find("\xE2\x94\x8C") != std::string::npos) top = static_cast<int>(i);
+      if (t.find("\xE2\x94\x94") != std::string::npos) bottom = static_cast<int>(i);
+      if (t.find("[") != std::string::npos) field = static_cast<int>(i);
+    }
+    CHECK(top >= 0 && bottom > top && field > top && field < bottom);
+  }
+  // Auto margins centre an auto-width block that is capped by max-width.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"max-width:10ch;margin:0 auto\">hi</div></body>",
+        ps, 40);
+    const int l = line_with(rp, "hi");
+    CHECK(l >= 0);
+    if (l >= 0) CHECK(col_of(rp, l, "hi") == 15);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5330,6 +5447,7 @@ int main() {
   test_dom_layout_fixes();
   test_style_index_correctness();
   test_wikipedia_rendering_fixes();
+  test_css_background_images_and_shorthands();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

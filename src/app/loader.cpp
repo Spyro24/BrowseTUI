@@ -113,7 +113,7 @@ void fetch_page_images(const std::vector<std::string>& urls, LoadJob& job) {
 // Fetches linked stylesheets and their top-level @imports on a small worker
 // pool, in parallel with image loading.
 void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& job,
-                            std::vector<std::string>& mask_urls) {
+                            std::vector<std::string>& mask_urls, const html::Document* doc) {
   if (initial.empty()) return;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kCssBudgetMs);
   struct Pending {
@@ -165,10 +165,17 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
       std::vector<std::string> imports;
       if (fetched) {
         if (cur.depth < kMaxCssImportDepth) imports = html::collect_import_urls(body, cur.url);
-        std::vector<std::string> masks = html::collect_mask_urls(body, cur.url);
-        if (!masks.empty()) {
+        std::vector<std::string> assets = html::collect_mask_urls(body, cur.url);
+        if (doc != nullptr) {
+          html::StyleSheet sheet;
+          sheet.add_css(body, html::MediaContext{}, cur.url, nullptr);
+          for (std::string& u : sheet.used_background_urls(*doc)) assets.push_back(std::move(u));
+        } else {
+          for (std::string& u : html::collect_background_urls(body, cur.url)) assets.push_back(std::move(u));
+        }
+        if (!assets.empty()) {
           std::lock_guard<std::mutex> lock(job.mu);
-          for (std::string& m : masks) mask_urls.push_back(std::move(m));
+          for (std::string& m : assets) mask_urls.push_back(std::move(m));
         }
         publish_stylesheet(job, cur.url, std::move(body));
       }
@@ -212,12 +219,20 @@ void finish_job(const std::shared_ptr<LoadJob>& job, net::Result<net::Response> 
       const std::string base = html::document_base_url(fr.page.doc, doc_url);
       for (const std::string& inline_css : html::collect_inline_css_texts(fr.page.doc)) {
         for (const std::string& imp : html::collect_import_urls(inline_css, base)) initial_css.push_back(imp);
+        auto add_image = [&](const std::string& u) {
+          if (image_urls.size() >= kMaxRemoteImages) return;
+          if (std::find(image_urls.begin(), image_urls.end(), u) == image_urls.end()) image_urls.push_back(u);
+        };
+        for (const std::string& u : html::collect_mask_urls(inline_css, base)) add_image(u);
+        for (const std::string& u : html::collect_background_urls(inline_css, base)) add_image(u);
       }
     }
   } else {
     fr.error = res.error();
   }
   const bool has_resources = html && (!image_urls.empty() || !initial_css.empty());
+  std::unique_ptr<html::Document> filter_doc;
+  if (!initial_css.empty()) filter_doc = html::clone_document(fr.page.doc);
   {
     std::lock_guard<std::mutex> lock(job->mu);
     job->result = std::move(fr);
@@ -230,8 +245,9 @@ void finish_job(const std::shared_ptr<LoadJob>& job, net::Result<net::Response> 
   std::vector<std::string> mask_urls;
   std::thread css_thread;
   if (!initial_css.empty()) {
-    css_thread = std::thread([job, css = std::move(initial_css), &mask_urls]() {
-      fetch_page_stylesheets(css, *job, mask_urls);
+    css_thread = std::thread([job, css = std::move(initial_css), &mask_urls,
+                              doc = std::move(filter_doc)]() {
+      fetch_page_stylesheets(css, *job, mask_urls, doc.get());
     });
   }
   if (!image_urls.empty()) fetch_page_images(image_urls, *job);

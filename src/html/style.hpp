@@ -129,6 +129,7 @@ struct ComputedStyle {
   bool strike = false;
   bool overline = false;
   term::Color fg{-1};  // -1 = terminal default
+  bool fg_transparent = false;  // color: transparent / rgba(...,0): text paints nothing
   term::Color bg{-1};
   TextAlign align = TextAlign::Left;
   bool pre_space = false;  // white-space: pre / pre-wrap / break-spaces
@@ -205,6 +206,11 @@ struct ComputedStyle {
   bool clip_hidden = false;  // clip-path:inset(...)/clip:rect(...) collapses the box
   bool has_mask = false;     // CSS mask image (rendered as image art, no bg fill)
   std::string mask_url;      // resolved URL text from mask: url(...)
+  bool has_bg_image = false; // CSS background-image url(...)
+  std::string bg_image_url;  // resolved URL text from background(-image): url(...)
+  std::string bg_position = "0% 0%";
+  std::string bg_size = "auto";
+  bool bg_repeat = true;
   bool text_ellipsis = false;
 
   // flex containers and items
@@ -519,6 +525,9 @@ class StyleSheet {
                     const std::vector<std::pair<uint32_t, uint32_t>>* prematched = nullptr) const;
   bool empty() const { return rules_.empty(); }
   size_t rule_count() const { return rules_.size(); }
+  // Background/background-image URLs of rules whose selectors match at least
+  // one element in doc (used to avoid fetching unused stylesheet images).
+  std::vector<std::string> used_background_urls(const Document& doc) const;
   // Apps indices of author rules whose selectors can match element to out as
   // (rule index, selector index) pairs with the best specificity for each
   // rule. Keeps the cascade proportional to matching rules, not all rules.
@@ -599,6 +608,8 @@ std::vector<std::string> collect_import_urls(std::string_view css, std::string_v
 // Resolved absolute URLs referenced by mask/mask-image declarations (for
 // fetching CSS mask images such as a wordmark logo).
 std::vector<std::string> collect_mask_urls(std::string_view css, std::string_view base_url);
+// Resolved absolute URLs referenced by background/background-image declarations.
+std::vector<std::string> collect_background_urls(std::string_view css, std::string_view base_url);
 
 // Evaluates a media query list ("screen and (min-width: 600px), print").
 bool media_query_matches(std::string_view query, const MediaContext& media);
