@@ -595,6 +595,13 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
                     '<style>body{margin:0}</style></head>'
                     '<body><div class="m">Media</div></body></html>')
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/cssvh':
+            body = ('<!doctype html><html><head><title>Viewport CSS</title>'
+                    '<style>body{margin:0}'
+                    '@media (max-height: 350px){.m{color:#00ff00}}'
+                    '.bottom{position:fixed;left:0;bottom:0}</style></head>'
+                    '<body><p class="m">VHCHECK</p><div class="bottom">ATBOTTOM</div></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/narrow.css':
             self.reply(200, '.m { background-color: #00ff00; }', 'text/css; charset=utf-8')
         elif path == '/prog':
@@ -957,6 +964,28 @@ s.resize(40, 24)
 check(wait_for(s, lambda: media_is_green()), 'media-qualified stylesheet applies after narrowing to 40 columns')
 s.resize(80, 24)
 check(wait_for(s, lambda: 'Media' in page_text(s) and not media_is_green()), 'media-qualified stylesheet stops applying after widening back')
+
+# g2a2b) the layout viewport height is the visible page area (rows h-3), so
+# height media queries and position:fixed bottom use the real page height.
+goto(s, '%s/cssvh' % BASE)
+check(wait_for(s, lambda: 'VHCHECK' in page_text(s) and 'ATBOTTOM' in page_text(s)), 'viewport-height test page is shown')
+def vh_green():
+    for y in range(2, s.g.h - 1):
+        x = s.g.text(y).find('VHCHECK')
+        if x >= 0:
+            return s.g.fg[y][x] == 10
+    return False
+def bottom_row():
+    for y in range(2, s.g.h - 1):
+        if 'ATBOTTOM' in s.g.text(y):
+            return y
+    return -1
+check(vh_green(), 'max-height media query matches the visible page area below the header at 24 terminal rows')
+check(bottom_row() == s.g.h - 2, 'position:fixed bottom:0 sits on the last page row, above the status row')
+s.resize(80, 30)
+check(wait_for(s, lambda: bottom_row() == s.g.h - 2 and not vh_green()), 'growing the terminal moves fixed content and re-evaluates height media queries')
+s.resize(80, 24)
+check(wait_for(s, lambda: bottom_row() == s.g.h - 2 and vh_green()), 'shrinking the terminal moves fixed content back and restores height media queries')
 
 # g2a3) the HTML document is shown before slow stylesheet/image subresources
 # finish; both load in parallel and update the page when they arrive.

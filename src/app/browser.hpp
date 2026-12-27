@@ -249,8 +249,9 @@ class Browser {
   bool page_locked(const Tab& t) const { return t.lock_keys || t.lock_mouse; }
   PagePos page_hit(int mx, int my) const;
   std::string page_selection_text(const Tab& tab) const;
-  std::vector<PageLine> build_page(const Palette& p, const Tab& tab, int w) const;
-  void append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e, int tw) const;
+  std::vector<PageLine> build_page(const Palette& p, const Tab& tab, int w, int rows) const;
+  void append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e, int tw,
+                          int rows) const;
 
   // Events
   void on_key(const term::KeyEvent& k, bool& quit);

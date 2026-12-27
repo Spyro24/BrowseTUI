@@ -2074,7 +2074,7 @@ std::string Browser::page_selection_text(const Tab& tab) const {
   if (b.line < a.line || (b.line == a.line && b.col < a.col)) std::swap(a, b);
 
   const Palette& p = palette();
-  const std::vector<PageLine> lines = build_page(p, tab, layout_.w);
+  const std::vector<PageLine> lines = build_page(p, tab, layout_.w, layout_.page_rows);
   const int tw = std::max(0, layout_.page_tw);
   std::string out;
   for (int li = a.line; li <= b.line && li < static_cast<int>(lines.size()); ++li) {
@@ -2763,7 +2763,7 @@ void Browser::render_page(term::Screen& s, const Palette& p) {
   PageView& v = tab.view();
 
   if (tw >= 4 && vh > 0) {
-    const std::vector<PageLine> lines = build_page(p, tab, w);
+    const std::vector<PageLine> lines = build_page(p, tab, w, vh);
     const int n = static_cast<int>(lines.size());
     layout_.page_nlines = n;
     layout_.page_line_w.resize(static_cast<size_t>(n));
@@ -2846,7 +2846,7 @@ void Browser::render_status(term::Screen& s, const Palette& p, const Tab& tab) {
   }
 }
 
-std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& tab, int w) const {
+std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& tab, int w, int rows) const {
   std::vector<PageLine> lines;
   auto add = [&](std::string text, const Style& st) { lines.push_back(PageLine{std::move(text), st, {}}); };
   auto blank = [&]() { lines.push_back(PageLine{std::string(), p.page, {}}); };
@@ -2922,7 +2922,7 @@ std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& 
     int x_left = 0;
     int tw = 0;
     page_geometry(w, x_left, tw);
-    append_loaded_page(lines, p, tab.entry(), tw);
+    append_loaded_page(lines, p, tab.entry(), tw, rows);
   } else {
     add("This page can't be shown", p.page_heading);
     add(url, p.page_dim);
@@ -2932,7 +2932,8 @@ std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& 
   return lines;
 }
 
-void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e, int tw) const {
+void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e, int tw,
+                                  int rows) const {
   auto add = [&](std::string text, const Style& st) { lines.push_back(PageLine{std::move(text), st, {}}); };
   auto blank = [&]() { lines.push_back(PageLine{std::string(), p.page, {}}); };
 
@@ -3017,7 +3018,10 @@ void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p,
   if (d.page.is_html) {
     // HTML documents render through the style + layout engine: styled runs,
     // aligned blocks and tables, and interactive links and form controls.
-    ensure_rendered(e, std::max(8, tw), std::max(1, layout_.h));
+    // The status/URL header lines above are part of the page flow, so the
+    // document viewport is the visible page rows minus those header rows.
+    const int header_rows = static_cast<int>(lines.size());
+    ensure_rendered(e, std::max(8, tw), std::max(1, rows - header_rows));
     if (e.rendered == nullptr || e.rendered->lines.empty()) {
       add("The page has no visible text.", p.page_dim);
       return;
