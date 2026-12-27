@@ -202,6 +202,9 @@ struct ComputedStyle {
   bool z_index_auto = true;
   Overflow overflow_x = Overflow::Visible;
   Overflow overflow_y = Overflow::Visible;
+  bool clip_hidden = false;  // clip-path:inset(...)/clip:rect(...) collapses the box
+  bool has_mask = false;     // CSS mask image (rendered as image art, no bg fill)
+  std::string mask_url;      // resolved URL text from mask: url(...)
   bool text_ellipsis = false;
 
   // flex containers and items
@@ -593,6 +596,9 @@ std::string document_base_url(const Document& doc, std::string_view document_url
 std::vector<std::string> collect_inline_css_texts(const Document& doc);
 // Absolute URLs of @import rules in css, resolved against base_url.
 std::vector<std::string> collect_import_urls(std::string_view css, std::string_view base_url);
+// Resolved absolute URLs referenced by mask/mask-image declarations (for
+// fetching CSS mask images such as a wordmark logo).
+std::vector<std::string> collect_mask_urls(std::string_view css, std::string_view base_url);
 
 // Evaluates a media query list ("screen and (min-width: 600px), print").
 bool media_query_matches(std::string_view query, const MediaContext& media);

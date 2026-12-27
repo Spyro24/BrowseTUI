@@ -58,6 +58,12 @@ std::string strip_css_comments(std::string_view css) {
       }
       continue;
     }
+    if (c == '\\' && i + 1 < css.size()) {
+      out.push_back(c);
+      out.push_back(css[i + 1]);
+      i += 2;
+      continue;
+    }
     if (c == '/' && i + 1 < css.size() && css[i + 1] == '*') {
       const size_t end = css.find("*/", i + 2);
       if (end == std::string_view::npos) break;
@@ -86,6 +92,10 @@ std::vector<std::string_view> split_top_level(std::string_view s, char sep) {
         continue;
       }
       if (c == quote) quote = 0;
+      continue;
+    }
+    if (c == '\\' && i + 1 < s.size()) {
+      ++i;
       continue;
     }
     if (c == '"' || c == '\'') quote = c;
@@ -125,6 +135,10 @@ std::vector<std::string_view> split_top_level_ws(std::string_view s) {
         }
         if (c == quote) quote = 0;
         ++i;
+        continue;
+      }
+      if (c == '\\' && i + 1 < s.size()) {
+        i += 2;
         continue;
       }
       if (c == '"' || c == '\'') quote = c;

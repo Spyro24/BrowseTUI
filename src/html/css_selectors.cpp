@@ -164,6 +164,7 @@ size_t find_matching_paren(std::string_view s, size_t open) {
       else if (c == quote) quote = 0;
       continue;
     }
+    if (c == '\\') { ++i; continue; }
     if (c == '"' || c == '\'') quote = c;
     else if (c == '(') ++depth;
     else if (c == ')') {
@@ -256,6 +257,7 @@ size_t find_of_keyword(std::string_view s) {
       else if (c == quote) quote = 0;
       continue;
     }
+    if (c == '\\') { ++i; continue; }
     if (c == '"' || c == '\'') quote = c;
     else if (c == '(') ++paren;
     else if (c == ')' && paren > 0) --paren;

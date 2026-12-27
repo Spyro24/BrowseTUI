@@ -1197,6 +1197,114 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else return false;
     return true;
   }
+  if (n == "mask" || n == "mask-image") {
+    st.has_mask = false;
+    st.mask_url.clear();
+    const size_t u = lo.find("url(");
+    if (u != std::string::npos) {
+      size_t a = u + 4;
+      while (a < v.size() && is_ws(v[a])) ++a;
+      size_t b = a;
+      if (b < v.size() && (v[b] == '"' || v[b] == '\'')) {
+        const char q = v[b++];
+        a = b;
+        while (b < v.size() && v[b] != q) ++b;
+      } else {
+        while (b < v.size() && v[b] != ')') ++b;
+      }
+      std::string_view raw = trim_sv(v.substr(a, b - a));
+      if (raw.size() >= 2 && (raw.front() == '"' || raw.front() == '\'') && raw.back() == raw.front()) {
+        raw = raw.substr(1, raw.size() - 2);
+      }
+      if (!raw.empty() && !ieq(raw, "none")) {
+        st.mask_url = std::string(raw);
+        st.has_mask = true;
+      }
+    }
+    return true;
+  }
+  if (n == "clip-path") {
+    if (lo == "none") {
+      st.clip_hidden = false;
+      return true;
+    }
+    const std::string l = lower_str(v);
+    const size_t lp = l.find("inset(");
+    if (lp != std::string::npos) {
+      const size_t open = l.find('(', lp);
+      size_t close = open + 1;
+      int depth = 1;
+      while (close < l.size() && depth > 0) {
+        if (l[close] == '(') ++depth;
+        else if (l[close] == ')') --depth;
+        ++close;
+      }
+      std::string_view inner(l.data() + open + 1, (close > open + 2 ? close - open - 2 : 0));
+      const size_t round_pos = inner.find(" round ");
+      if (round_pos != std::string_view::npos) inner = inner.substr(0, round_pos);
+      auto toks = split_top_level_ws(inner);
+      auto pct_of = [](std::string_view t) -> double {
+        t = trim_sv(t);
+        if (t.empty() || t.back() != '%') return t == "0" ? 0.0 : -1.0;
+        double num = 0.0;
+        if (!parse_plain_number(t.substr(0, t.size() - 1), num)) return -1.0;
+        return num;
+      };
+      double top = 0, right = 0, bottom = 0, left = 0;
+      if (!toks.empty() && toks.size() <= 4) {
+        double vals[4] = {0, 0, 0, 0};
+        bool ok = true;
+        for (size_t i = 0; i < toks.size(); ++i) {
+          vals[i] = pct_of(toks[i]);
+          if (vals[i] < 0) ok = false;
+        }
+        if (ok) {
+          if (toks.size() == 1) { top = right = bottom = left = vals[0]; }
+          else if (toks.size() == 2) { top = bottom = vals[0]; right = left = vals[1]; }
+          else if (toks.size() == 3) { top = vals[0]; right = left = vals[1]; bottom = vals[2]; }
+          else { top = vals[0]; right = vals[1]; bottom = vals[2]; left = vals[3]; }
+          st.clip_hidden = (top + bottom >= 100.0 - 1e-6) || (left + right >= 100.0 - 1e-6);
+        }
+      }
+    } else {
+      st.clip_hidden = false;
+    }
+    return true;
+  }
+  if (n == "clip") {
+    if (lo == "auto") {
+      st.clip_hidden = false;
+      return true;
+    }
+    const std::string l = lower_str(v);
+    if (l.rfind("rect(", 0) == 0) {
+      const size_t open = l.find('(');
+      const size_t close = l.rfind(')');
+      if (close != std::string::npos && close > open) {
+        const std::string_view inner(l.data() + open + 1, close - open - 1);
+        auto args = split_top_level(inner, ',');
+        auto px_or_auto = [](std::string_view t) -> double {
+          t = trim_sv(t);
+          if (t == "auto") return 0.0;
+          double num = 0.0;
+          if (t.size() > 2 && t.substr(t.size() - 2) == "px" &&
+              parse_plain_number(t.substr(0, t.size() - 2), num)) return num;
+          if (parse_plain_number(t, num)) return num;
+          return 0.0;
+        };
+        if (args.size() == 4) {
+          const double top = px_or_auto(args[0]);
+          const double right = px_or_auto(args[1]);
+          const double bottom = px_or_auto(args[2]);
+          const double left = px_or_auto(args[3]);
+          st.clip_hidden = (bottom <= top) || (right <= left);
+          return true;
+        }
+      }
+    }
+    st.clip_hidden = false;
+    return true;
+  }
   if (n == "list-style-image") return true;
   if (n == "text-decoration-line") {
     if (lo == "none") {
@@ -1232,7 +1340,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       "appearance", "accent-color", "caret-color", "scroll-behavior", "scrollbar-color", "scrollbar-width",
       "object-fit", "object-position",
       "break-before", "break-after", "break-inside", "contain", "content-visibility", "will-change", "isolation",
-      "mix-blend-mode", "clip-path", "mask", "perspective", "backface-visibility", "writing-mode", "unicode-bidi",
+      "mix-blend-mode", "mask", "perspective", "backface-visibility", "writing-mode", "unicode-bidi",
       "zoom", "line-clamp", "box-orient", "box-flex", "box-align", "box-pack", "user-drag", "tap-highlight-color",
       "text-size-adjust", "touch-action", "overscroll-behavior", "scroll-margin", "scroll-padding", "image-rendering",
       "overflow-anchor", "forced-color-adjust", "color-scheme", "print-color-adjust", "text-rendering",

@@ -112,7 +112,8 @@ void fetch_page_images(const std::vector<std::string>& urls, LoadJob& job) {
 
 // Fetches linked stylesheets and their top-level @imports on a small worker
 // pool, in parallel with image loading.
-void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& job) {
+void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& job,
+                            std::vector<std::string>& mask_urls) {
   if (initial.empty()) return;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kCssBudgetMs);
   struct Pending {
@@ -164,6 +165,11 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
       std::vector<std::string> imports;
       if (fetched) {
         if (cur.depth < kMaxCssImportDepth) imports = html::collect_import_urls(body, cur.url);
+        std::vector<std::string> masks = html::collect_mask_urls(body, cur.url);
+        if (!masks.empty()) {
+          std::lock_guard<std::mutex> lock(job.mu);
+          for (std::string& m : masks) mask_urls.push_back(std::move(m));
+        }
         publish_stylesheet(job, cur.url, std::move(body));
       }
       {
@@ -221,12 +227,24 @@ void finish_job(const std::shared_ptr<LoadJob>& job, net::Result<net::Response> 
   if (!has_resources) return;
 
   // Stylesheets and images load at the same time; the page is already usable.
+  std::vector<std::string> mask_urls;
   std::thread css_thread;
   if (!initial_css.empty()) {
-    css_thread = std::thread([job, css = std::move(initial_css)]() { fetch_page_stylesheets(css, *job); });
+    css_thread = std::thread([job, css = std::move(initial_css), &mask_urls]() {
+      fetch_page_stylesheets(css, *job, mask_urls);
+    });
   }
   if (!image_urls.empty()) fetch_page_images(image_urls, *job);
   if (css_thread.joinable()) css_thread.join();
+  // CSS mask images found in stylesheets are fetched after the CSS arrives.
+  std::vector<std::string> extra_images;
+  for (const std::string& u : mask_urls) {
+    if (std::find(image_urls.begin(), image_urls.end(), u) != image_urls.end()) continue;
+    if (std::find(extra_images.begin(), extra_images.end(), u) != extra_images.end()) continue;
+    if (image_urls.size() + extra_images.size() >= kMaxRemoteImages) break;
+    extra_images.push_back(u);
+  }
+  if (!extra_images.empty()) fetch_page_images(extra_images, *job);
 
   std::lock_guard<std::mutex> lock(job->mu);
   job->done = true;

@@ -761,6 +761,9 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(static_cast<uint64_t>(s.clear_mode));
   add(static_cast<uint64_t>(s.overflow_x));
   add(static_cast<uint64_t>(s.overflow_y));
+  add(s.clip_hidden ? 1u : 0u);
+  add(s.has_mask ? 1u : 0u);
+  for (char ch : s.mask_url) add(static_cast<unsigned char>(ch));
   add(s.border_collapse ? 1u : 0u);
   add_i(s.border_spacing_x);
   add_i(s.border_spacing_y);
@@ -1835,6 +1838,76 @@ class Engine {
   }
 
   // --------------------------------------------------------------- boxes
+  int explicit_content_height(const ComputedStyle& st, int content_w) const {
+    const int pad_t = std::max(0, st.padding_top);
+    const int pad_b = std::max(0, st.padding_bottom);
+    const int bt = st.border_top.visible() ? 1 : 0;
+    const int bb = st.border_bottom.visible() ? 1 : 0;
+    const int pad_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
+                      (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
+    int target_h = -1;
+    if (st.height >= 0) {
+      if (st.box_sizing == BoxSizing::BorderBox) {
+        target_h = std::max(0, st.height - pad_t - pad_b - bt - bb);
+      } else {
+        target_h = st.height;
+      }
+    } else if (st.aspect_w > 0 && st.aspect_h > 0) {
+      const int basis_w = st.box_sizing == BoxSizing::BorderBox ? std::max(1, content_w + pad_h) : content_w;
+      target_h = std::max(1, static_cast<int>(std::lround(static_cast<double>(basis_w) * 8.0 *
+                                                             static_cast<double>(st.aspect_h) /
+                                                             (static_cast<double>(st.aspect_w) * 16.0))));
+      if (st.box_sizing == BoxSizing::BorderBox) target_h = std::max(0, target_h - pad_t - pad_b - bt - bb);
+    }
+    auto content_height = [&](int outer_h) {
+      if (st.box_sizing == BoxSizing::BorderBox) return std::max(0, outer_h - pad_t - pad_b - bt - bb);
+      return std::max(0, outer_h);
+    };
+    if (st.min_height > 0) {
+      const int min_h = content_height(st.min_height);
+      if (target_h >= 0) target_h = std::max(target_h, min_h);
+    }
+    if (st.max_height >= 0) {
+      const int max_h = content_height(st.max_height);
+      if (target_h < 0) target_h = max_h;
+      else if (target_h > max_h) target_h = max_h;
+    }
+    return target_h;
+  }
+
+  void render_abs_with_geometry(const Node* child, const ComputedStyle& cst, const ComputedStyle& pst,
+                                int content_w, int local_h, int depth) {
+    std::vector<PageLine> dummy(static_cast<size_t>(std::max(0, local_h)));
+    std::vector<PageLine>* saved_out = out_;
+    const Flow saved_flow = cur_flow_;
+    out_ = &dummy;
+    Flow flow;
+    flow.base = 0;
+    flow.avail = std::max(1, content_w);
+    flow.align = TextAlign::Left;
+    flow.line_height = cst.line_height;
+    cur_flow_ = flow;
+    render_absolute(child, cst, pst, flow, depth);
+    out_ = saved_out;
+    cur_flow_ = saved_flow;
+  }
+
+  void render_abs_children_of(const Node* n, const ComputedStyle& st, int content_w, int content_h, int depth) {
+    for (const auto& ch : n->children) {
+      const Node* child = ch.get();
+      if (!child || child->type != NodeType::Element) continue;
+      if (hidden_nodes_.count(child) != 0) continue;
+      if (child->ns != Namespace::Html) continue;
+      ComputedStyle cst = compute_style(*child, st, std::max(1, content_w), content_h >= 0 ? content_h : -1);
+      if (cst.display == Display::None || cst.clip_hidden) continue;
+      if (cst.position != Position::Absolute && cst.position != Position::Fixed) continue;
+      const int local_h = (cst.position == Position::Absolute && cst.has_bottom && !cst.has_top)
+                              ? content_h + std::max(0, st.padding_bottom)
+                              : 0;
+      render_abs_with_geometry(child, cst, st, content_w, local_h, depth + 1);
+    }
+  }
+
   std::vector<PageLine> layout_block_content(const Node* n, const ComputedStyle& st, int content_w, int depth) {
     std::vector<PageLine> sink;
     std::vector<PageLine>* saved_out = out_;
@@ -1855,9 +1928,34 @@ class Engine {
     std::string gtext;
     ComputedStyle gst;
     if (generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
-    walk_children(n, st, depth + 1);
+    std::vector<std::pair<const Node*, ComputedStyle>> deferred_abs;
+    for (const auto& ch : n->children) {
+      const Node* child = ch.get();
+      if (child != nullptr && child->type == NodeType::Element && child->ns == Namespace::Html &&
+          hidden_nodes_.count(child) == 0) {
+        ComputedStyle cst = compute_style(*child, st, std::max(1, content_w), -1);
+        if (cst.display != Display::None && !cst.clip_hidden &&
+            (cst.position == Position::Absolute || cst.position == Position::Fixed) &&
+            cst.has_bottom && !cst.has_top) {
+          deferred_abs.emplace_back(child, cst);
+          continue;
+        }
+      }
+      walk_node(child, st, depth + 1);
+    }
     if (generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
     flush();
+    if (!deferred_abs.empty()) {
+      const int target_h = explicit_content_height(st, content_w);
+      const int final_h = target_h >= 0 ? target_h : static_cast<int>(sink.size());
+      for (const auto& da : deferred_abs) {
+        const ComputedStyle& cst = da.second;
+        const int local_h = cst.position == Position::Absolute
+                                ? final_h + std::max(0, st.padding_bottom)
+                                : 0;
+        render_abs_with_geometry(da.first, cst, st, content_w, local_h, depth + 1);
+      }
+    }
     out_ = saved_out;
     cur_flow_ = saved_flow;
     return sink;
@@ -1918,7 +2016,7 @@ class Engine {
     const bool bb_paint = st.border_bottom.painted();
     const int pad_h = pad_l + pad_r + (bl ? 1 : 0) + (br ? 1 : 0);
     const int total_w = content_w + pad_h;
-    const bool own_bg = st.own_bg && st.bg.v >= 0;
+    const bool own_bg = !st.has_mask && st.own_bg && st.bg.v >= 0;
     const term::Style space_style = bg_space_style(st);
 
     int target_h = -1;
@@ -1964,6 +2062,14 @@ class Engine {
     if (simple_box) return content;
     if (st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible) {
       for (PageLine& ln : content) clip_line_cells(ln, content_w, st.text_ellipsis);
+    }
+    // Inline-level boxes with borders/padding: a fixed height that leaves no
+    // room for the content would push the text outside the border; let the
+    // border box grow to hold its content unless clipping is requested.
+    const bool inline_level = st.display == Display::InlineBlock || st.display == Display::InlineFlex ||
+                              st.display == Display::InlineGrid;
+    if (inline_level && target_h >= 0 && !clip_y && target_h < static_cast<int>(content.size())) {
+      target_h = static_cast<int>(content.size());
     }
     if (target_h >= 0 && clip_y && static_cast<int>(content.size()) > target_h) {
       content.resize(static_cast<size_t>(target_h));
@@ -2495,14 +2601,208 @@ class Engine {
     return sink;
   }
 
+  const image::Image* find_mask_image(const ComputedStyle& st) const {
+    if (!st.has_mask || st.mask_url.empty() || images_ == nullptr) return nullptr;
+    std::string resolved;
+    if (const auto u = net::parse_url(trim_view(st.mask_url), base_ok_ ? &base_obj_ : nullptr)) {
+      resolved = u->serialize();
+    }
+    if (resolved.empty()) return nullptr;
+    const auto it = images_->find(resolved);
+    if (it == images_->end() || it->second.image == nullptr || it->second.image->empty()) return nullptr;
+    return it->second.image.get();
+  }
+
+  // Braille-art grid for a CSS mask image: one foreground-coloured dot per
+  // pixel sample (2x4 dots per cell), transparent background. Fills the
+  // element's CSS box in cells (or the image's natural size when auto).
+  void mask_grid(const image::Image& img, const ComputedStyle& st, int max_cols, int& cols, int& rows,
+                 std::vector<std::string>& out_rows) const {
+    if (img.width <= 0 || img.height <= 0 || img.rgba.size() != static_cast<size_t>(img.width) *
+                                                           static_cast<size_t>(img.height) * 4) {
+      cols = rows = 0;
+      return;
+    }
+    const double cw = cell_px_.w > 0 ? cell_px_.w : 8;
+    const double ch = cell_px_.h > 0 ? cell_px_.h : 18;
+    if (st.width >= 0) cols = std::max(1, st.width);
+    if (st.height >= 0) rows = std::max(1, st.height);
+    if (cols <= 0 && rows <= 0) {
+      cols = std::max(1, static_cast<int>(std::ceil(img.width / cw)));
+      rows = std::max(1, static_cast<int>(std::ceil(img.height / ch)));
+    } else if (cols > 0 && rows <= 0) {
+      rows = std::max(1, static_cast<int>(std::lround(cols * cw * img.height / (img.width * ch))));
+    } else if (rows > 0 && cols <= 0) {
+      cols = std::max(1, static_cast<int>(std::lround(rows * ch * img.width / (img.height * cw))));
+    }
+    cols = std::clamp(cols, 1, std::max(1, max_cols));
+    rows = std::max(1, rows);
+    out_rows.clear();
+    out_rows.reserve(static_cast<size_t>(rows));
+    static const int kDx[8] = {0, 1, 2, 3, 0, 1, 2, 3};
+    static const int kDy[8] = {0, 0, 0, 0, 1, 1, 1, 1};
+    const int dots_w = cols * 2;
+    const int dots_h = rows * 4;
+    for (int ry = 0; ry < rows; ++ry) {
+      std::string line;
+      for (int rx = 0; rx < cols; ++rx) {
+        int bits = 0;
+        for (int d = 0; d < 8; ++d) {
+          const int px = rx * 2 + kDx[d];
+          const int py = ry * 4 + kDy[d];
+          const int x0 = px * img.width / dots_w;
+          const int x1 = std::max(x0 + 1, (px + 1) * img.width / dots_w);
+          const int y0 = py * img.height / dots_h;
+          const int y1 = std::max(y0 + 1, (py + 1) * img.height / dots_h);
+          long sum = 0;
+          long n = 0;
+          for (int yy = y0; yy < y1 && yy < img.height; ++yy) {
+            for (int xx = x0; xx < x1 && xx < img.width; ++xx) {
+              sum += img.rgba[(static_cast<size_t>(yy) * static_cast<size_t>(img.width) + static_cast<size_t>(xx)) * 4 + 3];
+              ++n;
+            }
+          }
+          if (n > 0 && sum > n * 60) bits |= 1 << d;
+        }
+        if (bits == 0) line.push_back(' ');
+        else term::append_utf8(line, static_cast<char32_t>(0x2800 + bits));
+      }
+      while (!line.empty() && line.back() == ' ') line.pop_back();
+      out_rows.push_back(std::move(line));
+    }
+  }
+
+  term::Style mask_run_style(const ComputedStyle& st) const {
+    term::Style rs = run_style(st);
+    rs.bg = term::Color{-1};
+    return rs;
+  }
+
+  std::vector<PageLine> mask_lines(const image::Image& img, const ComputedStyle& st, int avail, int base,
+                                   TextAlign align) const {
+    std::vector<PageLine> lines;
+    int cols = 0, rows = 0;
+    std::vector<std::string> grid;
+    mask_grid(img, st, std::max(1, avail), cols, rows, grid);
+    if (cols <= 0) return lines;
+    const term::Style rs = mask_run_style(st);
+    for (size_t y = 0; y < grid.size() && y < static_cast<size_t>(rows); ++y) {
+      PageLine line;
+      int offset = 0;
+      if (align == TextAlign::Center) offset = std::max(0, (avail - cols) / 2);
+      else if (align == TextAlign::Right) offset = std::max(0, avail - cols);
+      const int pad_cols = base + offset;
+      if (pad_cols > 0) {
+        PageRun pad;
+        pad.text.assign(static_cast<size_t>(pad_cols), ' ');
+        line.runs.push_back(std::move(pad));
+      }
+      if (!grid[y].empty()) {
+        PageRun run;
+        run.style = rs;
+        run.text = grid[y];
+        line.runs.push_back(std::move(run));
+      }
+      lines.push_back(std::move(line));
+    }
+    return lines;
+  }
+
+  void render_mask_art(const image::Image& img, const ComputedStyle& st, bool block) {
+    if (block) {
+      flush();
+      const std::vector<PageLine> lines = mask_lines(img, st, cur_flow_.avail, cur_flow_.base, cur_flow_.align);
+      for (const PageLine& line : lines) out_->push_back(line);
+      space_after(st.margin_after);
+    } else {
+      int cols = 0, rows = 0;
+      std::vector<std::string> grid;
+      mask_grid(img, st, std::max(1, cur_flow_.avail), cols, rows, grid);
+      const term::Style rs = mask_run_style(st);
+      if (rows == 1 && !grid.empty()) push_atom(grid[0], rs, -1, -1, false, false);
+      else {
+        const std::vector<PageLine> lines = mask_lines(img, st, cur_flow_.avail, cur_flow_.base, cur_flow_.align);
+        for (const PageLine& line : lines) out_->push_back(line);
+      }
+    }
+  }
+
+  std::vector<PageLine> layout_mask_content(const ComputedStyle& cs, int content_w, const image::Image& img) {
+    return mask_lines(img, cs, std::max(1, content_w), 0, TextAlign::Left);
+  }
+
+  std::vector<PageLine> layout_widget_content(const Node* el, const ComputedStyle& cs, int content_w) {
+    std::vector<PageLine> sink;
+    std::vector<PageLine>* saved_out = out_;
+    const Flow saved_flow = cur_flow_;
+    out_ = &sink;
+    Flow cf;
+    cf.base = 0;
+    cf.avail = std::max(1, content_w);
+    cf.align = (cs.rtl && cs.align == TextAlign::Left) ? TextAlign::Right : cs.align;
+    cf.line_height = cs.line_height;
+    cf.nowrap = cs.nowrap;
+    cf.break_anywhere = cs.break_anywhere;
+    cf.word_spacing = cs.word_spacing;
+    cf.rtl = cs.rtl;
+    cur_flow_ = cf;
+    pend_.clear();
+    const std::string& tag = el->name;
+    if (tag == "button") render_button(el, cs);
+    else if (tag == "input") render_input(el, cs);
+    else if (tag == "select") render_select(el, cs);
+    else if (tag == "textarea") render_textarea(el, cs, cf);
+    else if (tag == "img") render_image(el, cs);
+    else if (tag == "video") render_video(el, cs);
+    flush();
+    out_ = saved_out;
+    cur_flow_ = saved_flow;
+    return sink;
+  }
+
   std::vector<PageLine> layout_item_content(const FlexItem& it, int content_w, int depth) {
     if (it.text_node != nullptr) return layout_text_content(it.text_node, it.cs, content_w);
     if (!it.generated.empty()) return layout_generated_content(it.generated, it.cs, content_w);
-    if (it.cs.display == Display::Flex || it.cs.display == Display::InlineFlex)
-      return layout_flex_content(it.node, it.cs, content_w, depth + 1);
-    if (it.cs.display == Display::Grid || it.cs.display == Display::InlineGrid)
-      return layout_grid_content(it.node, it.cs, content_w, depth + 1);
-    return layout_block_content(it.node, it.cs, content_w, depth + 1);
+    const Node* node = it.node;
+    const bool html = node != nullptr && node->ns == Namespace::Html;
+    if (it.cs.has_mask) {
+      if (const image::Image* img = find_mask_image(it.cs)) {
+        return layout_mask_content(it.cs, content_w, *img);
+      }
+    }
+    if (html) {
+      const std::string& tag = node->name;
+      if (tag == "button" || tag == "input" || tag == "select" || tag == "textarea" || tag == "img" ||
+          tag == "video") {
+        return layout_widget_content(node, it.cs, content_w);
+      }
+      if (tag == "details") setup_details(node);
+    }
+    auto layout_inner = [&]() -> std::vector<PageLine> {
+      if (it.cs.display == Display::Flex || it.cs.display == Display::InlineFlex)
+        return layout_flex_content(node, it.cs, content_w, depth + 1);
+      if (it.cs.display == Display::Grid || it.cs.display == Display::InlineGrid)
+        return layout_grid_content(node, it.cs, content_w, depth + 1);
+      return layout_block_content(node, it.cs, content_w, depth + 1);
+    };
+    if (html && node->name == "form") {
+      const int saved_form = cur_form_;
+      cur_form_ = add_form(*node);
+      std::vector<PageLine> lines = layout_inner();
+      cur_form_ = saved_form;
+      return lines;
+    }
+    if (html && node->name == "a") {
+      const int link = add_link(*node);
+      if (link >= 0) {
+        const int saved_link = cur_link_;
+        cur_link_ = link;
+        std::vector<PageLine> lines = layout_inner();
+        cur_link_ = saved_link;
+        return lines;
+      }
+    }
+    return layout_inner();
   }
 
   std::vector<PageLine> layout_item_bfc(const FlexItem& it, int content_w, int depth) {
@@ -2514,9 +2814,37 @@ class Engine {
     return lines;
   }
 
+  // Intrinsic cell width of a form control (or a wrapper holding only one),
+  // so flex items reserve enough room for the rendered "[ Label ]" atom.
+  int widget_intrinsic_width(const Node* n, int depth) const {
+    if (n == nullptr || depth > 8 || n->type != NodeType::Element || n->ns != Namespace::Html) return 0;
+    if (n->name == "button") return cells_of("[ " + button_label(n) + " ]");
+    if (n->name == "input" || n->name == "select" || n->name == "textarea") return 0;
+    int child_count = 0;
+    int child_w = 0;
+    for (const auto& ch : n->children) {
+      if (!ch) continue;
+      if (ch->type == NodeType::Text) {
+        for (char c : ch->text) {
+          if (!is_space(c)) return 0;
+        }
+        continue;
+      }
+      if (ch->type != NodeType::Element) continue;
+      const int w = widget_intrinsic_width(ch.get(), depth + 1);
+      if (w <= 0) return 0;
+      ++child_count;
+      child_w = w;
+    }
+    return child_count == 1 ? child_w : 0;
+  }
+
   int item_natural_width(const FlexItem& it, int depth) const {
     if (it.text_node != nullptr) return std::max(1, cells_of(it.text_node->text));
-    return std::max(1, estimate_width_styled(it.node, it.cs, depth + 1));
+    int w = std::max(1, estimate_width_styled(it.node, it.cs, depth + 1));
+    const int wi = widget_intrinsic_width(it.node, depth + 1);
+    if (wi > w) w = wi;
+    return w;
   }
 
   static int item_pad_h(const ComputedStyle& cs) {
@@ -2537,6 +2865,10 @@ class Engine {
     }
     if (cs.min_width > 0) cw = std::max(cw, cs.min_width);
     if (cs.max_width >= 0) cw = std::min(cw, std::max(1, cs.max_width));
+    if (it.node != nullptr && it.node->ns == Namespace::Html && it.node->name == "button") {
+      const int atom_w = cells_of("[ " + button_label(it.node) + " ]");
+      if (cw < atom_w) cw = atom_w;
+    }
     return std::max(1, cw) + pad_h;
   }
 
@@ -2594,7 +2926,10 @@ class Engine {
       it.cs.display = Display::Inline;
       items.push_back(std::move(it));
     }
-    if (items.empty()) return result;
+    if (items.empty()) {
+      render_abs_children_of(n, st, content_w, static_cast<int>(result.size()), depth);
+      return result;
+    }
     const bool column = st.flex_direction == FlexDirection::Column || st.flex_direction == FlexDirection::ColumnReverse;
     const bool reverse = st.flex_direction == FlexDirection::RowReverse || st.flex_direction == FlexDirection::ColumnReverse;
     const bool row_reverse = reverse ^ st.rtl;
@@ -2878,6 +3213,7 @@ class Engine {
       }
     }
     if (reverse) std::reverse(result.begin(), result.end());
+    render_abs_children_of(n, st, content_w, static_cast<int>(result.size()), depth);
     return result;
   }
 
@@ -2897,7 +3233,10 @@ class Engine {
     content_w = std::max(1, content_w);
     std::vector<FlexItem> items;
     collect_flex_items(n, st, depth + 1, items, content_w, st.height >= 0 ? st.height : -1);
-    if (items.empty()) return result;
+    if (items.empty()) {
+      render_abs_children_of(n, st, content_w, static_cast<int>(result.size()), depth);
+      return result;
+    }
     std::stable_sort(items.begin(), items.end(), [](const FlexItem& a, const FlexItem& b) { return a.cs.order < b.cs.order; });
     const int col_gap = std::max(0, st.column_gap);
     const int row_gap = std::max(0, st.row_gap);
@@ -3424,7 +3763,10 @@ class Engine {
       return h + row_gap * (std::min(span, nrows - r) > 0 ? std::min(span, nrows - r) - 1 : 0);
     };
     const int total_h = span_height(0, nrows);
-    if (total_h <= 0) return result;
+    if (total_h <= 0) {
+      render_abs_children_of(n, st, content_w, 0, depth);
+      return result;
+    }
     std::vector<PageLine> grid_lines(static_cast<size_t>(total_h));
     for (size_t i = 0; i < items.size(); ++i) {
       const ComputedStyle& cs = items[i].cs;
@@ -3454,6 +3796,7 @@ class Engine {
       const int y = row_y(pl.row) + y_off;
       place_lines_at(grid_lines, ln, x, y, content_w);
     }
+    render_abs_children_of(n, st, content_w, total_h, depth);
     return grid_lines;
   }
 
@@ -3813,6 +4156,22 @@ class Engine {
     push_atom("[ " + label + " \xE2\x96\xBE ]", run_style(st), -1, idx, true, false);
   }
 
+  static std::string button_label(const Node* el) {
+    std::string label = collapse_ws(text_content(el));
+    if (label.empty()) {
+      if (const std::string* a = el->attr("aria-label")) label = collapse_ws(*a);
+    }
+    if (label.empty()) {
+      if (const std::string* v = el->attr("value")) label = collapse_ws(*v);
+    }
+    if (label.empty()) {
+      const std::string* type = el->attr("type");
+      const std::string ty = type != nullptr ? to_lower(trim_view(*type)) : std::string("submit");
+      label = ty == "reset" ? "Reset" : "Submit";
+    }
+    return label;
+  }
+
   void render_button(const Node* el, const ComputedStyle& st) {
     ControlInfo c;
     const std::string* type = el->attr("type");
@@ -3821,11 +4180,7 @@ class Engine {
     else if (ty == "button") c.kind = ControlInfo::Kind::Button;
     else c.kind = ControlInfo::Kind::Submit;
     if (const std::string* n = el->attr("name")) c.name = *n;
-    std::string label = collapse_ws(text_content(el));
-    if (label.empty()) {
-      if (const std::string* v = el->attr("value")) label = collapse_ws(*v);
-    }
-    if (label.empty()) label = c.kind == ControlInfo::Kind::Reset ? "Reset" : "Submit";
+    const std::string label = button_label(el);
     c.value = label;
     c.form = cur_form_;
     c.disabled = el->has_attr("disabled");
@@ -5687,7 +6042,7 @@ class Engine {
     const bool is_root_element = n->parent != nullptr && n->parent->type == NodeType::Document;
     const int walk_cb_rows = is_root_element ? viewport_rows_ : (pst.height >= 0 ? pst.height : -1);
     ComputedStyle st = compute_style(*n, pst, walk_cb_cols, walk_cb_rows);
-    if (st.display == Display::None) return;
+    if (st.display == Display::None || st.clip_hidden) return;
     if (n != out_of_flow_root_ && st.display != Display::Contents &&
         (st.position == Position::Absolute || st.position == Position::Fixed)) {
       render_absolute(n, st, pst, cur_flow_, depth);
@@ -5821,6 +6176,12 @@ class Engine {
       // <a> without href: ordinary inline element.
     }
 
+    if (st.has_mask && st.visible) {
+      if (const image::Image* img = find_mask_image(st)) {
+        render_mask_art(*img, st, block_display(st.display));
+        return;
+      }
+    }
     if (st.display == Display::InlineBlock || st.display == Display::InlineFlex || st.display == Display::InlineGrid) {
       BlockContent ikind = BlockContent::Normal;
       if (st.display == Display::InlineFlex) ikind = BlockContent::Flex;

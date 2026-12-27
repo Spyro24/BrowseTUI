@@ -116,6 +116,11 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "vertical-align") dst.vertical_align = src.vertical_align;
   else if (n == "overflow-x") dst.overflow_x = src.overflow_x;
   else if (n == "overflow-y") dst.overflow_y = src.overflow_y;
+  else if (n == "clip-path" || n == "clip") dst.clip_hidden = src.clip_hidden;
+  else if (n == "mask" || n == "mask-image") {
+    dst.has_mask = src.has_mask;
+    dst.mask_url = src.mask_url;
+  }
   else if (n == "text-overflow") dst.text_ellipsis = src.text_ellipsis;
   else if (n == "text-align") dst.align = src.align;
   else if (n == "text-indent") dst.text_indent = src.text_indent;

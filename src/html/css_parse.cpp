@@ -45,6 +45,7 @@ size_t find_block_end(std::string_view s, size_t open) {
       else if (c == quote) quote = 0;
       continue;
     }
+    if (c == '\\') { ++i; continue; }
     if (c == '"' || c == '\'') quote = c;
     else if (c == '{') ++depth;
     else if (c == '}') {
@@ -67,6 +68,7 @@ size_t find_next_delim(std::string_view s, size_t pos, char& kind) {
       else if (c == quote) quote = 0;
       continue;
     }
+    if (c == '\\') { ++i; continue; }
     if (c == '"' || c == '\'') quote = c;
     else if (c == '(') ++paren;
     else if (c == ')' && paren > 0) --paren;
@@ -91,6 +93,7 @@ size_t matching_paren(std::string_view s, size_t open) {
       else if (c == quote) quote = 0;
       continue;
     }
+    if (c == '\\') { ++i; continue; }
     if (c == '"' || c == '\'') quote = c;
     else if (c == '(') ++depth;
     else if (c == ')') {
@@ -659,6 +662,7 @@ struct SupportsParser {
         else if (c == quote) quote = 0;
         continue;
       }
+      if (c == '\\') { ++k; continue; }
       if (c == '"' || c == '\'') quote = c;
       else if (c == '(') ++depth;
       else if (c == ')' && depth > 0) --depth;
@@ -1277,6 +1281,7 @@ std::vector<std::string> collect_import_urls(std::string_view css, std::string_v
       else if (c == quote) quote = 0;
       continue;
     }
+    if (c == '\\') { ++i; continue; }
     if (c == '"' || c == '\'') {
       quote = c;
       continue;
@@ -1299,6 +1304,83 @@ std::vector<std::string> collect_import_urls(std::string_view css, std::string_v
       }
       i += 7;
     }
+  }
+  return out;
+}
+
+std::vector<std::string> collect_mask_urls(std::string_view css, std::string_view base_url) {
+  std::vector<std::string> out;
+  const std::string clean = strip_css_comments(css);
+  int depth = 0;
+  for (size_t i = 0; i < clean.size(); ++i) {
+    const char c = clean[i];
+    if (c == '\\') { ++i; continue; }
+    if (c == '{') { ++depth; continue; }
+    if (c == '}') { if (depth > 0) --depth; continue; }
+    if (depth <= 0) continue;
+    const bool boundary = i == 0 || clean[i - 1] == '{' || clean[i - 1] == ';' || is_ws(clean[i - 1]);
+    if (!boundary) continue;
+    size_t j = i;
+    while (j < clean.size() && (is_ident_char(clean[j]) || clean[j] == '-')) ++j;
+    if (j == i) continue;
+    const std::string_view name(clean.data() + i, j - i);
+    const bool is_mask_prop = ieq(name, "mask") || ieq(name, "mask-image") ||
+                              ieq(name, "-webkit-mask") || ieq(name, "-webkit-mask-image");
+    if (!is_mask_prop) { i = j - 1; continue; }
+    size_t k = j;
+    while (k < clean.size() && is_ws(clean[k])) ++k;
+    if (k >= clean.size() || clean[k] != ':') { i = j - 1; continue; }
+    ++k;
+    size_t end = k;
+    char q2 = 0;
+    int par = 0;
+    while (end < clean.size()) {
+      const char d = clean[end];
+      if (q2 != 0) {
+        if (d == '\\') ++end;
+        else if (d == q2) q2 = 0;
+      } else if (d == '"' || d == '\'') {
+        q2 = d;
+      } else if (d == '(') {
+        ++par;
+      } else if (d == ')') {
+        if (par > 0) --par;
+      } else if (par == 0 && (d == ';' || d == '}')) {
+        break;
+      }
+      ++end;
+    }
+    const std::string_view decl(clean.data() + k, end - k);
+    size_t p = 0;
+    while (p < decl.size()) {
+      const size_t u = decl.find("url(", p);
+      if (u == std::string_view::npos) break;
+      if (u > 0 && (is_ident_char(decl[u - 1]) || decl[u - 1] == '-')) { p = u + 4; continue; }
+      if (!ieq(decl.substr(u, 4), "url(")) { p = u + 4; continue; }
+      size_t a = u + 4;
+      while (a < decl.size() && is_ws(decl[a])) ++a;
+      size_t b = a;
+      if (b < decl.size() && (decl[b] == '"' || decl[b] == '\'')) {
+        const char q3 = decl[b++];
+        a = b;
+        while (b < decl.size() && decl[b] != q3) ++b;
+        const std::string_view raw = trim_sv(decl.substr(a, b - a));
+        if (!raw.empty()) {
+          const std::string url = resolve_ref(base_url, raw);
+          if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
+        }
+        p = b < decl.size() ? b + 1 : decl.size();
+      } else {
+        while (b < decl.size() && decl[b] != ')') ++b;
+        const std::string_view raw = trim_sv(decl.substr(a, b - a));
+        if (!raw.empty()) {
+          const std::string url = resolve_ref(base_url, raw);
+          if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
+        }
+        p = b < decl.size() ? b + 1 : decl.size();
+      }
+    }
+    i = end > i ? end - 1 : i;
   }
   return out;
 }
