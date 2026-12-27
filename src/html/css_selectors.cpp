@@ -88,16 +88,48 @@ bool nth_matches(int a, int b, int index) {
   return diff / a >= 0;
 }
 
-bool parse_attr_selector(std::string_view s, size_t& i, SimpleSelector& sel) {
+bool parse_attr_selector(std::string_view s, size_t& i, SimpleSelector& sel, const NamespaceMap* namespaces) {
   ++i;  // '['
   while (i < s.size() && is_ws(s[i])) ++i;
+  bool explicit_ns = false;
+  bool any_ns = false;
+  std::string ns_uri;
   std::string name;
-  if (!read_css_ident(s, i, name)) return false;
-  if (i < s.size() && s[i] == '|') {
+  if (i < s.size() && s[i] == '*') {
+    if (!(i + 1 < s.size() && s[i + 1] == '|')) return false;
+    i += 2;
+    explicit_ns = true;
+    any_ns = true;
+    if (!read_css_ident(s, i, name)) return false;
+  } else if (i < s.size() && s[i] == '|') {
     ++i;
-    std::string local;
-    if (!read_css_ident(s, i, local)) return false;
-    name = local;
+    explicit_ns = true;
+    any_ns = false;
+    ns_uri.clear();
+    if (!read_css_ident(s, i, name)) return false;
+  } else {
+    if (!read_css_ident(s, i, name)) return false;
+    if (i < s.size() && s[i] == '|' && !(i + 1 < s.size() && s[i + 1] == '=')) {
+      if (namespaces == nullptr) return false;
+      const auto it = namespaces->find(name);
+      if (it == namespaces->end()) return false;
+      ns_uri = it->second;
+      explicit_ns = true;
+      any_ns = false;
+      ++i;
+      if (!read_css_ident(s, i, name)) return false;
+    }
+  }
+  if (explicit_ns) {
+    if (!any_ns) {
+      sel.ns_mode = SimpleSelector::NsMode::Uri;
+      sel.ns_uri = std::move(ns_uri);
+    }
+  } else {
+    // Unprefixed attribute selectors match attributes in no namespace; the
+    // default namespace does not apply to attribute selectors.
+    sel.ns_mode = SimpleSelector::NsMode::Uri;
+    sel.ns_uri.clear();
   }
   sel.name = lower_str(name);
   while (i < s.size() && is_ws(s[i])) ++i;
@@ -273,9 +305,11 @@ size_t find_of_keyword(std::string_view s) {
   return std::string_view::npos;
 }
 
-bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& saw_pseudo_el);
+bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& saw_pseudo_el,
+                    const NamespaceMap* namespaces);
 
-bool parse_complex(std::string_view text, bool allow_relative, ComplexSelector& out) {
+bool parse_complex(std::string_view text, bool allow_relative, ComplexSelector& out,
+                   const NamespaceMap* namespaces) {
   out = ComplexSelector{};
   size_t i = 0;
   while (i < text.size() && is_ws(text[i])) ++i;
@@ -291,7 +325,7 @@ bool parse_complex(std::string_view text, bool allow_relative, ComplexSelector& 
   for (;;) {
     CompoundSelector comp;
     bool comp_pseudo = false;
-    if (!parse_compound(text, i, comp, comp_pseudo)) return false;
+    if (!parse_compound(text, i, comp, comp_pseudo, namespaces)) return false;
     out.compounds.push_back(std::move(comp));
     if (comp_pseudo) {
       const SimpleSelector& last = out.compounds.back().parts.back();
@@ -322,7 +356,8 @@ bool parse_complex(std::string_view text, bool allow_relative, ComplexSelector& 
   return true;
 }
 
-bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& saw_pseudo_el) {
+bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& saw_pseudo_el,
+                    const NamespaceMap* namespaces) {
   saw_pseudo_el = false;
   if (i >= s.size()) return false;
   auto at_ident = [&]() {
@@ -332,40 +367,92 @@ bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& 
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '\\' ||
            static_cast<unsigned char>(c) >= 0x80;
   };
+  auto ns_uri_for_prefix = [&](const std::string& prefix, std::string& uri) {
+    if (namespaces == nullptr) return false;
+    const auto it = namespaces->find(prefix);
+    if (it == namespaces->end()) return false;
+    uri = it->second;
+    return true;
+  };
+  auto apply_default_ns = [&](SimpleSelector& sel) {
+    if (namespaces == nullptr) return;
+    const auto it = namespaces->find(std::string());
+    if (it != namespaces->end()) {
+      sel.ns_mode = SimpleSelector::NsMode::Uri;
+      sel.ns_uri = it->second;
+    }
+  };
   // Type / universal / parent reference.
-  if (s[i] == '*') {
-    SimpleSelector sel;
-    sel.kind = SimpleSelector::Kind::Universal;
-    out.parts.push_back(sel);
-    ++i;
-  } else if (s[i] == '&') {
+  if (s[i] == '&') {
     SimpleSelector sel;
     sel.kind = SimpleSelector::Kind::ParentRef;
     out.parts.push_back(sel);
     ++i;
-  } else if (at_ident()) {
+  } else {
+    bool saw_type = false;
+    bool need_local = false;
+    bool explicit_ns = false;
+    bool any_ns = false;
+    bool universal = false;
+    std::string ns_uri;
     std::string tag;
-    if (!read_css_ident(s, i, tag)) return false;
-    bool any = false;
-    if (i < s.size() && s[i] == '|' && !(i + 1 < s.size() && s[i + 1] == '=')) {
-      ++i;
-      if (i < s.size() && s[i] == '*') {
-        ++i;
-        any = true;
+    if (s[i] == '*') {
+      if (i + 1 < s.size() && s[i + 1] == '|') {
+        explicit_ns = true;
+        any_ns = true;
+        i += 2;
+        need_local = true;
       } else {
-        std::string local;
-        if (!read_css_ident(s, i, local)) return false;
-        tag = local;
+        saw_type = true;
+        universal = true;
+        ++i;
       }
+    } else if (s[i] == '|') {
+      explicit_ns = true;
+      any_ns = false;
+      ns_uri.clear();
+      ++i;
+      need_local = true;
+    } else if (at_ident()) {
+      std::string first;
+      if (!read_css_ident(s, i, first)) return false;
+      if (i < s.size() && s[i] == '|' && !(i + 1 < s.size() && s[i + 1] == '=')) {
+        ++i;
+        if (!ns_uri_for_prefix(first, ns_uri)) return false;
+        explicit_ns = true;
+        any_ns = false;
+        need_local = true;
+      } else {
+        saw_type = true;
+        tag = std::move(first);
+      }
+    } else if (s[i] != '#' && s[i] != '.' && s[i] != '[' && s[i] != ':') {
+      return false;
     }
-    if (!any) {
+    if (need_local) {
+      if (i >= s.size()) return false;
+      if (s[i] == '*') {
+        universal = true;
+        ++i;
+      } else {
+        if (!read_css_ident(s, i, tag)) return false;
+      }
+      saw_type = true;
+    }
+    if (saw_type) {
       SimpleSelector sel;
-      sel.kind = SimpleSelector::Kind::Tag;
-      sel.name = lower_str(tag);
-      out.parts.push_back(sel);
+      sel.kind = universal ? SimpleSelector::Kind::Universal : SimpleSelector::Kind::Tag;
+      if (!universal) sel.name = lower_str(tag);
+      if (explicit_ns) {
+        if (!any_ns) {
+          sel.ns_mode = SimpleSelector::NsMode::Uri;
+          sel.ns_uri = std::move(ns_uri);
+        }
+      } else {
+        apply_default_ns(sel);
+      }
+      out.parts.push_back(std::move(sel));
     }
-  } else if (s[i] != '#' && s[i] != '.' && s[i] != '[' && s[i] != ':') {
-    return false;
   }
   // Suffixes.
   while (i < s.size()) {
@@ -389,7 +476,7 @@ bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& 
     } else if (c == '[') {
       SimpleSelector sel;
       sel.kind = SimpleSelector::Kind::Attr;
-      if (!parse_attr_selector(s, i, sel)) return false;
+      if (!parse_attr_selector(s, i, sel, namespaces)) return false;
       out.parts.push_back(sel);
     } else if (c == ':') {
       const bool double_colon = i + 1 < s.size() && s[i + 1] == ':';
@@ -432,7 +519,7 @@ bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& 
           const bool forgiving = sel.pseudo == PseudoClassKind::Is || sel.pseudo == PseudoClassKind::Where ||
                                  sel.pseudo == PseudoClassKind::Has;
           auto list = std::make_shared<SelectorList>();
-          if (!parse_selector_list(arg, sel.pseudo == PseudoClassKind::Has, forgiving, *list)) {
+          if (!parse_selector_list(arg, sel.pseudo == PseudoClassKind::Has, forgiving, *list, namespaces)) {
             if (sel.pseudo == PseudoClassKind::Not) return false;
             // Forgiving lists keep whatever parsed; an empty list matches nothing.
           }
@@ -450,7 +537,7 @@ bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& 
             if (ofpos != std::string_view::npos) {
               anb = arg.substr(0, ofpos);
               auto list = std::make_shared<SelectorList>();
-              if (!parse_selector_list(arg.substr(ofpos + 2), false, false, *list)) return false;
+              if (!parse_selector_list(arg.substr(ofpos + 2), false, false, *list, namespaces)) return false;
               sel.list_arg = list;
             }
           }
@@ -643,6 +730,22 @@ bool ancestor_dir(const Node& el, std::string& dir) {
   return false;
 }
 
+std::string_view attr_prefix_uri(std::string_view prefix) {
+  if (prefix == "xlink") return "http://www.w3.org/1999/xlink";
+  if (prefix == "xml") return "http://www.w3.org/XML/1998/namespace";
+  if (prefix == "xmlns") return "http://www.w3.org/2000/xmlns/";
+  return {};
+}
+
+std::string_view namespace_uri_of(const Node& el) {
+  switch (el.ns) {
+    case Namespace::Html: return "http://www.w3.org/1999/xhtml";
+    case Namespace::Svg: return "http://www.w3.org/2000/svg";
+    case Namespace::MathMl: return "http://www.w3.org/1998/Math/MathML";
+  }
+  return {};
+}
+
 bool matches_complex_impl(const ComplexSelector& sel, const Node& el, const MatchState& state, const Node* scope,
                           const Node* anchor);
 
@@ -651,12 +754,17 @@ bool matches_compound(const CompoundSelector& comp, const Node& el, const MatchS
   for (const SimpleSelector& ss : comp.parts) {
     switch (ss.kind) {
       case SimpleSelector::Kind::Universal:
+        if (ss.ns_mode == SimpleSelector::NsMode::Uri &&
+            (!el.is_element() || namespace_uri_of(el) != ss.ns_uri))
+          return false;
+        break;
       case SimpleSelector::Kind::ParentRef:
         break;
       case SimpleSelector::Kind::PseudoElement:
         break;
       case SimpleSelector::Kind::Tag:
         if (!el.is_element() || !ieq(el.name, ss.name)) return false;
+        if (ss.ns_mode == SimpleSelector::NsMode::Uri && namespace_uri_of(el) != ss.ns_uri) return false;
         break;
       case SimpleSelector::Kind::Id: {
         const std::string* id = el.attr("id");
@@ -669,7 +777,14 @@ bool matches_compound(const CompoundSelector& comp, const Node& el, const MatchS
         break;
       }
       case SimpleSelector::Kind::Attr: {
-        const std::string* av = el.attr(ss.name);
+        const std::string* av = nullptr;
+        for (const Attr& a : el.attrs) {
+          if (a.name != ss.name) continue;
+          if (ss.ns_mode == SimpleSelector::NsMode::Any || attr_prefix_uri(a.prefix) == ss.ns_uri) {
+            av = &a.value;
+            break;
+          }
+        }
         if (av == nullptr) return false;
         if (ss.attr_op == AttrOp::Exists) break;
         std::string have_buf;
@@ -1052,7 +1167,8 @@ bool matches_complex(const ComplexSelector& sel, const Node& el, const MatchStat
   return matches_complex_impl(sel, el, state, scope, nullptr);
 }
 
-bool parse_selector_list(std::string_view text, bool allow_relative, bool forgiving, SelectorList& out) {
+bool parse_selector_list(std::string_view text, bool allow_relative, bool forgiving, SelectorList& out,
+                         const NamespaceMap* namespaces) {
   out.selectors.clear();
   const auto parts = split_top_level(text, ',');
   for (const std::string_view part : parts) {
@@ -1062,7 +1178,7 @@ bool parse_selector_list(std::string_view text, bool allow_relative, bool forgiv
       return false;
     }
     ComplexSelector sel;
-    if (!parse_complex(t, allow_relative, sel)) {
+    if (!parse_complex(t, allow_relative, sel, namespaces)) {
       if (forgiving) continue;
       return false;
     }

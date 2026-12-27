@@ -3893,6 +3893,130 @@ int line_with(const RenderedPage& rp, std::string_view needle) {
   return -1;
 }
 
+void test_css_namespace() {
+  const PageContent pc = parse_page(
+      "<!doctype html><html><body>"
+      "<p id=\"hp\">h</p>"
+      "<svg><rect/><circle/><use xlink:href=\"#a\" xml:lang=\"en\"/></svg>"
+      "<math><mi>m</mi><mn>n</mn></math>"
+      "</body></html>",
+      "text/html");
+  const Node* p = find_any(pc.doc.root.get(), "p");
+  const Node* rect = find_any(pc.doc.root.get(), "rect");
+  const Node* circle = find_any(pc.doc.root.get(), "circle");
+  const Node* mi = find_any(pc.doc.root.get(), "mi");
+  const Node* mn = find_any(pc.doc.root.get(), "mn");
+  const Node* use = find_any(pc.doc.root.get(), "use");
+  CHECK(p && rect && circle && mi && mn && use);
+  if (!(p && rect && circle && mi && mn && use)) return;
+  CHECK(p->ns == Namespace::Html && rect->ns == Namespace::Svg && circle->ns == Namespace::Svg &&
+        mi->ns == Namespace::MathMl && mn->ns == Namespace::MathMl && use->ns == Namespace::Svg);
+
+  const int RED = xterm_rgb(255, 0, 0);
+  const int BLUE = xterm_rgb(0, 0, 255);
+  const int GREEN = xterm_rgb(0, 255, 0);
+  auto fg_of = [](const Node& el, std::string_view css,
+                  const std::map<std::string, std::string>* sheets = nullptr) -> int {
+    StyleSheet sheet;
+    MediaContext media;
+    sheet.add_css(css, media, "http://e/", sheets);
+    ComputedStyle st = root_style();
+    sheet.apply(el, st);
+    return st.fg.v;
+  };
+
+  // Declared prefixes match only elements in the mapped namespace; URI may be
+  // a string or url(); prefix matching is case-sensitive.
+  CHECK(fg_of(*rect, "@namespace s url(http://www.w3.org/2000/svg); s|rect { color: #ff0000 }") == RED);
+  CHECK(fg_of(*circle, "@namespace s url(http://www.w3.org/2000/svg); s|rect { color: #ff0000 }") == -1);
+  CHECK(fg_of(*p, "@namespace s url(http://www.w3.org/2000/svg); s|rect { color: #ff0000 }") == -1);
+  CHECK(fg_of(*circle, "@namespace s \"http://www.w3.org/2000/svg\"; s|circle { color: #0000ff }") == BLUE);
+  CHECK(fg_of(*rect, "@namespace s \"http://www.w3.org/2000/svg\"; S|rect { color: #ff0000 }") == -1);
+  CHECK(fg_of(*rect, "@namespace S \"http://www.w3.org/2000/svg\"; s|rect { color: #ff0000 }") == -1);
+  CHECK(fg_of(*rect, "s|rect { color: #ff0000 }") == -1);
+  CHECK(fg_of(*mi, "@namespace m url(\"http://www.w3.org/1998/Math/MathML\"); m|mi { color: #0000ff }") == BLUE);
+  CHECK(fg_of(*mn, "@namespace m url(http://www.w3.org/1998/Math/MathML); m|mi { color: #0000ff }") == -1);
+
+  // Default namespace applies to type and universal selectors only.
+  CHECK(fg_of(*p, "@namespace url(http://www.w3.org/1999/xhtml); p { color: #ff0000 }") == RED);
+  CHECK(fg_of(*rect, "@namespace url(http://www.w3.org/2000/svg); rect { color: #ff0000 }") == RED);
+  CHECK(fg_of(*p, "@namespace url(http://www.w3.org/2000/svg); p { color: #ff0000 }") == -1);
+  CHECK(fg_of(*rect, "@namespace url(http://www.w3.org/1999/xhtml); rect { color: #ff0000 }") == -1);
+  CHECK(fg_of(*rect, "@namespace url(http://www.w3.org/2000/svg); * { color: #ff0000 }") == RED);
+  CHECK(fg_of(*p, "@namespace url(http://www.w3.org/2000/svg); * { color: #ff0000 }") == -1);
+  CHECK(fg_of(*p, "@namespace url(http://www.w3.org/2000/svg); [id] { color: #ff0000 }") == RED);
+  CHECK(fg_of(*p, "@namespace \"\"; p { color: #ff0000 }") == -1);
+  CHECK(fg_of(*p, "@namespace \"\"; *|p { color: #0000ff }") == BLUE);
+
+  // Explicit namespace wildcards: *| any namespace, | null namespace, p|* uri.
+  CHECK(fg_of(*p, "@namespace url(http://www.w3.org/2000/svg); *|p { color: #0000ff }") == BLUE);
+  CHECK(fg_of(*rect, "@namespace url(http://www.w3.org/1999/xhtml); *|rect { color: #0000ff }") == BLUE);
+  CHECK(fg_of(*p, "|p { color: #ff0000 }") == -1);
+  CHECK(fg_of(*rect, "@namespace url(http://www.w3.org/2000/svg); |rect { color: #ff0000 }") == -1);
+  CHECK(fg_of(*p, "@namespace url(http://www.w3.org/2000/svg); *|* { color: #00ff00 }") == GREEN);
+  CHECK(fg_of(*mi, "@namespace url(http://www.w3.org/1999/xhtml); *|* { color: #00ff00 }") == GREEN);
+  CHECK(fg_of(*circle, "@namespace s url(http://www.w3.org/2000/svg); s|* { color: #ff0000 }") == RED);
+  CHECK(fg_of(*p, "@namespace s url(http://www.w3.org/2000/svg); s|* { color: #ff0000 }") == -1);
+
+  // Selector arguments inherit the stylesheet namespace map.
+  CHECK(fg_of(*rect, "@namespace s url(http://www.w3.org/2000/svg); :is(s|rect) { color: #ff0000 }") == RED);
+  CHECK(fg_of(*p, "@namespace s url(http://www.w3.org/2000/svg); :is(s|rect) { color: #ff0000 }") == -1);
+  CHECK(fg_of(*rect, "@namespace s url(http://www.w3.org/2000/svg); :not(s|circle) { color: #ff0000 }") == RED);
+
+  // Attribute selectors: unprefixed/| match no namespace, prefix| resolves
+  // through @namespace, *| matches any attribute namespace; default namespace
+  // does not apply to attributes.
+  CHECK(fg_of(*p, "[id] { color: #ff0000 }") == RED);
+  CHECK(fg_of(*use, "@namespace x url(http://www.w3.org/1999/xlink); [x|href] { color: #ff0000 }") == RED);
+  CHECK(fg_of(*use, "[*|href] { color: #ff0000 }") == RED);
+  CHECK(fg_of(*use, "[href] { color: #ff0000 }") == -1);
+  CHECK(fg_of(*use, "[|href] { color: #ff0000 }") == -1);
+  CHECK(fg_of(*use, "[xlink|href] { color: #ff0000 }") == -1);
+  CHECK(fg_of(*use, "@namespace xml url(http://www.w3.org/XML/1998/namespace); [xml|lang] { color: #0000ff }") == BLUE);
+  CHECK(fg_of(*use, "@namespace xml url(http://www.w3.org/XML/1998/namespace); [xml|lang=\"en\"] { color: #0000ff }") == BLUE);
+  CHECK(fg_of(*use, "@namespace url(http://www.w3.org/1999/xhtml); [*|href] { color: #ff0000 }") == RED);
+
+  // Later declarations for the same prefix/default win.
+  CHECK(fg_of(*rect, "@namespace x url(http://www.w3.org/2000/svg); @namespace x url(http://www.w3.org/1998/Math/MathML); x|rect { color: #ff0000 }") == -1);
+  CHECK(fg_of(*mi, "@namespace x url(http://www.w3.org/2000/svg); @namespace x url(http://www.w3.org/1998/Math/MathML); x|mi { color: #0000ff }") == BLUE);
+  CHECK(fg_of(*rect, "@namespace url(http://www.w3.org/1999/xhtml); @namespace url(http://www.w3.org/2000/svg); rect { color: #ff0000 }") == RED);
+  CHECK(fg_of(*p, "@namespace url(http://www.w3.org/1999/xhtml); @namespace url(http://www.w3.org/2000/svg); p { color: #ff0000 }") == -1);
+
+  // @charset/@import may precede @namespace; any other rule/at-rule blocks it.
+  CHECK(fg_of(*p, "@charset \"utf-8\"; @namespace h \"http://www.w3.org/1999/xhtml\"; h|p { color: #ff0000 }") == RED);
+  CHECK(fg_of(*p, "p { color: #0000ff } @namespace h \"http://www.w3.org/1999/xhtml\"; h|p { color: #ff0000 }") == BLUE);
+  CHECK(fg_of(*p, "@layer a; @namespace h \"http://www.w3.org/1999/xhtml\"; h|p { color: #ff0000 }") == -1);
+  CHECK(fg_of(*p, "@media screen {} @namespace h \"http://www.w3.org/1999/xhtml\"; h|p { color: #ff0000 }") == -1);
+  CHECK(fg_of(*p, "@media screen { @namespace h \"http://www.w3.org/1999/xhtml\"; } h|p { color: #ff0000 }") == -1);
+  CHECK(fg_of(*rect, "@namespace s url(http://www.w3.org/2000/svg); @media screen { s|rect { color: #ff0000 } }") == RED);
+  CHECK(fg_of(*p, "@namespace h url(http://www.w3.org/1999/xhtml); @supports (display: grid) { h|p { color: #0000ff } }") == BLUE);
+  CHECK(fg_of(*rect, "@namespace s url(http://www.w3.org/2000/svg); @layer x { s|rect { color: #ff0000 } }") == RED);
+
+  // Invalid namespace declarations are ignored.
+  CHECK(fg_of(*p, "@namespace 123 \"http://www.w3.org/1999/xhtml\"; p { color: #0000ff }") == BLUE);
+  CHECK(fg_of(*p, "@namespace h \"http://www.w3.org/1999/xhtml\" extra; h|p { color: #ff0000 }") == -1);
+  CHECK(fg_of(*p, "@namespace h; h|p { color: #ff0000 }") == -1);
+  CHECK(fg_of(*p, "@namespace \"http://www.w3.org/2000/svg\" extra; p { color: #ff0000 }") == RED);
+
+  // Namespace declarations are scoped to each style sheet (@import).
+  {
+    const std::map<std::string, std::string> external = {
+        {"http://e/a.css",
+         "@namespace h \"http://www.w3.org/2000/svg\"; h|p { color: #00ff00 !important }"},
+        {"http://e/b.css",
+         "@namespace h \"http://www.w3.org/1999/xhtml\"; h|p { color: #0000ff }"},
+        {"http://e/c.css",
+         "@import \"d.css\"; @namespace h \"http://www.w3.org/1999/xhtml\"; h|p { color: #ff0000 }"},
+        {"http://e/d.css",
+         "@namespace h \"http://www.w3.org/2000/svg\"; h|p { color: #00ff00 }"},
+    };
+    CHECK(fg_of(*p, "@import \"a.css\"; @namespace h \"http://www.w3.org/1999/xhtml\"; h|p { color: #ff0000 }",
+                &external) == RED);
+    CHECK(fg_of(*p, "@import \"b.css\";", &external) == BLUE);
+    CHECK(fg_of(*p, "@import \"c.css\";", &external) == RED);
+  }
+}
+
 void test_css_symbols_function() {
   const std::map<std::string, CounterStyle> no_custom;
   {
@@ -6825,6 +6949,7 @@ int main() {
   test_css_object_fit_position();
   test_fuzz();
   test_css_selectors_advanced();
+  test_css_namespace();
   test_css_symbols_function();
   test_css_counter_style();
   test_css_filter_opacity();

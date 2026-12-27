@@ -1358,6 +1358,8 @@ struct CssParser {
   std::shared_ptr<SelectorList> current_scope_start;
   std::shared_ptr<SelectorList> current_scope_end;
   std::vector<std::string> current_container_queries;
+  NamespaceMap namespaces_;
+  bool namespace_phase_ = true;  // @namespace allowed until another rule/at-rule
 
   struct LayerCtx {
     int id = -1;  // -1 unlayered, >= 0 layer id
@@ -1398,12 +1400,12 @@ struct CssParser {
       const size_t delim = find_next_delim(css, pos, kind);
       if (kind == 0) {
         const std::string_view prelude = trim_sv(css.substr(pos));
-        if (!prelude.empty()) handle_statement(prelude, ctx, order_counter);
+        if (!prelude.empty()) handle_statement(prelude, ctx, order_counter, depth == 0);
         break;
       }
       if (kind == ';') {
         const std::string_view prelude = trim_sv(css.substr(pos, delim - pos));
-        if (!prelude.empty()) handle_statement(prelude, ctx, order_counter);
+        if (!prelude.empty()) handle_statement(prelude, ctx, order_counter, depth == 0);
         pos = delim + 1;
         continue;
       }
@@ -1416,13 +1418,78 @@ struct CssParser {
     }
   }
 
-  void handle_statement(std::string_view prelude, LayerCtx& ctx, int& order_counter) {
+  bool parse_namespace_value(std::string_view& rest, std::string& uri) {
+    rest = trim_sv(rest);
+    if (rest.empty()) return false;
+    if (rest[0] == '"' || rest[0] == '\'') {
+      const char q = rest[0];
+      size_t i = 1;
+      while (i < rest.size() && rest[i] != q) {
+        if (rest[i] == '\\') i += 2;
+        else ++i;
+      }
+      if (i >= rest.size()) return false;
+      if (!parse_css_symbol_token(rest.substr(0, i + 1), false, uri)) return false;
+      rest = trim_sv(rest.substr(i + 1));
+      return true;
+    }
+    if (rest.size() >= 4 && ieq(rest.substr(0, 4), "url(")) {
+      const size_t close = matching_paren(rest, 3);
+      if (close == std::string_view::npos) return false;
+      const std::string_view inner = trim_sv(rest.substr(4, close - 4));
+      uri.clear();
+      if (!inner.empty()) {
+        if (inner.front() == '"' || inner.front() == '\'') {
+          if (!parse_css_symbol_token(inner, false, uri)) return false;
+        } else {
+          for (size_t k = 0; k < inner.size(); ++k) {
+            if (inner[k] == '\\' && k + 1 < inner.size()) uri.push_back(inner[++k]);
+            else if (!is_ws(inner[k])) uri.push_back(inner[k]);
+          }
+        }
+      }
+      rest = trim_sv(rest.substr(close + 1));
+      return true;
+    }
+    return false;
+  }
+
+  void parse_namespace_rule(std::string_view rest) {
+    rest = trim_sv(rest);
+    if (rest.empty()) return;
+    std::string prefix;
+    bool has_prefix = false;
+    const bool starts_url = rest.size() >= 4 && ieq(rest.substr(0, 4), "url(");
+    if (rest[0] != '"' && rest[0] != '\'' && !starts_url) {
+      size_t i = 0;
+      if (!read_css_ident(rest, i, prefix)) return;
+      has_prefix = true;
+      rest = trim_sv(rest.substr(i));
+      if (rest.empty()) return;
+    }
+    std::string uri;
+    if (!parse_namespace_value(rest, uri)) return;
+    if (!rest.empty()) return;
+    namespaces_[has_prefix ? prefix : std::string()] = std::move(uri);
+  }
+
+  void handle_statement(std::string_view prelude, LayerCtx& ctx, int& order_counter, bool top_level) {
     if (prelude.empty() || prelude[0] != '@') return;
     size_t i = 1;
     std::string name;
     if (!read_css_ident(prelude, i, name)) return;
     const std::string lo = lower_str(name);
     const std::string_view rest = trim_sv(prelude.substr(i));
+    if (lo == "charset") return;
+    if (lo == "import") {
+      handle_import(rest, ctx, order_counter);
+      return;
+    }
+    if (lo == "namespace") {
+      if (top_level && namespace_phase_) parse_namespace_rule(rest);
+      return;
+    }
+    if (top_level) namespace_phase_ = false;
     if (lo == "layer") {
       // Layer order statement: @layer a, b;
       for (const std::string_view part : split_top_level(rest, ',')) {
@@ -1442,7 +1509,6 @@ struct CssParser {
       }
       return;
     }
-    if (lo == "import") handle_import(rest, ctx, order_counter);
   }
 
   void handle_import(std::string_view rest, LayerCtx& ctx, int& order_counter) {
@@ -1830,6 +1896,7 @@ struct CssParser {
                    const std::vector<ComplexSelector>& parent_selectors, PseudoElement parent_pseudo,
                    int& order_counter, int depth) {
     if (depth > 64) return;
+    if (depth == 0) namespace_phase_ = false;
     if (!prelude.empty() && prelude[0] == '@') {
       size_t i = 1;
       std::string name;
@@ -1878,8 +1945,8 @@ struct CssParser {
           }
         }
         auto prior_start=current_scope_start; auto prior_end=current_scope_end;
-        if (!start_text.empty()) { SelectorList sl; if (parse_selector_list(start_text,false,false,sl)) current_scope_start=std::make_shared<SelectorList>(std::move(sl)); }
-        if (!end_text.empty()) { SelectorList sl; if (parse_selector_list(end_text,false,false,sl)) current_scope_end=std::make_shared<SelectorList>(std::move(sl)); else current_scope_end.reset(); }
+        if (!start_text.empty()) { SelectorList sl; if (parse_selector_list(start_text,false,false,sl,&namespaces_)) current_scope_start=std::make_shared<SelectorList>(std::move(sl)); }
+        if (!end_text.empty()) { SelectorList sl; if (parse_selector_list(end_text,false,false,sl,&namespaces_)) current_scope_end=std::make_shared<SelectorList>(std::move(sl)); else current_scope_end.reset(); }
         parse_block(block,ctx,parent_selectors,parent_pseudo,order_counter,depth+1);
         current_scope_start=std::move(prior_start); current_scope_end=std::move(prior_end);
         return;
@@ -2001,7 +2068,7 @@ struct CssParser {
     // Style rule.
     if (parse_depth > 8) return;
     SelectorList list;
-    if (!parse_selector_list(prelude, false, false, list)) return;
+    if (!parse_selector_list(prelude, false, false, list, &namespaces_)) return;
     std::vector<ComplexSelector> combined;
     if (parent_selectors.empty()) {
       for (ComplexSelector& c : list.selectors) {
@@ -2073,7 +2140,7 @@ struct CssParser {
           handle_rule(prelude, inner, ctx, selectors, PseudoElement::None, local_counter, depth + 1);
         } else {
           SelectorList child_list;
-          if (!parse_selector_list(prelude, true, false, child_list)) continue;
+          if (!parse_selector_list(prelude, true, false, child_list, &namespaces_)) continue;
           std::vector<ComplexSelector> combined;
           for (const ComplexSelector& parent : selectors) {
             for (const ComplexSelector& child : child_list.selectors) {
@@ -2092,7 +2159,7 @@ struct CssParser {
       if (segment.empty()) continue;
       if (segment[0] == '@') {
         int local_counter = 0;
-        handle_statement(segment, ctx, local_counter);
+        handle_statement(segment, ctx, local_counter, false);
         continue;
       }
       Declaration d;

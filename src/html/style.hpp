@@ -568,7 +568,10 @@ struct SelectorList;
 
 struct SimpleSelector {
   enum class Kind { Universal, Tag, Id, Class, Attr, PseudoClass, PseudoElement, ParentRef };
+  enum class NsMode { Any, Uri };
   Kind kind = Kind::Universal;
+  NsMode ns_mode = NsMode::Any;  // namespace constraint for Tag/Universal
+  std::string ns_uri;            // required namespace URI when ns_mode == Uri
   std::string name;   // tag / id / class / attribute name (lowercase) / pseudo name
   std::string value;  // attribute value, lang, dir
   AttrOp attr_op = AttrOp::Exists;

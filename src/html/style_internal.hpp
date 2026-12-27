@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -138,9 +139,16 @@ bool parse_animation_range_token(std::string_view token, std::string& out);
 
 // ---------------------------------------------------------------- selectors
 
+// Namespace declarations for a style sheet: "" maps to the default namespace,
+// other keys are namespace prefixes (case-sensitive). URI may be empty (null ns).
+using NamespaceMap = std::map<std::string, std::string>;
+
 // Parses a comma-separated selector list. forgiving ignores invalid entries
 // (used by :is()/:where()/:has()); otherwise one invalid selector fails all.
-bool parse_selector_list(std::string_view text, bool allow_relative, bool forgiving, SelectorList& out);
+// namespaces supplies the style sheet's @namespace declarations for
+// namespace-qualified type/universal selectors (nullptr = none declared).
+bool parse_selector_list(std::string_view text, bool allow_relative, bool forgiving, SelectorList& out,
+                         const NamespaceMap* namespaces = nullptr);
 uint32_t specificity_of(const ComplexSelector& sel);
 bool matches_selector_list(const SelectorList& list, const Node& el, const MatchState& state);
 bool matches_complex(const ComplexSelector& sel, const Node& el, const MatchState& state, const Node* scope = nullptr);
