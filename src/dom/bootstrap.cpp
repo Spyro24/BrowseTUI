@@ -455,6 +455,22 @@ const char* bootstrap_js() {
 
   // ------------------------------------------------- CSSStyleDeclaration
   function CSSStyleDeclaration(elId) { this.__elId = elId; }
+  function buildComputedStyleDeclaration(values) {
+    values = values || {};
+    var names = Object.keys(values);
+    var o = { cssText: '' };
+    o.getPropertyValue = function (n) { return values[String(n).toLowerCase()] || ''; };
+    o.getPropertyPriority = function () { return ''; };
+    o.item = function (i) { return names[i] || ''; };
+    o.setProperty = o.removeProperty = function () {};
+    Object.defineProperty(o, 'length', { get: function () { return names.length; } });
+    for (var i = 0; i < names.length; i++) (function (name) {
+      var camel = name.replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
+      Object.defineProperty(o, camel, { get: function () { return values[name]; }, enumerable: true });
+    })(names[i]);
+    o.cssText = names.map(function (n) { return n + ': ' + values[n] + ';'; }).join(' ');
+    return o;
+  }
   var cssProto = CSSStyleDeclaration.prototype;
   function camelToCss(name) {
     var out = '';
@@ -996,6 +1012,11 @@ const char* bootstrap_js() {
   defMethod(DocumentProto, 'getElementsByTagName', function (tag) { return wrapList(H('get_elements_by_tag_name', this.__id, String(tag))); });
   defMethod(DocumentProto, 'getElementsByClassName', function (cls) { return wrapList(H('get_elements_by_class_name', this.__id, String(cls))); });
   defMethod(DocumentProto, 'getElementsByName', function (name) { return wrapList(H('get_elements_by_name', this.__id, String(name))); });
+  defMethod(DocumentProto, 'getComputedStyle', function (el, pseudo) {
+    if (!el || !el.__id) throw new TypeError('getComputedStyle requires an Element');
+    return buildComputedStyleDeclaration(H('computed_style', el.__id, pseudo == null ? '' : String(pseudo)));
+  });
+  G.getComputedStyle = function (el, pseudo) { return document.getComputedStyle(el, pseudo); };
   defGet(DocumentProto, 'forms', function () { return wrapList(H('get_elements_by_tag_name', this.__id, 'form')); });
   defGet(DocumentProto, 'images', function () { return wrapList(H('get_elements_by_tag_name', this.__id, 'img')); });
   defGet(DocumentProto, 'links', function () { return wrapList(H('get_elements_by_tag_name', this.__id, 'a')); });

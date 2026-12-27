@@ -1064,6 +1064,62 @@ struct ScriptSession::Impl {
     }
     const std::string op = a[0].to_utf8();
 
+    if (op == "computed_style") {
+      html::Node* target = need_node(a, 1, err);
+      if (!target) return false;
+      std::string pseudo;
+      if (a.size() > 2 && !a[2].is_null() && !a[2].is_undefined()) pseudo = a[2].to_utf8();
+      js::Value obj = rt_.make_object();
+      if (!pseudo.empty() && pseudo != "::before" && pseudo != "::after" && pseudo != "::marker") { result = obj; return true; }
+      html::MediaContext media;
+      media.viewport_w_px = viewport_width_ * 8; media.viewport_h_px = viewport_height_ * 16;
+      html::StyleSheet sheet;
+      const std::string base = html::document_base_url(*doc_, url_);
+      html::collect_style_sheets(*doc_, sheet, media, base, &external_css_);
+      std::vector<html::Node*> chain;
+      for (html::Node* n = target; n; n = n->parent) if (n->type == html::NodeType::Element) chain.push_back(n);
+      std::reverse(chain.begin(), chain.end());
+      html::ComputedStyle parent = html::root_style();
+      html::MatchState state;
+      for (html::Node* el : chain) {
+        html::ComputedStyle st = html::ua_style(*el, parent);
+        html::apply_presentational_hints(*el, st, viewport_width_, viewport_height_);
+        html::CascadeContext ctx; ctx.parent = &parent; ctx.state = &state;
+        ctx.percent_base_cols = ctx.viewport_cols = viewport_width_;
+        ctx.percent_base_rows = ctx.viewport_rows = viewport_height_;
+        std::vector<std::pair<uint32_t,uint32_t>> matched;
+        sheet.matching_rules(*el, state, html::PseudoElement::None, matched);
+        const std::string* inl = el->attr("style");
+        sheet.apply_cascade(*el, st, ctx, inl ? *inl : std::string_view{}, &matched);
+        if (el == target && !pseudo.empty()) {
+          html::PseudoElement pe = pseudo == "::before" ? html::PseudoElement::Before : pseudo == "::after" ? html::PseudoElement::After : html::PseudoElement::Marker;
+          std::vector<std::pair<uint32_t,uint32_t>> pm;
+          sheet.matching_rules(*el, state, pe, pm);
+          ctx.parent = &st;
+          sheet.apply_pseudo(*el, st, pe, ctx, &pm);
+        }
+        parent = std::move(st);
+      }
+      const html::ComputedStyle& st = parent;
+      auto put = [&](const char* k, std::string v) { rt_.define_property(obj, k, js::Value::string_utf8(v)); };
+      auto color = [](term::Color c) -> std::string { if (c.v < 0) return "rgb(0, 0, 0)"; static const char* p[] = {"rgb(0,0,0)","rgb(128,0,0)","rgb(0,128,0)","rgb(128,128,0)","rgb(0,0,128)","rgb(128,0,128)","rgb(0,128,128)","rgb(192,192,192)"}; return p[c.v % 8]; };
+      auto px = [](int v) { return std::to_string(v * 8) + "px"; };
+      put("color", color(st.fg)); put("background-color", color(st.bg));
+      static const char* displays[] = {"none","block","inline","inline-block","list-item","table","table-row-group","table-row","table-cell","table-caption","flex","inline-flex","grid","inline-grid","contents","flow-root"};
+      put("display", displays[static_cast<int>(st.display)]);
+      static const char* positions[] = {"static","relative","absolute","fixed","sticky"}; put("position", positions[static_cast<int>(st.position)]);
+      put("top", st.has_top ? px(st.top) : "auto"); put("right", st.has_right ? px(st.right) : "auto"); put("bottom", st.has_bottom ? px(st.bottom) : "auto"); put("left", st.has_left ? px(st.left) : "auto");
+      put("width", st.width < 0 ? "auto" : px(st.width)); put("height", st.height < 0 ? "auto" : px(st.height));
+      put("font-size", std::to_string(st.font_size_px) + "px"); put("font-weight", st.bold ? "bold" : "normal"); put("font-style", st.italic ? "italic" : "normal");
+      put("text-decoration", st.underline ? "underline" : st.strike ? "line-through" : "none");
+      put("visibility", st.visible ? "visible" : "hidden"); put("opacity", st.dim ? "0.4" : "1");
+      put("text-align", st.align == html::TextAlign::Center ? "center" : st.align == html::TextAlign::Right ? "right" : st.align == html::TextAlign::Justify ? "justify" : "left");
+      put("white-space", st.nowrap ? "nowrap" : st.pre_space ? "pre" : st.pre_line ? "pre-line" : "normal");
+      put("overflow-x", "visible"); put("overflow-y", "visible");
+      if (st.custom_props) for (const auto& kv : *st.custom_props) put(kv.first.c_str(), kv.second);
+      result = obj; return true;
+    }
+
     // ---- basic node queries
     if (op == "root") {
       result = js::Value::number(static_cast<double>(id_of(doc_->root.get())));

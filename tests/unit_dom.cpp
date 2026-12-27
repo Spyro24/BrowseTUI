@@ -70,6 +70,19 @@ std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const 
 
 int main() {
   {
+    auto sp = make_session("<!doctype html><html><head><style>.parent { color: red; --tone: blue; } .child { background-color: yellow; font-weight: bold; } @media (min-width: 700px) { .child { color: green; } } .child::before { content: 'x'; color: blue; }</style></head><body><div class='parent'><span id='computed' class='child' style='color: red'></span></div><script>"
+        "var e=document.getElementById('computed'), c=getComputedStyle(e); e.setAttribute('data-c',c.color+'|'+c.backgroundColor+'|'+c.fontWeight+'|'+c.getPropertyValue('--tone'));"
+        "var p=getComputedStyle(e,'::before'); e.setAttribute('data-p',p.color); var u=getComputedStyle(e,'::unknown'); e.setAttribute('data-u',String(u.length));"
+        "c.setProperty('color','blue'); e.setAttribute('data-ro',getComputedStyle(e).color);"
+        "</script></body></html>", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "computed");
+    const std::string* v = el ? el->attr("data-c") : nullptr;
+    CHECK(v && v->find("rgb(128,0,0)|rgb(128,128,0)|bold|blue") != std::string::npos);
+    v = el ? el->attr("data-p") : nullptr; CHECK(v && *v == "rgb(0,0,128)");
+    v = el ? el->attr("data-u") : nullptr; CHECK(v && *v == "0");
+    v = el ? el->attr("data-ro") : nullptr; CHECK(v && *v == "rgb(128,0,0)");
+  }
+  {
     auto sp = make_session("<!doctype html><html><head><style>.x { color: red; }</style></head><body><div class='x' id='css'></div><script>"
         "var sh=document.styleSheets[0]; var n=sh.cssRules.length; sh.insertRule('#css { color: blue; }', n);"
         "document.getElementById('css').setAttribute('data-cssom', String(document.styleSheets.length)+':'+sh.cssRules.length+':'+sh.cssRules.item(1).selectorText);"
