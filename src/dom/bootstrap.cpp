@@ -1524,31 +1524,42 @@ const char* bootstrap_js() {
       return out;
     },
     supports: function (a, b) {
-      if (b !== undefined) return /^[a-z-]+$/i.test(String(a)) && String(b).trim() !== '' && !/[{};]/.test(String(b));
-      var q = String(a).trim();
-      var sel = /^selector\((.*)\)$/i.exec(q);
-      if (sel) return !!sel[1] && !/[{}]/.test(sel[1]);
-      return /^\([a-z-]+\s*:\s*[^(){};]+\)$/i.test(q);
+      if (b !== undefined) {
+        var prop = String(a).trim(), val = String(b).trim();
+        if (prop.indexOf('--') === 0) return !!val && !/[{};]/.test(val);
+        return H('css_supports', '(' + prop + ': ' + val + ')');
+      }
+      return H('css_supports', String(a));
     }
   };
   G.matchMedia = function (query) {
     var media = String(query), mql = new EventTarget();
-    function evaluate() {
-      var w = Number(H('viewport', 0)) * 8, h = Number(H('viewport', 1)) * 16;
-      var ok = true, q = media.toLowerCase();
-      if (/\bprint\b/.test(q)) ok = false;
-      var m;
-      m = /\(\s*(min|max)-width\s*:\s*(\d+)px\s*\)/.exec(q);
-      if (m) ok = ok && (m[1] === 'min' ? w >= +m[2] : w <= +m[2]);
-      m = /\(\s*(min|max)-height\s*:\s*(\d+)px\s*\)/.exec(q);
-      if (m) ok = ok && (m[1] === 'min' ? h >= +m[2] : h <= +m[2]);
-      return ok;
-    }
+    var handlers = Object.create(null);
+    function evaluate() { return !!H('media_query', media); }
+    mql.__last = evaluate(); mql.onchange = null;
+    mql.addEventListener = function (type, fn) { (handlers[type] || (handlers[type] = [])).push(fn); };
+    mql.removeEventListener = function (type, fn) { var a = handlers[type] || []; for (var i = a.length - 1; i >= 0; i--) if (a[i] === fn) a.splice(i, 1); };
+    mql.dispatchEvent = function (ev) { var a = (handlers[ev.type] || []).slice(); ev.target = mql; for (var i = 0; i < a.length; i++) a[i].call(mql, ev); return !ev.defaultPrevented; };
     Object.defineProperty(mql, 'media', { get: function () { return media; }, enumerable: true });
     Object.defineProperty(mql, 'matches', { get: evaluate, enumerable: true });
     mql.addListener = function (fn) { this.addEventListener('change', fn); };
     mql.removeListener = function (fn) { this.removeEventListener('change', fn); };
+    if (!G.__btui_mqls) G.__btui_mqls = [];
+    G.__btui_mqls.push(mql);
     return mql;
+  };
+  G.__btui_viewport_changed = function () {
+    var list = G.__btui_mqls || [];
+    for (var i = 0; i < list.length; i++) {
+      var mql = list[i], now = mql.matches;
+      if (now !== mql.__last) {
+        mql.__last = now;
+        var change = new Event('change'); change.isTrusted = true; change.matches = now; change.media = mql.media;
+        mql.dispatchEvent(change);
+        if (typeof mql.onchange === 'function') mql.onchange.call(mql, change);
+      }
+    }
+    var resize = new Event('resize'); resize.isTrusted = true; G.dispatchEvent(resize);
   };
 })();
 )BTUIJS";

@@ -70,6 +70,27 @@ std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const 
 
 int main() {
   {
+    auto sp = make_session("<!doctype html><html><body><div id='mq'></div><script>"
+        "var e=document.getElementById('mq'), q=matchMedia('(min-width: 700px) and (orientation: landscape)');"
+        "e.setAttribute('data-mm',String(q.matches)+':'+innerWidth+':'+innerHeight+':'+matchMedia('(color)').matches+':'+matchMedia('invalid query').matches);"
+        "var changes=0, sizes=0; q.addEventListener('change',function(ev){changes++;e.setAttribute('data-trusted',String(ev.isTrusted));});"
+        "q.onchange=function(){changes++;e.setAttribute('data-change-count',String(changes));}; window.addEventListener('resize',function(){sizes++;e.setAttribute('data-size-count',String(sizes));});"
+        "e.setAttribute('data-cs',String(CSS.supports('(display: flex)'))+':'+String(CSS.supports('(display: definitely-not-a-display)'))+':'+String(CSS.supports('(unknown-prop: 1px)'))+':'+String(CSS.supports('selector(div > p)'))+':'+String(CSS.supports('selector(div >)')));"
+        "e.setAttribute('data-esc',CSS.escape('1x')+'|'+CSS.escape('-1x')+'|'+CSS.escape('a\\n')+'|'+CSS.escape('é'));"
+        "</script></body></html>", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "mq");
+    const std::string* v = el ? el->attr("data-mm") : nullptr;
+    CHECK(v && *v == "false:640:384:true:false");
+    v = el ? el->attr("data-cs") : nullptr;
+    CHECK(v && *v == "true:false:false:true:false");
+    v = el ? el->attr("data-esc") : nullptr;
+    CHECK(v && v->find("\\31 x|-\\31 x|a\\a ") == 0 && v->find("é") != std::string::npos);
+    sp->set_viewport(100, 30);
+    v = el ? el->attr("data-trusted") : nullptr; CHECK(v && *v == "true");
+    v = el ? el->attr("data-change-count") : nullptr; CHECK(v && *v == "2");
+    v = el ? el->attr("data-size-count") : nullptr; CHECK(v && *v == "1");
+  }
+  {
     auto sp = make_session("<!doctype html><html><head><style>.parent { color: red; --tone: blue; } .child { background-color: yellow; font-weight: bold; } @media (min-width: 700px) { .child { color: green; } } .child::before { content: 'x'; color: blue; }</style></head><body><div class='parent'><span id='computed' class='child' style='color: red'></span></div><script>"
         "var e=document.getElementById('computed'), c=getComputedStyle(e); e.setAttribute('data-c',c.color+'|'+c.backgroundColor+'|'+c.fontWeight+'|'+c.getPropertyValue('--tone'));"
         "var p=getComputedStyle(e,'::before'); e.setAttribute('data-p',p.color); var u=getComputedStyle(e,'::unknown'); e.setAttribute('data-u',String(u.length));"

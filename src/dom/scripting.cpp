@@ -1064,6 +1064,20 @@ struct ScriptSession::Impl {
     }
     const std::string op = a[0].to_utf8();
 
+    if (op == "media_query" || op == "css_supports") {
+      std::string query;
+      if (!arg_string(a, 1, query, err)) return false;
+      html::MediaContext media;
+      media.viewport_w_px = viewport_width_ * 8;
+      media.viewport_h_px = viewport_height_ * 16;
+      media.prefers_dark = false;
+      media.prefers_reduced_motion = false;
+      const bool matches = op == "media_query" ? html::media_query_matches(query, media)
+                                                 : html::detail::supports_condition_matches(query, media);
+      result = js::Value::boolean(matches);
+      return true;
+    }
+
     if (op == "computed_style") {
       html::Node* target = need_node(a, 1, err);
       if (!target) return false;
@@ -1695,7 +1709,7 @@ struct ScriptSession::Impl {
     if (op == "viewport") {
       double dim = 0.0;
       if (!arg_number(a, 1, dim, err)) return false;
-      result = js::Value::number(dim == 0.0 ? viewport_width_ : viewport_height_);
+      result = js::Value::number(dim == 0.0 ? viewport_width_ * 8 : viewport_height_ * 16);
       return true;
     }
     if (op == "cookie_get") {
@@ -2291,6 +2305,14 @@ void ScriptSession::set_viewport(int width, int height) {
   impl_->viewport_width_ = width;
   impl_->viewport_height_ = height;
   ++impl_->revision_;
+  js::Value fn;
+  if (impl_->rt_.get_property(impl_->rt_.global_object(), "__btui_viewport_changed", fn) &&
+      impl_->rt_.is_callable_value(fn)) {
+    js::Value out;
+    std::string err;
+    if (!impl_->rt_.invoke(fn, impl_->rt_.global_object(), {}, out, err) && !err.empty())
+      impl_->errors_.push_back(err);
+  }
 }
 
 void ScriptSession::set_external_css(std::map<std::string, std::string> css) {
