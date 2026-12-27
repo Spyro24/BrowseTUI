@@ -218,6 +218,10 @@ struct ScriptSession::Impl {
   std::vector<Navigation> navs_;
   std::vector<std::string> errors_;
   uint64_t revision_ = 1;
+  int viewport_width_ = 80;
+  int viewport_height_ = 24;
+  std::map<std::string, std::string> external_css_;
+  std::map<std::string, std::string> extra_css_;
   std::string ready_state_ = "loading";
   bool started_ = false;
   bool events_fired_ = false;
@@ -1635,7 +1639,7 @@ struct ScriptSession::Impl {
     if (op == "viewport") {
       double dim = 0.0;
       if (!arg_number(a, 1, dim, err)) return false;
-      result = js::Value::number(dim == 0.0 ? 80.0 : 24.0);
+      result = js::Value::number(dim == 0.0 ? viewport_width_ : viewport_height_);
       return true;
     }
     if (op == "cookie_get") {
@@ -2223,5 +2227,22 @@ void ScriptSession::set_document_url(const std::string& url) {
   }
   ++impl_->revision_;
 }
+
+void ScriptSession::set_viewport(int width, int height) {
+  width = std::max(1, width);
+  height = std::max(1, height);
+  if (impl_->viewport_width_ == width && impl_->viewport_height_ == height) return;
+  impl_->viewport_width_ = width;
+  impl_->viewport_height_ = height;
+  ++impl_->revision_;
+}
+
+void ScriptSession::set_external_css(std::map<std::string, std::string> css) {
+  if (impl_->external_css_ == css) return;
+  impl_->external_css_ = std::move(css);
+  ++impl_->revision_;
+}
+
+const std::map<std::string, std::string>& ScriptSession::extra_css() const { return impl_->extra_css_; }
 
 }  // namespace btui::dom

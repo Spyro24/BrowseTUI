@@ -850,6 +850,10 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   if (e.state == nullptr) e.state = std::make_shared<html::PageState>();
   if (e.rendered != nullptr && e.rendered_w == tw && e.rendered_h == rows && !e.rendered_dirty) return;
   auto sess = ensure_session(e);
+  if (sess) {
+    sess->set_viewport(std::max(8, tw), std::max(1, rows));
+    if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets);
+  }
   const html::Document& source_doc = sess ? *sess->document() : e.doc->page.doc;
   const std::string final_url = sess ? sess->url() : e.doc->response.url.serialize();
   const std::map<std::string, html::ImageResource>* images = &e.doc->page.images;

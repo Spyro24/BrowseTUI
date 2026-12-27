@@ -507,6 +507,87 @@ const char* bootstrap_js() {
     }
   })();
 
+  // CSSOM sheet/rule objects. The source of truth for DOM sheets is the live
+  // <style> text, so edits go through the same DOM mutation path as textContent.
+  var ruleTypes = { style: 1, import: 3, media: 4, fontface: 5, page: 6, keyframes: 7,
+    keyframe: 8, namespace: 10, supports: 12, counterstyle: 11, property: 12,
+    layer: 0, container: 0, scope: 0 };
+  function parseRuleList(text, parent, sheet) {
+    var out = [], s = String(text || ''), i = 0;
+    while (i < s.length) {
+      while (i < s.length && /[\s;]/.test(s.charAt(i))) i++;
+      if (i >= s.length) break;
+      var start = i, depth = 0, quote = '', open = -1, close = -1;
+      for (; i < s.length; i++) {
+        var c = s.charAt(i);
+        if (quote) { if (c === quote && s.charAt(i - 1) !== '\\') quote = ''; continue; }
+        if (c === '"' || c === "'") { quote = c; continue; }
+        if (c === '{') { if (!depth) open = i; depth++; }
+        else if (c === '}' && depth && !--depth) { close = i; i++; break; }
+        else if (c === ';' && !depth) { close = i; i++; break; }
+      }
+      if (open < 0) break;
+      var head = s.slice(start, open).trim(), body = close < 0 ? '' : s.slice(open + 1, close);
+      var r = { parentRule: parent || null, parentStyleSheet: sheet, __head: head, __body: body };
+      if (head.charAt(0) === '@') {
+        var at = /^@([\w-]+)\s*(.*)$/.exec(head), key = at ? at[1].toLowerCase() : '';
+        r.type = ruleTypes[key] || 0; r.cssText = head + (close >= 0 ? ' {' + body + '}' : ';');
+        if (key === 'media' || key === 'supports' || key === 'layer' || key === 'container' || key === 'scope') {
+          r.conditionText = at[2]; r.media = at[2]; r.cssRules = parseRuleList(body, r, sheet);
+          r.insertRule = function (x, n) { n = n === undefined ? this.cssRules.length : n; this.cssRules.splice(n, 0, parseRuleList(x, this, sheet)[0]); return n; };
+          r.deleteRule = function (n) { this.cssRules.splice(n, 1); };
+        }
+      } else {
+        r.type = 1; r.selectorText = head; r.style = { cssText: body.trim() };
+        r.cssText = head + ' {' + body.trim() + '}';
+      }
+      out.push(r);
+    }
+    out.item = function (n) { return this[n] || null; };
+    return out;
+  }
+  function CSSStyleSheet(owner) { this.__owner = owner || null; this.__constructed = !owner; this.__text = ''; }
+  var sheetProto = CSSStyleSheet.prototype;
+  defGet(sheetProto, 'ownerNode', function () { return this.__owner || null; });
+  defGet(sheetProto, 'href', function () { return this.__owner ? (this.__owner.href || null) : null; });
+  defGetSet(sheetProto, 'disabled', function () { return !!this.__disabled; }, function (v) { this.__disabled = !!v; });
+  defGet(sheetProto, 'media', function () { return { mediaText: this.__owner ? (this.__owner.getAttribute('media') || '') : (this.__media || ''), length: 0, item: function () { return ''; } }; });
+  defGet(sheetProto, 'title', function () { return this.__owner ? (this.__owner.getAttribute('title') || '') : ''; });
+  defGet(sheetProto, 'cssRules', function () { return parseRuleList(this.__owner ? this.__owner.textContent : this.__text, null, this); });
+  defGet(sheetProto, 'rules', function () { return this.cssRules; });
+  defMethod(sheetProto, 'insertRule', function (rule, index) {
+    var text = this.__owner ? this.__owner.textContent : this.__text;
+    var rules = parseRuleList(text, null, this), n = index === undefined ? rules.length : Number(index);
+    if (n < 0 || n > rules.length) throw new Error('IndexSizeError');
+    rules.splice(n, 0, parseRuleList(String(rule), null, this)[0]);
+    var next = rules.map(function (r) { return r.cssText; }).join('\n');
+    if (this.__owner) this.__owner.textContent = next; else this.__text = next;
+    return n;
+  });
+  defMethod(sheetProto, 'deleteRule', function (index) {
+    var rules = parseRuleList(this.__owner ? this.__owner.textContent : this.__text, null, this), n = Number(index);
+    if (n < 0 || n >= rules.length) throw new Error('IndexSizeError');
+    rules.splice(n, 1); var next = rules.map(function (r) { return r.cssText; }).join('\n');
+    if (this.__owner) this.__owner.textContent = next; else this.__text = next;
+  });
+  defMethod(sheetProto, 'replaceSync', function (text) { if (this.__owner) this.__owner.textContent = String(text); else this.__text = String(text); return this; });
+  defMethod(sheetProto, 'replace', function (text) { this.replaceSync(text); return Promise.resolve(this); });
+  function collectSheets() {
+    var out = [], root = document.documentElement;
+    function walk(n) {
+      if (!n) return;
+      var tag = n.localName;
+      if (tag === 'style' || (tag === 'link' && String(n.getAttribute('rel') || '').toLowerCase().split(/\s+/).indexOf('stylesheet') >= 0)) {
+        var sh = n.__sheetObj;
+        if (!sh) { sh = new CSSStyleSheet(n); Object.defineProperty(n, '__sheetObj', { value: sh, configurable: true }); }
+        out.push(sh);
+      }
+      var kids = n.childNodes || [];
+      for (var i = 0; i < kids.length; i++) walk(kids[i]);
+    }
+    walk(root); out.item = function (i) { return this[i] || null; }; return out;
+  }
+
   // ------------------------------------------------------------------ Element
   function Element() {}
   Element.prototype = Object.create(Node.prototype);
@@ -853,6 +934,8 @@ const char* bootstrap_js() {
   Document.prototype = Object.create(Node.prototype);
   Document.prototype.constructor = Document;
   var DocumentProto = Document.prototype;
+  defGet(DocumentProto, 'styleSheets', collectSheets);
+  defGetSet(DocumentProto, 'adoptedStyleSheets', function () { return this.__adoptedSheets || []; }, function (v) { this.__adoptedSheets = Array.prototype.slice.call(v || []); });
   G.__btui_add_doc_handlers();
   delete G.__btui_add_doc_handlers;
   function firstElementChildOf(id) {
@@ -1400,6 +1483,52 @@ const char* bootstrap_js() {
   G.DocumentFragment = DocumentFragment;
   G.DOMTokenList = DOMTokenList;
   G.CSSStyleDeclaration = CSSStyleDeclaration;
+  G.CSSStyleSheet = CSSStyleSheet;
+  G.CSSRule = { UNKNOWN_RULE: 0, STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4,
+    FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, MARGIN_RULE: 9,
+    NAMESPACE_RULE: 10, COUNTER_STYLE_RULE: 11, SUPPORTS_RULE: 12, FONT_FEATURE_VALUES_RULE: 14,
+    VIEWPORT_RULE: 15, REGION_STYLE_RULE: 16 };
+  G.CSS = {
+    escape: function (v) {
+      var s = String(v), out = '';
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charAt(i), code = s.charCodeAt(i);
+        if (code === 0) out += '\\fffd ';
+        else if ((code >= 1 && code <= 31) || code === 127 || (i === 0 && code >= 48 && code <= 57) ||
+          (i === 1 && code >= 48 && code <= 57 && s.charAt(0) === '-')) out += '\\' + code.toString(16) + ' ';
+        else if (i === 0 && c === '-' && s.length === 1) out += '\\-';
+        else if (code >= 128 || c === '-' || c === '_' || /[a-zA-Z0-9]/.test(c)) out += c;
+        else out += '\\' + c;
+      }
+      return out;
+    },
+    supports: function (a, b) {
+      if (b !== undefined) return /^[a-z-]+$/i.test(String(a)) && String(b).trim() !== '' && !/[{};]/.test(String(b));
+      var q = String(a).trim();
+      var sel = /^selector\((.*)\)$/i.exec(q);
+      if (sel) return !!sel[1] && !/[{}]/.test(sel[1]);
+      return /^\([a-z-]+\s*:\s*[^(){};]+\)$/i.test(q);
+    }
+  };
+  G.matchMedia = function (query) {
+    var media = String(query), mql = new EventTarget();
+    function evaluate() {
+      var w = Number(H('viewport', 0)) * 8, h = Number(H('viewport', 1)) * 16;
+      var ok = true, q = media.toLowerCase();
+      if (/\bprint\b/.test(q)) ok = false;
+      var m;
+      m = /\(\s*(min|max)-width\s*:\s*(\d+)px\s*\)/.exec(q);
+      if (m) ok = ok && (m[1] === 'min' ? w >= +m[2] : w <= +m[2]);
+      m = /\(\s*(min|max)-height\s*:\s*(\d+)px\s*\)/.exec(q);
+      if (m) ok = ok && (m[1] === 'min' ? h >= +m[2] : h <= +m[2]);
+      return ok;
+    }
+    Object.defineProperty(mql, 'media', { get: function () { return media; }, enumerable: true });
+    Object.defineProperty(mql, 'matches', { get: evaluate, enumerable: true });
+    mql.addListener = function (fn) { this.addEventListener('change', fn); };
+    mql.removeListener = function (fn) { this.removeEventListener('change', fn); };
+    return mql;
+  };
 })();
 )BTUIJS";
   return kScript;

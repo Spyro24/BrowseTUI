@@ -5,6 +5,7 @@
 // asynchronous fetch/XHR/script workers. The browser drives it with tick().
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -61,6 +62,10 @@ class ScriptSession {
   bool click_node(const html::Node* target);
   // Updates document.URL after a same-document history traversal.
   void set_document_url(const std::string& url);
+  // Updates the CSS/media viewport in terminal cells.
+  void set_viewport(int width, int height);
+  void set_external_css(std::map<std::string, std::string> css);
+  const std::map<std::string, std::string>& extra_css() const;
 
  private:
   struct Impl;
