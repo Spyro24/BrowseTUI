@@ -68,7 +68,11 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   const std::string_view n = normalize_property_sv(prop, nbuf);
   if (n == "display") dst.display = src.display;
   else if (n == "visibility") dst.visible = src.visible;
-  else if (n == "opacity") { dst.visible = src.visible; dst.dim = src.dim; }
+  else if (n == "opacity") {
+    dst.visible = src.visible;
+    dst.dim = src.dim;
+    dst.opacity = src.opacity;
+  }
   else if (n == "color") {
     dst.fg = src.fg;
     dst.fg_transparent = src.fg_transparent;
@@ -205,7 +209,7 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "counter-reset") dst.counter_reset = src.counter_reset;
   else if (n == "counter-increment") dst.counter_increment = src.counter_increment;
   else if (n == "counter-set") dst.counter_set = src.counter_set;
-  else if (n == "filter") dst.dim = src.dim;
+  else if (n == "filter") { dst.dim = src.dim; dst.filters = src.filters; }
   else if (n == "container-name") dst.container_names = src.container_names;
   else if (n == "container-type") dst.container_type = src.container_type;
 }

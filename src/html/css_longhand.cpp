@@ -51,6 +51,103 @@ bool parse_integer(std::string_view t, int& out) {
   return true;
 }
 
+bool parse_filter_amount(std::string_view arg, double def, bool clamp_unit, double& out) {
+  arg = trim_sv(arg);
+  if (arg.empty()) {
+    out = def;
+    return true;
+  }
+  double n = 0.0;
+  if (arg.back() == '%') {
+    if (!parse_plain_number(arg.substr(0, arg.size() - 1), n)) return false;
+    n /= 100.0;
+  } else if (!parse_plain_number(arg, n)) {
+    return false;
+  }
+  if (clamp_unit) n = std::clamp(n, 0.0, 1.0);
+  else if (n < 0.0) n = 0.0;
+  out = n;
+  return true;
+}
+
+bool parse_filter_angle(std::string_view arg, double& deg) {
+  arg = trim_sv(arg);
+  if (arg.empty()) {
+    deg = 0.0;
+    return true;
+  }
+  std::string lo = lower_str(arg);
+  double n = 0.0;
+  if (lo.size() > 3 && lo.compare(lo.size() - 3, 3, "deg") == 0) {
+    if (!parse_plain_number(arg.substr(0, arg.size() - 3), n)) return false;
+  } else if (lo.size() > 4 && lo.compare(lo.size() - 4, 4, "grad") == 0) {
+    if (!parse_plain_number(arg.substr(0, arg.size() - 4), n)) return false;
+    n *= 0.9;
+  } else if (lo.size() > 3 && lo.compare(lo.size() - 3, 3, "rad") == 0) {
+    if (!parse_plain_number(arg.substr(0, arg.size() - 3), n)) return false;
+    n *= 180.0 / 3.14159265358979323846;
+  } else if (lo.size() > 4 && lo.compare(lo.size() - 4, 4, "turn") == 0) {
+    if (!parse_plain_number(arg.substr(0, arg.size() - 4), n)) return false;
+    n *= 360.0;
+  } else if (!parse_plain_number(arg, n)) {
+    return false;
+  }
+  deg = n;
+  return true;
+}
+
+bool parse_filter_list(std::string_view value, std::vector<FilterFunction>& out) {
+  const std::string_view v = trim_sv(value);
+  if (v.empty()) return false;
+  if (ieq(v, "none")) {
+    out.clear();
+    return true;
+  }
+  out.clear();
+  for (std::string_view raw_tok : split_top_level_ws(v)) {
+    const std::string_view tok = trim_sv(raw_tok);
+    if (tok.empty()) continue;
+    const size_t open = tok.find('(');
+    if (open == std::string_view::npos || open == 0 || tok.back() != ')' || open + 1 >= tok.size()) return false;
+    const std::string name = lower_str(trim_sv(tok.substr(0, open)));
+    const std::string_view arg = trim_sv(tok.substr(open + 1, tok.size() - open - 2));
+    if (name == "blur" || name == "drop-shadow" || name == "url") {
+      // Valid filter functions that cannot be represented as terminal colours.
+      continue;
+    }
+    FilterFunction f;
+    if (name == "grayscale") {
+      f.kind = FilterKind::Grayscale;
+      if (!parse_filter_amount(arg, 1.0, true, f.value)) return false;
+    } else if (name == "sepia") {
+      f.kind = FilterKind::Sepia;
+      if (!parse_filter_amount(arg, 1.0, true, f.value)) return false;
+    } else if (name == "saturate") {
+      f.kind = FilterKind::Saturate;
+      if (!parse_filter_amount(arg, 1.0, false, f.value)) return false;
+    } else if (name == "hue-rotate") {
+      f.kind = FilterKind::HueRotate;
+      if (!parse_filter_angle(arg, f.value)) return false;
+    } else if (name == "invert") {
+      f.kind = FilterKind::Invert;
+      if (!parse_filter_amount(arg, 1.0, true, f.value)) return false;
+    } else if (name == "opacity") {
+      f.kind = FilterKind::Opacity;
+      if (!parse_filter_amount(arg, 1.0, true, f.value)) return false;
+    } else if (name == "brightness") {
+      f.kind = FilterKind::Brightness;
+      if (!parse_filter_amount(arg, 1.0, false, f.value)) return false;
+    } else if (name == "contrast") {
+      f.kind = FilterKind::Contrast;
+      if (!parse_filter_amount(arg, 1.0, false, f.value)) return false;
+    } else {
+      return false;
+    }
+    out.push_back(f);
+  }
+  return true;
+}
+
 size_t find_top_comma(std::string_view s) {
   int paren = 0;
   char quote = 0;
@@ -844,10 +941,11 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     if (!parse_plain_number(v, val) && !(v.back() == '%' && parse_plain_number(v.substr(0, v.size() - 1), val))) {
       return false;
     }
+    if (v.back() == '%') val /= 100.0;
     val = std::clamp(val, 0.0, 1.0);
+    st.opacity = val;
     if (val <= 0.0) st.visible = false;
-    if (val < 0.5) st.dim = true;
-    else st.dim = false;
+    st.dim = val < 0.5;
     return true;
   }
   if (n == "position") {
@@ -1684,12 +1782,9 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "filter") {
-    if (lo.find("grayscale(") != std::string::npos) {
-      const size_t open = lo.find("grayscale(");
-      const size_t close = lo.find(')', open);
-      const std::string_view arg = close == std::string::npos ? std::string_view() : trim_sv(v.substr(open + 10, close - open - 10));
-      if (arg != "0" && arg != "0%" && arg != "0.0") st.dim = true;
-    }
+    std::vector<FilterFunction> funcs;
+    if (!parse_filter_list(v, funcs)) return false;
+    st.filters = std::move(funcs);
     return true;
   }
   if (n == "list-style-type") {

@@ -88,6 +88,9 @@ bool is_inherited(std::string_view prop);
 // 0 none, 1 inherit, 2 initial, 3 unset, 4 revert, 5 revert-layer.
 int wide_keyword(std::string_view value);
 void recompute_indent(ComputedStyle& st);
+// Computes effective opacity/filter/painted-background values for an element
+// whose own properties have been cascaded, relative to its parent style.
+void finalize_style(ComputedStyle& st, const ComputedStyle& parent);
 
 // Parses a declaration list (used by rules, inline style and the legacy API).
 std::vector<Declaration> parse_declaration_list(std::string_view text);

@@ -1172,7 +1172,13 @@ struct ScriptSession::Impl {
       put("width", st.width < 0 ? "auto" : px(st.width)); put("height", st.height < 0 ? "auto" : px(st.height));
       put("font-size", std::to_string(st.font_size_px) + "px"); put("font-weight", st.bold ? "bold" : "normal"); put("font-style", st.italic ? "italic" : "normal");
       put("text-decoration", st.underline ? "underline" : st.strike ? "line-through" : "none");
-      put("visibility", st.visible ? "visible" : "hidden"); put("opacity", st.dim ? "0.4" : "1");
+      put("visibility", st.visible ? "visible" : "hidden");
+      {
+        char obuf[32];
+        std::snprintf(obuf, sizeof(obuf), "%.6g", st.opacity);
+        put("opacity", obuf);
+      }
+      put("filter", html::filter_functions_string(st.filters));
       put("text-align", st.align == html::TextAlign::Center ? "center" : st.align == html::TextAlign::Right ? "right" : st.align == html::TextAlign::Justify ? "justify" : "left");
       put("white-space", st.nowrap ? "nowrap" : st.pre_space ? "pre" : st.pre_line ? "pre-line" : "normal");
       put("overflow-x", "visible"); put("overflow-y", "visible");

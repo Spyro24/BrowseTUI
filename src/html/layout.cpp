@@ -958,6 +958,14 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   for (double d : s.transition_delays) add_d(d);
   add(s.transition_behaviors.size());
   for (auto b : s.transition_behaviors) add(static_cast<uint64_t>(b));
+  add_d(s.eff_opacity);
+  add(s.eff_filters.size());
+  for (const FilterFunction& f : s.eff_filters) {
+    add(static_cast<uint64_t>(f.kind));
+    add_d(f.value);
+  }
+  add_i(s.paint_bg.v);
+  add_i(s.paint_backdrop.v);
   add(s.visible ? 1u : 0u);
   return h;
 }
@@ -1195,6 +1203,7 @@ class Engine {
     } else {
       st.query_containers = parent.query_containers;
     }
+    detail::finalize_style(st, parent);
     st.fingerprint = style_fingerprint(st);
     style_cache_.emplace(key, st);
     return st;
@@ -1203,14 +1212,21 @@ class Engine {
   term::Style run_style(const ComputedStyle& st) const {
     term::Style s;
     s.bold = st.bold || st.font_level >= 2;
-    s.dim = st.dim;
+    term::Color raw_fg = st.fg;
+    if (st.link && raw_fg.v < 0) raw_fg = term::Color{kLinkColor};
+    const term::Color content_backdrop = st.own_bg ? st.paint_backdrop : st.paint_bg;
+    s.fg = raw_fg.v >= 0 ? apply_color_filters(raw_fg, st.eff_filters, content_backdrop, st.eff_opacity) : raw_fg;
+    s.dim = st.dim && !(raw_fg.v >= 0 && content_backdrop.v >= 0);
     s.underline = st.underline;
     s.strike = st.strike;
     s.overline = st.overline;
-    s.fg = st.fg;
-    if (st.link && s.fg.v < 0) s.fg = term::Color{kLinkColor};
-    s.bg = st.bg;
+    s.bg = st.paint_bg;
     return s;
+  }
+
+  static term::Color paint_color(const ComputedStyle& st, term::Color raw, term::Color backdrop) {
+    if (raw.v < 0) return raw;
+    return apply_color_filters(raw, st.eff_filters, backdrop, st.eff_opacity);
   }
 
   // ------------------------------------------------------------- resources
@@ -1318,7 +1334,7 @@ class Engine {
           const std::string seg = raw.substr(i, end - i);
           if (!seg.empty()) {
             term::Style ws;
-            ws.bg = st.bg;
+            ws.bg = st.paint_bg;
             push_atom(std::string(static_cast<size_t>(cells_of(seg)), ' '), ws, -1, -1, false, false);
           }
           if (nl == std::string::npos) break;
@@ -1332,7 +1348,7 @@ class Engine {
       const int w = cells_of(col);
       if (w > 0) {
         term::Style ws;
-        ws.bg = st.bg;
+        ws.bg = st.paint_bg;
         push_atom(std::string(static_cast<size_t>(w), ' '), ws, -1, -1, false, false);
       }
       return;
@@ -2010,7 +2026,7 @@ class Engine {
     f.break_anywhere = st.break_anywhere;
     f.word_spacing = st.word_spacing;
     f.rtl = st.rtl;
-    f.bg = st.bg;
+    f.bg = st.paint_bg;
     return f;
   }
 
@@ -2370,7 +2386,7 @@ class Engine {
     flow.nowrap = cst.nowrap;
     flow.pre_space = cst.pre_space;
     flow.text_wrap = cst.text_wrap;
-    flow.bg = cst.bg;
+    flow.bg = cst.paint_bg;
     cur_flow_ = flow;
     render_absolute(child, cst, pst, flow, depth);
     out_ = saved_out;
@@ -2413,7 +2429,7 @@ class Engine {
     cf.break_anywhere = st.break_anywhere;
     cf.word_spacing = st.word_spacing;
     cf.rtl = st.rtl;
-    cf.bg = st.bg;
+    cf.bg = st.paint_bg;
     cur_flow_ = cf;
     pend_.clear();
     std::string gtext;
@@ -2479,7 +2495,7 @@ class Engine {
     cf.break_anywhere = cs.break_anywhere;
     cf.word_spacing = cs.word_spacing;
     cf.rtl = cs.rtl;
-    cf.bg = cs.bg;
+    cf.bg = cs.paint_bg;
     cur_flow_ = cf;
     pend_.clear();
     if (text_node != nullptr) add_text(text_node->text, cs);
@@ -2491,13 +2507,14 @@ class Engine {
 
   static term::Style border_style(const BorderSide& side, const ComputedStyle& st) {
     term::Style bs;
-    bs.fg = side.current_color ? st.fg : side.color;
+    const term::Color raw = side.current_color ? st.fg : side.color;
+    bs.fg = paint_color(st, raw, st.paint_backdrop);
     return bs;
   }
 
   static term::Style bg_space_style(const ComputedStyle& st) {
     term::Style s;
-    if (st.bg.v >= 0) s.bg = st.bg;
+    if (st.paint_bg.v >= 0) s.bg = st.paint_bg;
     return s;
   }
 
@@ -2606,7 +2623,7 @@ class Engine {
       PageRun r;
       if (paint) {
         r.style = border_style(side, st);
-        if (own_bg) r.style.bg = st.bg;
+        if (own_bg) r.style.bg = st.paint_bg;
         std::string s;
         for (int x = 0; x < total_w; ++x) {
           char32_t ch = U'\x2500';
@@ -2638,7 +2655,7 @@ class Engine {
         r.text = bl_paint ? "\xE2\x94\x82" : " ";
         if (bl_paint) {
           r.style = border_style(st.border_left, st);
-          if (own_bg) r.style.bg = st.bg;
+          if (own_bg) r.style.bg = st.paint_bg;
         } else {
           r.style = space_style;
         }
@@ -2651,7 +2668,7 @@ class Engine {
         if (has_content) {
           PageLine content_line;
           for (PageRun r : content[static_cast<size_t>(ci)].runs) {
-            if (own_bg && r.style.bg.v < 0) r.style.bg = st.bg;
+            if (own_bg && r.style.bg.v < 0) r.style.bg = st.paint_bg;
             content_line.runs.push_back(std::move(r));
           }
           overlay_line_content(body, content_line, pad_l);
@@ -2666,7 +2683,7 @@ class Engine {
         }
         if (has_content) {
           for (PageRun r : content[static_cast<size_t>(ci)].runs) {
-            if (own_bg && r.style.bg.v < 0) r.style.bg = st.bg;
+            if (own_bg && r.style.bg.v < 0) r.style.bg = st.paint_bg;
             add_run_pl(line, r);
           }
         }
@@ -2686,7 +2703,7 @@ class Engine {
         r.text = br_paint ? "\xE2\x94\x82" : " ";
         if (br_paint) {
           r.style = border_style(st.border_right, st);
-          if (own_bg) r.style.bg = st.bg;
+          if (own_bg) r.style.bg = st.paint_bg;
         } else {
           r.style = space_style;
         }
@@ -2878,7 +2895,7 @@ class Engine {
     cf.break_anywhere = st.break_anywhere;
     cf.word_spacing = st.word_spacing;
     cf.rtl = st.rtl;
-    cf.bg = st.bg;
+    cf.bg = st.paint_bg;
     cur_flow_ = cf;
     pend_.clear();
     std::string gtext;
@@ -2933,7 +2950,7 @@ class Engine {
     cf.break_anywhere = parent_st.break_anywhere;
     cf.word_spacing = parent_st.word_spacing;
     cf.rtl = parent_st.rtl;
-    cf.bg = parent_st.bg;
+    cf.bg = parent_st.paint_bg;
     cur_flow_ = cf;
     pend_.clear();
     walk_node(child, parent_st, depth + 1);
@@ -2967,7 +2984,7 @@ class Engine {
     }
     if (st.column_rule.visible()) {
       term::Style rs;
-      rs.fg = st.column_rule.current_color ? st.fg : st.column_rule.color;
+      rs.fg = paint_color(st, st.column_rule.current_color ? st.fg : st.column_rule.color, st.paint_backdrop);
       for (int c = 0; c + 1 < ncols; ++c) {
         const int rx = c * (cw + gap) + cw + gap / 2;
         if (rx >= content_w) continue;
@@ -3306,7 +3323,7 @@ class Engine {
     cf.align_last = cs.align_last;
     cf.text_justify = cs.text_justify;
     cf.rtl = cs.rtl;
-    cf.bg = cs.bg;
+    cf.bg = cs.paint_bg;
     cur_flow_ = cf;
     pend_.clear();
     add_text(text, cs);
@@ -3458,7 +3475,7 @@ class Engine {
                               std::max(0, area_h - art.rows));
 
     term::Style base;
-    base.bg = st.own_bg ? st.bg : term::Color{-1};
+    base.bg = st.own_bg ? st.paint_bg : term::Color{-1};
     std::vector<PageLine> lines(static_cast<size_t>(area_h));
     for (int ry = 0; ry < area_h; ++ry) {
       PageLine line;
@@ -3482,8 +3499,8 @@ class Engine {
           }
           PageRun run;
           run.style = base;
-          if (c0.fg.v >= 0) run.style.fg = c0.fg;
-          if (c0.bg.v >= 0) run.style.bg = c0.bg;
+          if (c0.fg.v >= 0) run.style.fg = paint_color(st, c0.fg, st.paint_bg);
+          if (c0.bg.v >= 0) run.style.bg = paint_color(st, c0.bg, st.paint_bg);
           run.link = link;
           run.control = control;
           run.widget = widget;
@@ -3581,7 +3598,7 @@ class Engine {
       if (pad_cols > 0) {
         PageRun pad;
         pad.text.assign(static_cast<size_t>(pad_cols), ' ');
-        pad.style.bg = st.bg;
+        pad.style.bg = st.paint_bg;
         line.runs.push_back(std::move(pad));
       }
       if (!grid[y].empty()) {
@@ -3637,7 +3654,7 @@ class Engine {
     cf.break_anywhere = cs.break_anywhere;
     cf.word_spacing = cs.word_spacing;
     cf.rtl = cs.rtl;
-    cf.bg = cs.bg;
+    cf.bg = cs.paint_bg;
     cur_flow_ = cf;
     pend_.clear();
     const std::string& tag = el->name;
@@ -4831,8 +4848,8 @@ class Engine {
           ++xe;
         }
         term::Style rs = base;
-        if (c0.fg.v >= 0) rs.fg = c0.fg;
-        if (c0.bg.v >= 0) rs.bg = c0.bg;
+        if (c0.fg.v >= 0) rs.fg = paint_color(st, c0.fg, st.paint_bg);
+        if (c0.bg.v >= 0) rs.bg = paint_color(st, c0.bg, st.paint_bg);
         std::string text;
         text.reserve(static_cast<size_t>(xe - x) * 3);
         for (int k = x; k < xe; ++k) term::append_utf8(text, c0.ch);
@@ -4864,8 +4881,8 @@ class Engine {
         }
         PageRun run;
         run.style = base;
-        if (c0.fg.v >= 0) run.style.fg = c0.fg;
-        if (c0.bg.v >= 0) run.style.bg = c0.bg;
+        if (c0.fg.v >= 0) run.style.fg = paint_color(st, c0.fg, st.paint_bg);
+        if (c0.bg.v >= 0) run.style.bg = paint_color(st, c0.bg, st.paint_bg);
         run.text.reserve(static_cast<size_t>(xe - x) * 3);
         for (int k = x; k < xe; ++k) term::append_utf8(run.text, c0.ch);
         line.runs.push_back(std::move(run));
@@ -5531,7 +5548,7 @@ class Engine {
     cf.pre_space = st.pre_space;
     cf.text_wrap = st.text_wrap;
     cf.rtl = st.rtl;
-    cf.bg = st.bg;
+    cf.bg = st.paint_bg;
     BfcCtx* bfc = scopes_.empty() ? nullptr : scopes_.back().bfc;
     scopes_.push_back(LayoutScope{bfc, scope_base_y() + static_cast<int>(out_->size()), scope_x_off() + marker_col + mw});
     std::vector<PageLine> sub = layout_subtree(li, st, cf, depth);
@@ -5657,7 +5674,7 @@ class Engine {
         cur_flow_.nowrap = li_st.nowrap;
         cur_flow_.pre_space = li_st.pre_space;
         cur_flow_.text_wrap = li_st.text_wrap;
-        cur_flow_.bg = st.bg;
+        cur_flow_.bg = st.paint_bg;
         push_text(trimmed, run_style(li_st), -1, -1, false, false);
         flush();
         cur_flow_ = saved;
@@ -6157,7 +6174,7 @@ class Engine {
     cf.pre_space = cst.pre_space;
     cf.text_wrap = cst.text_wrap;
     cf.rtl = cst.rtl;
-    cf.bg = cst.bg;
+    cf.bg = cst.paint_bg;
     BfcCtx cell_bfc;
     std::vector<PageLine> sink;
     std::vector<PageLine>* saved_out = out_;
@@ -6262,7 +6279,7 @@ class Engine {
     pf.break_anywhere = st.break_anywhere;
     pf.word_spacing = st.word_spacing;
     pf.rtl = st.rtl;
-    pf.bg = st.bg;
+    pf.bg = st.paint_bg;
     cur_flow_ = pf;
     int used_w = 0;
     render_table_inner(table, st, pf, depth, used_w, top_caps, bottom_caps);
@@ -6736,7 +6753,7 @@ class Engine {
       const int x = cell_x(p, w);
       const int y = cell_outer_y(p.row);
       const int h = cell_outer_bottom(p.row, p.row_span) - y;
-      fill_table_rect_bg(grid_lines, x, y, w, h, p.style.bg);
+      fill_table_rect_bg(grid_lines, x, y, w, h, p.style.paint_bg);
     }
 
     for (const TablePlace& p : places) {
@@ -6747,7 +6764,7 @@ class Engine {
       const int span_h = cell_bottom(p.row, p.row_span) - y0;
       const int content_h = static_cast<int>(p.lines.size());
       const int y = y0 + cell_valign_offset(p.style.vertical_align, span_h, content_h);
-      overlay_cell_lines(grid_lines, p.lines, x, y, cell_bottom(p.row, p.row_span), has_bg, p.style.bg);
+      overlay_cell_lines(grid_lines, p.lines, x, y, cell_bottom(p.row, p.row_span), has_bg, p.style.paint_bg);
     }
 
     if (any_border && grid_w > 0) {
@@ -6789,14 +6806,14 @@ class Engine {
                              : -1;
         if (bt && btop >= 0) {
           term::Style bs = border_style(p.style.border_top, p.style);
-          bs.bg = p.style.bg;
+          bs.bg = p.style.paint_bg;
           const int hx0 = std::max(0, x);
           const int hx1 = std::min(grid_w - 1, x + w - 1);
           for (int col = hx0; col <= hx1; ++col) mark_h(col, btop, bs);
         }
         if (bb && bbot >= 0) {
           term::Style bs = border_style(p.style.border_bottom, p.style);
-          bs.bg = p.style.bg;
+          bs.bg = p.style.paint_bg;
           const int hx0 = std::max(0, x);
           const int hx1 = std::min(grid_w - 1, x + w - 1);
           for (int col = hx0; col <= hx1; ++col) mark_h(col, bbot, bs);
@@ -6804,7 +6821,7 @@ class Engine {
         auto vline = [&](int col, const BorderSide& side) {
           if (col < 0 || col >= grid_w) return;
           term::Style bs = border_style(side, p.style);
-          bs.bg = p.style.bg;
+          bs.bg = p.style.paint_bg;
           for (int y = std::max(0, oy); y <= std::min(grid_h - 1, ob); ++y) mark_v(col, y, bs);
         };
         if (bl) vline(lx, p.style.border_left);
@@ -6879,7 +6896,7 @@ class Engine {
       cf.pre_space = cst.pre_space;
       cf.text_wrap = cst.text_wrap;
       cf.rtl = cst.rtl;
-      cf.bg = cst.bg;
+      cf.bg = cst.paint_bg;
       cur_flow_ = cf;
       std::vector<PageLine>* cap_saved_out = out_;
       out_ = &dst;
@@ -6948,7 +6965,7 @@ class Engine {
     cf.break_anywhere = st.break_anywhere;
     cf.word_spacing = st.word_spacing;
     cf.rtl = st.rtl;
-    cf.bg = st.bg;
+    cf.bg = st.paint_bg;
     cur_flow_ = cf;
     scopes_.push_back(LayoutScope{&fbfc, 0, 0});
     const Node* saved_root = out_of_flow_root_;
@@ -7428,7 +7445,7 @@ class Engine {
       const int right_x = std::max(0, st.margin_right) + std::max(0, st.padding_right) +
                           (st.border_right.visible() ? 1 : 0);
       term::Style box_space;
-      box_space.bg = st.bg;
+      box_space.bg = st.paint_bg;
       if (st.visible && left_x > 0) {
         push_atom(std::string(static_cast<size_t>(left_x), ' '), box_space, -1, -1, false, false);
       }

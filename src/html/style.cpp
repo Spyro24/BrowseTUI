@@ -4,8 +4,9 @@
 #include <array>
 #include <climits>
 #include <cmath>
-#include <cstdlib>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <optional>
@@ -62,6 +63,142 @@ int rgb_to_xterm(int r, int g, int b) {
     }
   }
   return best;
+}
+
+namespace {
+
+struct FilterRgba {
+  double r = 0.0;
+  double g = 0.0;
+  double b = 0.0;
+  double a = 1.0;
+};
+
+FilterRgba filter_rgba(term::Color c) {
+  if (c.v < 0 || c.v >= 256) return FilterRgba{};
+  const XtermRgb rgb = xterm_palette()[static_cast<size_t>(c.v)];
+  return FilterRgba{static_cast<double>(rgb.r), static_cast<double>(rgb.g), static_cast<double>(rgb.b), 1.0};
+}
+
+double clamp_unit(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
+double clamp_channel(double v) { return v < 0.0 ? 0.0 : (v > 255.0 ? 255.0 : v); }
+
+void apply_filter_matrix(FilterRgba& c, double m[3][3]) {
+  const double r = c.r, g = c.g, b = c.b;
+  c.r = clamp_channel(m[0][0] * r + m[0][1] * g + m[0][2] * b);
+  c.g = clamp_channel(m[1][0] * r + m[1][1] * g + m[1][2] * b);
+  c.b = clamp_channel(m[2][0] * r + m[2][1] * g + m[2][2] * b);
+}
+
+}  // namespace
+
+term::Color apply_color_filters(term::Color color, const std::vector<FilterFunction>& filters,
+                                term::Color backdrop, double opacity) {
+  if (color.v < 0) return color;
+  if (filters.empty() && opacity >= 1.0) return color;
+  FilterRgba c = filter_rgba(color);
+  for (const FilterFunction& f : filters) {
+    switch (f.kind) {
+      case FilterKind::Grayscale: {
+        const double a = clamp_unit(f.value);
+        const double l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        c.r = c.r + (l - c.r) * a;
+        c.g = c.g + (l - c.g) * a;
+        c.b = c.b + (l - c.b) * a;
+        break;
+      }
+      case FilterKind::Sepia: {
+        const double a = clamp_unit(f.value);
+        double m[3][3] = {{0.393 * a + (1.0 - a), 0.769 * a, 0.189 * a},
+                          {0.349 * a, 0.686 * a + (1.0 - a), 0.168 * a},
+                          {0.272 * a, 0.534 * a, 0.131 * a + (1.0 - a)}};
+        apply_filter_matrix(c, m);
+        break;
+      }
+      case FilterKind::Saturate: {
+        const double s = std::max(0.0, f.value);
+        double m[3][3] = {{0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s},
+                          {0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s},
+                          {0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s}};
+        apply_filter_matrix(c, m);
+        break;
+      }
+      case FilterKind::HueRotate: {
+        const double rad = f.value * 3.14159265358979323846 / 180.0;
+        const double cs = std::cos(rad), sn = std::sin(rad);
+        double m[3][3] = {{0.213 + cs * 0.787 - sn * 0.213, 0.715 - cs * 0.715 - sn * 0.715,
+                           0.072 - cs * 0.072 + sn * 0.928},
+                          {0.213 - cs * 0.213 + sn * 0.143, 0.715 + cs * 0.285 + sn * 0.140,
+                           0.072 - cs * 0.072 - sn * 0.283},
+                          {0.213 - cs * 0.213 - sn * 0.787, 0.715 - cs * 0.715 + sn * 0.715,
+                           0.072 + cs * 0.928 + sn * 0.072}};
+        apply_filter_matrix(c, m);
+        break;
+      }
+      case FilterKind::Invert: {
+        const double a = clamp_unit(f.value);
+        c.r = c.r + (255.0 - 2.0 * c.r) * a;
+        c.g = c.g + (255.0 - 2.0 * c.g) * a;
+        c.b = c.b + (255.0 - 2.0 * c.b) * a;
+        break;
+      }
+      case FilterKind::Opacity:
+        c.a *= clamp_unit(f.value);
+        break;
+      case FilterKind::Brightness: {
+        const double b = std::max(0.0, f.value);
+        c.r = clamp_channel(c.r * b);
+        c.g = clamp_channel(c.g * b);
+        c.b = clamp_channel(c.b * b);
+        break;
+      }
+      case FilterKind::Contrast: {
+        const double k = std::max(0.0, f.value);
+        c.r = clamp_channel((c.r - 127.5) * k + 127.5);
+        c.g = clamp_channel((c.g - 127.5) * k + 127.5);
+        c.b = clamp_channel((c.b - 127.5) * k + 127.5);
+        break;
+      }
+    }
+  }
+  c.a *= clamp_unit(opacity);
+  if (c.a <= 0.0) return term::Color{-1};
+  if (c.a < 1.0 && backdrop.v >= 0) {
+    const FilterRgba bg = filter_rgba(backdrop);
+    c.r = c.r * c.a + bg.r * (1.0 - c.a);
+    c.g = c.g * c.a + bg.g * (1.0 - c.a);
+    c.b = c.b * c.a + bg.b * (1.0 - c.a);
+  }
+  return term::Color{rgb_to_xterm(static_cast<int>(std::lround(clamp_channel(c.r))),
+                                  static_cast<int>(std::lround(clamp_channel(c.g))),
+                                  static_cast<int>(std::lround(clamp_channel(c.b))))};
+}
+
+std::string filter_functions_string(const std::vector<FilterFunction>& filters) {
+  if (filters.empty()) return "none";
+  std::string out;
+  for (const FilterFunction& f : filters) {
+    if (!out.empty()) out.push_back(' ');
+    const char* name = "grayscale";
+    switch (f.kind) {
+      case FilterKind::Grayscale: name = "grayscale"; break;
+      case FilterKind::Sepia: name = "sepia"; break;
+      case FilterKind::Saturate: name = "saturate"; break;
+      case FilterKind::HueRotate: name = "hue-rotate"; break;
+      case FilterKind::Invert: name = "invert"; break;
+      case FilterKind::Opacity: name = "opacity"; break;
+      case FilterKind::Brightness: name = "brightness"; break;
+      case FilterKind::Contrast: name = "contrast"; break;
+    }
+    char buf[64];
+    if (f.kind == FilterKind::HueRotate) {
+      std::snprintf(buf, sizeof(buf), "%s(%.6gdeg)", name, f.value);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%s(%.6g)", name, f.value);
+    }
+    out += buf;
+  }
+  return out;
 }
 
 bool parse_css_color(std::string_view text, term::Color& out) {
@@ -1117,6 +1254,29 @@ ComputedStyle root_style() {
   st.display = Display::Block;
   return st;
 }
+
+namespace detail {
+
+void finalize_style(ComputedStyle& st, const ComputedStyle& parent) {
+  st.eff_opacity = clamp_unit(parent.eff_opacity * clamp_unit(st.opacity));
+  st.eff_filters.clear();
+  st.eff_filters.reserve(st.filters.size() + parent.eff_filters.size());
+  st.eff_filters.insert(st.eff_filters.end(), st.filters.begin(), st.filters.end());
+  st.eff_filters.insert(st.eff_filters.end(), parent.eff_filters.begin(), parent.eff_filters.end());
+  st.paint_backdrop = parent.paint_bg;
+  st.paint_bg = parent.paint_bg;
+  if (st.own_bg && st.bg.v >= 0) {
+    st.paint_bg = apply_color_filters(st.bg, st.eff_filters, parent.paint_bg, st.eff_opacity);
+  }
+  double alpha = st.eff_opacity;
+  for (const FilterFunction& f : st.eff_filters) {
+    if (f.kind == FilterKind::Opacity) alpha *= clamp_unit(f.value);
+  }
+  st.dim = alpha < 0.5;
+  if (st.eff_opacity <= 0.0 || alpha <= 0.0) st.visible = false;
+}
+
+}  // namespace detail
 
 ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   ComputedStyle st;

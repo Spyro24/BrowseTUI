@@ -149,6 +149,15 @@ struct ObjectPosition {
   ObjectPositionAxis y{};
 };
 
+// One CSS filter function. Only deterministic colour-affecting functions are
+// represented; blur()/drop-shadow()/url() are accepted but have no effect.
+enum class FilterKind : uint8_t { Grayscale, Sepia, Saturate, HueRotate, Invert, Opacity, Brightness, Contrast };
+struct FilterFunction {
+  FilterKind kind = FilterKind::Grayscale;
+  double value = 1.0;
+  bool operator==(const FilterFunction&) const = default;
+};
+
 // The computed style of one element for the parts of CSS btui renders.
 struct ComputedStyle {
   enum class ContainerType : uint8_t { None, InlineSize, Size };
@@ -157,7 +166,13 @@ struct ComputedStyle {
   // display and visibility
   Display display = Display::Inline;
   bool visible = true;
-  bool dim = false;  // opacity < 0.5, grayscale filter
+  bool dim = false;  // effective opacity < 0.5
+  double opacity = 1.0;       // own opacity property (0..1)
+  double eff_opacity = 1.0;   // own and ancestor opacities multiplied
+  std::vector<FilterFunction> filters;      // own filter list
+  std::vector<FilterFunction> eff_filters;  // own filters then ancestor filters
+  term::Color paint_backdrop{-1};  // painted background behind this element
+  term::Color paint_bg{-1};        // painted background of this element
 
   // text
   bool bold = false;
@@ -460,6 +475,14 @@ inline long long xterm_color_error(int r, int g, int b, const XtermRgb& c) {
 
 // Nearest xterm-256 index for an RGB triple.
 int rgb_to_xterm(int r, int g, int b);
+
+// Applies CSS filter functions and an element opacity to a palette colour.
+// backdrop is the painted colour behind the element (-1 when unknown); when
+// known, partial alpha is composited against it.
+term::Color apply_color_filters(term::Color color, const std::vector<FilterFunction>& filters,
+                                term::Color backdrop, double opacity);
+// Canonical serialization of a filter function list (empty for none).
+std::string filter_functions_string(const std::vector<FilterFunction>& filters);
 
 // ---------------------------------------------------------------- selectors
 

@@ -3893,6 +3893,139 @@ int line_with(const RenderedPage& rp, std::string_view needle) {
   return -1;
 }
 
+void test_css_filter_opacity() {
+  // Parsing of filter and opacity.
+  {
+    const PageContent pc = parse_page("<!doctype html><div>x</div>", "text/html");
+    const Node* el = find_first(pc.doc.root.get(), "div");
+    CHECK(el != nullptr);
+    auto styled = [&](const std::string& css) {
+      ComputedStyle st = root_style();
+      StyleSheet sheet;
+      sheet.add_css(css);
+      if (el != nullptr) sheet.apply(*el, st);
+      return st;
+    };
+    const ComputedStyle f = styled(
+        "div { filter: brightness(50%) grayscale(20%) hue-rotate(0.25turn) sepia(0) invert(1) opacity(25%); }");
+    CHECK(f.filters.size() == 6);
+    if (f.filters.size() == 6) {
+      CHECK(f.filters[0].kind == FilterKind::Brightness && f.filters[0].value == 0.5);
+      CHECK(f.filters[1].kind == FilterKind::Grayscale && f.filters[1].value == 0.2);
+      CHECK(f.filters[2].kind == FilterKind::HueRotate && f.filters[2].value == 90.0);
+      CHECK(f.filters[3].kind == FilterKind::Sepia && f.filters[3].value == 0.0);
+      CHECK(f.filters[4].kind == FilterKind::Invert && f.filters[4].value == 1.0);
+      CHECK(f.filters[5].kind == FilterKind::Opacity && f.filters[5].value == 0.25);
+    }
+    CHECK(styled("div { filter: grayscale(2) saturate(-1) brightness(1.5) contrast(50%); }").filters.size() == 4);
+    CHECK(styled("div { filter: grayscale(2); }").filters[0].value == 1.0);
+    CHECK(styled("div { filter: saturate(-1); }").filters[0].value == 0.0);
+    CHECK(styled("div { filter: none; }").filters.empty());
+    // Unsupported value syntax keeps the previous declaration.
+    CHECK(styled("div { filter: invert(1); filter: blur(2px) drop-shadow(1px 2px red); }").filters.empty());
+    CHECK(styled("div { filter: invert(1); filter: bogus(2); }").filters.size() == 1);
+    CHECK(styled("div { filter: invert(1); filter: brightness(abc); }").filters.size() == 1);
+    CHECK(styled("div { filter: invert(1); filter: grayscale(1); filter: none; }").filters.empty());
+    const ComputedStyle o = styled("div { opacity: 25%; }");
+    CHECK(o.opacity == 0.25);
+    CHECK(styled("div { opacity: 3; }").opacity == 1.0);
+    CHECK(styled("div { opacity: -1; }").opacity == 0.0);
+    const ComputedStyle bad = styled("div { opacity: 0.4; opacity: nope; }");
+    CHECK(bad.opacity == 0.4);
+    EXPECT_STR(filter_functions_string(f.filters),
+               "brightness(0.5) grayscale(0.2) hue-rotate(90deg) sepia(0) invert(1) opacity(0.25)");
+    EXPECT_STR(filter_functions_string({}), "none");
+  }
+  // Direct colour math.
+  {
+    const btui::term::Color white{15};
+    const btui::term::Color red{xterm_rgb(255, 0, 0)};
+    const std::vector<FilterFunction> gray = {{FilterKind::Grayscale, 1.0}};
+    CHECK(apply_color_filters(red, gray, btui::term::Color{-1}, 1.0).v == xterm_rgb(54, 54, 54));
+    const std::vector<FilterFunction> inv = {{FilterKind::Invert, 1.0}};
+    CHECK(apply_color_filters(red, inv, btui::term::Color{-1}, 1.0).v == xterm_rgb(0, 255, 255));
+    const std::vector<FilterFunction> bright = {{FilterKind::Brightness, 0.5}};
+    CHECK(apply_color_filters(red, bright, btui::term::Color{-1}, 1.0).v == xterm_rgb(128, 0, 0));
+    const std::vector<FilterFunction> sepia = {{FilterKind::Sepia, 1.0}};
+    CHECK(apply_color_filters(red, sepia, btui::term::Color{-1}, 1.0).v == xterm_rgb(100, 89, 69));
+    const std::vector<FilterFunction> desat = {{FilterKind::Saturate, 0.0}};
+    CHECK(apply_color_filters(red, desat, btui::term::Color{-1}, 1.0).v == xterm_rgb(54, 54, 54));
+    const std::vector<FilterFunction> contrast = {{FilterKind::Contrast, 0.0}};
+    CHECK(apply_color_filters(red, contrast, btui::term::Color{-1}, 1.0).v == xterm_rgb(128, 128, 128));
+    const std::vector<FilterFunction> hop = {{FilterKind::Opacity, 0.5}};
+    CHECK(apply_color_filters(red, hop, white, 1.0).v == xterm_rgb(255, 128, 128));
+    CHECK(apply_color_filters(red, {}, white, 0.5).v == xterm_rgb(255, 128, 128));
+    CHECK(apply_color_filters(btui::term::Color{-1}, inv, white, 1.0).v == -1);
+  }
+  // Layout: filters and opacity transform text, backgrounds, borders and descendants.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"background-color:white\">"
+        "<p style=\"color:red; opacity:0.5\">half</p>"
+        "<p style=\"color:red; filter:grayscale(1)\">gray</p>"
+        "<p style=\"color:red; filter:invert(1) brightness(0.5)\">order</p>"
+        "<p style=\"color:red; background-color:red; opacity:0.5\">bg</p>"
+        "</body>", ps, 40);
+    const PageRun* half = find_run(rp, "half");
+    CHECK(half && half->style.fg.v == xterm_rgb(255, 128, 128));
+    CHECK(half && !half->style.dim);
+    const PageRun* gray = find_run(rp, "gray");
+    CHECK(gray && gray->style.fg.v == xterm_rgb(54, 54, 54));
+    const PageRun* order = find_run(rp, "order");
+    CHECK(order && order->style.fg.v == xterm_rgb(0, 128, 128));
+    const PageRun* bg = find_run(rp, "bg");
+    CHECK(bg && bg->style.fg.v == xterm_rgb(255, 128, 128));
+    CHECK(bg && bg->style.bg.v == xterm_rgb(255, 128, 128));
+  }
+  {
+    // Opacity and filters propagate from ancestors; zero opacity hides content.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"background-color:white\">"
+        "<div style=\"filter:grayscale(1)\"><span style=\"color:red\">inherited</span></div>"
+        "<div style=\"opacity:0.5\"><span style=\"color:red\">faded</span></div>"
+        "<div style=\"filter:opacity(0)\">gone</div>"
+        "</body>", ps, 40);
+    const PageRun* inherited = find_run(rp, "inherited");
+    CHECK(inherited && inherited->style.fg.v == xterm_rgb(54, 54, 54));
+    const PageRun* faded = find_run(rp, "faded");
+    CHECK(faded && faded->style.fg.v == xterm_rgb(255, 128, 128));
+    CHECK(find_run(rp, "gone") == nullptr);
+  }
+  {
+    // Border colours are filtered too.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"color:red; border:1px solid red; filter:invert(1)\">box</div></body>", ps, 20);
+    const PageRun* box = find_run(rp, "box");
+    CHECK(box && box->style.fg.v == xterm_rgb(0, 255, 255));
+    bool border_cyan = false;
+    for (const PageLine& l : rp.lines)
+      for (const PageRun& r : l.runs)
+        if (r.style.fg.v == xterm_rgb(0, 255, 255)) border_cyan = true;
+    CHECK(border_cyan);
+  }
+  {
+    // Image art receives filters: red/blue 4x2 PNG becomes cyan/yellow.
+    PageState ps;
+    const std::string html =
+        "<!doctype html><head><style>img { display:block; filter: invert(1); }</style></head>"
+        "<body><img src=\"data:image/png;base64," + std::string(kPng4x2B64) +
+        "\" width=\"4\" height=\"2\"></body>";
+    const PageContent pc = parse_page(html, "text/html; charset=utf-8");
+    const RenderedPage rp = layout_document(pc.doc, ps, "http://example.com/", 20, nullptr,
+                                            ImageCellPixels{1, 2});
+    bool cyan = false, yellow = false;
+    for (const PageLine& l : rp.lines)
+      for (const PageRun& r : l.runs) {
+        if (r.style.fg.v == xterm_rgb(0, 255, 255) && r.style.bg.v == xterm_rgb(0, 255, 255)) cyan = true;
+        if (r.style.fg.v == xterm_rgb(255, 255, 0) && r.style.bg.v == xterm_rgb(255, 255, 0)) yellow = true;
+      }
+    CHECK(cyan && yellow);
+  }
+}
+
 void test_css_selectors_advanced() {
   PageState ps;
   const RenderedPage rp = layout_css(R"HTML(<!doctype html><html><head><style>
@@ -6481,6 +6614,7 @@ int main() {
   test_css_object_fit_position();
   test_fuzz();
   test_css_selectors_advanced();
+  test_css_filter_opacity();
   test_css_layout_flex_grid();
   test_css_boxes_text_visual();
   test_css_pseudo_lists_forms();

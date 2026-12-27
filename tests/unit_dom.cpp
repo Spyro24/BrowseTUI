@@ -434,6 +434,25 @@ int main() {
     const std::string* v = el ? el->attr("data-obj") : nullptr;
     CHECK(v && *v == "contain|right 10px bottom 20px|contain|right 10px bottom 20px");
   }
+  {
+    // getComputedStyle exposes opacity and filter lists.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "#fx { filter: brightness(0.5) grayscale(50%); opacity: 0.25; }"
+        "#plain { }"
+        "</style></head><body><div id='fx'>x</div><div id='plain'>y</div><script>"
+        "var e=document.getElementById('fx'), c=getComputedStyle(e);"
+        "e.setAttribute('data-fx', c.opacity+'|'+c.filter+'|'+c.getPropertyValue('opacity')+'|'+c.getPropertyValue('filter'));"
+        "var p=document.getElementById('plain'), cp=getComputedStyle(p);"
+        "p.setAttribute('data-plain', cp.opacity+'|'+cp.filter);"
+        "</script></body></html>", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "fx");
+    const std::string* v = el ? el->attr("data-fx") : nullptr;
+    CHECK(v && *v == "0.25|brightness(0.5) grayscale(0.5)|0.25|brightness(0.5) grayscale(0.5)");
+    auto* el2 = by_id(sp->document()->root.get(), "plain");
+    const std::string* v2 = el2 ? el2->attr("data-plain") : nullptr;
+    CHECK(v2 && *v2 == "1|none");
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

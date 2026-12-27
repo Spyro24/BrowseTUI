@@ -70,12 +70,12 @@ Missing or not honoured:
 - `border-radius` (all corners and elliptical radii) parsed but ignored: no rounded drawing in cell art.
 - `box-shadow`, `text-shadow` ignored.
 - `background`: only the first layer is used; multiple layers, gradients, `image-set()`, and repeat/position/size per layer are ignored. `background-clip`, `background-origin`, `background-attachment`, `background-blend-mode` ignored. `background-repeat` collapses `space`/`round`/`repeat-x/y` to tiled/not-tiled. Background painting is coloured character art, not pixel-accurate.
-- `filter`: only `grayscale()` maps to dim; missing `blur()`, `brightness()`, `contrast()`, `drop-shadow()`, `hue-rotate()`, `invert()`, `opacity()`, `saturate()`, `sepia()`, `url()`, and filter lists. `backdrop-filter` not supported.
+- `filter`: colour functions (`grayscale()`, `sepia()`, `saturate()`, `hue-rotate()`, `invert()`, `opacity()`, `brightness()`, `contrast()`) in lists are applied as colour matrices/transforms and inherit through descendants; `blur()`, `drop-shadow()` and `url()` are accepted but not rendered. `backdrop-filter` not supported; nested opacity/filter groups and default terminal colours are approximate.
 - `mix-blend-mode`, `isolation` ignored.
 - `mask` / `mask-image`: only a single `url()` rendered as monochrome braille; `mask-repeat`, `mask-position`, `mask-size`, `mask-mode`, `mask-composite`, `mask-origin`, `mask-clip` ignored; no gradient masks or multiple mask layers.
 - `clip-path`: only `inset()` and legacy `rect()` hiding; missing `circle()`, `ellipse()`, `polygon()`, `path()`, `xywh()`, `shape()`, `url()`, margin-box keywords. `clip-rule` missing.
 - `outline`: drawn as a box; `outline-style` variants are not rendered differently and `outline-offset` has limited effect; `outline-color: auto`/invert not modelled.
-- `opacity`: boolean dim below 0.5 and invisible at 0; no per-cell alpha blending/compositing.
+- `opacity`: effective opacity multiplies through ancestors and blends foreground/background/border/image colours against the nearest known painted backdrop; nested groups and default terminal colours are approximate, and fully transparent content is hidden.
 - `z-index` orders overlay layers (positioned/float boxes) within their BFC, but there are no full stacking contexts, nested-context paint order, or `isolation` interaction.
 - `object-fit` and `object-position` apply to `<img>` and `<video>` poster character art; inline SVG and other replaced elements do not use them yet.
 - `aspect-ratio` supported for basic boxes but not as a general replaced-element constraint.
@@ -130,5 +130,5 @@ Missing or not honoured:
 ## Non-CSS gaps that affect CSS fidelity
 
 - No real font stack, glyph metrics, or font loading: sizing/spacing for `ch`/`ex`/`cap`/`lh`, `line-height`, bold/italic synthesis is approximate.
-- Cell-grid rendering limits sub-cell positioning, sub-cell borders, fractional transforms, gradients, shadows, radius, and opacity blending.
+- Cell-grid rendering limits sub-cell positioning, sub-cell borders, fractional transforms, gradients, shadows, radius, and approximate opacity/group blending.
 - Scrolling is a whole-page line offset, so fixed/sticky/scroll-snap/anchor behaviour cannot match a scrolling viewport.
