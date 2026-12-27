@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <map>
 #include <memory>
+#include <regex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -1892,6 +1893,73 @@ struct CssParser {
     sheet.register_counter_style(std::move(cs));
   }
 
+  std::string_view document_url() const {
+    return !media.document_url.empty() ? std::string_view(media.document_url) : std::string_view(base_url);
+  }
+
+  bool document_predicate_matches(std::string_view pred) {
+    pred = trim_sv(pred);
+    if (pred.empty() || pred.back() != ')') return false;
+    const size_t lp = pred.find('(');
+    if (lp == std::string_view::npos) return false;
+    const std::string fn = lower_str(trim_sv(pred.substr(0, lp)));
+    const std::string_view arg = trim_sv(pred.substr(lp + 1, pred.size() - lp - 2));
+    const std::string doc(document_url());
+    if (fn == "url") {
+      std::string want;
+      if (!arg.empty() && (arg.front() == '"' || arg.front() == '\'')) {
+        if (!parse_css_symbol_token(arg, false, want)) return false;
+      } else {
+        want = std::string(arg);
+        if (want.empty()) return false;
+      }
+      return !doc.empty() && doc == want;
+    }
+    if (fn == "media-document") {
+      std::string s;
+      if (!arg.empty() && (arg.front() == '"' || arg.front() == '\'')) {
+        if (!parse_css_symbol_token(arg, false, s)) return false;
+      } else {
+        s = std::string(arg);
+      }
+      const std::string lo = lower_str(s);
+      if (lo == "all") return true;
+      if (lo == "video" || lo == "audio" || lo == "image") return false;
+      return media_query_matches(s, media);
+    }
+    std::string s;
+    if (!parse_css_symbol_token(arg, false, s)) return false;
+    if (fn == "url-prefix") return !doc.empty() && doc.rfind(s, 0) == 0;
+    if (fn == "domain") {
+      const std::string dom = lower_str(s);
+      if (dom.empty() || dom.front() == '.') return false;
+      auto u = btui::net::parse_url(doc);
+      if (!u) return false;
+      const std::string host = lower_str(u->host);
+      if (host == dom) return true;
+      return host.size() > dom.size() && host.compare(host.size() - dom.size(), dom.size(), dom) == 0 &&
+             host[host.size() - dom.size() - 1] == '.';
+    }
+    if (fn == "regexp") {
+      if (doc.empty()) return false;
+      try {
+        const std::regex re(s, std::regex::ECMAScript);
+        return std::regex_search(doc, re);
+      } catch (const std::regex_error&) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  bool document_rule_matches(std::string_view rest) {
+    for (const std::string_view part : split_top_level(rest, ',')) {
+      const std::string_view pred = trim_sv(part);
+      if (!pred.empty() && document_predicate_matches(pred)) return true;
+    }
+    return false;
+  }
+
   void handle_rule(std::string_view prelude, std::string_view block, LayerCtx& ctx,
                    const std::vector<ComplexSelector>& parent_selectors, PseudoElement parent_pseudo,
                    int& order_counter, int depth) {
@@ -2058,8 +2126,13 @@ struct CssParser {
         sheet.register_keyframes(std::move(ruleset));
         return;
       }
-      if (lo == "starting-style" || lo == "document" || lo == "-moz-document") {
+      if (lo == "starting-style") {
         parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);
+        return;
+      }
+      if (lo == "document" || lo == "-moz-document") {
+        if (document_rule_matches(rest))
+          parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);
         return;
       }
       // @font-face, @page, @property, @counter-style, @font-feature-values, ... ignored.
@@ -2277,6 +2350,8 @@ void collect_style_sheets(const Document& doc, StyleSheet& sheet) {
 void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaContext& media,
                           const std::string& base_url, const std::map<std::string, std::string>* external) {
   const std::string base = document_base_url(doc, base_url);
+  MediaContext effective = media;
+  if (effective.document_url.empty()) effective.document_url = base_url;
   walk_elements(doc.root.get(), [&](const Node& el) {
     if (el.ns != Namespace::Html) return;
     const std::string tag = lower_str(el.name);
@@ -2284,23 +2359,23 @@ void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaCon
       const std::string* href = el.attr("href");
       if (href == nullptr || trim_sv(*href).empty()) return;
       const std::string* m = el.attr("media");
-      if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, media)) return;
+      if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, effective)) return;
       if (external == nullptr) return;
       const std::string url = resolve_ref(base, *href);
       // Apply every matching <link> in document order, even when two links
       // share an href, so later rules win the cascade as in a browser.
       const auto it = external->find(url);
       if (it == external->end()) return;
-      CssParser parser(sheet, media, url, external, 0, nullptr);
+      CssParser parser(sheet, effective, url, external, 0, nullptr);
       parser.parse_stylesheet(it->second);
       return;
     }
     if (tag == "style" && !el.has_attr("disabled")) {
       const std::string* m = el.attr("media");
-      if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, media)) return;
+      if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, effective)) return;
       const std::string css = css_text_of(&el);
       if (trim_sv(css).empty()) return;
-      CssParser parser(sheet, media, base, external, 0, nullptr);
+      CssParser parser(sheet, effective, base, external, 0, nullptr);
       parser.parse_stylesheet(css);
     }
   });

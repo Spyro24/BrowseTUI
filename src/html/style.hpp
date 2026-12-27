@@ -640,6 +640,9 @@ struct MediaContext {
   bool prefers_contrast_more = false;
   bool monochrome = false;
   int color_bits = 8;
+  // URL of the document being styled (used by @document predicates); when
+  // empty, parsers fall back to the stylesheet base URL.
+  std::string document_url;
 };
 
 // Dynamic element state used by pseudo-classes while matching selectors.

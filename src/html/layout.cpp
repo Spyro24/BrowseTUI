@@ -931,6 +931,7 @@ class Engine {
     media_ = MediaContext{};
     media_.viewport_w_px = width_ * 8;
     media_.viewport_h_px = viewport_rows_ * 16;
+    media_.document_url = base_url_;
     apply_base_element(doc_.root.get(), 0);
     const std::string base = base_ok_ ? base_obj_.serialize(false) : base_url_;
     collect_style_sheets(doc_, sheet_, media_, base, stylesheets_);

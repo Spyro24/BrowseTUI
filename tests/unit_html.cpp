@@ -4017,6 +4017,79 @@ void test_css_namespace() {
   }
 }
 
+void test_css_document_rule() {
+  const PageContent pc = parse_page("<!doctype html><html><body><p>x</p></body></html>", "text/html");
+  const Node* p = find_any(pc.doc.root.get(), "p");
+  CHECK(p != nullptr);
+  if (!p) return;
+  const int RED = xterm_rgb(255, 0, 0);
+  const int BLUE = xterm_rgb(0, 0, 255);
+  auto fg = [&](const Node& el, std::string_view css, const std::string& url) -> int {
+    StyleSheet sheet;
+    MediaContext media;
+    media.document_url = url;
+    sheet.add_css(css, media, "http://styles.test/sheet.css", nullptr);
+    ComputedStyle st = root_style();
+    sheet.apply(el, st);
+    return st.fg.v;
+  };
+
+  // url() matches the document URL exactly; url-prefix() matches prefixes.
+  CHECK(fg(*p, "@document url(\"https://example.com/page\") { p { color: #ff0000 } }", "https://example.com/page") == RED);
+  CHECK(fg(*p, "@document url(\"https://example.com/other\") { p { color: #ff0000 } }", "https://example.com/page") == -1);
+  CHECK(fg(*p, "@document url(\"https://example.com/\") { p { color: #ff0000 } }", "https://example.com/page") == -1);
+  CHECK(fg(*p, "@document url(https://example.com/page) { p { color: #ff0000 } }", "https://example.com/page") == RED);
+  CHECK(fg(*p, "@document url-prefix(\"https://example.com/\") { p { color: #ff0000 } }", "https://example.com/page") == RED);
+  CHECK(fg(*p, "@document url-prefix(\"https://other.com/\") { p { color: #ff0000 } }", "https://example.com/page") == -1);
+
+  // domain() matches the host and its subdomains, not arbitrary suffixes.
+  CHECK(fg(*p, "@document domain(\"example.com\") { p { color: #ff0000 } }", "https://example.com/page") == RED);
+  CHECK(fg(*p, "@document domain(\"example.com\") { p { color: #ff0000 } }", "https://www.example.com/page") == RED);
+  CHECK(fg(*p, "@document domain(\"example.com\") { p { color: #ff0000 } }", "https://notexample.com/page") == -1);
+  CHECK(fg(*p, "@document domain(\"other.com\") { p { color: #ff0000 } }", "https://example.com/page") == -1);
+
+  // regexp() searches the document URL; invalid patterns never match.
+  CHECK(fg(*p, "@document regexp(\"^https://[^/]+\\.example\\.com/\") { p { color: #ff0000 } }", "https://docs.example.com/x") == RED);
+  CHECK(fg(*p, "@document regexp(\"^https://docs\\.example\\.com/\") { p { color: #ff0000 } }", "https://www.example.com/x") == -1);
+  CHECK(fg(*p, "@document regexp(\"(\") { p { color: #ff0000 } }", "https://example.com/") == -1);
+
+  // Predicate lists are OR-ed.
+  CHECK(fg(*p, "@document url(\"https://other/\"), domain(\"example.com\") { p { color: #ff0000 } }", "https://example.com/") == RED);
+  CHECK(fg(*p, "@document url(\"https://other/\"), domain(\"other.com\") { p { color: #ff0000 } }", "https://example.com/") == -1);
+
+  // media-document() predicates, case-insensitive names, and invalid rules.
+  CHECK(fg(*p, "@document media-document(all) { p { color: #ff0000 } }", "https://example.com/") == RED);
+  CHECK(fg(*p, "@document media-document(print) { p { color: #ff0000 } }", "https://example.com/") == -1);
+  CHECK(fg(*p, "@DOCUMENT URL(\"https://example.com/\") { p { color: #ff0000 } }", "https://example.com/") == RED);
+  CHECK(fg(*p, "@document { p { color: #ff0000 } }", "https://example.com/") == -1);
+  CHECK(fg(*p, "@document foo(\"x\") { p { color: #ff0000 } }", "https://example.com/") == -1);
+  CHECK(fg(*p, "@document url(\"https://example.com/\") { p { color: #ff0000 } }", "") == -1);
+  CHECK(fg(*p, "@document domain(\"example.com\") { @media screen { p { color: #0000ff } } }", "https://example.com/") == BLUE);
+
+  // With no MediaContext document URL, the stylesheet base URL is used.
+  {
+    StyleSheet sheet;
+    sheet.add_css("@document url(\"https://example.com/\") { p { color: #ff0000 } }", MediaContext{},
+                  "https://example.com/", nullptr);
+    ComputedStyle st = root_style();
+    sheet.apply(*p, st);
+    CHECK(st.fg.v == RED);
+  }
+
+  // Layout passes the actual document URL to the stylesheet parser.
+  {
+    PageState ps;
+    const RenderedPage r = layout_css(
+        "<!doctype html><head><style>"
+        "@document domain(\"e\") { p { color: #ff0000 } }"
+        "@document domain(\"other\") { p { color: #0000ff } }"
+        "</style></head><body><p>x</p></body>",
+        ps, 40);
+    const PageRun* run = find_run(r, "x");
+    CHECK(run != nullptr && run->style.fg.v == RED);
+  }
+}
+
 void test_css_symbols_function() {
   const std::map<std::string, CounterStyle> no_custom;
   {
@@ -6950,6 +7023,7 @@ int main() {
   test_fuzz();
   test_css_selectors_advanced();
   test_css_namespace();
+  test_css_document_rule();
   test_css_symbols_function();
   test_css_counter_style();
   test_css_filter_opacity();

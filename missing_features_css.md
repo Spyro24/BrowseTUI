@@ -22,7 +22,7 @@ spec behaviour.
 | `@view-transition`, `@position-try` | not parsed |
 | `@charset` / stylesheet encoding | not handled; stylesheets are assumed UTF-8 with no `@charset` decoding |
 | `@keyframes` | keyframe blocks are parsed and stored (from/to/percentage selectors, comma lists, !important ignored, last definition wins, grouped inside matching at-rules); keyframes are not yet evaluated at runtime |
-| `@document` / `-moz-document` | unwrapped without evaluating URL predicates |
+| `@document` / `-moz-document` | implemented: `url()` (exact match), `url-prefix()`, `domain()` (host and subdomains), `regexp()` (ECMAScript regex over the document URL, invalid patterns ignored) and `media-document()` (all/video/audio/image or media query); comma-separated predicate lists are OR-ed and matching rules are parsed in place |
 | `@supports` | supports `not`/`and`/`or`, declaration tests, `selector()`, and rejects `font-tech()`/`font-format()`; no general function/value grammar support |
 | `@media` | see Media queries |
 | `@layer`, `@import` (layer/supports/media), `@media` | implemented |
