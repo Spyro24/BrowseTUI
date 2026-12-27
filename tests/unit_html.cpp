@@ -4495,6 +4495,12 @@ void test_css_and_image_regressions() {
           xterm_rgb(0, 0, 255));
     CHECK(p_color("<!doctype html><head><style>@supports (display:block){@property --tone { syntax:'<color>'; inherits:true; initial-value:#00ff00; }}</style>"
                   "</head><body><span style='color:var(--tone)'>c</span></body>") == xterm_rgb(0, 255, 0));
+    CHECK(p_color("<!doctype html><head><style>@scope (.root){span{color:red}}</style></head>"
+                  "<body><span>o</span><div class='root'><span>c</span></div></body>") == xterm_rgb(255, 0, 0));
+    CHECK(p_color("<!doctype html><head><style>@scope (.root) to (.limit){span{color:red}}</style></head>"
+                  "<body><div class='root'><span>c</span><div class='limit'><span>l</span></div></div></body>") == xterm_rgb(255, 0, 0));
+    CHECK(p_color("<!doctype html><head><style>@scope (.root){:scope > p{color:red}}</style></head>"
+                  "<body><div class='root'><p>c</p><div><p>c</p></div></div></body>") == xterm_rgb(255, 0, 0));
     PageState ps_pr;
     const RenderedPage pr = layout_css(
         "<!doctype html><head><style>@layer a { p::before { content:\"A\"; color:#ff0000; } } "

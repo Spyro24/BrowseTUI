@@ -468,6 +468,10 @@ struct StyleRule {
   uint32_t order = 0;
   int layer = -1;  // -1 = unlayered
   PseudoElement pseudo = PseudoElement::None;
+  std::shared_ptr<SelectorList> scope_start;
+  std::shared_ptr<SelectorList> scope_end;
+  std::shared_ptr<SelectorList> outer_scope_start;
+  std::shared_ptr<SelectorList> outer_scope_end;
 };
 
 // The conditional environment used while parsing/collecting stylesheets.

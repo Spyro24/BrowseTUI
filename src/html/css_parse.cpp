@@ -863,6 +863,8 @@ struct CssParser {
   std::set<std::string>* seen;
   int initial_layer = -2;  // -2 = none; otherwise layer id for @import layer(...)
   int initial_layer_order = 0;
+  std::shared_ptr<SelectorList> current_scope_start;
+  std::shared_ptr<SelectorList> current_scope_end;
 
   struct LayerCtx {
     int id = -1;  // -1 unlayered, >= 0 layer id
@@ -1065,6 +1067,24 @@ struct CssParser {
           parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);
         return;
       }
+      if (lo == "scope") {
+        std::string_view start_text = rest, end_text;
+        if (!rest.empty() && rest.front() == '(') {
+          int d = 0; size_t close = 0;
+          for (; close < rest.size(); ++close) { if (rest[close]=='(') ++d; else if (rest[close]==')') { --d; if (d==0) break; } }
+          if (close < rest.size()) {
+            start_text = trim_sv(rest.substr(1, close-1));
+            std::string_view tail = trim_sv(rest.substr(close+1));
+            if (tail.substr(0,2) == "to") { tail = trim_sv(tail.substr(2)); if (tail.size()>=2 && tail.front()=='(' && tail.back()==')') end_text=tail.substr(1,tail.size()-2); }
+          }
+        }
+        auto prior_start=current_scope_start; auto prior_end=current_scope_end;
+        if (!start_text.empty()) { SelectorList sl; if (parse_selector_list(start_text,false,false,sl)) current_scope_start=std::make_shared<SelectorList>(std::move(sl)); }
+        if (!end_text.empty()) { SelectorList sl; if (parse_selector_list(end_text,false,false,sl)) current_scope_end=std::make_shared<SelectorList>(std::move(sl)); else current_scope_end.reset(); }
+        parse_block(block,ctx,parent_selectors,parent_pseudo,order_counter,depth+1);
+        current_scope_start=std::move(prior_start); current_scope_end=std::move(prior_end);
+        return;
+      }
       if (lo == "layer") {
         if (rest.empty()) {
           const int lid = sheet.anonymous_layer();
@@ -1109,7 +1129,7 @@ struct CssParser {
         if (!kname.empty()) sheet.register_keyframes(kname);
         return;
       }
-      if (lo == "scope" || lo == "starting-style" || lo == "document" || lo == "-moz-document") {
+      if (lo == "starting-style" || lo == "document" || lo == "-moz-document") {
         parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);
         return;
       }
@@ -1231,6 +1251,8 @@ struct CssParser {
     for (auto& g : groups) {
       StyleRule rule;
       rule.pseudo = static_cast<PseudoElement>(g.first);
+      rule.scope_start = current_scope_start;
+      rule.scope_end = current_scope_end;
       rule.declarations = decls;
       rule.order = rule_order;
       rule.layer = ctx.id >= 0 ? ctx.id : -1;

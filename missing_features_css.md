@@ -17,7 +17,7 @@ spec behaviour.
 | `@font-feature-values`, `@font-palette-values` | ignored |
 | `@namespace` | not parsed (namespace prefixes in selectors are not resolved) |
 | `@container` | skipped entirely (no container queries, no container query units or `style()`) |
-| `@scope` | parsed by unwrapping; scope start/end limits are not enforced, so scoped rules leak document-wide |
+| `@scope` | start selectors, optional end limits, nested grouped blocks, and scoped `:scope` matching are enforced; cascade scope proximity and nested-root-relative starts are partial |
 | `@starting-style` | parsed by unwrapping; treated as normal style rules instead of pre-transition state |
 | `@view-transition`, `@position-try` | not parsed |
 | `@charset` / stylesheet encoding | not handled; stylesheets are assumed UTF-8 with no `@charset` decoding |
@@ -42,7 +42,7 @@ Missing or not honoured:
 - `:host`, `:host()`, `:host-context()`, `::slotted()`, `::part()`, `:state()`, `:blank`, `:local-link`, `:target-within`, `:active-view-transition`, `:has-slotted`.
 - Pseudo-elements only partially rendered: `::first-line`, `::first-letter`, `::placeholder`, `::before`, `::after`, `::marker`, and `::file-selector-button` are applied; `::selection` and `::backdrop` are parsed but not rendered. File inputs show a styled button and a plain “No file selected” label; choosing files is not supported.
 - `:nth-col()`, `:nth-last-col()`.
-- `@scope` proximity and `:scope` semantics beyond the root element.
+- `@scope` proximity ordering and complex nested-root-relative start selectors remain incomplete.
 - Selector nesting inside `:is()`/`:where()` with relative selectors is limited to the supported subset.
 
 ## Cascade, inheritance, CSSOM values

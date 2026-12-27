@@ -120,7 +120,7 @@ bool parse_an_plus_b(std::string_view text, int& a, int& b);
 bool parse_selector_list(std::string_view text, bool allow_relative, bool forgiving, SelectorList& out);
 uint32_t specificity_of(const ComplexSelector& sel);
 bool matches_selector_list(const SelectorList& list, const Node& el, const MatchState& state);
-bool matches_complex(const ComplexSelector& sel, const Node& el, const MatchState& state);
+bool matches_complex(const ComplexSelector& sel, const Node& el, const MatchState& state, const Node* scope = nullptr);
 
 // ------------------------------------------------------------------ supports
 

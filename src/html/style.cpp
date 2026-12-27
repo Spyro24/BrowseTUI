@@ -832,7 +832,24 @@ void StyleSheet::matching_rules(const Node& element, const MatchState& state, Ps
       if (entry.rule >= rules_.size()) continue;
       const StyleRule& rule = rules_[entry.rule];
       if (rule.pseudo != target || entry.sel >= rule.selectors.size()) continue;
-      if (!matches_complex(rule.selectors[entry.sel], element, state)) continue;
+      const Node* scope_root = nullptr;
+      if (rule.scope_start) {
+        for (const Node* n = &element; n != nullptr; n = n->parent) {
+          bool root_match = false;
+          for (const ComplexSelector& ss : rule.scope_start->selectors) if (matches_complex(ss, *n, state, n)) { root_match = true; break; }
+          if (root_match) { scope_root = n; break; }
+        }
+        if (scope_root == nullptr) continue;
+        if (rule.scope_end) {
+          bool cut = false;
+          for (const Node* n = &element; n != nullptr; n = n->parent) {
+            if (n != scope_root) for (const ComplexSelector& ss : rule.scope_end->selectors) if (matches_complex(ss, *n, state, scope_root)) { cut = true; break; }
+            if (cut || n == scope_root) break;
+          }
+          if (cut) continue;
+        }
+      }
+      if (!matches_complex(rule.selectors[entry.sel], element, state, scope_root)) continue;
       const uint32_t sp = entry.sel < rule.specificity.size() ? rule.specificity[entry.sel] : 0;
       bool seen = false;
       for (auto& hit : out) {

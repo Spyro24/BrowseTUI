@@ -1048,8 +1048,8 @@ bool matches_selector_list(const SelectorList& list, const Node& el, const Match
   return matches_selector_list_internal(list, el, state, nullptr);
 }
 
-bool matches_complex(const ComplexSelector& sel, const Node& el, const MatchState& state) {
-  return matches_complex_impl(sel, el, state, nullptr, nullptr);
+bool matches_complex(const ComplexSelector& sel, const Node& el, const MatchState& state, const Node* scope) {
+  return matches_complex_impl(sel, el, state, scope, nullptr);
 }
 
 bool parse_selector_list(std::string_view text, bool allow_relative, bool forgiving, SelectorList& out) {
