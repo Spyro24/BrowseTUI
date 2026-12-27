@@ -70,6 +70,57 @@ std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const 
 
 int main() {
   {
+    auto sp = make_session("<!doctype html><html><head><style>"
+        "@import 'inc.css' screen;"
+        "@namespace svg 'http://www.w3.org/2000/svg';"
+        ".x { color: red; }"
+        "@media screen { .y { color: blue; } }"
+        "@supports (display: flex) { .z { display: flex; } }"
+        "@keyframes pulse { from { opacity: 0; } to { opacity: 1; } }"
+        "@font-face { font-family: demo; src: url(demo.woff); }"
+        "@property --tone { syntax: '<color>'; inherits: true; initial-value: red; }"
+        "@container card (min-width: 400px) { .c { color: green; } }"
+        "@scope (.root) to (.limit) { .s { color: black; } }"
+        "@layer theme { .l { color: white; } }"
+        "@page :first { margin: 1cm; }"
+        "@counter-style thumbs { system: cyclic; symbols: 'x'; suffix: ' '; }"
+        "</style></head><body><script>"
+        "var sh=document.styleSheets[0], a=sh.cssRules;"
+        "var im=a.item(0), ns=a.item(1), r=a.item(2), m=a.item(3), su=a.item(4), k=a.item(5), f=a.item(6), p=a.item(7), c=a.item(8), sc=a.item(9), ly=a.item(10), pg=a.item(11), cs=a.item(12);"
+        "var ok=a instanceof CSSRuleList && a[2]===r && a.item(999)===null && document.styleSheets instanceof StyleSheetList && document.styleSheets.item(0)===sh && document.styleSheets.item(999)===null;"
+        "ok=ok && im instanceof CSSImportRule && ns instanceof CSSNamespaceRule && r instanceof CSSStyleRule && m instanceof CSSMediaRule && su instanceof CSSSupportsRule;"
+        "ok=ok && k instanceof CSSKeyframesRule && f instanceof CSSFontFaceRule && p instanceof CSSPropertyRule && c instanceof CSSContainerRule && sc instanceof CSSScopeRule && ly instanceof CSSLayerBlockRule && pg instanceof CSSPageRule && cs instanceof CSSCounterStyleRule;"
+        "ok=ok && r instanceof CSSRule && m instanceof CSSRule && k instanceof CSSRule && c instanceof CSSRule;"
+        "ok=ok && CSSRule.STYLE_RULE===1 && CSSRule.IMPORT_RULE===3 && CSSRule.MEDIA_RULE===4 && CSSRule.FONT_FACE_RULE===5 && CSSRule.PAGE_RULE===6 && CSSRule.KEYFRAMES_RULE===7 && CSSRule.KEYFRAME_RULE===8 && CSSRule.NAMESPACE_RULE===10 && CSSRule.COUNTER_STYLE_RULE===11 && CSSRule.SUPPORTS_RULE===12 && CSSRule.DOCUMENT_RULE===13;"
+        "ok=ok && CSSRule.prototype.MEDIA_RULE===4 && r.STYLE_RULE===1 && r.type===CSSRule.STYLE_RULE;"
+        "ok=ok && r.parentStyleSheet===sh && m.parentRule===null && m.cssRules[0].parentRule===m && m.cssRules[0].parentStyleSheet===sh;"
+        "ok=ok && im.href==='inc.css' && im.media.mediaText==='screen' && im.styleSheet===null;"
+        "ok=ok && ns.prefix==='svg' && ns.namespaceURI==='http://www.w3.org/2000/svg';"
+        "ok=ok && m.media.mediaText==='screen' && m.media.length===1 && m.media.item(0)==='screen' && m.conditionText==='screen';"
+        "ok=ok && c.containerName==='card' && c.containerQuery==='(min-width: 400px)' && sc.start==='.root' && sc.end==='.limit' && ly.name==='theme';"
+        "ok=ok && p.name==='--tone' && p.syntax==='<color>' && p.inherits===true && p.initialValue==='red' && p.cssText.indexOf('inherits: true')>=0;"
+        "ok=ok && pg.selectorText===':first' && pg.style instanceof CSSStyleDeclaration && pg.style.margin==='1cm';"
+        "pg.style.margin='2cm'; pg.selectorText=':left';"
+        "ok=ok && cs.name==='thumbs' && cs.cssText.indexOf('system: cyclic')>=0;"
+        "ok=ok && k.name==='pulse' && k.cssRules instanceof CSSRuleList;"
+        "var frame=k.findRule('from'); ok=ok && frame instanceof CSSKeyframeRule && frame.keyText==='from' && frame.parentRule===k && frame.parentStyleSheet===sh && frame.style instanceof CSSStyleDeclaration;"
+        "frame.style.opacity='0.25'; frame.keyText='0%';"
+        "k.appendRule('50% { opacity: .5; }'); ok=ok && k.cssRules.length===3 && !!k.findRule('50%'); k.deleteRule('50%');"
+        "f.style.fontFamily='other'; ok=ok && f.style instanceof CSSStyleDeclaration && f.style.getPropertyValue('font-family')==='other';"
+        "var k2=document.styleSheets[0].cssRules.item(5), f0=k2.findRule('0%');"
+        "ok=ok && !!f0 && f0.style.opacity==='0.25';"
+        "document.body.setAttribute('data-hierarchy',String(ok)+':'+k.cssRules.length+':'+p.name+':'+m.conditionText+':'+f0.keyText);"
+        "</script></body></html>", "https://example.test/");
+    auto* body = find_tag(sp->document()->root.get(), "body");
+    const std::string* v = body ? body->attr("data-hierarchy") : nullptr;
+    CHECK(v && *v == "true:2:--tone:screen:0%");
+    auto* style = find_tag(sp->document()->root.get(), "style");
+    CHECK(style && text_of(style).find("font-family: other") != std::string::npos);
+    CHECK(style && text_of(style).find("50%") == std::string::npos);
+    CHECK(style && text_of(style).find("0% {opacity: 0.25;}") != std::string::npos);
+    CHECK(style && text_of(style).find("@page :left {margin: 2cm;}") != std::string::npos);
+  }
+  {
     auto sp = make_session("<!doctype html><html><head><style>.target { color: black; } @media (min-width: 700px) { .inside { color: black; } }</style></head><body><div class='target' id='live'></div><div class='inside' id='inside'></div><script>"
         "var sh=document.styleSheets[0], r=sh.cssRules[0], s=r.style; s.backgroundColor='red'; s.setProperty('color','blue','important');"
         "var a=String(s instanceof CSSStyleDeclaration)+':'+s.getPropertyPriority('color')+':'+s.length+':'+r.cssText;"
