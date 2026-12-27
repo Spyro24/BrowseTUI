@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1447,6 +1448,33 @@ bool parse_animation_range_token(std::string_view token, std::string& out) {
   if (is_range_name(p0) && eval_length_px(parts[1], 16.0, 100.0, 640, 384).has_value()) {
     out = std::string(t);
     return true;
+  }
+  return false;
+}
+
+bool property_value_accepts_syntax(std::string_view syntax, std::string_view value) {
+  syntax = trim_sv(syntax);
+  if (syntax == "*") return true;
+  const auto alternatives = split_top_level(syntax, '|');
+  for (auto alt : alternatives) {
+    alt = trim_sv(alt);
+    const auto list = split_top_level_ws(alt);
+    bool good = !list.empty();
+    for (auto type : list) {
+      const std::string t(trim_sv(type));
+      double d = 0;
+      if (t == "<color>") { double r=0,g=0,b=0,a=1; good = good && parse_color_rgb(value,r,g,b,a); }
+      else if (t == "<number>" || t == "<integer>") { const std::string number(trim_sv(value)); char* end=nullptr; d = std::strtod(number.c_str(), &end); good = good && end != number.c_str() && *end == '\0' && (t != "<integer>" || std::floor(d)==d); }
+      else if (t == "<length>" || t == "<length-percentage>") { good = good && (value.find("px") != std::string_view::npos || value.find("em") != std::string_view::npos || value.find('%') != std::string_view::npos || trim_sv(value) == "0"); }
+      else if (t == "<percentage>") good = good && value.find('%') != std::string_view::npos;
+      else if (t == "<angle>") good = good && (value.find("deg") != std::string_view::npos || value.find("rad") != std::string_view::npos || value.find("turn") != std::string_view::npos);
+      else if (t == "<time>") good = good && (value.find("ms") != std::string_view::npos || value.find('s') != std::string_view::npos);
+      else if (t == "<url>") good = good && value.find("url(") != std::string_view::npos;
+      else if (t == "<string>") good = good && value.size() >= 2 && (value.front()=='\'' || value.front()=='"');
+      else if (t == "<custom-ident>") good = good && !value.empty() && value.find_first_of(" \t") == std::string_view::npos;
+      else good = false;
+    }
+    if (good) return true;
   }
   return false;
 }

@@ -898,7 +898,17 @@ const char* bootstrap_js() {
   var sheetProto = CSSStyleSheet.prototype;
   defGet(sheetProto, 'ownerNode', function () { return this.__owner || null; });
   defGet(sheetProto, 'href', function () { return this.__owner ? (this.__owner.href || null) : null; });
-  defGetSet(sheetProto, 'disabled', function () { return !!this.__disabled; }, function (v) { this.__disabled = !!v; });
+  defGetSet(sheetProto, 'disabled', function () {
+    if (this.__owner) return this.__owner.hasAttribute('disabled');
+    return !!this.__disabled;
+  }, function (v) {
+    if (this.__owner) {
+      if (v) this.__owner.setAttribute('disabled', '');
+      else this.__owner.removeAttribute('disabled');
+    } else {
+      this.__disabled = !!v;
+    }
+  });
   defGet(sheetProto, 'media', function () { return makeMediaList(this.__owner ? (this.__owner.getAttribute('media') || '') : (this.__media || '')); });
   defGet(sheetProto, 'title', function () { return this.__owner ? (this.__owner.getAttribute('title') || '') : ''; });
   defGet(sheetProto, 'cssRules', function () { return parseRuleList(this.__owner ? this.__owner.textContent : this.__text, null, this); });
@@ -1870,6 +1880,33 @@ const char* bootstrap_js() {
         return H('css_supports', '(' + prop + ': ' + val + ')');
       }
       return H('css_supports', String(a));
+    },
+    registerProperty: function (descriptor) {
+      if (descriptor === null || (typeof descriptor !== 'object' && typeof descriptor !== 'function'))
+        throw new TypeError('CSS.registerProperty requires a descriptor object');
+      var name = descriptor.name, syntax = descriptor.syntax, inherits = descriptor.inherits;
+      if (typeof name !== 'string' || typeof syntax !== 'string' || typeof inherits !== 'boolean')
+        throw new TypeError('CSS.registerProperty descriptor is missing required fields');
+      if (name.length < 3 || name.indexOf('--') !== 0)
+        throw new SyntaxError('Invalid custom property name');
+      if (syntax.trim() === '')
+        throw new SyntaxError('Invalid property syntax');
+      var hasInitial = descriptor.initialValue !== undefined && descriptor.initialValue !== null;
+      var initialValue = null;
+      if (hasInitial) {
+        if (typeof descriptor.initialValue !== 'string')
+          throw new SyntaxError('Invalid initial value');
+        initialValue = descriptor.initialValue;
+      } else if (syntax.trim() !== '*') {
+        throw new SyntaxError('initialValue is required when syntax is not "*"');
+      }
+      var status = H('register_property', name, syntax, inherits, initialValue);
+      if (status === 'invalid') throw new SyntaxError('Invalid property registration');
+      if (status === 'conflict') {
+        var err = new Error('The property "' + name + '" is already registered');
+        err.name = 'InvalidModificationError';
+        throw err;
+      }
     }
   };
   G.matchMedia = function (query) {

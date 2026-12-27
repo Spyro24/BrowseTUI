@@ -64,6 +64,9 @@ std::optional<int> len_cells(std::string_view text, bool vertical, const PropEnv
 
 // --------------------------------------------------------------- properties
 
+// Validates a value against a registered custom-property syntax string
+// (alternatives separated by "|", e.g. "<color> | <length>").
+bool property_value_accepts_syntax(std::string_view syntax, std::string_view value);
 std::string normalize_property(std::string_view name);
 // Normalized property name as a view into name or buf (avoids allocation).
 std::string_view normalize_property_sv(std::string_view name, std::string& buf);

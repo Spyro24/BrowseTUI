@@ -1921,7 +1921,7 @@ void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaCon
       parser.parse_stylesheet(it->second);
       return;
     }
-    if (tag == "style") {
+    if (tag == "style" && !el.has_attr("disabled")) {
       const std::string* m = el.attr("media");
       if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, media)) return;
       const std::string css = css_text_of(&el);

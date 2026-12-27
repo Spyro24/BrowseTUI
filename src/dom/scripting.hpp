@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "html/dom.hpp"
+#include "html/style.hpp"
 
 namespace btui::dom {
 
@@ -66,6 +67,8 @@ class ScriptSession {
   void set_viewport(int width, int height);
   void set_external_css(std::map<std::string, std::string> css);
   const std::map<std::string, std::string>& extra_css() const;
+  // Custom properties registered through CSS.registerProperty in this session.
+  const std::map<std::string, html::PropertyRegistration>& registered_properties() const;
 
  private:
   struct Impl;

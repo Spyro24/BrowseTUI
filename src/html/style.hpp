@@ -628,6 +628,7 @@ struct PropertyRegistration {
   std::string syntax = "*";
   bool inherits = true;
   std::optional<std::string> initial_value;
+  bool operator==(const PropertyRegistration&) const = default;
 };
 
 // An author stylesheet: parsed rules, @layer order and keyframe names.

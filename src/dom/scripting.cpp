@@ -222,6 +222,7 @@ struct ScriptSession::Impl {
   int viewport_height_ = 24;
   std::map<std::string, std::string> external_css_;
   std::map<std::string, std::string> extra_css_;
+  std::map<std::string, html::PropertyRegistration> registered_props_;
   std::string ready_state_ = "loading";
   bool started_ = false;
   bool events_fired_ = false;
@@ -1078,6 +1079,49 @@ struct ScriptSession::Impl {
       return true;
     }
 
+    if (op == "register_property") {
+      std::string name, syntax;
+      if (!arg_string(a, 1, name, err)) return false;
+      if (!arg_string(a, 2, syntax, err)) return false;
+      if (a.size() <= 3 || !a[3].is_boolean()) {
+        err = "inherits must be a boolean";
+        return false;
+      }
+      const bool inherits = a[3].boolean();
+      bool has_initial = false;
+      std::string initial;
+      if (a.size() > 4 && a[4].is_string()) {
+        initial = a[4].to_utf8();
+        has_initial = true;
+      }
+      syntax = std::string(html::detail::trim_sv(syntax));
+      if (has_initial) initial = std::string(html::detail::trim_sv(initial));
+      bool valid_name = name.size() >= 3 && name[0] == '-' && name[1] == '-';
+      if (valid_name) {
+        for (size_t i = 2; i < name.size(); ++i) {
+          if (!html::detail::is_ident_char(name[i])) { valid_name = false; break; }
+        }
+      }
+      auto respond = [&](const char* text) {
+        result = js::Value::string_utf8(text);
+        return true;
+      };
+      if (!valid_name || syntax.empty()) return respond("invalid");
+      if (!has_initial && syntax != "*") return respond("invalid");
+      if (has_initial && !html::detail::property_value_accepts_syntax(syntax, initial)) return respond("invalid");
+      html::PropertyRegistration reg;
+      reg.name = html::detail::lower_str(name);
+      reg.syntax = syntax;
+      reg.inherits = inherits;
+      if (has_initial) reg.initial_value = initial;
+      const auto found = registered_props_.find(reg.name);
+      if (found != registered_props_.end()) {
+        return respond(found->second == reg ? "ok" : "conflict");
+      }
+      registered_props_[reg.name] = std::move(reg);
+      return respond("ok");
+    }
+
     if (op == "computed_style") {
       html::Node* target = need_node(a, 1, err);
       if (!target) return false;
@@ -1090,6 +1134,7 @@ struct ScriptSession::Impl {
       html::StyleSheet sheet;
       const std::string base = html::document_base_url(*doc_, url_);
       html::collect_style_sheets(*doc_, sheet, media, base, &external_css_);
+      for (const auto& kv : registered_props_) sheet.register_property(kv.second);
       std::vector<html::Node*> chain;
       for (html::Node* n = target; n; n = n->parent) if (n->type == html::NodeType::Element) chain.push_back(n);
       std::reverse(chain.begin(), chain.end());
@@ -2322,5 +2367,9 @@ void ScriptSession::set_external_css(std::map<std::string, std::string> css) {
 }
 
 const std::map<std::string, std::string>& ScriptSession::extra_css() const { return impl_->extra_css_; }
+
+const std::map<std::string, html::PropertyRegistration>& ScriptSession::registered_properties() const {
+  return impl_->registered_props_;
+}
 
 }  // namespace btui::dom

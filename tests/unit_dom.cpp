@@ -378,6 +378,49 @@ int main() {
     auto* a = by_id(s.document()->root.get(), "a");
     CHECK(a != nullptr && text_of(a) == "ok");
   }
+  {
+    auto sp = make_session(
+        "<!doctype html><html><head>"
+        "<style id='base'>#target { color: blue; }</style>"
+        "<style id='toggled'>#target { color: red; }</style>"
+        "<style id='off' disabled>#target { background-color: green; }</style>"
+        "</head><body><div id='target'></div><script>"
+        "var e=document.getElementById('target');"
+        "var s1=document.styleSheets[1], s2=document.styleSheets[2];"
+        "var c=getComputedStyle(e);"
+        "var before=c.color+'|'+c.backgroundColor+'|'+String(s2.disabled);"
+        "s1.disabled=true;"
+        "var d1=s1.disabled+'|'+String(document.getElementById('toggled').hasAttribute('disabled'));"
+        "var mid=getComputedStyle(e).color;"
+        "s1.disabled=false;"
+        "var after=getComputedStyle(e).color;"
+        "CSS.registerProperty({name:'--accent', syntax:'<color>', inherits:false, initialValue:'red'});"
+        "var accent=getComputedStyle(e).getPropertyValue('--accent');"
+        "CSS.registerProperty({name:'--accent', syntax:'<color>', inherits:false, initialValue:'red'});"
+        "var dup='ok';"
+        "try { CSS.registerProperty({name:'--accent', syntax:'<number>', inherits:false, initialValue:'1'}); dup='none'; } catch (err) { dup=err.name; }"
+        "var badName='ok'; try { CSS.registerProperty({name:'accent', syntax:'<color>', inherits:false, initialValue:'red'}); badName='none'; } catch (err) { badName=err.name; }"
+        "var badSyntax='ok'; try { CSS.registerProperty({name:'--x', syntax:'', inherits:false, initialValue:'red'}); badSyntax='none'; } catch (err) { badSyntax=err.name; }"
+        "var missingInit='ok'; try { CSS.registerProperty({name:'--x', syntax:'<color>', inherits:false}); missingInit='none'; } catch (err) { missingInit=err.name; }"
+        "var badInit='ok'; try { CSS.registerProperty({name:'--x', syntax:'<color>', inherits:false, initialValue:'1px'}); badInit='none'; } catch (err) { badInit=err.name; }"
+        "var badInherits='ok'; try { CSS.registerProperty({name:'--x', syntax:'<color>', inherits:1, initialValue:'red'}); badInherits='none'; } catch (err) { badInherits=err.name; }"
+        "var badType='ok'; try { CSS.registerProperty({name:'--x', syntax:'<color>', inherits:false, initialValue:5}); badType='none'; } catch (err) { badType=err.name; }"
+        "var star='ok'; CSS.registerProperty({name:'--free', syntax:'*', inherits:true});"
+        "e.setAttribute('data-reg', before+'@'+d1+'@'+mid+'@'+after+'@'+accent+'@'+dup+'@'+badName+'@'+badSyntax+'@'+missingInit+'@'+badInit+'@'+badInherits+'@'+badType+'@'+star);"
+        "</script></body></html>", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "target");
+    const std::string* v = el ? el->attr("data-reg") : nullptr;
+    CHECK(v && *v == "rgb(128,0,0)|rgb(0, 0, 0)|true@true|true@rgb(0,0,128)@rgb(128,0,0)@red@InvalidModificationError@SyntaxError@SyntaxError@SyntaxError@SyntaxError@TypeError@SyntaxError@ok");
+    const auto& regs = sp->registered_properties();
+    CHECK(regs.size() == 2);
+    const auto it = regs.find("--accent");
+    CHECK(it != regs.end());
+    if (it != regs.end()) {
+      CHECK(it->second.syntax == "<color>");
+      CHECK(it->second.inherits == false);
+      CHECK(it->second.initial_value.has_value() && *it->second.initial_value == "red");
+    }
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
