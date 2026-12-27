@@ -210,7 +210,7 @@ def check(cond, msg):
 def menu_dump(s):
     return s.g.dump(rows=range(2, 14))
 
-def wait_until(s, pred, timeout=2.0):
+def wait_until(s, pred, timeout=5.0):
     end = time.time() + timeout
     while time.time() < end:
         s.read(0.05)

@@ -4367,13 +4367,13 @@ void test_css_and_image_regressions() {
     }
   }
   {
-    // font-size emphasis: >=1.25em is bold, >=1.75em is bold + uppercase.
+    // font-size emphasis: >=1.25em is bold, >=1.75em is bold; case is unchanged.
     PageState ps;
     const RenderedPage rp = layout_css(
         "<!doctype html><body><p style=\"font-size:20px\">big</p>"
         "<p style=\"font-size:32px\">huge</p><p>plain</p></body>", ps, 40);
     const PageRun* big = find_run(rp, "big");
-    const PageRun* huge = find_run(rp, "HUGE");
+    const PageRun* huge = find_run(rp, "huge");
     const PageRun* plain = find_run(rp, "plain");
     CHECK(big && big->style.bold);
     CHECK(huge && huge->style.bold);
@@ -4916,11 +4916,10 @@ void test_dom_layout_fixes() {
     const RenderedPage h = layout_css(
         "<!doctype html><body bgcolor=\"#ff0000\" text=\"#00ff00\"><font color=\"#0000ff\" size=7>x</font>"
         "<hr width=10 align=right></body>", ps, 20);
-    // <font size=7> is the legacy large-font mapping, which also reaches the
-    // heading-like uppercase transform.
-    const PageRun* xr = find_run(h, "X");
+    // <font size=7> is the legacy large-font mapping; it does not change case.
+    const PageRun* xr = find_run(h, "x");
     CHECK(xr != nullptr && xr->style.fg.v == xterm_rgb(0, 0, 255));
-    const PageRun* bg = find_run(h, "X");
+    const PageRun* bg = find_run(h, "x");
     CHECK(bg != nullptr && bg->style.bg.v == xterm_rgb(255, 0, 0));
   }
 
@@ -5180,6 +5179,103 @@ void test_wikipedia_rendering_fixes() {
       }
       CHECK(opaque > 50);
     }
+  }
+  // Synthetic alignment and composited pads inherit the flow background so
+  // centred text over a coloured body never punches transparent holes.
+  {
+    PageState ps;
+    const int blue = xterm_rgb(0, 0, 255);
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0;background-color:#0000ff\">"
+        "<div style=\"text-align:center\">hi</div></body>", ps, 20);
+    const int l = line_with(rp, "hi");
+    CHECK(l >= 0);
+    if (l >= 0) {
+      const PageLine& pl = rp.lines[static_cast<size_t>(l)];
+      bool all_blue = !pl.runs.empty();
+      int cells = 0;
+      for (const PageRun& r : pl.runs) {
+        if (r.style.bg.v != blue) all_blue = false;
+        cells += static_cast<int>(r.text.size());
+      }
+      CHECK(all_blue);
+      CHECK(col_of(rp, l, "hi") > 0);
+      CHECK(cells >= 20);
+    }
+  }
+  // Gaps synthesised around a coloured table cell keep the surrounding body
+  // background instead of bleeding the cell's background outside its box.
+  {
+    PageState ps;
+    const int blue = xterm_rgb(0, 0, 255);
+    const int green = xterm_rgb(0, 255, 0);
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0;background-color:#0000ff\">"
+        "<table style=\"width:10ch;margin-left:5ch;border-spacing:0\">"
+        "<tr><td style=\"background-color:#00ff00\">x</td></tr></table></body>", ps, 20);
+    const int l = line_with(rp, "x");
+    CHECK(l >= 0);
+    if (l >= 0) {
+      const PageLine& pl = rp.lines[static_cast<size_t>(l)];
+      CHECK(!pl.runs.empty());
+      if (!pl.runs.empty()) CHECK(pl.runs.front().style.bg.v == blue);
+      const PageRun* xr = find_run(rp, "x");
+      CHECK(xr != nullptr && xr->style.bg.v == green);
+    }
+  }
+  // Collapsed table borders draw continuous boxes and shared junctions.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><table style=\"border-collapse:collapse;border-spacing:0\">"
+        "<tr><td style=\"border:1px solid #fff\">a</td><td style=\"border:1px solid #fff\">b</td></tr>"
+        "<tr><td style=\"border:1px solid #fff\">c</td><td style=\"border:1px solid #fff\">d</td></tr>"
+        "</table></body>", ps, 24);
+    CHECK(line_with(rp, "\xE2\x94\x8C") >= 0);  // top-left corner
+    CHECK(line_with(rp, "\xE2\x94\xAC") >= 0);  // top tee
+    CHECK(line_with(rp, "\xE2\x94\xBC") >= 0);  // cross
+    CHECK(line_with(rp, "\xE2\x94\x94") >= 0);  // bottom-left corner
+    CHECK(line_with(rp, "\xE2\x94\x82") >= 0);  // vertical edge
+    CHECK(line_with(rp, "a") >= 0 && line_with(rp, "d") >= 0);
+  }
+  // A table inside <center> centers the table box but leaves cell text
+  // left-aligned, matching the UA table alignment reset.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><center><table style=\"width:20ch;border-spacing:0\">"
+        "<tr><td>a</td></tr><tr><td>b</td></tr></table></center>", ps, 40);
+    const int la = line_with(rp, "a");
+    const int lb = line_with(rp, "b");
+    CHECK(la >= 0);
+    CHECK(lb > la);
+    if (la >= 0 && lb > la) {
+      CHECK(col_of(rp, la, "a") == col_of(rp, lb, "b"));
+      CHECK(col_of(rp, la, "a") < 4);
+    }
+  }
+  // Horizontal margins/padding on inline boxes reserve space in the line.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div>"
+        "<span style=\"margin-left:2ch;margin-right:3ch\">x</span>y</div></body>", ps, 30);
+    const int l = line_with(rp, "x");
+    CHECK(l >= 0);
+    if (l >= 0) {
+      CHECK(col_of(rp, l, "x") == 2);
+      CHECK(col_of(rp, l, "y") == 6);
+    }
+  }
+  // Headings preserve their source letter case (no synthetic uppercase).
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><h1>Mixed Case</h1><h3>small head</h3></body>", ps, 30);
+    CHECK(find_run(rp, "Mixed Case") != nullptr);
+    CHECK(find_run(rp, "MIXED CASE") == nullptr);
+    CHECK(find_run(rp, "small head") != nullptr);
+    CHECK(find_run(rp, "SMALL HEAD") == nullptr);
   }
 }
 

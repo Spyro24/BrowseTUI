@@ -357,6 +357,7 @@ void glyphs_to_line(std::vector<CellGlyph> cells, PageLine& line) {
     if (g.col > col) {
       PageRun pad;
       pad.text.assign(static_cast<size_t>(g.col - col), ' ');
+      pad.style.bg = g.style.bg;
       add_run_pl(line, pad);
       col = g.col;
     }
@@ -487,12 +488,34 @@ void place_run_at(PageLine& line, int col, const PageRun& run) {
   const int keep_after = col + run_w;
   PageLine out;
   int out_col = 0;
+  // Remember the background behind each target cell so gaps we synthesise
+  // preserve it instead of punching holes in the underlying paint.
+  int old_cols = 0;
+  for (const PageRun& r : line.runs) old_cols += cells_of(r.text);
+  std::vector<term::Color> old_bg(static_cast<size_t>(std::max(0, old_cols)), term::Color{-1});
+  {
+    int c = 0;
+    for (const PageRun& r : line.runs) {
+      const int w = cells_of(r.text);
+      for (int k = 0; k < w && c + k < old_cols; ++k) old_bg[static_cast<size_t>(c + k)] = r.style.bg;
+      c += w;
+    }
+  }
   auto add_pad = [&](int count) {
-    if (count <= 0) return;
-    PageRun pad;
-    pad.text.assign(static_cast<size_t>(count), ' ');
-    add_run_pl(out, pad);
-    out_col += count;
+    while (count > 0) {
+      const term::Color bg = out_col < old_cols ? old_bg[static_cast<size_t>(out_col)] : term::Color{-1};
+      int len = 1;
+      while (len < count && out_col + len < old_cols &&
+             old_bg[static_cast<size_t>(out_col + len)].v == bg.v) {
+        ++len;
+      }
+      PageRun pad;
+      pad.text.assign(static_cast<size_t>(len), ' ');
+      pad.style.bg = bg;
+      add_run_pl(out, pad);
+      out_col += len;
+      count -= len;
+    }
   };
   // Keep the part of every run that ends at or before col.
   int rstart = 0;
@@ -647,6 +670,7 @@ struct Flow {
   bool break_anywhere = false;
   int word_spacing = 0;
   bool rtl = false;
+  term::Color bg{-1};
 };
 
 struct Row {
@@ -1115,7 +1139,9 @@ class Engine {
           const size_t end = nl == std::string::npos ? raw.size() : nl;
           const std::string seg = raw.substr(i, end - i);
           if (!seg.empty()) {
-            push_atom(std::string(static_cast<size_t>(cells_of(seg)), ' '), term::Style{}, -1, -1, false, false);
+            term::Style ws;
+            ws.bg = st.bg;
+            push_atom(std::string(static_cast<size_t>(cells_of(seg)), ' '), ws, -1, -1, false, false);
           }
           if (nl == std::string::npos) break;
           push_break();
@@ -1126,14 +1152,17 @@ class Engine {
       const std::string col = collapse_ws(raw);
       if (col.empty()) return;
       const int w = cells_of(col);
-      if (w > 0) push_atom(std::string(static_cast<size_t>(w), ' '), term::Style{}, -1, -1, false, false);
+      if (w > 0) {
+        term::Style ws;
+        ws.bg = st.bg;
+        push_atom(std::string(static_cast<size_t>(w), ' '), ws, -1, -1, false, false);
+      }
       return;
     }
     const term::Style rs = run_style(st);
     std::string transformed;
     std::string_view src = raw;
-    const TextTransform tt = st.font_level >= 3 && st.transform == TextTransform::None ? TextTransform::Uppercase
-                                                                                   : st.transform;
+    const TextTransform tt = st.transform;
     if (tt != TextTransform::None || st.small_caps) {
       transformed = apply_text_transform(raw, tt, st.small_caps);
       src = transformed;
@@ -1334,6 +1363,7 @@ class Engine {
       if (pad > 0) {
         PageRun pr;
         pr.text.assign(static_cast<size_t>(pad), ' ');
+        pr.style.bg = flow.bg;
         line.runs.push_back(std::move(pr));
       }
       for (auto& r : lb.runs) line.runs.push_back(std::move(r));
@@ -1636,6 +1666,7 @@ class Engine {
     f.break_anywhere = st.break_anywhere;
     f.word_spacing = st.word_spacing;
     f.rtl = st.rtl;
+    f.bg = st.bg;
     return f;
   }
 
@@ -1886,6 +1917,7 @@ class Engine {
     flow.avail = std::max(1, content_w);
     flow.align = TextAlign::Left;
     flow.line_height = cst.line_height;
+    flow.bg = cst.bg;
     cur_flow_ = flow;
     render_absolute(child, cst, pst, flow, depth);
     out_ = saved_out;
@@ -1923,6 +1955,7 @@ class Engine {
     cf.break_anywhere = st.break_anywhere;
     cf.word_spacing = st.word_spacing;
     cf.rtl = st.rtl;
+    cf.bg = st.bg;
     cur_flow_ = cf;
     pend_.clear();
     std::string gtext;
@@ -1976,6 +2009,7 @@ class Engine {
     cf.break_anywhere = cs.break_anywhere;
     cf.word_spacing = cs.word_spacing;
     cf.rtl = cs.rtl;
+    cf.bg = cs.bg;
     cur_flow_ = cf;
     pend_.clear();
     if (text_node != nullptr) add_text(text_node->text, cs);
@@ -1993,7 +2027,7 @@ class Engine {
 
   static term::Style bg_space_style(const ComputedStyle& st) {
     term::Style s;
-    if (st.own_bg && st.bg.v >= 0) s.bg = st.bg;
+    if (st.bg.v >= 0) s.bg = st.bg;
     return s;
   }
 
@@ -2168,6 +2202,7 @@ class Engine {
           if (left_pad > 0) {
             PageRun pad;
             pad.text.assign(static_cast<size_t>(left_pad), ' ');
+            pad.style = space_style;
             over.runs.push_back(std::move(pad));
           }
           for (const PageRun& r : content[i].runs) over.runs.push_back(r);
@@ -2206,6 +2241,7 @@ class Engine {
         if (used < total_w) {
           PageRun pad;
           pad.text.assign(static_cast<size_t>(total_w - used), ' ');
+          pad.style = space_style;
           nl.runs.push_back(std::move(pad));
         }
         PageRun rb;
@@ -2276,7 +2312,8 @@ class Engine {
     return g;
   }
 
-  void append_shifted_lines(std::vector<PageLine>&& lines, int left, bool blank_ok) {
+  void append_shifted_lines(std::vector<PageLine>&& lines, int left, bool blank_ok,
+                            term::Color pad_bg = term::Color{-1}) {
     for (PageLine& ln : lines) {
       if (ln.runs.empty()) {
         if (blank_ok) out_->push_back(PageLine{});
@@ -2286,6 +2323,7 @@ class Engine {
         PageLine shifted;
         PageRun pad;
         pad.text.assign(static_cast<size_t>(left), ' ');
+        pad.style.bg = pad_bg;
         shifted.runs.push_back(std::move(pad));
         for (PageRun& r : ln.runs) shifted.runs.push_back(std::move(r));
         out_->push_back(std::move(shifted));
@@ -2371,7 +2409,7 @@ class Engine {
     flush();
     space_before(st.margin_before);
     for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
-    append_shifted_lines(std::move(lines), g.box_left, true);
+    append_shifted_lines(std::move(lines), g.box_left, true, parent_flow.bg);
     space_after(st.margin_after);
   }
 
@@ -2394,7 +2432,7 @@ class Engine {
     flush();
     space_before(st.margin_before);
     for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
-    append_shifted_lines(std::move(lines), g.box_left, true);
+    append_shifted_lines(std::move(lines), g.box_left, true, parent_flow.bg);
     space_after(st.margin_after);
   }
 
@@ -2427,7 +2465,8 @@ class Engine {
     std::vector<PageLine> lines = frame_box(st, std::move(raw), content_w, -1);
     const int total_w = content_w + pad_h;
     if (lines.size() <= 1 && total_w + ml + mr <= flow.avail) {
-      const term::Style gap_style;
+      term::Style gap_style;
+      gap_style.bg = flow.bg;
       if (ml > 0) push_atom(std::string(static_cast<size_t>(ml), ' '), gap_style, -1, -1, false, false);
       if (!lines.empty() && !lines[0].runs.empty()) {
         for (const PageRun& r : lines[0].runs) {
@@ -2444,14 +2483,15 @@ class Engine {
       return;
     }
     if (lines.empty()) {
-      const term::Style gap_style;
+      term::Style gap_style;
+      gap_style.bg = flow.bg;
       if (ml + total_w + mr > 0) {
         push_atom(std::string(static_cast<size_t>(ml + total_w + mr), ' '), gap_style, -1, -1, false, false);
       }
       return;
     }
     flush();
-    append_shifted_lines(std::move(lines), std::max(0, flow.base + ml), true);
+    append_shifted_lines(std::move(lines), std::max(0, flow.base + ml), true, flow.bg);
   }
 
   // ----------------------------------------------------------- flex & grid
@@ -2592,6 +2632,7 @@ class Engine {
     cf.word_spacing = cs.word_spacing;
     cf.rtl = cs.rtl;
     cf.align = (cs.rtl && cs.align == TextAlign::Left) ? TextAlign::Right : cs.align;
+    cf.bg = cs.bg;
     cur_flow_ = cf;
     pend_.clear();
     add_text(text, cs);
@@ -2695,6 +2736,7 @@ class Engine {
       if (pad_cols > 0) {
         PageRun pad;
         pad.text.assign(static_cast<size_t>(pad_cols), ' ');
+        pad.style.bg = st.bg;
         line.runs.push_back(std::move(pad));
       }
       if (!grid[y].empty()) {
@@ -2745,6 +2787,7 @@ class Engine {
     cf.break_anywhere = cs.break_anywhere;
     cf.word_spacing = cs.word_spacing;
     cf.rtl = cs.rtl;
+    cf.bg = cs.bg;
     cur_flow_ = cf;
     pend_.clear();
     const std::string& tag = el->name;
@@ -3868,6 +3911,7 @@ class Engine {
       if (pad_cols > 0) {
         PageRun pad;
         pad.text.assign(static_cast<size_t>(pad_cols), ' ');
+        pad.style.bg = f.bg;
         line.runs.push_back(std::move(pad));
       }
       for (int x = 0; x < art.cols;) {
@@ -4039,6 +4083,7 @@ class Engine {
     if (pad_n > 0) {
       PageRun pad;
       pad.text.assign(static_cast<size_t>(pad_n), ' ');
+      pad.style.bg = flow.bg;
       line.runs.push_back(std::move(pad));
     }
     line.runs.push_back(std::move(r));
@@ -4235,6 +4280,7 @@ class Engine {
         if (cf.base > 0) {
           PageRun pad;
           pad.text.assign(static_cast<size_t>(cf.base), ' ');
+          pad.style.bg = cf.bg;
           line.runs.push_back(std::move(pad));
         }
         PageRun a;
@@ -4301,6 +4347,7 @@ class Engine {
         if (cf.base > 0) {
           PageRun pad;
           pad.text.assign(static_cast<size_t>(cf.base), ' ');
+          pad.style.bg = cf.bg;
           line.runs.push_back(std::move(pad));
         }
         PageRun a;
@@ -4493,6 +4540,7 @@ class Engine {
     cf.align = (st.rtl && st.align == TextAlign::Left) ? TextAlign::Right : st.align;
     cf.first_indent = st.text_indent;
     cf.rtl = st.rtl;
+    cf.bg = st.bg;
     BfcCtx* bfc = scopes_.empty() ? nullptr : scopes_.back().bfc;
     scopes_.push_back(LayoutScope{bfc, scope_base_y() + static_cast<int>(out_->size()), scope_x_off() + marker_col + mw});
     std::vector<PageLine> sub = layout_subtree(li, st, cf, depth);
@@ -4504,6 +4552,7 @@ class Engine {
       if (marker_col > 0) {
         PageRun pad;
         pad.text.assign(static_cast<size_t>(marker_col), ' ');
+        pad.style.bg = cf.bg;
         line.runs.push_back(std::move(pad));
       }
       if (show_marker) {
@@ -4525,6 +4574,7 @@ class Engine {
       if (left > 0) {
         PageRun pad;
         pad.text.assign(static_cast<size_t>(left), ' ');
+        pad.style.bg = cf.bg;
         line.runs.push_back(std::move(pad));
       }
       if (i == 0 && show_marker) {
@@ -4612,6 +4662,7 @@ class Engine {
         const Flow saved = cur_flow_;
         cur_flow_ = Flow{marker_col + mw, std::max(1, item_avail - mw), st.rtl && st.align == TextAlign::Left ? TextAlign::Right : st.align, 0};
         cur_flow_.rtl = st.rtl;
+        cur_flow_.bg = st.bg;
         push_text(trimmed, run_style(li_st), -1, -1, false, false);
         flush();
         cur_flow_ = saved;
@@ -5108,6 +5159,7 @@ class Engine {
     cf.align = cst.rtl && cst.align == TextAlign::Left ? TextAlign::Right : cst.align;
     cf.first_indent = cst.text_indent;
     cf.rtl = cst.rtl;
+    cf.bg = cst.bg;
     BfcCtx cell_bfc;
     std::vector<PageLine> sink;
     std::vector<PageLine>* saved_out = out_;
@@ -5209,6 +5261,7 @@ class Engine {
     pf.break_anywhere = st.break_anywhere;
     pf.word_spacing = st.word_spacing;
     pf.rtl = st.rtl;
+    pf.bg = st.bg;
     cur_flow_ = pf;
     int used_w = 0;
     render_table_inner(table, st, pf, depth, used_w, top_caps, bottom_caps);
@@ -5220,7 +5273,7 @@ class Engine {
     space_before(st.margin_before);
     for (PageLine& ln : top_caps) out_->push_back(std::move(ln));
     for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
-    append_shifted_lines(std::move(lines), g.box_left, true);
+    append_shifted_lines(std::move(lines), g.box_left, true, parent_flow.bg);
     for (PageLine& ln : bottom_caps) out_->push_back(std::move(ln));
     space_after(st.margin_after);
   }
@@ -5629,42 +5682,187 @@ class Engine {
         if (row_h[static_cast<size_t>(r)] == 0) row_h[static_cast<size_t>(r)] = 1;
       }
     }
-    auto row_y = [&](int r) {
-      int y = 0;
-      for (int k = 0; k < r && k < nrows; ++k) y += row_h[static_cast<size_t>(k)] + row_gap;
-      return y;
-    };
-    auto span_height = [&](int r, int span) {
-      int h = 0;
-      const int cnt = std::min(span, nrows - r);
-      for (int k = 0; k < cnt; ++k) h += row_h[static_cast<size_t>(r + k)];
-      return h + row_gap * std::max(0, cnt - 1);
-    };
-    int grid_h = span_height(0, nrows);
-    if (grid_h < 0) grid_h = 0;
+    // Reserve a border row at every table row boundary that carries a
+    // visible horizontal cell border, then compute row positions.
+    std::vector<bool> boundary(static_cast<size_t>(nrows) + 1, false);
+    bool any_border = false;
+    for (const TablePlace& p : places) {
+      if (p.style.border_top.visible()) { boundary[static_cast<size_t>(p.row)] = true; any_border = true; }
+      if (p.style.border_bottom.visible()) { boundary[static_cast<size_t>(p.row + p.row_span)] = true; any_border = true; }
+      if (p.style.border_left.visible() || p.style.border_right.visible()) any_border = true;
+    }
+    std::vector<int> row_top(static_cast<size_t>(nrows), 0);
+    std::vector<int> boundary_y(static_cast<size_t>(nrows) + 1, -1);
+    int yy = 0;
+    for (int r = 0; r < nrows; ++r) {
+      if (boundary[static_cast<size_t>(r)]) {
+        boundary_y[static_cast<size_t>(r)] = yy;
+        ++yy;
+      }
+      row_top[static_cast<size_t>(r)] = yy;
+      yy += row_h[static_cast<size_t>(r)];
+      if (r + 1 < nrows && row_gap > 0) yy += row_gap;
+    }
+    if (boundary[static_cast<size_t>(nrows)]) {
+      boundary_y[static_cast<size_t>(nrows)] = yy;
+      ++yy;
+    }
+    const int grid_h = std::max(0, yy);
     std::vector<PageLine> grid_lines(static_cast<size_t>(grid_h));
 
-    // Paint cell backgrounds first, then overlay the text on top.
+    auto cell_bottom = [&](int r, int span) {
+      const int last = std::min(nrows - 1, r + span - 1);
+      return row_top[static_cast<size_t>(last)] + row_h[static_cast<size_t>(last)];
+    };
+    auto cell_outer_y = [&](int r) {
+      return row_top[static_cast<size_t>(r)] - (boundary[static_cast<size_t>(r)] ? 1 : 0);
+    };
+    auto cell_outer_bottom = [&](int r, int span) {
+      const int b = std::min(nrows, r + span);
+      return cell_bottom(r, span) + (boundary[static_cast<size_t>(b)] ? 1 : 0);
+    };
+    auto cell_x = [&](const TablePlace& p, int w) {
+      int x = col_x(p.col);
+      if (st.rtl) x = std::max(0, grid_w - (x + w));
+      return x;
+    };
+
+    // Paint cell backgrounds first, then borders, then overlay the text.
     for (const TablePlace& p : places) {
       if (!(p.style.own_bg && p.style.bg.v >= 0)) continue;
       if (p.style.empty_cells_hide && p.empty) continue;
       const int w = span_width(p.col, p.col_span);
-      int x = col_x(p.col);
-      if (st.rtl) x = std::max(0, grid_w - (x + w));
-      const int y = row_y(p.row);
-      const int h = span_height(p.row, p.row_span);
+      const int x = cell_x(p, w);
+      const int y = cell_outer_y(p.row);
+      const int h = cell_outer_bottom(p.row, p.row_span) - y;
       fill_table_rect_bg(grid_lines, x, y, w, h, p.style.bg);
     }
+
     for (const TablePlace& p : places) {
       const int w = span_width(p.col, p.col_span);
-      int x = col_x(p.col);
-      if (st.rtl) x = std::max(0, grid_w - (x + w));
+      const int x = cell_x(p, w);
       const bool has_bg = p.style.own_bg && p.style.bg.v >= 0 && !(p.style.empty_cells_hide && p.empty);
-      const int y0 = row_y(p.row);
-      const int span_h = span_height(p.row, p.row_span);
+      const int y0 = row_top[static_cast<size_t>(p.row)];
+      const int span_h = cell_bottom(p.row, p.row_span) - y0;
       const int content_h = static_cast<int>(p.lines.size());
       const int y = y0 + cell_valign_offset(p.style.vertical_align, span_h, content_h);
-      overlay_cell_lines(grid_lines, p.lines, x, y, y0 + span_h, has_bg, p.style.bg);
+      overlay_cell_lines(grid_lines, p.lines, x, y, cell_bottom(p.row, p.row_span), has_bg, p.style.bg);
+    }
+
+    if (any_border && grid_w > 0) {
+      // Rasterise the border strokes into horizontal/vertical masks, then
+      // derive per-cell edge bits so shared collapsed borders merge into
+      // single lines and junctions.
+      const size_t gw = static_cast<size_t>(grid_w);
+      const size_t total = static_cast<size_t>(grid_h) * gw;
+      std::vector<unsigned char> hmask(total, 0);
+      std::vector<unsigned char> vmask(total, 0);
+      std::vector<term::Style> mstyle(total);
+      auto mark_h = [&](int col, int y, const term::Style& bs) {
+        if (col < 0 || col >= grid_w || y < 0 || y >= grid_h) return;
+        const size_t idx = static_cast<size_t>(y) * gw + static_cast<size_t>(col);
+        hmask[idx] = 1;
+        mstyle[idx] = bs;
+      };
+      auto mark_v = [&](int col, int y, const term::Style& bs) {
+        if (col < 0 || col >= grid_w || y < 0 || y >= grid_h) return;
+        const size_t idx = static_cast<size_t>(y) * gw + static_cast<size_t>(col);
+        vmask[idx] = 1;
+        mstyle[idx] = bs;
+      };
+      for (const TablePlace& p : places) {
+        const int w = span_width(p.col, p.col_span);
+        const int x = cell_x(p, w);
+        const bool bl = p.style.border_left.visible();
+        const bool br = p.style.border_right.visible();
+        const bool bt = p.style.border_top.visible();
+        const bool bb = p.style.border_bottom.visible();
+        if (!bl && !br && !bt && !bb) continue;
+        const int lx = (st.border_collapse && gap == 0 && p.col > 0) ? std::max(0, x - 1) : x;
+        const int rx = x + w - 1;
+        const int oy = cell_outer_y(p.row);
+        const int ob = cell_outer_bottom(p.row, p.row_span) - 1;
+        const int btop = boundary[static_cast<size_t>(p.row)] ? boundary_y[static_cast<size_t>(p.row)] : -1;
+        const int bbot = boundary[static_cast<size_t>(std::min(nrows, p.row + p.row_span))]
+                             ? boundary_y[static_cast<size_t>(std::min(nrows, p.row + p.row_span))]
+                             : -1;
+        if (bt && btop >= 0) {
+          term::Style bs = border_style(p.style.border_top, p.style);
+          bs.bg = p.style.bg;
+          const int hx0 = std::max(0, x);
+          const int hx1 = std::min(grid_w - 1, x + w - 1);
+          for (int col = hx0; col <= hx1; ++col) mark_h(col, btop, bs);
+        }
+        if (bb && bbot >= 0) {
+          term::Style bs = border_style(p.style.border_bottom, p.style);
+          bs.bg = p.style.bg;
+          const int hx0 = std::max(0, x);
+          const int hx1 = std::min(grid_w - 1, x + w - 1);
+          for (int col = hx0; col <= hx1; ++col) mark_h(col, bbot, bs);
+        }
+        auto vline = [&](int col, const BorderSide& side) {
+          if (col < 0 || col >= grid_w) return;
+          term::Style bs = border_style(side, p.style);
+          bs.bg = p.style.bg;
+          for (int y = std::max(0, oy); y <= std::min(grid_h - 1, ob); ++y) mark_v(col, y, bs);
+        };
+        if (bl) vline(lx, p.style.border_left);
+        if (br) vline(rx, p.style.border_right);
+      }
+      auto glyph_for = [](unsigned char m) -> char32_t {
+        const bool up = (m & 1) != 0, down = (m & 2) != 0, left = (m & 4) != 0, right = (m & 8) != 0;
+        if (up && down && left && right) return U'\u253C';
+        if (up && down && left) return U'\u2524';
+        if (up && down && right) return U'\u251C';
+        if (up && left && right) return U'\u2534';
+        if (down && left && right) return U'\u252C';
+        if (up && left) return U'\u2518';
+        if (up && right) return U'\u2514';
+        if (down && left) return U'\u2510';
+        if (down && right) return U'\u250C';
+        if (up && down) return U'\u2502';
+        if (left && right) return U'\u2500';
+        if (up || down) return U'\u2502';
+        return U'\u2500';
+      };
+      for (int y = 0; y < grid_h; ++y) {
+        int col = 0;
+        while (col < grid_w) {
+          const size_t idx = static_cast<size_t>(y) * gw + static_cast<size_t>(col);
+          const bool has_h = hmask[idx] != 0;
+          const bool has_v = vmask[idx] != 0;
+          if (!has_h && !has_v) { ++col; continue; }
+          auto bits_at = [&](int cx, int cy) -> unsigned char {
+            const size_t ci = static_cast<size_t>(cy) * gw + static_cast<size_t>(cx);
+            unsigned char m = 0;
+            if (hmask[ci] != 0) {
+              if (cx > 0 && hmask[ci - 1] != 0) m |= 4;
+              if (cx + 1 < grid_w && hmask[ci + 1] != 0) m |= 8;
+            }
+            if (vmask[ci] != 0) {
+              if (cy > 0 && vmask[ci - gw] != 0) m |= 1;
+              if (cy + 1 < grid_h && vmask[ci + gw] != 0) m |= 2;
+            }
+            return m;
+          };
+          const char32_t ch = glyph_for(bits_at(col, y));
+          const term::Style stl = mstyle[idx];
+          std::string text;
+          int endc = col;
+          while (endc < grid_w) {
+            const size_t ei = static_cast<size_t>(y) * gw + static_cast<size_t>(endc);
+            if (hmask[ei] == 0 && vmask[ei] == 0) break;
+            if (glyph_for(bits_at(endc, y)) != ch || mstyle[ei].fg.v != stl.fg.v || mstyle[ei].bg.v != stl.bg.v) break;
+            term::append_utf8(text, ch);
+            ++endc;
+          }
+          PageRun run;
+          run.text = std::move(text);
+          run.style = stl;
+          place_run_at(grid_lines[static_cast<size_t>(y)], col, run);
+          col = endc;
+        }
+      }
     }
 
     // Captions are laid out into their own sinks so the table frame and
@@ -5677,6 +5875,7 @@ class Engine {
       cf.avail = tavail;
       cf.align = cst.align == TextAlign::Left ? TextAlign::Center : cst.align;
       cf.rtl = cst.rtl;
+      cf.bg = cst.bg;
       cur_flow_ = cf;
       std::vector<PageLine>* cap_saved_out = out_;
       out_ = &dst;
@@ -5698,6 +5897,7 @@ class Engine {
         PageLine shifted;
         PageRun pad;
         pad.text.assign(static_cast<size_t>(tbase), ' ');
+        pad.style.bg = parent_flow.bg;
         shifted.runs.push_back(std::move(pad));
         for (auto& r : grid_lines[i].runs) shifted.runs.push_back(std::move(r));
         out_->push_back(std::move(shifted));
@@ -5739,6 +5939,7 @@ class Engine {
     cf.break_anywhere = st.break_anywhere;
     cf.word_spacing = st.word_spacing;
     cf.rtl = st.rtl;
+    cf.bg = st.bg;
     cur_flow_ = cf;
     scopes_.push_back(LayoutScope{&fbfc, 0, 0});
     const Node* saved_root = out_of_flow_root_;
@@ -5966,6 +6167,7 @@ class Engine {
         if (marker_col > 0) {
           PageRun pad;
           pad.text.assign(static_cast<size_t>(marker_col), ' ');
+          pad.style.bg = flow.bg;
           line.runs.push_back(std::move(pad));
         }
         if (show_marker) {
@@ -5983,6 +6185,7 @@ class Engine {
         if (left > 0) {
           PageRun pad;
           pad.text.assign(static_cast<size_t>(left), ' ');
+          pad.style.bg = flow.bg;
           line.runs.push_back(std::move(pad));
         }
         if (i == 0 && show_marker) {
@@ -6191,11 +6394,23 @@ class Engine {
     }
     const bool blocklike = st.display != Display::Inline;
     if (!blocklike) {
+      const int left_x = std::max(0, st.margin_left) + std::max(0, st.padding_left) +
+                         (st.border_left.visible() ? 1 : 0);
+      const int right_x = std::max(0, st.margin_right) + std::max(0, st.padding_right) +
+                          (st.border_right.visible() ? 1 : 0);
+      term::Style box_space;
+      box_space.bg = st.bg;
+      if (st.visible && left_x > 0) {
+        push_atom(std::string(static_cast<size_t>(left_x), ' '), box_space, -1, -1, false, false);
+      }
       std::string gtext;
       ComputedStyle gst;
       if (generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
       walk_children(n, st, depth + 1);
       if (generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+      if (st.visible && right_x > 0) {
+        push_atom(std::string(static_cast<size_t>(right_x), ' '), box_space, -1, -1, false, false);
+      }
       return;
     }
 

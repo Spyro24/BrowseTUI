@@ -1149,6 +1149,7 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   if (tag == "sup") st.vertical_align = VerticalAlign::Super;
   if (tag == "th") st.align = TextAlign::Center;
   if (tag == "center") st.align = TextAlign::Center;
+  if (st.display == Display::Table) st.align = TextAlign::Left;
   if (const std::string* al = el.attr("align"); al != nullptr) {
     const std::string lo = lower_str(trim_sv(*al));
     if (lo == "center") st.align = TextAlign::Center;
