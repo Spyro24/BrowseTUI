@@ -1,0 +1,134 @@
+# Missing CSS features in btui
+
+Audit of the CSS engine against the CSS 2024 feature set. "Recognized" means the
+parser accepts the syntax without discarding the rule; "ignored" means it is
+stored as a known property/at-rule and has no effect on layout or painting.
+Items listed here are either not parsed at all or are approximated well below
+spec behaviour.
+
+## At-rules
+
+| Feature | Status |
+| --- | --- |
+| `@font-face` | ignored (no web fonts; `font-family` is ignored) |
+| `@page` | ignored (no paged media) |
+| `@property` | ignored; no registered custom properties, syntax checks, initial values, or `inherits` control |
+| `@counter-style` | ignored; only the built-in `list-style-type` set works |
+| `@font-feature-values`, `@font-palette-values` | ignored |
+| `@namespace` | not parsed (namespace prefixes in selectors are not resolved) |
+| `@container` | skipped entirely (no container queries, no container query units or `style()`) |
+| `@scope` | parsed by unwrapping; scope start/end limits are not enforced, so scoped rules leak document-wide |
+| `@starting-style` | parsed by unwrapping; treated as normal style rules instead of pre-transition state |
+| `@view-transition`, `@position-try` | not parsed |
+| `@charset` / stylesheet encoding | not handled; stylesheets are assumed UTF-8 with no `@charset` decoding |
+| `@keyframes` | keyframe names are registered, but keyframe blocks are not stored or run (see Animations) |
+| `@document` / `-moz-document` | unwrapped without evaluating URL predicates |
+| `@supports` | supports `not`/`and`/`or`, declaration tests, `selector()`, and rejects `font-tech()`/`font-format()`; no general function/value grammar support |
+| `@media` | see Media queries |
+| `@layer`, `@import` (layer/supports/media), `@media` | implemented |
+
+## Selectors
+
+Supported: type/universal/id/class/attribute (all operators, `i`/`s` flags),
+descendant/child/adjacent/general-sibling combinators, `:root`, `:empty`,
+`:first/last/only-child`, `:first/last/only-of-type`, `:nth-*` (including
+`of S`), `:not/:is/:where/:has`, link/state/form pseudo-classes,
+`:lang`, `:dir`, `:nth-child`, `::before`, `::after`, `::marker`, nesting
+`&`.
+
+Missing or not honoured:
+
+- Column combinator (`||`) and shadow-piercing selectors.
+- `:host`, `:host()`, `:host-context()`, `::slotted()`, `::part()`, `:state()`, `:blank`, `:local-link`, `:target-within`, `:active-view-transition`, `:has-slotted`.
+- Pseudo-elements parsed but never rendered/styled: `::first-line`, `::first-letter`, `::placeholder`, `::selection`, `::backdrop`, `::file-selector-button` (only `::before`, `::after`, `::marker` are applied).
+- `:nth-col()`, `:nth-last-col()`.
+- `@scope` proximity and `:scope` semantics beyond the root element.
+- Selector nesting inside `:is()`/`:where()` with relative selectors is limited to the supported subset.
+
+## Cascade, inheritance, CSSOM values
+
+- No user-origin stylesheet layer; only UA + author rules.
+- No style-attribute presentational hint distinction beyond the hard-coded hints.
+- Custom properties: `var()` substitution with fallback and inheritance works, but there are no registered properties (`@property`), no syntax/initial/inherits validation, and no `env()` or `attr()` in property values (only `attr()` inside `content`).
+- `all` and CSS-wide keywords are supported for known properties only.
+- No `revert-layer` beyond the basic keyword handling (verify against layers in edge cases).
+
+## Values, units, functions, colours
+
+- Units missing: container query units (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`), `rex`/`rch`/`ric`/`rcap`, `rlh` is mapped to the current em rather than the root line-height; `ch`/`ex`/`ic`/`cap` are all approximated as 8 px rather than real font metrics; `rem` is hard-coded to 16 px instead of the root element's font size.
+- `vi`/`vb`/`s*`/`l*`/`d*` viewport units are approximated from the terminal cell grid; no virtual keyboard/small-large-dynamic distinction.
+- Math functions: only `calc()`, `min()`, `max()`, `clamp()`, `abs()` exist; missing `round()`, `mod()`, `rem()`, `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()`, `log()`, `exp()`, `progress()`, `random()`, `calc-size()`, anchor functions (`anchor()`, `anchor-size()`), `if()`.
+- `calc()` percentages are resolved eagerly against one base and cannot stay unresolved for layout-dependent resolution; `fr` is only allowed in grid track lists.
+- `attr()` in CSS values (with type/fallback) missing; `env()` (safe-area insets etc.) missing.
+- Functions missing: `image-set()`, `cross-fade()`, `element()`, `paint()`, `src()`, `url()` inside `content`, `target-counter()`, `target-counters()`, `leader()`, `string()`, `symbols()`.
+- Colours: named/hex/`rgb`/`hsl`/`hwb`/`lab`/`lch`/`oklab`/`oklch`/`color()`/`color-mix()`/`light-dark()`/`currentColor` and some system colours work; missing relative colour syntax (`rgb(from ...)`, `oklch(from ...)`), `contrast-color()`, `device-cmyk()`, full system colour keywords, and `color-mix()` with non-sRGB interpolation spaces (`in oklch`, hue interpolation methods).
+- Gradients (`linear-gradient()`, `radial-gradient()`, `conic-gradient()`, repeating variants) are parsed only as an average solid colour in colour contexts and are not painted as backgrounds or masks; `repeating-conic-gradient()` is missing.
+- `light-dark()` always takes the first branch rather than following the colour scheme outside media contexts.
+
+## Box model and painting
+
+- `border-radius` (all corners and elliptical radii) parsed but ignored: no rounded drawing in cell art.
+- `box-shadow`, `text-shadow` ignored.
+- `background`: only the first layer is used; multiple layers, gradients, `image-set()`, and repeat/position/size per layer are ignored. `background-clip`, `background-origin`, `background-attachment`, `background-blend-mode` ignored. `background-repeat` collapses `space`/`round`/`repeat-x/y` to tiled/not-tiled. Background painting is coloured character art, not pixel-accurate.
+- `filter`: only `grayscale()` maps to dim; missing `blur()`, `brightness()`, `contrast()`, `drop-shadow()`, `hue-rotate()`, `invert()`, `opacity()`, `saturate()`, `sepia()`, `url()`, and filter lists. `backdrop-filter` not supported.
+- `mix-blend-mode`, `isolation` ignored.
+- `mask` / `mask-image`: only a single `url()` rendered as monochrome braille; `mask-repeat`, `mask-position`, `mask-size`, `mask-mode`, `mask-composite`, `mask-origin`, `mask-clip` ignored; no gradient masks or multiple mask layers.
+- `clip-path`: only `inset()` and legacy `rect()` hiding; missing `circle()`, `ellipse()`, `polygon()`, `path()`, `xywh()`, `shape()`, `url()`, margin-box keywords. `clip-rule` missing.
+- `outline`: drawn as a box; `outline-style` variants are not rendered differently and `outline-offset` has limited effect; `outline-color: auto`/invert not modelled.
+- `opacity`: boolean dim below 0.5 and invisible at 0; no per-cell alpha blending/compositing.
+- `z-index` is parsed and stored but never used to order painting: no stacking contexts, no paint-order layers, no `isolation` interaction.
+- `object-fit`, `object-position` ignored for replaced elements.
+- `aspect-ratio` supported for basic boxes but not as a general replaced-element constraint.
+- `overflow: scroll`/`auto` behave like clipped boxes; no scrollable boxes, scrollbars, `overflow-clip-margin`, or overscroll behaviour.
+- `display`: table-column / table-column-group not represented; `ruby`* display values collapse to inline; `math` maps to inline-block.
+- Tables: no subgrid; `border-collapse` conflict resolution is simplified; `caption-side: block-start/block-end` unsupported (only top/bottom); no table cell fragmentation; no `border-spacing` per-axis edge cases.
+- Grid: no subgrid, no named grid lines (`[name]` tokens skipped), no implicit named lines, no `fit-content()` argument sizing (treated as `auto`), no `masonry`; `grid-template`/`grid` shorthands support only a limited subset; `grid-auto-flow: dense` works.
+- Flex: `flex-basis: content`, intrinsic sizing edge cases, and baseline alignment are approximate.
+- Multicol: `column-span: all` stored but not honoured in layout; no fragmentation/balancing across pages beyond the current simple column split; `column-fill` missing.
+- Fragmentation: `break-before`/`break-after`/`break-inside`, `orphans`, `widows`, `box-decoration-break` ignored.
+- Multicol/table/grid layout is cell-grid based, not full CSS box-sizing/fragmentation.
+- Logical properties are aliased assuming horizontal-tb: `float: inline-start/end` and `clear` work, but logical properties do not follow `writing-mode`; logical border radii and `inset` variants are incomplete.
+- `writing-mode` (vertical-rl/vertical-lr/sideways), `text-orientation`, `unicode-bidi` ignored (only `direction: rtl` with compact bidi reordering).
+- `direction: rtl` only performs compact UAX#9 reordering (strong RTL/LTR runs, digits, neutrals, two embedding levels); full Unicode bidi algorithm, isolates/overrides, and bidi in all layout modes are missing.
+- `position: sticky` behaves like static; `position: absolute` anchors to the current containing block rather than the nearest positioned ancestor (`position: relative/absolute/fixed/sticky` ancestor tracking missing); `position: fixed` is pinned to the viewport during layout but scrolls with the page because scrolling is a whole-page line offset.
+- `contain`, `content-visibility`, `will-change`, `zoom`, `scroll-behavior`, `scroll-margin`/`scroll-padding`, `scroll-snap-*`, `overscroll-behavior` ignored.
+- `line-clamp` ignored.
+- `hyphens` ignored (no hyphenation dictionaries).
+- `text-wrap: balance/pretty/stable` treated as plain wrapping.
+- `text-decoration-color`, `text-decoration-style`, `text-decoration-thickness`, `text-underline-offset`, `text-decoration-skip-ink` ignored (decorations are drawn with one simple style).
+- `text-emphasis`, `text-stroke`, `text-shadow`, `text-align-last`, `text-justify`, `hanging-punctuation`, `initial-letter` missing/ignored.
+- `font-family`, `font-stretch`, `font-size-adjust`, `font-kerning`, `font-feature-settings`, `font-variant` beyond `small-caps`, `font-synthesis`, `font-optical-sizing` ignored; only a rough size->cell map with bold/italic/small-caps and underline exists.
+- `list-style-image` ignored; `list-style-type` supports only the built-in set (disc, circle, square, decimal, decimal-leading-zero, alpha/latin, roman, lower-greek, none); no CJK/ethiopic/armenian/georgian/counter styles, no `@counter-style`, no `symbols()`.
+- `content`: supports strings, `attr()` (plain string), `counter()`/`counters()` with built-in style, quotes; missing `url()`, `attr()` typed values, `target-counter()`, `leader()`, `string()`, `content: / "alt"` alternates; `counter-set` works.
+- Transforms: only `translate`, `translateX`, `translateY`, `translate3d` (x/y) map to cell offsets; missing `rotate`, `scale`, `skew`, `matrix`, `matrix3d`, `perspective`, `transform-origin`, 3D transforms, percentage resolution edge cases; `rotate`/`scale` properties ignored.
+- `will-change`, `backface-visibility`, `perspective` ignored.
+
+## Media queries
+
+- Container queries absent; `@container` rules are skipped rather than evaluated.
+- `@media` supports width/height/min/max, range syntax, orientation, aspect-ratio, resolution, colour bits, monochrome, grid, hover/pointer, prefers-color-scheme/reduced-motion/contrast/reduced-transparency/reduced-data, forced-colors, inverted-colors, scripting, update, display-mode, overflow-block/inline, dynamic-range, color-gamut, environment-blending, nav-controls, device-posture with static/forced values.
+- Missing or unmodelled media features: `prefers-reduced-data` only static; `any-pointer`/`hover` are fixed; `color-gamut` only srgb; `video-color-gamut`; `monochrome`/`grid` static; `scan`; `light-level`; `pointer`/`hover` capability negotiation; `overflow-block`/`overflow-inline` from actual viewport; `scripting` from whether scripts are enabled; `display-mode` from actual display mode; `prefers-color-scheme` driven by media context only (not live OS/terminal theme changes unless re-layout is triggered); no media query change events.
+- Media types: only `screen`, `all`, `print`, `not`/`only` handled; other types (`speech`, `tv`, `projection`, etc.) fall through as false.
+
+## Animations, transitions, Web Animations
+
+- `animation-*` and `transition-*` properties are recognized but ignored; no keyframe evaluation, timing functions, delays, iterations, fill modes, direction, play state, or transition interpolation.
+- `@keyframes` blocks are not stored (only the name is registered).
+- No `element.animate()`, `getAnimations()`, `Animation`/`KeyframeEffect` APIs, Web Animations timeline, or scroll-driven animations.
+- No CSS transitions on pseudo-class/style changes.
+- No CSS motion path (`offset-path`, `offset-distance`, `offset-rotate`, `offset-anchor`).
+- No View Transitions CSS/API.
+
+## CSSOM and CSS-in-JS APIs
+
+- No `document.styleSheets`, `CSSStyleSheet`, `CSSRule`/`CSSStyleRule`/`CSSMediaRule`, `insertRule()`, `deleteRule()`, `replace()`, `replaceSync()`, or `adoptedStyleSheets`.
+- No `getComputedStyle()`, `getMatchedCSSRules`, `window.matchMedia()`/`MediaQueryList` (and no change listeners), `CSS.supports()`, `CSS.registerProperty()`, `CSS.escape()`, or `CSS Typed OM` (`CSSUnitValue` etc.).
+- `element.style` supports `cssText`, `getPropertyValue`, `setProperty` (including `!important` priority), `removeProperty`, `item`, `length`, and a fixed list of camelCase property accessors; missing the full generated CSS property surface, vendor-prefixed accessors, and `--custom` property accessors.
+- No `@import` dynamic loading via CSSOM, no stylesheet disabled toggling, no `<link>` load/error sheet APIs beyond the loader.
+- No `ResizeObserver`/`IntersectionObserver`-driven CSS, no `@media` listeners, no `CSS highlighting`/`CustomHighlight`.
+
+## Non-CSS gaps that affect CSS fidelity
+
+- No real font stack, glyph metrics, or font loading: sizing/spacing for `ch`/`ex`/`cap`/`lh`, `line-height`, bold/italic synthesis is approximate.
+- Cell-grid rendering limits sub-cell positioning, sub-cell borders, fractional transforms, gradients, shadows, radius, and opacity blending.
+- Scrolling is a whole-page line offset, so fixed/sticky/scroll-snap/anchor behaviour cannot match a scrolling viewport.
