@@ -4487,6 +4487,14 @@ void test_css_and_image_regressions() {
                   "</style></head><body><p>c</p></body>") == xterm_rgb(255, 0, 0));
     CHECK(p_color("<!doctype html><head><style>p { color:#0000ff; }</style></head>"
                   "<body><p style=\"--x: ; color:var(--x)\">c</p></body>") == -1);
+    CHECK(p_color("<!doctype html><head><style>@property --tone { syntax:'<color>'; inherits:false; initial-value:#0000ff; }"
+                  "div{--tone:#ff0000}</style></head><body><div><span style='color:var(--tone)'>c</span></div></body>") ==
+          xterm_rgb(0, 0, 255));
+    CHECK(p_color("<!doctype html><head><style>@property --tone { syntax:'<color>'; inherits:true; initial-value:#0000ff; }"
+                  "@media (min-width:1px){div{--tone:12px}}</style></head><body><div><span style='color:var(--tone)'>c</span></div></body>") ==
+          xterm_rgb(0, 0, 255));
+    CHECK(p_color("<!doctype html><head><style>@supports (display:block){@property --tone { syntax:'<color>'; inherits:true; initial-value:#00ff00; }}</style>"
+                  "</head><body><span style='color:var(--tone)'>c</span></body>") == xterm_rgb(0, 255, 0));
     PageState ps_pr;
     const RenderedPage pr = layout_css(
         "<!doctype html><head><style>@layer a { p::before { content:\"A\"; color:#ff0000; } } "

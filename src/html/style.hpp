@@ -506,9 +506,18 @@ struct CascadeContext {
   int root_font_size_px = 16;
 };
 
+struct PropertyRegistration {
+  std::string name;
+  std::string syntax = "*";
+  bool inherits = true;
+  std::optional<std::string> initial_value;
+};
+
 // An author stylesheet: parsed rules, @layer order and keyframe names.
 class StyleSheet {
  public:
+  bool register_property(PropertyRegistration registration);
+  const std::map<std::string, PropertyRegistration>& property_registrations() const { return property_registrations_; }
   // Parses css and appends its rules. Uses a default 80x24 media context.
   void add_css(std::string_view css);
   // Parses css with an explicit media context; @import rules resolve through
@@ -587,6 +596,7 @@ class StyleSheet {
   std::map<std::string, int> layer_ids_;
   std::map<int, int> layer_order_;
   std::set<std::string> keyframes_;
+  std::map<std::string, PropertyRegistration> property_registrations_;
   uint32_t next_order_ = 0;
   int anonymous_layers_ = 0;
 };

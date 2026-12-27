@@ -1039,6 +1039,22 @@ struct CssParser {
       if (!read_css_ident(prelude, i, name)) return;
       const std::string lo = lower_str(name);
       const std::string_view rest = trim_sv(prelude.substr(i));
+      if (lo == "property") {
+        PropertyRegistration reg;
+        reg.name = std::string(rest);
+        const auto decls = parse_declaration_list(block);
+        bool have_syntax = false, have_inherits = false;
+        for (const Declaration& d : decls) {
+          const std::string prop = lower_str(d.name);
+          const std::string_view value = trim_sv(d.value);
+          if (prop == "syntax" && value.size() >= 2 && (value.front() == '\'' || value.front() == '"') && value.back() == value.front()) {
+            reg.syntax = std::string(value.substr(1, value.size() - 2)); have_syntax = true;
+          } else if (prop == "inherits") { reg.inherits = ieq(value, "true"); have_inherits = ieq(value,"true") || ieq(value,"false"); }
+          else if (prop == "initial-value") reg.initial_value = std::string(value);
+        }
+        if (have_syntax && have_inherits && (reg.syntax == "*" || reg.initial_value.has_value())) sheet.register_property(std::move(reg));
+        return;
+      }
       if (lo == "media") {
         if (media_query_matches(rest, media))
           parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);

@@ -12,7 +12,7 @@ spec behaviour.
 | --- | --- |
 | `@font-face` | ignored (no web fonts; `font-family` is ignored) |
 | `@page` | ignored (no paged media) |
-| `@property` | ignored; no registered custom properties, syntax checks, initial values, or `inherits` control |
+| `@property` | implemented for common typed syntaxes, inheritance control and initial values; validation is approximate |
 | `@counter-style` | ignored; only the built-in `list-style-type` set works |
 | `@font-feature-values`, `@font-palette-values` | ignored |
 | `@namespace` | not parsed (namespace prefixes in selectors are not resolved) |
@@ -49,7 +49,7 @@ Missing or not honoured:
 
 - No user-origin stylesheet layer; only UA + author rules.
 - No style-attribute presentational hint distinction beyond the hard-coded hints.
-- Custom properties: `var()` substitution with fallback and inheritance works, but there are no registered properties (`@property`), no syntax/initial/inherits validation, and no `env()` or `attr()` in property values (only `attr()` inside `content`).
+- Custom properties: `var()` substitution with fallback and inheritance works; `@property` registrations support common typed syntax validation, `inherits`, initial values, and a programmatic registration hook. Validation and type grammar are approximate; `env()`/`attr()` property value support remains partial.
 - `all` and CSS-wide keywords are supported for known properties only.
 - No `revert-layer` beyond the basic keyword handling (verify against layers in edge cases).
 

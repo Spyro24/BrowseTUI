@@ -4,6 +4,7 @@
 #include <array>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -467,7 +468,8 @@ void collect_inline_candidates(const std::vector<Declaration>& decls, const std:
 }
 
 std::map<std::string, std::string> resolve_custom_props(const std::vector<Candidate>& sorted,
-                                                         const std::map<std::string, std::string>* inherited) {
+                                                         const std::map<std::string, std::string>* inherited,
+                                                         const std::map<std::string, PropertyRegistration>& registrations) {
   bool any_custom = false;
   for (const Candidate& c : sorted) {
     const std::string_view nm = candidate_name(c);
@@ -476,7 +478,7 @@ std::map<std::string, std::string> resolve_custom_props(const std::vector<Candid
       break;
     }
   }
-  if (!any_custom && (inherited == nullptr || inherited->empty())) return {};
+  if (!any_custom && (inherited == nullptr || inherited->empty()) && registrations.empty()) return {};
   struct Entry {
     long long rank = 0;
     bool important = false;
@@ -519,6 +521,10 @@ std::map<std::string, std::string> resolve_custom_props(const std::vector<Candid
   std::map<std::string, std::string> base = inherited != nullptr ? *inherited : std::map<std::string, std::string>{};
   for (const std::string& key : invalid) base.erase(key);
   std::map<std::string, std::string> resolved = base;
+  for (const auto& reg : registrations) {
+    if (!reg.second.inherits) resolved.erase(reg.first);
+    if (reg.second.initial_value && resolved.find(reg.first) == resolved.end()) resolved[reg.first] = *reg.second.initial_value;
+  }
   std::map<std::string, std::string> own_res;
   std::set<std::string> visiting;
   std::function<bool(const std::string&, std::string&)> resolve_one = [&](const std::string& name,
@@ -554,6 +560,38 @@ std::map<std::string, std::string> resolve_custom_props(const std::vector<Candid
     if (!resolve_one(kv.first, tmp)) resolved.erase(kv.first);
   }
   for (const auto& kv : own_res) resolved[kv.first] = kv.second;
+  auto accepts = [](std::string_view syntax, std::string_view value) {
+    if (syntax == "*") return true;
+    const auto alternatives = split_top_level(syntax, '|');
+    for (auto alt : alternatives) {
+      alt = trim_sv(alt);
+      const auto list = split_top_level_ws(alt);
+      bool good = !list.empty();
+      for (auto type : list) {
+        const std::string t(trim_sv(type));
+        double d = 0;
+        if (t == "<color>") { double r=0,g=0,b=0,a=1; good = good && parse_color_rgb(value,r,g,b,a); }
+        else if (t == "<number>" || t == "<integer>") { const std::string number(trim_sv(value)); char* end=nullptr; d=std::strtod(number.c_str(), &end); good = good && end != number.c_str() && *end == '\0' && (t != "<integer>" || std::floor(d)==d); }
+        else if (t == "<length>" || t == "<length-percentage>") { good = good && (value.find("px") != std::string_view::npos || value.find("em") != std::string_view::npos || value.find('%') != std::string_view::npos || trim_sv(value) == "0"); }
+        else if (t == "<percentage>") good = good && value.find('%') != std::string_view::npos;
+        else if (t == "<angle>") good = good && (value.find("deg") != std::string_view::npos || value.find("rad") != std::string_view::npos || value.find("turn") != std::string_view::npos);
+        else if (t == "<time>") good = good && (value.find("ms") != std::string_view::npos || value.find('s') != std::string_view::npos);
+        else if (t == "<url>") good = good && value.find("url(") != std::string_view::npos;
+        else if (t == "<string>") good = good && value.size() >= 2 && (value.front()=='\'' || value.front()=='\"');
+        else if (t == "<custom-ident>") good = good && !value.empty() && value.find_first_of(" \t") == std::string_view::npos;
+        else good = false;
+      }
+      if (good) return true;
+    }
+    return false;
+  };
+  for (const auto& reg : registrations) {
+    auto it = resolved.find(reg.first);
+    if (it != resolved.end() && !accepts(reg.second.syntax, it->second)) {
+      if (reg.second.initial_value) it->second = *reg.second.initial_value;
+      else resolved.erase(it);
+    }
+  }
   return resolved;
 }
 
@@ -566,6 +604,14 @@ int StyleSheet::intern_layer(const std::string& name) {
   layer_names_.push_back(name);
   layer_ids_[name] = id;
   return id;
+}
+
+bool StyleSheet::register_property(PropertyRegistration registration) {
+  if (registration.name.size() < 3 || registration.name[0] != '-' || registration.name[1] != '-') return false;
+  if (registration.syntax.empty()) return false;
+  registration.name = detail::lower_str(registration.name);
+  property_registrations_[registration.name] = std::move(registration);
+  return true;
 }
 
 int StyleSheet::anonymous_layer() {
@@ -914,6 +960,7 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   env.root_font_px = std::max(1, ctx.root_font_size_px);
 
   bool any_custom = false;
+  any_custom = !property_registrations_.empty();
   for (const Candidate& c : cands) {
     const std::string_view cn = candidate_name(c);
     if (cn.size() >= 2 && cn[0] == '-' && cn[1] == '-') {
@@ -924,7 +971,7 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   ComputedStyle::CustomProps resolved_custom;
   const ComputedStyle::CustomProps* parent_custom = parent_style->custom_props.get();
   if (any_custom) {
-    resolved_custom = resolve_custom_props(cands, parent_custom);
+    resolved_custom = resolve_custom_props(cands, parent_custom, property_registrations_);
     if (resolved_custom.empty()) st.custom_props.reset();
     else st.custom_props = std::make_shared<const ComputedStyle::CustomProps>(resolved_custom);
   } else {
@@ -1004,7 +1051,7 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
     }
   }
   if (pseudo_custom) {
-    const ComputedStyle::CustomProps resolved_custom = resolve_custom_props(cands, base.custom_props.get());
+    const ComputedStyle::CustomProps resolved_custom = resolve_custom_props(cands, base.custom_props.get(), property_registrations_);
     st.custom_props = std::make_shared<const ComputedStyle::CustomProps>(resolved_custom);
   }
   const ComputedStyle::CustomProps* custom_props = st.custom_props.get();
