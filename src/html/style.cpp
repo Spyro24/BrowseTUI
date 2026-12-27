@@ -902,12 +902,16 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   const ComputedStyle base = st;
   const ComputedStyle* parent_style = ctx.parent != nullptr ? ctx.parent : &base;
   PropEnv env;
+  env.element = &element;
   env.parent = parent_style;
   env.percent_cols = ctx.percent_base_cols;
   env.percent_rows = ctx.percent_base_rows;
   env.prefers_dark = ctx.prefers_dark;
   env.viewport_w_px = std::max(1, ctx.viewport_cols) * 8;
   env.viewport_h_px = std::max(1, ctx.viewport_rows) * 16;
+  env.container_w_px = ctx.container_width_px > 0 ? ctx.container_width_px : env.viewport_w_px;
+  env.container_h_px = ctx.container_height_px > 0 ? ctx.container_height_px : env.viewport_h_px;
+  env.root_font_px = std::max(1, ctx.root_font_size_px);
 
   bool any_custom = false;
   for (const Candidate& c : cands) {

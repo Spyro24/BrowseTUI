@@ -501,6 +501,9 @@ struct CascadeContext {
   int viewport_cols = 80;
   int viewport_rows = 24;
   bool prefers_dark = false;
+  int container_width_px = 0;
+  int container_height_px = 0;
+  int root_font_size_px = 16;
 };
 
 // An author stylesheet: parsed rules, @layer order and keyframe names.

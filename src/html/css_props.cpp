@@ -478,6 +478,34 @@ bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string
   name = lower_sv(name, nbuf);
   std::string_view val = trim_sv(value);
   std::string resolved_storage;
+  if (val.find("env(") != std::string_view::npos || (name != "content" && val.find("attr(") != std::string_view::npos)) {
+    std::string expanded;
+    expanded.reserve(val.size());
+    for (size_t i = 0; i < val.size();) {
+      const bool is_env = val.substr(i, 4) == "env(";
+      const bool is_attr = val.substr(i, 5) == "attr(";
+      if (!is_env && !is_attr) { expanded.push_back(val[i++]); continue; }
+      const size_t start = i + (is_env ? 4U : 5U);
+      size_t end = start; int depth = 1; char quote = 0;
+      for (; end < val.size() && depth > 0; ++end) { const char c = val[end]; if (quote) { if (c == quote) quote = 0; else if (c == '\\' && end + 1 < val.size()) ++end; } else if (c == '\'' || c == '"') quote = c; else if (c == '(') ++depth; else if (c == ')') --depth; }
+      if (depth != 0) { expanded.append(val.substr(i)); break; }
+      const std::string_view inside = val.substr(start, end - start - 1);
+      const auto args = split_top_level(inside, ',');
+      std::string repl = "0";
+      if (is_attr && env.element && !args.empty()) {
+        std::string_view spec = trim_sv(args[0]);
+        const size_t ws = spec.find_first_of(" \t");
+        const std::string name_attr(trim_sv(spec.substr(0, ws)));
+        const std::string* attr_value = env.element->attr(name_attr);
+        if (attr_value) repl = *attr_value;
+      }
+      if ((is_env || repl == "0") && args.size() > 1) repl = std::string(trim_sv(args.back()));
+      expanded += repl;
+      i = end;
+    }
+    resolved_storage = std::move(expanded);
+    val = trim_sv(resolved_storage);
+  }
   // var() substitution: an invalid substitution makes the declaration behave as unset.
   if (val.find("var(") != std::string_view::npos || val.find("VAR(") != std::string_view::npos) {
     static const std::map<std::string, std::string> kEmptyCustom;

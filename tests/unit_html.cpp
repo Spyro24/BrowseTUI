@@ -3701,6 +3701,8 @@ void test_css_selectors_advanced() {
   CHECK(p_fg("p { --x: #0000ff; color: var(--x) }") == xterm_rgb(0, 0, 255));
   CHECK(p_fg("p { color: var(--missing, #00ff00) }") == xterm_rgb(0, 255, 0));
   CHECK(p_fg("p { color: rgb(calc(100 + 155), max(0, 0), min(255, 0)) }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("p { color: rgb(calc(255 - env(safe-area-inset-left)), 0, 0) }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("p { color: ButtonText }") == -1);
   CHECK(p_fg("p { color: rgb(calc(round(4.6) * 50), calc(pow(2, 2) * 25), calc(sqrt(25) * 51)) }") ==
         xterm_rgb(255, 100, 255));
   CHECK(p_fg("p { color: hsl(120 100% 25%) }") == rgb_to_xterm(0, 128, 0));

@@ -13,12 +13,16 @@ namespace btui::html::detail {
 
 // Environment for resolving property values relative to one element.
 struct PropEnv {
+  const Node* element = nullptr;
   const ComputedStyle* parent = nullptr;
   int percent_cols = 80;
   int percent_rows = 24;
   bool prefers_dark = false;
   int viewport_w_px = 640;
   int viewport_h_px = 384;
+  int container_w_px = 640;
+  int container_h_px = 384;
+  int root_font_px = 16;
 };
 
 // ---------------------------------------------------------------- utilities
@@ -52,7 +56,8 @@ std::optional<term::Color> resolve_color(std::string_view value, const PropEnv& 
 // Evaluates a CSS length (px, em, rem, ch, ex, pt, pc, in, cm, mm, %, vw,
 // vh, vmin, vmax, calc(), min(), max(), clamp(), abs()) to CSS pixels.
 // em_px is the font size used for em; base_px is the base for percentages.
-std::optional<double> eval_length_px(std::string_view text, double em_px, double base_px, int vw_px, int vh_px);
+std::optional<double> eval_length_px(std::string_view text, double em_px, double base_px, int vw_px, int vh_px,
+                                     double root_px = 16.0, int container_w_px = 640, int container_h_px = 384);
 // Converts a length to whole cells (horizontal) or lines (vertical).
 std::optional<int> len_cells(std::string_view text, bool vertical, const PropEnv& env, const ComputedStyle& st,
                              bool allow_negative);
