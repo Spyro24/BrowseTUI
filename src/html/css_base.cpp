@@ -946,6 +946,36 @@ struct CalcParser {
         } else if (fn == "abs") {
           if (args.size() != 1) { ok = false; return {}; }
           out.v = std::fabs(out.v);
+        } else if (fn == "sign") {
+          if (args.size() != 1) { ok = false; return {}; }
+          out.num = true;
+          out.v = (out.v > 0.0) - (out.v < 0.0);
+        } else if (fn == "sqrt" || fn == "sin" || fn == "cos" || fn == "tan" || fn == "asin" || fn == "acos" || fn == "atan" || fn == "exp" || fn == "log") {
+          if (args.size() != 1 || !args[0].num) { ok = false; return {}; }
+          out.num = true;
+          if (fn == "sqrt") { if (out.v < 0.0) { ok = false; return {}; } out.v = std::sqrt(out.v); }
+          else if (fn == "sin") out.v = std::sin(out.v);
+          else if (fn == "cos") out.v = std::cos(out.v);
+          else if (fn == "tan") out.v = std::tan(out.v);
+          else if (fn == "asin") out.v = std::asin(out.v);
+          else if (fn == "acos") out.v = std::acos(out.v);
+          else if (fn == "atan") out.v = std::atan(out.v);
+          else if (fn == "exp") out.v = std::exp(out.v);
+          else { if (out.v <= 0.0) { ok = false; return {}; } out.v = std::log(out.v); }
+        } else if (fn == "pow" || fn == "atan2" || fn == "mod" || fn == "rem" || fn == "hypot") {
+          if (args.size() < 2 || (fn != "hypot" && args.size() != 2)) { ok = false; return {}; }
+          if (fn == "pow" || fn == "atan2") {
+            if (!args[0].num || !args[1].num) { ok = false; return {}; }
+            out.num = true;
+            out.v = fn == "pow" ? std::pow(args[0].v, args[1].v) : std::atan2(args[0].v, args[1].v);
+          } else {
+            for (const auto& v : args) out.v = fn == "hypot" ? std::hypot(out.v, v.v) : (fn == "mod" ? std::fmod(out.v, v.v) : std::remainder(out.v, v.v));
+          }
+        } else if (fn == "round") {
+          if (args.empty() || args.size() > 2) { ok = false; return {}; }
+          const double step = args.size() == 2 ? args[1].v : 1.0;
+          if (step == 0.0) { ok = false; return {}; }
+          out.v = std::round(args[0].v / step) * step;
         } else {
           ok = false;
           return {};

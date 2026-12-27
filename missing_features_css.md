@@ -57,7 +57,7 @@ Missing or not honoured:
 
 - Units missing: container query units (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`), `rex`/`rch`/`ric`/`rcap`, `rlh` is mapped to the current em rather than the root line-height; `ch`/`ex`/`ic`/`cap` are all approximated as 8 px rather than real font metrics; `rem` is hard-coded to 16 px instead of the root element's font size.
 - `vi`/`vb`/`s*`/`l*`/`d*` viewport units are approximated from the terminal cell grid; no virtual keyboard/small-large-dynamic distinction.
-- Math functions: only `calc()`, `min()`, `max()`, `clamp()`, `abs()` exist; missing `round()`, `mod()`, `rem()`, `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()`, `log()`, `exp()`, `progress()`, `random()`, `calc-size()`, anchor functions (`anchor()`, `anchor-size()`), `if()`.
+- Math functions: `calc()`, `min()`, `max()`, `clamp()`, `abs()`, `round()`, `mod()`, `rem()`, `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()`, `log()`, and `exp()` are evaluated by the calc parser; `progress()`, `random()`, `calc-size()`, anchor functions (`anchor()`, `anchor-size()`), and `if()` remain missing. Advanced dimensional/type checking is approximate.
 - `calc()` percentages are resolved eagerly against one base and cannot stay unresolved for layout-dependent resolution; `fr` is only allowed in grid track lists.
 - `attr()` in CSS values (with type/fallback) missing; `env()` (safe-area insets etc.) missing.
 - Functions missing: `image-set()`, `cross-fade()`, `element()`, `paint()`, `src()`, `url()` inside `content`, `target-counter()`, `target-counters()`, `leader()`, `string()`, `symbols()`.
