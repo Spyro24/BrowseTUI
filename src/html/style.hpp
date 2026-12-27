@@ -266,7 +266,11 @@ struct ComputedStyle {
   bool rtl = false;
 
   // custom properties resolved on this element (inherited)
-  std::map<std::string, std::string> custom_props;
+  using CustomProps = std::map<std::string, std::string>;
+  std::shared_ptr<const CustomProps> custom_props;
+
+  // Deterministic fingerprint used to key the layout style cache.
+  uint64_t fingerprint = 0;
 };
 
 // One CSS declaration after parsing, as a patch on a ComputedStyle. Kept for
@@ -504,10 +508,12 @@ class StyleSheet {
   // Full cascade for one element: matched author rules, inline style, layers,
   // !important, CSS-wide keywords, custom properties and var().
   void apply_cascade(const Node& element, ComputedStyle& st, const CascadeContext& ctx,
-                     std::string_view inline_style = {}) const;
+                     std::string_view inline_style = {},
+                     const std::vector<std::pair<uint32_t, uint32_t>>* prematched = nullptr) const;
   // Applies rules that target a pseudo-element on top of st (already the
   // element's computed style, with parent = &st).
-  void apply_pseudo(const Node& element, ComputedStyle& st, PseudoElement pe, const CascadeContext& ctx) const;
+  void apply_pseudo(const Node& element, ComputedStyle& st, PseudoElement pe, const CascadeContext& ctx,
+                    const std::vector<std::pair<uint32_t, uint32_t>>* prematched = nullptr) const;
   bool empty() const { return rules_.empty(); }
   size_t rule_count() const { return rules_.size(); }
   // Apps indices of author rules whose selectors can match element to out as
@@ -516,6 +522,14 @@ class StyleSheet {
   void matching_rules(const Node& element, const MatchState& state, PseudoElement target,
                       std::vector<std::pair<uint32_t, uint32_t>>& out) const;
   bool has_pseudo_rules(PseudoElement target) const;
+  // Bitmask of pseudo-class categories that depend on live form/focus state:
+  // 1 = :checked/:indeterminate, 2 = :placeholder-shown/:valid/:invalid,
+  // 4 = :focus-within. Zero when no rule uses any of them.
+  unsigned live_state_mask() const {
+    ensure_rule_index();
+    return live_state_pseudo_;
+  }
+  bool has_live_state_classes() const { return live_state_mask() != 0; }
 
  private:
   friend struct CssParser;
@@ -553,6 +567,7 @@ class StyleSheet {
   mutable std::vector<RuleIndexEntry> other_index_;
   mutable size_t indexed_rules_ = 0;
   mutable uint32_t pseudo_mask_ = 0;
+  mutable unsigned live_state_pseudo_ = 0;
   std::vector<std::string> layer_names_;
   std::map<std::string, int> layer_ids_;
   std::map<int, int> layer_order_;

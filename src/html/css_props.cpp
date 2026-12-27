@@ -51,7 +51,8 @@ int wide_keyword(std::string_view value) {
 }
 
 bool is_inherited(std::string_view prop) {
-  const std::string n = normalize_property(prop);
+  std::string nbuf;
+  const std::string_view n = normalize_property_sv(prop, nbuf);
   static const std::set<std::string> kInherited = {
       "color", "visibility", "cursor", "direction", "font-family", "font-size", "font-style", "font-weight",
       "font-variant-caps", "line-height", "letter-spacing", "word-spacing", "text-align", "text-indent",
@@ -59,11 +60,12 @@ bool is_inherited(std::string_view prop) {
       "tab-size", "list-style-type", "list-style-position", "quotes", "border-collapse", "border-spacing",
       "caption-side", "empty-cells",
   };
-  return kInherited.count(n) != 0;
+  return kInherited.count(std::string(n)) != 0;
 }
 
 void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_view prop) {
-  const std::string n = normalize_property(prop);
+  std::string nbuf;
+  const std::string_view n = normalize_property_sv(prop, nbuf);
   if (n == "display") dst.display = src.display;
   else if (n == "visibility") dst.visible = src.visible;
   else if (n == "opacity") { dst.visible = src.visible; dst.dim = src.dim; }
@@ -405,7 +407,8 @@ bool expand_vars(std::string_view value, const std::map<std::string, std::string
 
 bool apply_longhand_or_keyword(ComputedStyle& st, std::string_view name, std::string_view value, const PropEnv& env,
                                const ComputedStyle& base, const ComputedStyle* parent) {
-  const std::string l = normalize_property(name);
+  std::string nbuf;
+  const std::string_view l = normalize_property_sv(name, nbuf);
   const int kw = wide_keyword(value);
   if (kw != 0) {
     const ComputedStyle* src = nullptr;
@@ -458,16 +461,17 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
 bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string_view value, const PropEnv& env,
                        const ComputedStyle& base, const ComputedStyle* parent,
                        const std::map<std::string, std::string>* custom) {
-  std::string name = std::string(trim_sv(raw_name));
+  std::string nbuf;
+  std::string_view name = trim_sv(raw_name);
   if (name.empty()) return false;
   if (is_custom_prop(name)) return false;
-  name = lower_str(name);
+  name = lower_sv(name, nbuf);
   std::string_view val = trim_sv(value);
   std::string resolved_storage;
   // var() substitution: an invalid substitution makes the declaration behave as unset.
   if (val.find("var(") != std::string_view::npos || val.find("VAR(") != std::string_view::npos) {
-    bool ok = false;
-    if (custom != nullptr) ok = expand_vars(val, *custom, resolved_storage);
+    static const std::map<std::string, std::string> kEmptyCustom;
+    const bool ok = expand_vars(val, custom != nullptr ? *custom : kEmptyCustom, resolved_storage);
     if (!ok) {
       apply_declaration(st, name, "unset", env, base, parent, nullptr);
       return true;
@@ -491,8 +495,7 @@ bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string
     }
     return true;
   }
-  const std::string norm = normalize_property(name);
-  return apply_longhand_or_keyword(st, norm, val, env, base, parent);
+  return apply_longhand_or_keyword(st, name, val, env, base, parent);
 }
 
 }  // namespace btui::html::detail

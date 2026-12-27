@@ -60,6 +60,9 @@ std::optional<int> len_cells(std::string_view text, bool vertical, const PropEnv
 // --------------------------------------------------------------- properties
 
 std::string normalize_property(std::string_view name);
+// Normalized property name as a view into name or buf (avoids allocation).
+std::string_view normalize_property_sv(std::string_view name, std::string& buf);
+std::string_view lower_sv(std::string_view s, std::string& buf);
 bool known_property(std::string_view name);
 // Expands a shorthand into longhand (name, value) pairs. Returns false when
 // name is not a shorthand handled here.

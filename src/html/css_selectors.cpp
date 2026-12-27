@@ -670,8 +670,16 @@ bool matches_compound(const CompoundSelector& comp, const Node& el, const MatchS
         const std::string* av = el.attr(ss.name);
         if (av == nullptr) return false;
         if (ss.attr_op == AttrOp::Exists) break;
-        const std::string want = ss.attr_ci ? lower_str(ss.value) : ss.value;
-        const std::string have = ss.attr_ci ? lower_str(*av) : *av;
+        std::string have_buf;
+        std::string want_buf;
+        std::string_view have = *av;
+        std::string_view want = ss.value;
+        if (ss.attr_ci) {
+          have_buf = lower_str(have);
+          want_buf = lower_str(want);
+          have = have_buf;
+          want = want_buf;
+        }
         if (ss.attr_op == AttrOp::Equals) {
           if (have != want) return false;
         } else if (ss.attr_op == AttrOp::Includes) {

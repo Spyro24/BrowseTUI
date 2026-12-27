@@ -199,6 +199,10 @@ class Browser {
   void reset_form(int form);
   bool page_control_key(const term::KeyEvent& k);
   void page_tab_focus(bool backward);
+  // Updates a text control's rendered runs from PageState without a full
+  // layout; returns false when a re-layout is required.
+  bool refresh_control_runs(HistoryEntry& e, int ctl);
+  void apply_focus_change(HistoryEntry& e, int old_focus, int new_focus);
   void mark_rendered_dirty();
   void mark_all_rendered_dirty();
   std::string focused_control_hint() const;

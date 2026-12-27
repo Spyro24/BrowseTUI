@@ -621,6 +621,26 @@ void StyleSheet::rebuild_rule_index() const {
   attr_index_.clear();
   other_index_.clear();
   pseudo_mask_ = 0;
+  live_state_pseudo_ = 0;
+  auto live_bit = [](PseudoClassKind k) -> unsigned {
+    if (k == PseudoClassKind::Checked || k == PseudoClassKind::Indeterminate) return 1u;
+    if (k == PseudoClassKind::PlaceholderShown || k == PseudoClassKind::Valid || k == PseudoClassKind::Invalid ||
+        k == PseudoClassKind::InRange || k == PseudoClassKind::OutOfRange)
+      return 2u;
+    if (k == PseudoClassKind::FocusWithin) return 4u;
+    return 0u;
+  };
+  std::function<void(const SelectorList&)> scan_list;
+  scan_list = [&](const SelectorList& list) {
+    for (const ComplexSelector& sel : list.selectors) {
+      for (const CompoundSelector& comp : sel.compounds) {
+        for (const SimpleSelector& part : comp.parts) {
+          if (part.kind == SimpleSelector::Kind::PseudoClass) live_state_pseudo_ |= live_bit(part.pseudo);
+          if (part.list_arg != nullptr) scan_list(*part.list_arg);
+        }
+      }
+    }
+  };
 
   // Helper: gather id/class tokens of compounds that must be ancestors (or
   // the element itself) for the selector to match.
@@ -662,6 +682,12 @@ void StyleSheet::rebuild_rule_index() const {
     const unsigned pe = static_cast<unsigned>(rule.pseudo);
     if (pe < 32) pseudo_mask_ |= (1u << pe);
     for (const ComplexSelector& sel : rule.selectors) {
+      for (const CompoundSelector& comp : sel.compounds) {
+        for (const SimpleSelector& part : comp.parts) {
+          if (part.kind == SimpleSelector::Kind::PseudoClass) live_state_pseudo_ |= live_bit(part.pseudo);
+          if (part.list_arg != nullptr) scan_list(*part.list_arg);
+        }
+      }
       eligible(sel, ids, classes, tag);
       for (const SimpleSelector* p : ids) ++id_freq[p->name];
       for (size_t a = 0; a < classes.size(); ++a) {
@@ -816,8 +842,7 @@ void StyleSheet::matching_rules(const Node& element, const MatchState& state, Ps
     }
   }
   if (!tag_index_.empty()) {
-    const std::string tag_name = lower_str(element.name);
-    const auto it = tag_index_.find(tag_name);
+    const auto it = tag_index_.find(std::string_view(element.name));
     if (it != tag_index_.end()) consider(it->second);
   }
   if (!attr_index_.empty()) {
@@ -849,27 +874,22 @@ void StyleSheet::apply(const Node& element, ComputedStyle& st) const {
 }
 
 void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const CascadeContext& ctx,
-                               std::string_view inline_style) const {
-  const ComputedStyle base = st;
-  const ComputedStyle* parent_style = ctx.parent != nullptr ? ctx.parent : &base;
+                               std::string_view inline_style,
+                               const std::vector<std::pair<uint32_t, uint32_t>>* prematched) const {
+  if (rules_.empty() && inline_style.empty()) return;
   const MatchState empty_state;
   const MatchState& state = ctx.state != nullptr ? *ctx.state : empty_state;
 
-  PropEnv env;
-  env.parent = parent_style;
-  env.percent_cols = ctx.percent_base_cols;
-  env.percent_rows = ctx.percent_base_rows;
-  env.prefers_dark = ctx.prefers_dark;
-  env.viewport_w_px = std::max(1, ctx.viewport_cols) * 8;
-  env.viewport_h_px = std::max(1, ctx.viewport_rows) * 16;
-
-  if (rules_.empty() && inline_style.empty()) return;
   std::vector<Candidate> cands;
   uint32_t seq = 0;
   if (!rules_.empty()) {
-    std::vector<std::pair<uint32_t, uint32_t>> matched;
-    matching_rules(element, state, PseudoElement::None, matched);
-    collect_rule_candidates(rules_, matched, PseudoElement::None, layer_order_, cands, seq);
+    std::vector<std::pair<uint32_t, uint32_t>> local_matched;
+    const std::vector<std::pair<uint32_t, uint32_t>>* matched = prematched;
+    if (matched == nullptr) {
+      matching_rules(element, state, PseudoElement::None, local_matched);
+      matched = &local_matched;
+    }
+    collect_rule_candidates(rules_, *matched, PseudoElement::None, layer_order_, cands, seq);
   }
   std::vector<Declaration> inline_decls;
   if (!inline_style.empty()) {
@@ -879,7 +899,34 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   if (cands.empty()) return;
   std::stable_sort(cands.begin(), cands.end(), candidate_less);
 
-  const std::map<std::string, std::string> resolved_custom = resolve_custom_props(cands, &parent_style->custom_props);
+  const ComputedStyle base = st;
+  const ComputedStyle* parent_style = ctx.parent != nullptr ? ctx.parent : &base;
+  PropEnv env;
+  env.parent = parent_style;
+  env.percent_cols = ctx.percent_base_cols;
+  env.percent_rows = ctx.percent_base_rows;
+  env.prefers_dark = ctx.prefers_dark;
+  env.viewport_w_px = std::max(1, ctx.viewport_cols) * 8;
+  env.viewport_h_px = std::max(1, ctx.viewport_rows) * 16;
+
+  bool any_custom = false;
+  for (const Candidate& c : cands) {
+    const std::string_view cn = candidate_name(c);
+    if (cn.size() >= 2 && cn[0] == '-' && cn[1] == '-') {
+      any_custom = true;
+      break;
+    }
+  }
+  ComputedStyle::CustomProps resolved_custom;
+  const ComputedStyle::CustomProps* parent_custom = parent_style->custom_props.get();
+  if (any_custom) {
+    resolved_custom = resolve_custom_props(cands, parent_custom);
+    if (resolved_custom.empty()) st.custom_props.reset();
+    else st.custom_props = std::make_shared<const ComputedStyle::CustomProps>(resolved_custom);
+  } else {
+    st.custom_props = parent_style->custom_props;
+  }
+  const ComputedStyle::CustomProps* custom_props = st.custom_props.get();
   std::optional<ComputedStyle> layer_prior;
   bool have_layer_prior = false;
   long long cur_rank = 0;
@@ -912,20 +959,24 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
     const std::string_view val = candidate_value(c);
     const ComputedStyle* use_base = &base;
     if (wide_keyword(val) == 5) use_base = (have_layer_prior && layer_prior) ? &*layer_prior : &base;
-    apply_declaration(st, nm, val, env, *use_base, parent_style, &resolved_custom);
+    apply_declaration(st, nm, val, env, *use_base, parent_style, custom_props);
   }
-  st.custom_props = resolved_custom;
   recompute_indent(st);
 }
 
 void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElement pe,
-                              const CascadeContext& ctx) const {
+                              const CascadeContext& ctx,
+                              const std::vector<std::pair<uint32_t, uint32_t>>* prematched) const {
   if (rules_.empty()) return;
   const MatchState empty_state;
   const MatchState& state = ctx.state != nullptr ? *ctx.state : empty_state;
-  std::vector<std::pair<uint32_t, uint32_t>> matched;
-  matching_rules(element, state, pe, matched);
-  if (matched.empty()) return;
+  std::vector<std::pair<uint32_t, uint32_t>> local_matched;
+  const std::vector<std::pair<uint32_t, uint32_t>>* matched = prematched;
+  if (matched == nullptr) {
+    matching_rules(element, state, pe, local_matched);
+    matched = &local_matched;
+  }
+  if (matched->empty()) return;
   const ComputedStyle base = st;
 
   PropEnv env;
@@ -938,10 +989,21 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
 
   std::vector<Candidate> cands;
   uint32_t seq = 0;
-  collect_rule_candidates(rules_, matched, pe, layer_order_, cands, seq);
+  collect_rule_candidates(rules_, *matched, pe, layer_order_, cands, seq);
   std::stable_sort(cands.begin(), cands.end(), candidate_less);
-  const std::map<std::string, std::string> resolved_custom = resolve_custom_props(cands, &base.custom_props);
-  st.custom_props = resolved_custom;
+  bool pseudo_custom = false;
+  for (const Candidate& c : cands) {
+    const std::string_view cn = candidate_name(c);
+    if (cn.size() >= 2 && cn[0] == '-' && cn[1] == '-') {
+      pseudo_custom = true;
+      break;
+    }
+  }
+  if (pseudo_custom) {
+    const ComputedStyle::CustomProps resolved_custom = resolve_custom_props(cands, base.custom_props.get());
+    st.custom_props = std::make_shared<const ComputedStyle::CustomProps>(resolved_custom);
+  }
+  const ComputedStyle::CustomProps* custom_props = st.custom_props.get();
   std::optional<ComputedStyle> layer_prior;
   bool have_layer_prior = false;
   long long cur_rank = 0;
@@ -974,7 +1036,7 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
     const std::string_view val = candidate_value(c);
     const ComputedStyle* use_base = &base;
     if (wide_keyword(val) == 5) use_base = (have_layer_prior && layer_prior) ? &*layer_prior : &base;
-    apply_declaration(st, nm, val, env, *use_base, &base, &resolved_custom);
+    apply_declaration(st, nm, val, env, *use_base, &base, custom_props);
   }
   recompute_indent(st);
 }

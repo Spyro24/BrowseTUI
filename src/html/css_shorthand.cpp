@@ -11,17 +11,6 @@ namespace btui::html::detail {
 
 namespace {
 
-std::string strip_vendor(std::string_view name) {
-  std::string s(name);
-  if (s.size() > 2 && s[0] == '-' && s[1] != '-') {
-    const size_t dash = s.find('-', 1);
-    if (dash != std::string::npos && dash > 1) {
-      const std::string prefix = lower_str(std::string_view(s).substr(1, dash - 1));
-      if (prefix == "webkit" || prefix == "moz" || prefix == "ms" || prefix == "o") return s.substr(dash + 1);
-    }
-  }
-  return s;
-}
 
 bool is_border_style_word(std::string_view t) {
   const std::string s = lower_str(t);
@@ -123,10 +112,33 @@ void emit_border_sides(Out& out, const BorderParts& bp, std::initializer_list<co
 
 }  // namespace
 
-std::string normalize_property(std::string_view name) {
-  std::string s = lower_str(trim_sv(name));
-  if (s.size() >= 2 && s[0] == '-' && s[1] == '-') return s;  // custom property: case-sensitive, untouched
-  s = strip_vendor(s);
+std::string_view lower_sv(std::string_view s, std::string& buf) {
+  bool upper = false;
+  for (char c : s) {
+    if (c >= 'A' && c <= 'Z') {
+      upper = true;
+      break;
+    }
+  }
+  if (!upper) return s;
+  buf.clear();
+  buf.reserve(s.size());
+  for (char c : s) buf.push_back(ascii_lower(c));
+  return buf;
+}
+
+std::string_view normalize_property_sv(std::string_view name, std::string& buf) {
+  std::string_view s = lower_sv(trim_sv(name), buf);
+  if (s.size() >= 2 && s[0] == '-' && s[1] == '-') return s;
+  if (s.size() > 2 && s[0] == '-' && s[1] != '-') {
+    const size_t dash = s.find('-', 1);
+    if (dash != std::string_view::npos && dash > 1) {
+      const std::string_view prefix = s.substr(1, dash - 1);
+      if (prefix == "webkit" || prefix == "moz" || prefix == "ms" || prefix == "o") {
+        s = s.substr(dash + 1);
+      }
+    }
+  }
   static const std::pair<const char*, const char*> kAliases[] = {
       {"margin-inline-start", "margin-left"},     {"margin-inline-end", "margin-right"},
       {"margin-block-start", "margin-top"},       {"margin-block-end", "margin-bottom"},
@@ -150,16 +162,18 @@ std::string normalize_property(std::string_view name) {
       {"grid-column-gap", "column-gap"},          {"grid-gap", "gap"},
   };
   for (const auto& al : kAliases) {
-    if (s == al.first) {
-      s = al.second;
-      break;
-    }
+    if (s == al.first) return al.second;
   }
   return s;
 }
 
+std::string normalize_property(std::string_view name) {
+  std::string buf;
+  const std::string_view v = normalize_property_sv(name, buf);
+  return std::string(v);
+}
+
 bool known_property(std::string_view name) {
-  const std::string n = normalize_property(name);
   static const std::set<std::string> kKnown = {
       "all", "display", "position", "top", "right", "bottom", "left", "float", "clear", "z-index", "visibility",
       "opacity", "color", "background-color", "background-image", "background-position", "background-size",
@@ -203,18 +217,20 @@ bool known_property(std::string_view name) {
       "border-inline-width", "border-inline-style", "border-inline-color", "border-block-width",
       "border-block-style", "border-block-color",
   };
-  return kKnown.count(n) != 0;
+  std::string nbuf;
+  return kKnown.count(std::string(normalize_property_sv(name, nbuf))) != 0;
 }
 
 bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
-  std::string nm = lower_str(trim_sv(name));
+  std::string nbuf;
+  std::string_view nm = lower_sv(trim_sv(name), nbuf);
   if (nm.size() > 1 && nm[0] == '-' && nm[1] != '-') {
     // Strip vendor prefix, but keep logical shorthand names intact.
     const size_t dash = nm.find('-', 1);
-    if (dash != std::string::npos && dash > 1) {
-      const std::string prefix = nm.substr(1, dash - 1);
+    if (dash != std::string_view::npos && dash > 1) {
+      const std::string_view prefix = nm.substr(1, dash - 1);
       if (prefix == "webkit" || prefix == "moz" || prefix == "ms" || prefix == "o") {
-        const std::string rest = nm.substr(dash + 1);
+        const std::string_view rest = nm.substr(dash + 1);
         if (rest == "flex") nm = "flex";
         else if (rest == "flex-flow") nm = "flex-flow";
         else if (rest == "text-decoration") nm = "text-decoration";
@@ -296,7 +312,7 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
         emit_kw(out, {"border-top-style", "border-right-style", "border-bottom-style", "border-left-style"}, v);
         emit_kw(out, {"border-top-color", "border-right-color", "border-bottom-color", "border-left-color"}, v);
       } else {
-        const std::string side = nm.substr(7);
+        const std::string side(nm.substr(7));
         out.emplace_back("border-" + side + "-width", std::string(v));
         out.emplace_back("border-" + side + "-style", std::string(v));
         out.emplace_back("border-" + side + "-color", std::string(v));

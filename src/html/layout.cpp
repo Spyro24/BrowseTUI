@@ -1,6 +1,7 @@
 #include "html/layout.hpp"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -677,6 +679,105 @@ struct LayoutScope {
   int x_off = 0;
 };
 
+static uint64_t style_fp_mix(uint64_t h, uint64_t v) {
+  h ^= v;
+  return h * 1099511628211ULL;
+}
+
+uint64_t style_fingerprint(const ComputedStyle& s) {
+  uint64_t h = 1469598103934665603ULL;
+  auto add = [&](uint64_t v) { h = style_fp_mix(h, v); };
+  auto add_i = [&](int v) { add(static_cast<uint64_t>(static_cast<int64_t>(v))); };
+  add(static_cast<uint64_t>(s.display));
+  add(s.visible ? 1u : 0u);
+  add(s.dim ? 1u : 0u);
+  add(s.bold ? 1u : 0u);
+  add(s.italic ? 1u : 0u);
+  add(s.underline ? 1u : 0u);
+  add(s.strike ? 1u : 0u);
+  add(s.overline ? 1u : 0u);
+  add_i(s.fg.v);
+  add_i(s.bg.v);
+  add(static_cast<uint64_t>(s.align));
+  add(s.pre_space ? 1u : 0u);
+  add(s.pre_line ? 1u : 0u);
+  add(s.pre_wrap ? 1u : 0u);
+  add(s.nowrap ? 1u : 0u);
+  add(s.break_anywhere ? 1u : 0u);
+  add(static_cast<uint64_t>(s.transform));
+  add(s.small_caps ? 1u : 0u);
+  add_i(s.font_size_px);
+  add_i(s.font_level);
+  add_i(s.line_height);
+  add_i(s.letter_spacing);
+  add_i(s.word_spacing);
+  add_i(s.tab_size);
+  add_i(s.indent);
+  add_i(s.margin_left);
+  add_i(s.margin_right);
+  add_i(s.padding_left);
+  add_i(s.padding_right);
+  add_i(s.text_indent);
+  add_i(s.margin_before);
+  add_i(s.margin_after);
+  add_i(s.padding_top);
+  add_i(s.padding_bottom);
+  add(s.link ? 1u : 0u);
+  add(s.list_none ? 1u : 0u);
+  add(static_cast<uint64_t>(s.list_type));
+  add(s.list_style_explicit ? 1u : 0u);
+  add(s.list_position_inside ? 1u : 0u);
+  add_i(s.width);
+  add_i(s.height);
+  add_i(s.min_width);
+  add_i(s.max_width);
+  add_i(s.min_height);
+  add_i(s.max_height);
+  add(static_cast<uint64_t>(s.box_sizing));
+  add_i(s.aspect_w);
+  add_i(s.aspect_h);
+  auto add_border = [&](const BorderSide& b) {
+    add_i(b.width);
+    add_i(static_cast<int>(b.style));
+    add_i(b.color.v);
+    add(b.current_color ? 1u : 0u);
+  };
+  add_border(s.border_top);
+  add_border(s.border_right);
+  add_border(s.border_bottom);
+  add_border(s.border_left);
+  add_border(s.outline);
+  add_i(s.outline_offset);
+  add(static_cast<uint64_t>(s.position));
+  add_i(s.top);
+  add_i(s.right);
+  add_i(s.bottom);
+  add_i(s.left);
+  add(s.has_top ? 1u : 0u);
+  add(s.has_right ? 1u : 0u);
+  add(s.has_bottom ? 1u : 0u);
+  add(s.has_left ? 1u : 0u);
+  add(static_cast<uint64_t>(s.float_mode));
+  add(static_cast<uint64_t>(s.clear_mode));
+  add(static_cast<uint64_t>(s.overflow_x));
+  add(static_cast<uint64_t>(s.overflow_y));
+  add(s.border_collapse ? 1u : 0u);
+  add_i(s.border_spacing_x);
+  add_i(s.border_spacing_y);
+  add(s.rtl ? 1u : 0u);
+  add(s.own_bg ? 1u : 0u);
+  add(s.has_content ? 1u : 0u);
+  for (char c : s.content) add(static_cast<unsigned char>(c));
+  add(s.quotes.size());
+  for (const auto& q : s.quotes) {
+    add(q.size());
+    for (char c : q) add(static_cast<unsigned char>(c));
+  }
+  add(reinterpret_cast<uintptr_t>(s.custom_props.get()));
+  add(s.visible ? 1u : 0u);
+  return h;
+}
+
 class Engine {
  public:
   Engine(const Document& doc, PageState& state, const std::string& base_url, int width,
@@ -691,6 +792,8 @@ class Engine {
   }
 
   void run_pass() {
+    match_cache_.clear();
+    style_cache_.clear();
     out_ = &top_;
     hidden_nodes_.clear();
     summary_markers_.clear();
@@ -783,7 +886,29 @@ class Engine {
     cur_form_ = -1;
     list_depth_ = 0;
     run_pass();
-    if (!page_.controls.empty()) {
+    bool need_second_pass = false;
+    if (!page_.controls.empty() && sheet_.has_live_state_classes()) {
+      const unsigned live_mask = sheet_.live_state_mask();
+      if ((live_mask & 4u) != 0 && state_.focus >= 0) need_second_pass = true;
+      const size_t n = page_.controls.size();
+      for (size_t i = 0; i < n && !need_second_pass; ++i) {
+        const ControlInfo::Kind k = page_.controls[i].kind;
+        if ((live_mask & 1u) != 0 &&
+            (k == ControlInfo::Kind::Checkbox || k == ControlInfo::Kind::Radio || k == ControlInfo::Kind::Select)) {
+          need_second_pass = true;
+          break;
+        }
+        if ((live_mask & 2u) != 0 && i < state_.values.size()) {
+          const PageState::Value& v = state_.values[i];
+          if (v.text != page_.controls[i].default_text || v.checked != page_.controls[i].default_checked ||
+              v.selected != page_.controls[i].default_selected) {
+            need_second_pass = true;
+            break;
+          }
+        }
+      }
+    }
+    if (need_second_pass) {
       // Second pass: form-state pseudo-classes now resolve through the
       // node->control map built above.
       page_ = RenderedPage{};
@@ -795,6 +920,15 @@ class Engine {
       counters_.clear();
       quote_depth_ = 0;
       run_pass();
+    }
+    {
+      const unsigned live_mask = sheet_.live_state_mask();
+      const bool has_text = std::any_of(page_.controls.begin(), page_.controls.end(), [](const ControlInfo& c) {
+        return c.kind == ControlInfo::Kind::Text || c.kind == ControlInfo::Kind::Password ||
+               c.kind == ControlInfo::Kind::Textarea;
+      });
+      page_.live_focus_styles = (live_mask & 4u) != 0 && !page_.controls.empty();
+      page_.live_text_styles = (live_mask & 2u) != 0 && has_text;
     }
     return std::move(page_);
   }
@@ -823,8 +957,29 @@ class Engine {
   // values. cb_rows == -1 means the containing block height is indefinite
   // (percentage heights then behave as auto). A negative default keeps the
   // viewport fallback for callers without layout context.
+  struct StyleKey {
+    const Node* node = nullptr;
+    int cb_cols = 0;
+    int cb_rows = 0;
+    uint64_t parent_fp = 0;
+    bool operator==(const StyleKey& o) const {
+      return node == o.node && cb_cols == o.cb_cols && cb_rows == o.cb_rows && parent_fp == o.parent_fp;
+    }
+  };
+  struct StyleKeyHash {
+    size_t operator()(const StyleKey& k) const {
+      uint64_t h = reinterpret_cast<uintptr_t>(k.node);
+      h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.cb_cols)) * 0x9e3779b97f4a7c15ULL;
+      h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.cb_rows)) * 0xbf58476d1ce4e5b9ULL;
+      h ^= k.parent_fp * 0x94d049bb133111ebULL;
+      return static_cast<size_t>(h ^ (h >> 32));
+    }
+  };
+
   ComputedStyle compute_style(const Node& el, const ComputedStyle& parent, int cb_cols = 0,
                               int cb_rows = -2) const {
+    const StyleKey key{&el, cb_cols, cb_rows, parent.fingerprint};
+    if (const auto it = style_cache_.find(key); it != style_cache_.end()) return it->second;
     ComputedStyle st = ua_style(el, parent);
     apply_presentational_hints(el, st, width_, viewport_rows_);
     CascadeContext ctx;
@@ -836,7 +991,11 @@ class Engine {
     ctx.viewport_rows = std::max(1, viewport_rows_);
     ctx.prefers_dark = media_.prefers_dark;
     const std::string* style_attr = el.attr("style");
-    sheet_.apply_cascade(el, st, ctx, style_attr != nullptr ? std::string_view(*style_attr) : std::string_view());
+    const MatchedRules& matched = matched_rules(el, PseudoElement::None);
+    sheet_.apply_cascade(el, st, ctx, style_attr != nullptr ? std::string_view(*style_attr) : std::string_view(),
+                         &matched);
+    st.fingerprint = style_fingerprint(st);
+    style_cache_.emplace(key, st);
     return st;
   }
 
@@ -1494,8 +1653,29 @@ class Engine {
   }
 
   // ----------------------------------------------------- generated content
-  ComputedStyle pseudo_style(const Node& el, const ComputedStyle& elst, PseudoElement pe) const {
+  using MatchedRules = std::vector<std::pair<uint32_t, uint32_t>>;
+  struct NodeMatchBox {
+    std::array<MatchedRules, 16> rules;
+    std::array<unsigned char, 16> ready{};
+  };
+
+  const MatchedRules& matched_rules(const Node& el, PseudoElement pe) const {
+    static const MatchedRules kEmpty;
+    const unsigned idx = static_cast<unsigned>(pe);
+    if (idx >= 16) return kEmpty;
+    NodeMatchBox& box = match_cache_[&el];
+    if (!box.ready[idx]) {
+      sheet_.matching_rules(el, match_state_, pe, box.rules[idx]);
+      box.ready[idx] = 1;
+    }
+    return box.rules[idx];
+  }
+
+  ComputedStyle pseudo_style(const Node& el, const ComputedStyle& elst, PseudoElement pe,
+                             const MatchedRules* prematched = nullptr) const {
+    const MatchedRules& matched = prematched != nullptr ? *prematched : matched_rules(el, pe);
     ComputedStyle gst = elst;
+    if (matched.empty()) return gst;
     CascadeContext ctx;
     ctx.parent = &elst;
     ctx.state = &match_state_;
@@ -1504,7 +1684,7 @@ class Engine {
     ctx.viewport_cols = std::max(1, width_);
     ctx.viewport_rows = std::max(1, viewport_rows_);
     ctx.prefers_dark = media_.prefers_dark;
-    sheet_.apply_pseudo(el, gst, pe, ctx);
+    sheet_.apply_pseudo(el, gst, pe, ctx, &matched);
     return gst;
   }
 
@@ -1645,7 +1825,10 @@ class Engine {
   bool generated_text(const Node& el, const ComputedStyle& elst, PseudoElement pe, std::string& text,
                       ComputedStyle& gst) {
     if (!sheet_.has_pseudo_rules(pe)) return false;
-    gst = pseudo_style(el, elst, pe);
+    const MatchedRules& matched = matched_rules(el, pe);
+    if (matched.empty() && !elst.has_content) return false;
+    if (matched.empty()) gst = elst;
+    else gst = pseudo_style(el, elst, pe, &matched);
     if (!gst.has_content || gst.display == Display::None) return false;
     text = resolve_content(el, gst);
     return !text.empty();
@@ -3686,6 +3869,8 @@ class Engine {
       const int cols = dim_attr(el, "cols", kFieldDefaultCells, 1, 200);
       const int rows = dim_attr(el, "rows", 2, 1, 200);
       const int inner = std::max(1, std::min(cols, cf.avail - 4));
+      page_.controls[static_cast<size_t>(idx)].field_cols = inner;
+      page_.controls[static_cast<size_t>(idx)].field_rows = rows;
       int emitted = 0;
       size_t start = 0;
       for (;;) {
@@ -3802,6 +3987,7 @@ class Engine {
     ControlInfo c;
     c.kind = ControlInfo::Kind::Text;
     c.form = fidx;
+    c.field_size = kFieldDefaultCells;
     PageState::Value def;
     const int idx = add_control(std::move(c), def);
     record_control(el, idx);
@@ -3891,6 +4077,7 @@ class Engine {
     c.form = cur_form_;
     c.disabled = el->has_attr("disabled");
     c.default_text = c.value;
+    c.field_size = dim_attr(el, "size", kFieldDefaultCells, 1, 200);
     PageState::Value def;
     def.text = c.value;
     def.caret = def.text.size();
@@ -3914,7 +4101,7 @@ class Engine {
     }
     // The field is as wide as its size attribute says (default 20 cells),
     // and grows if its value does not fit.
-    const int min_cells = dim_attr(el, "size", kFieldDefaultCells, 1, 200);
+    const int min_cells = cc.field_size;
     push_atom("[", rs, -1, idx, true, false);
     emit_field_run(idx, shown, caret_cells, focused, rs, min_cells);
     push_atom("]", rs, -1, idx, true, false);
@@ -4183,7 +4370,9 @@ class Engine {
   // shrinking inline-block boxes (e.g. nowrap navbars with li separators).
   int estimate_pseudo_width(const Node* n, const ComputedStyle& st, PseudoElement pe, int depth) const {
     if (n == nullptr || !sheet_.has_pseudo_rules(pe)) return 0;
-    ComputedStyle gst = pseudo_style(*n, st, pe);
+    const MatchedRules& matched = matched_rules(*n, pe);
+    if (matched.empty() && !st.has_content) return 0;
+    ComputedStyle gst = pseudo_style(*n, st, pe, &matched);
     if (!gst.has_content || gst.display == Display::None || !gst.visible) return 0;
     const std::string& c = gst.content;
     std::string text;
@@ -5796,6 +5985,8 @@ class Engine {
   BfcCtx page_bfc_;
   std::vector<LayoutScope> scopes_;
   const Node* out_of_flow_root_ = nullptr;
+  mutable std::unordered_map<const Node*, NodeMatchBox> match_cache_;
+  mutable std::unordered_map<StyleKey, ComputedStyle, StyleKeyHash> style_cache_;
 };
 
 }  // namespace

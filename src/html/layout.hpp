@@ -46,6 +46,11 @@ struct ControlInfo {
   std::string default_text;
   bool default_checked = false;
   int default_selected = 0;
+  // Visible field geometry captured during layout, used to update text
+  // controls in place without re-running layout.
+  int field_size = 20;  // single-line min width in cells
+  int field_cols = 20;  // textarea inner width in cells
+  int field_rows = 2;   // textarea visible rows
 };
 
 struct FormInfo {
@@ -73,6 +78,10 @@ struct RenderedPage {
   std::vector<LinkInfo> links;
   std::vector<ControlInfo> controls;
   std::vector<FormInfo> forms;
+  // True when the stylesheet depends on live focus/text control state, so
+  // changing focus or text requires a full re-layout.
+  bool live_focus_styles = false;
+  bool live_text_styles = false;
 };
 
 // Physical size of one character cell in screen pixels. Images are laid out

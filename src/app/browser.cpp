@@ -108,6 +108,83 @@ void insert_cp(std::string& s, size_t& cursor, char32_t cp) {
   cursor += tmp.size();
 }
 
+int utf8_cells(std::string_view s) {
+  int w = 0;
+  size_t i = 0;
+  while (i < s.size()) {
+    const char32_t cp = term::next_cp(s, i);
+    const int cw = term::char_width(cp);
+    if (cw > 0) w += cw;
+  }
+  return w;
+}
+
+int utf8_prefix_cells(std::string_view s, size_t n) {
+  n = std::min(n, s.size());
+  int w = 0;
+  size_t i = 0;
+  while (i < n) {
+    const char32_t cp = term::next_cp(s, i);
+    const int cw = term::char_width(cp);
+    if (cw > 0) w += cw;
+  }
+  return w;
+}
+
+std::string utf8_fit_cells(std::string_view s, int want) {
+  std::string out;
+  int w = 0;
+  size_t i = 0;
+  while (i < s.size()) {
+    const size_t start = i;
+    const char32_t cp = term::next_cp(s, i);
+    const int cw = term::char_width(cp);
+    if (cw <= 0) continue;
+    if (w + cw > want) break;
+    out.append(s.substr(start, i - start));
+    w += cw;
+  }
+  if (w < want) out.append(static_cast<size_t>(want - w), ' ');
+  return out;
+}
+
+std::string utf8_cell_slice(std::string_view fitted, int from, int to) {
+  std::string out;
+  int w = 0;
+  size_t i = 0;
+  while (i < fitted.size()) {
+    const size_t start = i;
+    const char32_t cp = term::next_cp(fitted, i);
+    const int cw = std::max(1, term::char_width(cp));
+    if (w >= from && w + cw <= to) out.append(fitted.substr(start, i - start));
+    w += cw;
+    if (w >= to) break;
+  }
+  while (utf8_cells(out) < to - from) out.push_back(' ');
+  return out;
+}
+
+std::string password_bullets_sv(std::string_view text) {
+  std::string bullets;
+  size_t i = 0;
+  while (i < text.size()) {
+    (void)term::next_cp(text, i);
+    bullets += "\xE2\x80\xA2";
+  }
+  return bullets;
+}
+
+void append_page_run(std::vector<html::PageRun>& out, html::PageRun r) {
+  if (r.text.empty()) return;
+  if (!out.empty() && out.back().style == r.style && out.back().link == r.link &&
+      out.back().control == r.control && out.back().widget == r.widget &&
+      out.back().field_text == r.field_text && out.back().caret == r.caret) {
+    out.back().text += r.text;
+    return;
+  }
+  out.push_back(std::move(r));
+}
+
 std::string trim_ascii(std::string s) {
   size_t a = 0;
   size_t b = s.size();
@@ -954,9 +1031,7 @@ void Browser::tick() {
       const bool done = fetch_done(*e.job);
       if (done) got = pull_resources() || got;
       if (got) e.resource_pending = true;
-      const auto now = std::chrono::steady_clock::now();
-      if (e.resource_pending &&
-          (done || e.rendered == nullptr || now - e.rendered_at >= std::chrono::milliseconds(80))) {
+      if (e.resource_pending && (done || e.rendered == nullptr)) {
         e.rendered_dirty = true;
         e.resource_pending = false;
       }
@@ -1201,8 +1276,9 @@ bool Browser::page_press(int line, int col) {
     }
   }
   if (e.state->focus >= 0) {
+    const int old_focus = e.state->focus;
     e.state->focus = -1;
-    e.rendered_dirty = true;
+    apply_focus_change(e, old_focus, -1);
   }
   return false;
 }
@@ -1233,6 +1309,7 @@ void Browser::activate_control(int ctl) {
     return;
   }
   html::PageState::Value& v = e.state->values[static_cast<size_t>(ctl)];
+  const int old_focus = e.state->focus;
   e.state->focus = ctl;
   e.state->focus_link = -1;
   switch (c.kind) {
@@ -1266,11 +1343,11 @@ void Browser::activate_control(int ctl) {
       return;
     case html::ControlInfo::Kind::Button:
       notice_ = "Button: " + c.value;
-      e.rendered_dirty = true;
+      apply_focus_change(e, old_focus, ctl);
       break;
     default:  // text fields: focusing is the action
       v.caret = std::min(v.caret, v.text.size());
-      e.rendered_dirty = true;
+      apply_focus_change(e, old_focus, ctl);
       break;
   }
 }
@@ -1365,6 +1442,187 @@ void Browser::reset_form(int form) {
   notice_ = "Form reset";
 }
 
+bool Browser::refresh_control_runs(HistoryEntry& e, int ctl) {
+  if (e.rendered == nullptr || e.state == nullptr) return false;
+  if (ctl < 0 || ctl >= static_cast<int>(e.rendered->controls.size()) ||
+      ctl >= static_cast<int>(e.state->values.size())) {
+    return false;
+  }
+  const html::ControlInfo& c = e.rendered->controls[static_cast<size_t>(ctl)];
+  const html::PageState::Value& v = e.state->values[static_cast<size_t>(ctl)];
+  const auto is_text = [](html::ControlInfo::Kind k) {
+    return k == html::ControlInfo::Kind::Text || k == html::ControlInfo::Kind::Password ||
+           k == html::ControlInfo::Kind::Textarea;
+  };
+  if (!is_text(c.kind)) return true;
+  auto& lines = e.rendered->lines;
+  const bool focused = e.state->focus == ctl;
+  const size_t caret = std::min(v.caret, v.text.size());
+
+  // Locates the contiguous runs owned by this control on a line:
+  // 0 = not present, 1 = span [a,b), -1 = malformed.
+  const auto span_of = [ctl](const html::PageLine& ln, size_t& a, size_t& b) -> int {
+    bool any = false;
+    a = 0;
+    b = 0;
+    for (size_t i = 0; i < ln.runs.size(); ++i) {
+      if (ln.runs[i].control == ctl) {
+        if (!any) {
+          a = i;
+          any = true;
+        }
+        b = i + 1;
+      }
+    }
+    if (!any) return 0;
+    for (size_t i = a; i < b; ++i) {
+      if (ln.runs[i].control != ctl) return -1;
+    }
+    if (b - a < 2) return -1;
+    const auto& first = ln.runs[a];
+    const auto& last = ln.runs[b - 1];
+    if (!first.widget || first.field_text || !last.widget || last.field_text) return -1;
+    for (size_t i = a + 1; i + 1 < b; ++i) {
+      if (!ln.runs[i].field_text) return -1;
+    }
+    return 1;
+  };
+
+  auto replace_field = [&](html::PageLine& ln, size_t a, size_t b,
+                           const std::vector<html::PageRun>& field_runs) {
+    std::vector<html::PageRun> out;
+    out.reserve(a + field_runs.size() + 2 + (ln.runs.size() - b));
+    for (size_t i = 0; i < a; ++i) out.push_back(std::move(ln.runs[i]));
+    append_page_run(out, ln.runs[a]);
+    for (const auto& r : field_runs) append_page_run(out, r);
+    append_page_run(out, ln.runs[b - 1]);
+    for (size_t i = b; i < ln.runs.size(); ++i) out.push_back(std::move(ln.runs[i]));
+    ln.runs = std::move(out);
+  };
+
+  auto add_field = [&](std::vector<html::PageRun>& runs, const term::Style& rs, std::string text, bool is_caret) {
+    if (text.empty()) return;
+    html::PageRun r;
+    r.text = std::move(text);
+    r.style = rs;
+    r.control = ctl;
+    r.widget = true;
+    r.field_text = true;
+    r.caret = is_caret;
+    runs.push_back(std::move(r));
+  };
+
+  if (c.kind == html::ControlInfo::Kind::Text || c.kind == html::ControlInfo::Kind::Password) {
+    std::string shown;
+    int caret_cells = 0;
+    if (c.kind == html::ControlInfo::Kind::Password) {
+      shown = password_bullets_sv(v.text);
+      caret_cells = utf8_cells(password_bullets_sv(std::string_view(v.text).substr(0, caret)));
+    } else {
+      if (v.text.empty() && !focused && !c.placeholder.empty()) shown = c.placeholder;
+      else shown = v.text;
+      caret_cells = utf8_prefix_cells(v.text, caret);
+    }
+    const int min_cells = std::max(1, c.field_size);
+    const int want = std::max(min_cells, utf8_cells(shown));
+    const std::string fitted = utf8_fit_cells(shown, want);
+    std::vector<html::PageRun> field_runs;
+    bool found = false;
+    for (size_t li = 0; li < lines.size(); ++li) {
+      size_t a = 0;
+      size_t b = 0;
+      const int sp = span_of(lines[li], a, b);
+      if (sp < 0) return false;
+      if (sp == 0) continue;
+      if (found) return false;
+      found = true;
+      const term::Style rs = lines[li].runs[a].style;
+      if (!focused) {
+        add_field(field_runs, rs, fitted, false);
+      } else {
+        const int cc = std::clamp(caret_cells, 0, want);
+        if (cc > 0) add_field(field_runs, rs, utf8_cell_slice(fitted, 0, cc), false);
+        add_field(field_runs, rs, utf8_cell_slice(fitted, cc, cc + 1), true);
+        if (cc + 1 < want) add_field(field_runs, rs, utf8_cell_slice(fitted, cc + 1, want), false);
+      }
+      replace_field(lines[li], a, b, field_runs);
+    }
+    return found;
+  }
+
+  // Textarea: each visual line is a control line; padding lines complete rows.
+  std::vector<size_t> ctl_lines;
+  for (size_t li = 0; li < lines.size(); ++li) {
+    size_t a = 0;
+    size_t b = 0;
+    const int sp = span_of(lines[li], a, b);
+    if (sp < 0) return false;
+    if (sp > 0) ctl_lines.push_back(li);
+  }
+  if (ctl_lines.empty()) return false;
+  for (size_t i = 1; i < ctl_lines.size(); ++i) {
+    if (ctl_lines[i] != ctl_lines[i - 1] + 1) return false;
+  }
+  const std::string shown = (v.text.empty() && !focused && !c.placeholder.empty()) ? c.placeholder : v.text;
+  struct Segment {
+    std::string text;
+    size_t start = 0;
+  };
+  std::vector<Segment> segments;
+  for (size_t start = 0;;) {
+    const size_t nl = shown.find('\n', start);
+    Segment seg;
+    seg.start = start;
+    seg.text = shown.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+    segments.push_back(std::move(seg));
+    if (nl == std::string::npos) break;
+    start = nl + 1;
+  }
+  const int rows = std::max(1, c.field_rows);
+  const int inner = std::max(1, c.field_cols);
+  const size_t total = std::max(static_cast<size_t>(rows), segments.size());
+  if (ctl_lines.size() != total) return false;
+  for (size_t j = 0; j < total; ++j) {
+    const size_t li = ctl_lines[j];
+    size_t a = 0;
+    size_t b = 0;
+    if (span_of(lines[li], a, b) != 1) return false;
+    const term::Style rs = lines[li].runs[a].style;
+    const bool has_seg = j < segments.size();
+    const std::string seg = has_seg ? segments[j].text : std::string();
+    const size_t seg_start = has_seg ? segments[j].start : shown.size();
+    std::string ftext = seg;
+    while (utf8_cells(ftext) < inner) ftext.push_back(' ');
+    std::vector<html::PageRun> field_runs;
+    const bool caret_here = focused && has_seg && caret >= seg_start && caret <= seg_start + seg.size();
+    if (caret_here) {
+      const int rel = utf8_prefix_cells(seg, caret - seg_start);
+      const int total_cells = utf8_cells(ftext);
+      if (rel > 0) add_field(field_runs, rs, utf8_cell_slice(ftext, 0, rel), false);
+      add_field(field_runs, rs, utf8_cell_slice(ftext, rel, rel + 1), true);
+      if (rel + 1 < total_cells) add_field(field_runs, rs, utf8_cell_slice(ftext, rel + 1, total_cells), false);
+    } else {
+      add_field(field_runs, rs, ftext, false);
+    }
+    replace_field(lines[li], a, b, field_runs);
+  }
+  return true;
+}
+
+void Browser::apply_focus_change(HistoryEntry& e, int old_focus, int new_focus) {
+  if (e.rendered == nullptr || e.state == nullptr) return;
+  if (e.rendered->live_focus_styles) {
+    e.rendered_dirty = true;
+    return;
+  }
+  auto refresh = [&](int ctl) {
+    if (ctl < 0 || ctl >= static_cast<int>(e.rendered->controls.size())) return;
+    if (!refresh_control_runs(e, ctl)) e.rendered_dirty = true;
+  };
+  if (old_focus != new_focus) refresh(old_focus);
+  refresh(new_focus);
+}
+
 void Browser::page_tab_focus(bool backward) {
   HistoryEntry& e = tabs_[cur_].entry();
   if (e.state == nullptr || e.rendered == nullptr) return;
@@ -1383,11 +1641,11 @@ void Browser::page_tab_focus(bool backward) {
   if (next < 0) return;
   e.state->focus = next;
   e.state->focus_link = -1;
-  e.rendered_dirty = true;
   if (next < static_cast<int>(e.state->values.size())) {
     html::PageState::Value& v = e.state->values[static_cast<size_t>(next)];
     v.caret = std::min(v.caret, v.text.size());
   }
+  apply_focus_change(e, cur, next);
   // Scroll the focused control into view.
   const int vh = std::max(1, layout_.page_rows);
   for (size_t li = 0; li < e.rendered->lines.size(); ++li) {
@@ -1435,7 +1693,7 @@ bool Browser::page_control_key(const term::KeyEvent& k) {
 
   v.caret = std::min(v.caret, v.text.size());
   auto changed = [&]() {
-    e.rendered_dirty = true;
+    if (e.rendered->live_text_styles || !refresh_control_runs(e, ctl)) e.rendered_dirty = true;
     return true;
   };
   switch (k.kind) {

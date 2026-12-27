@@ -374,7 +374,8 @@ void apply_transform(ComputedStyle& st, std::string_view value, const PropEnv& e
 }  // namespace
 
 bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view value, const PropEnv& env) {
-  const std::string n = normalize_property(name);
+  std::string nbuf;
+  const std::string_view n = normalize_property_sv(name, nbuf);
   const std::string_view v = trim_sv(value);
   if (v.empty()) return false;
   const std::string lo = lower_str(v);
@@ -857,7 +858,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
         n == "border-bottom-right-radius") return true;
   }
   if (n == "outline-width" || n == "outline-style" || n == "outline-color") {
-    const std::string which = n.substr(8);
+    const std::string_view which = n.substr(8);
     return set_border_side(st.outline, which);
   }
   if (n == "outline-offset") {
@@ -1237,7 +1238,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       "overflow-anchor", "forced-color-adjust", "color-scheme", "print-color-adjust", "text-rendering",
       "font-synthesis", "font-feature-settings", "font-kerning",
   };
-  return kIgnored.count(n) != 0;
+  return kIgnored.count(std::string(n)) != 0;
 }
 
 }  // namespace btui::html::detail
