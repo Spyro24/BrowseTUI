@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -11,6 +12,9 @@ namespace btui::wasm {
 
 constexpr uint32_t kNoIndex = 0xFFFFFFFFu;
 constexpr uint32_t kPageSize = 65536;
+
+struct Instance;
+struct FunctionRef;
 
 enum class ValType : uint8_t {
   Void = 0x40,
@@ -31,8 +35,10 @@ inline bool is_ref(ValType t) { return t == ValType::FuncRef || t == ValType::Ex
 // represented as 0xFC00 + sub-opcode.
 enum class Op : uint16_t {
   Unreachable = 0x00, Nop = 0x01, Block = 0x02, Loop = 0x03, If = 0x04, Else = 0x05,
-  End = 0x0B, Br = 0x0C, BrIf = 0x0D, BrTable = 0x0E, Return = 0x0F, Call = 0x10,
-  CallIndirect = 0x11, Drop = 0x1A, Select = 0x1B, SelectT = 0x1C,
+  Try = 0x06, Catch = 0x07, Throw = 0x08, Rethrow = 0x09, End = 0x0B, Br = 0x0C, BrIf = 0x0D,
+  BrTable = 0x0E, Return = 0x0F, Call = 0x10, CallIndirect = 0x11, ReturnCall = 0x12,
+  ReturnCallIndirect = 0x13, Delegate = 0x18, CatchAll = 0x19,
+  Drop = 0x1A, Select = 0x1B, SelectT = 0x1C,
   LocalGet = 0x20, LocalSet = 0x21, LocalTee = 0x22, GlobalGet = 0x23, GlobalSet = 0x24,
   TableGet = 0x25, TableSet = 0x26,
   I32Load = 0x28, I64Load = 0x29, F32Load = 0x2A, F64Load = 0x2B,
@@ -85,6 +91,10 @@ enum class Op : uint16_t {
 struct FuncType {
   std::vector<ValType> params;
   std::vector<ValType> results;
+  bool operator==(const FuncType& o) const {
+    return params == o.params && results == o.results;
+  }
+  bool operator!=(const FuncType& o) const { return !(*this == o); }
 };
 
 struct Limits {
@@ -106,13 +116,14 @@ struct MemoryType {
 struct GlobalType {
   ValType type = ValType::I32;
   bool mut = false;
+  bool operator==(const GlobalType& o) const { return type == o.type && mut == o.mut; }
 };
 
 struct Import {
   std::string module;
   std::string name;
-  uint8_t kind = 0;  // 0 func, 1 table, 2 memory, 3 global
-  uint32_t type_index = 0;
+  uint8_t kind = 0;  // 0 func, 1 table, 2 memory, 3 global, 4 tag
+  uint32_t type_index = 0;  // func type index, or tag type index (kind 4)
   TableType table;
   MemoryType memory;
   GlobalType global;
@@ -120,7 +131,7 @@ struct Import {
 
 struct Export {
   std::string name;
-  uint8_t kind = 0;
+  uint8_t kind = 0;  // 0 func, 1 table, 2 memory, 3 global, 4 tag
   uint32_t index = 0;
 };
 
@@ -129,11 +140,11 @@ struct Instr {
   uint32_t a = 0;
   uint32_t b = 0;
   uint64_t imm = 0;
-  uint32_t match = 0;   // matching End for Block/Loop/If
+  uint32_t match = 0;   // matching End for Block/Loop/If/Try
   uint32_t match2 = 0;  // Else for If, or End when there is no Else
   ValType val = ValType::Void;  // block value type / ref type / typed select
   uint32_t type_index = kNoIndex;  // block type index when > 0 params/results
-  std::vector<uint32_t> labels;  // br_table targets; b is the default
+  std::vector<uint32_t> labels;  // br_table targets; b is the default; try catch PCs
 };
 
 struct GlobalDef {
@@ -175,6 +186,7 @@ struct Module {
   std::vector<ElemSegment> elems;
   std::vector<FuncBody> codes;
   std::vector<DataSegment> data;
+  std::vector<uint32_t> tags;  // defined tag type indices (function types, no results)
   bool has_data_count = false;
   uint32_t data_count = 0;
 
@@ -183,12 +195,36 @@ struct Module {
     for (const Import& imp : imports) if (imp.kind == 0) ++n;
     return n;
   }
+  uint32_t imported_tables() const {
+    uint32_t n = 0;
+    for (const Import& imp : imports) if (imp.kind == 1) ++n;
+    return n;
+  }
+  uint32_t imported_memories() const {
+    uint32_t n = 0;
+    for (const Import& imp : imports) if (imp.kind == 2) ++n;
+    return n;
+  }
+  uint32_t imported_globals() const {
+    uint32_t n = 0;
+    for (const Import& imp : imports) if (imp.kind == 3) ++n;
+    return n;
+  }
+  uint32_t imported_tags() const {
+    uint32_t n = 0;
+    for (const Import& imp : imports) if (imp.kind == 4) ++n;
+    return n;
+  }
   uint32_t total_funcs() const { return imported_funcs() + static_cast<uint32_t>(codes.size()); }
+  uint32_t total_tags() const { return imported_tags() + static_cast<uint32_t>(tags.size()); }
 };
 
 struct Value {
   ValType type = ValType::I32;
   uint64_t bits = 0;
+  // For non-null funcref values; kept as a shared handle so references can be
+  // stored in tables shared across instances.
+  std::shared_ptr<const FunctionRef> ref_handle;
 
   static Value i32(int32_t v) {
     Value x;
@@ -210,28 +246,110 @@ struct Value {
     x.bits = idx;
     return x;
   }
+  static Value null_ref(ValType t) {
+    Value x;
+    x.type = t;
+    x.bits = kNoIndex;
+    return x;
+  }
+  static Value func_ref(std::shared_ptr<const FunctionRef> r) {
+    Value x;
+    x.type = ValType::FuncRef;
+    x.bits = 0;
+    x.ref_handle = std::move(r);
+    return x;
+  }
+  bool is_null() const {
+    if (type == ValType::FuncRef) return ref_handle == nullptr;
+    return bits == kNoIndex;
+  }
   int32_t as_i32() const { return static_cast<int32_t>(static_cast<uint32_t>(bits)); }
   int64_t as_i64() const { return static_cast<int64_t>(bits); }
   float as_f32() const;
   double as_f64() const;
 };
 
+// Host-visible runtime objects. Memories and tables can be shared between the
+// host and any number of instances by passing the same shared_ptr in an
+// ImportObject.
+struct Memory {
+  MemoryType type;
+  std::vector<uint8_t> bytes;
+};
+
+struct Table {
+  TableType type;
+  std::vector<Value> elems;  // ref-typed values; null entries via Value::null_ref
+};
+
+struct Global {
+  GlobalType type;
+  Value value;
+};
+
+struct Tag {
+  FuncType type;
+};
+
+struct HostFunction {
+  using Callback = std::function<bool(Instance&, const std::vector<Value>&,
+                                      std::vector<Value>&, std::string&)>;
+  Callback call;
+};
+
+struct HostImport {
+  enum class Kind : uint8_t { Function = 0, Table = 1, Memory = 2, Global = 3, Tag = 4 };
+  std::string module;
+  std::string name;
+  Kind kind = Kind::Function;
+  FuncType func_type;
+  HostFunction function;
+  std::shared_ptr<Table> table;
+  std::shared_ptr<Memory> memory;
+  std::shared_ptr<Global> global;
+  std::shared_ptr<Tag> tag;
+};
+
+// Explicit, capability-limited host interface. Nothing is resolvable unless it
+// is added here: there are no ambient imports (no WASI, filesystem or network).
+struct ImportObject {
+  std::vector<HostImport> imports;
+
+  void add_function(std::string module, std::string name, FuncType type,
+                    HostFunction::Callback call);
+  void add_table(std::string module, std::string name, std::shared_ptr<Table> table);
+  void add_memory(std::string module, std::string name, std::shared_ptr<Memory> memory);
+  void add_global(std::string module, std::string name, std::shared_ptr<Global> global);
+  void add_tag(std::string module, std::string name, std::shared_ptr<Tag> tag);
+};
+
+std::shared_ptr<Memory> make_memory(uint32_t min_pages, int64_t max_pages = -1,
+                                    bool shared = false, std::string* err = nullptr);
+std::shared_ptr<Table> make_table(ValType elem, uint32_t min, int64_t max = -1,
+                                  std::string* err = nullptr);
+std::shared_ptr<Global> make_global(ValType type, bool mut, Value value);
+std::shared_ptr<Tag> make_tag(FuncType type);
+
 struct RuntimeConfig {
   uint64_t fuel = 50'000'000;
   uint64_t max_memory_bytes = 512ull * 1024ull * 1024ull;
-  uint32_t max_call_depth = 1024;
+  uint32_t max_call_depth = 256;  // conservative for deeply recursive interpreters
   uint32_t max_table_elems = 1'000'000;
+  uint64_t time_limit_ms = 5'000;  // 0 disables the wall-clock limit
 };
 
 struct Instance {
   std::shared_ptr<const Module> module;
-  std::vector<Value> globals;
-  std::vector<std::vector<uint8_t>> memories;
-  std::vector<std::vector<uint64_t>> tables;  // kNoIndex = null, else function index
+  std::vector<std::shared_ptr<Global>> globals;
+  std::vector<std::shared_ptr<Memory>> memories;
+  std::vector<std::shared_ptr<Table>> tables;
+  std::vector<std::shared_ptr<Tag>> tags;
+  std::vector<std::shared_ptr<const FunctionRef>> function_refs;  // imports + defined
   std::vector<bool> elem_dropped;
   std::vector<bool> data_dropped;
   RuntimeConfig config;
   uint64_t fuel = 0;
+  uint64_t deadline_ms = 0;  // absolute steady_clock ms, 0 = no deadline
 };
 
 bool decode(std::string_view bytes, Module& out, std::string& err);
@@ -239,6 +357,8 @@ bool validate(const Module& mod, std::string& err);
 bool decode_and_validate(std::string_view bytes, Module& out, std::string& err);
 bool instantiate(std::shared_ptr<const Module> mod, Instance& out, std::string& err,
                  const RuntimeConfig& config = {});
+bool instantiate(std::shared_ptr<const Module> mod, Instance& out, std::string& err,
+                 const ImportObject& imports, const RuntimeConfig& config = {});
 bool invoke(Instance& inst, uint32_t func_index, const std::vector<Value>& args,
             std::vector<Value>& results, std::string& err);
 bool invoke_export(Instance& inst, std::string_view name, const std::vector<Value>& args,

@@ -298,9 +298,60 @@ bool decode_expr(Reader& r, std::vector<Instr>& out, std::string& err) {
       end.op = Op::End;
       const uint32_t end_idx = static_cast<uint32_t>(out.size());
       out.push_back(end);
-      out[top.index].match = end_idx;
-      if (out[top.index].match2 != kNoIndex) out[out[top.index].match2].match = end_idx;
-      else out[top.index].match2 = end_idx;
+      Instr& opener = out[top.index];
+      if (opener.op == Op::Try) {
+        opener.match = end_idx;
+        for (uint32_t ci : opener.labels) out[ci].match = end_idx;
+      } else {
+        opener.match = end_idx;
+        if (opener.match2 != kNoIndex) out[opener.match2].match = end_idx;
+        else opener.match2 = end_idx;
+      }
+      continue;
+    }
+    if (b == 0x07 || b == 0x19) {
+      if (stack.empty() || stack.back().op != Op::Try) {
+        err = "catch without matching try";
+        return false;
+      }
+      const uint32_t try_idx = stack.back().index;
+      if (!out[try_idx].labels.empty() && out[out[try_idx].labels.back()].op == Op::CatchAll) {
+        err = "catch after catch_all";
+        return false;
+      }
+      Instr e;
+      if (b == 0x07) {
+        e.op = Op::Catch;
+        uint32_t tag = 0;
+        if (!r.u32(tag)) return false;
+        e.a = tag;
+      } else {
+        e.op = Op::CatchAll;
+      }
+      e.match = kNoIndex;
+      const uint32_t ci = static_cast<uint32_t>(out.size());
+      out.push_back(e);
+      out[try_idx].labels.push_back(ci);
+      continue;
+    }
+    if (b == 0x18) {
+      if (stack.empty() || stack.back().op != Op::Try) {
+        err = "delegate without matching try";
+        return false;
+      }
+      if (!out[stack.back().index].labels.empty()) {
+        err = "delegate cannot follow catch";
+        return false;
+      }
+      uint32_t d = 0;
+      if (!r.u32(d)) return false;
+      Instr e;
+      e.op = Op::Delegate;
+      e.a = d;
+      const uint32_t di = static_cast<uint32_t>(out.size());
+      out.push_back(e);
+      out[stack.back().index].match = di;
+      stack.pop_back();
       continue;
     }
     if (b == 0x05) {
@@ -308,8 +359,8 @@ bool decode_expr(Reader& r, std::vector<Instr>& out, std::string& err) {
         err = "else without matching if";
         return false;
       }
-      Instr& opener = out[stack.back().index];
-      if (opener.match2 != kNoIndex) {
+      const uint32_t if_idx = stack.back().index;
+      if (out[if_idx].match2 != kNoIndex) {
         err = "duplicate else";
         return false;
       }
@@ -317,7 +368,7 @@ bool decode_expr(Reader& r, std::vector<Instr>& out, std::string& err) {
       e.op = Op::Else;
       const uint32_t else_idx = static_cast<uint32_t>(out.size());
       out.push_back(e);
-      opener.match2 = else_idx;
+      out[if_idx].match2 = else_idx;
       continue;
     }
     Instr ins;
@@ -325,7 +376,8 @@ bool decode_expr(Reader& r, std::vector<Instr>& out, std::string& err) {
     switch (b) {
       case 0x02:
       case 0x03:
-      case 0x04: {
+      case 0x04:
+      case 0x06: {
         int64_t bt = 0;
         if (!r.s33(bt)) return false;
         if (bt < 0) {
@@ -351,9 +403,12 @@ bool decode_expr(Reader& r, std::vector<Instr>& out, std::string& err) {
         stack.push_back(Open{idx, ins.op});
         continue;
       }
+      case 0x08:
+      case 0x09:
       case 0x0C:
       case 0x0D:
       case 0x10:
+      case 0x12:
       case 0x20:
       case 0x21:
       case 0x22:
@@ -387,7 +442,8 @@ bool decode_expr(Reader& r, std::vector<Instr>& out, std::string& err) {
         ins.b = def;
         break;
       }
-      case 0x11: {
+      case 0x11:
+      case 0x13: {
         uint32_t ty = 0, tab = 0;
         if (!r.u32(ty) || !r.u32(tab)) return false;
         ins.a = ty;
@@ -408,13 +464,19 @@ bool decode_expr(Reader& r, std::vector<Instr>& out, std::string& err) {
       case 0x2E: case 0x2F: case 0x30: case 0x31: case 0x32: case 0x33:
       case 0x34: case 0x35: case 0x36: case 0x37: case 0x38: case 0x39:
       case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: {
-        uint32_t align = 0, offset = 0;
-        if (!r.u32(align) || !r.u32(offset)) return false;
+        uint32_t flags = 0, offset = 0, memidx = 0;
+        if (!r.u32(flags)) return false;
+        if ((flags & 0x40u) != 0) {
+          if (!r.u32(memidx)) return false;
+        }
+        if (!r.u32(offset)) return false;
+        const uint32_t align = flags & ~0x40u;
         if (align >= 64) {
           r.fail("unsupported memory access flags");
           return false;
         }
         ins.a = align;
+        ins.b = memidx;
         ins.imm = offset;
         break;
       }
@@ -478,7 +540,7 @@ bool decode_expr(Reader& r, std::vector<Instr>& out, std::string& err) {
       }
       default: {
         const bool valid =
-            (b >= 0x0F && b <= 0x19) || (b >= 0x1A && b <= 0x1C) ||
+            (b >= 0x0F && b <= 0x13) || (b >= 0x1A && b <= 0x1C) ||
             (b >= 0x45 && b <= 0xC4) || b == 0x1B || b == 0x00 || b == 0x01 ||
             (b >= 0x0B && b <= 0x0E);
         if (!valid) {
@@ -546,13 +608,14 @@ int section_order(uint8_t id) {
     case 3: return 3;
     case 4: return 4;
     case 5: return 5;
-    case 6: return 6;
-    case 7: return 7;
-    case 8: return 8;
-    case 9: return 9;
-    case 12: return 10;
-    case 10: return 11;
-    case 11: return 12;
+    case 13: return 6;
+    case 6: return 7;
+    case 7: return 8;
+    case 8: return 9;
+    case 9: return 10;
+    case 12: return 11;
+    case 10: return 12;
+    case 11: return 13;
     default: return -1;
   }
 }
@@ -658,7 +721,7 @@ bool decode(std::string_view bytes, Module& out, std::string& err) {
         for (uint32_t i = 0; i < n; ++i) {
           Import& imp = out.imports[i];
           if (!sr.name(imp.module) || !sr.name(imp.name)) return false;
-          if (!sr.u8(imp.kind) || imp.kind > 3) {
+          if (!sr.u8(imp.kind) || imp.kind > 4) {
             if (err.empty()) sr.fail("malformed import kind");
             return false;
           }
@@ -676,6 +739,15 @@ bool decode(std::string_view bytes, Module& out, std::string& err) {
             case 3:
               if (!read_globaltype(sr, imp.global, err)) return false;
               break;
+            case 4: {
+              uint8_t attr = 0;
+              if (!sr.u8(attr) || attr != 0) {
+                if (err.empty()) sr.fail("invalid tag attribute");
+                return false;
+              }
+              if (!sr.u32(imp.type_index)) return false;
+              break;
+            }
             default:
               break;
           }
@@ -746,7 +818,7 @@ bool decode(std::string_view bytes, Module& out, std::string& err) {
         out.exports.resize(n);
         for (uint32_t i = 0; i < n; ++i) {
           if (!sr.name(out.exports[i].name)) return false;
-          if (!sr.u8(out.exports[i].kind) || out.exports[i].kind > 3) {
+          if (!sr.u8(out.exports[i].kind) || out.exports[i].kind > 4) {
             if (err.empty()) sr.fail("malformed export kind");
             return false;
           }
@@ -880,6 +952,24 @@ bool decode(std::string_view bytes, Module& out, std::string& err) {
       case 12: {
         if (!sr.u32(out.data_count)) return false;
         out.has_data_count = true;
+        break;
+      }
+      case 13: {
+        uint32_t n = 0;
+        if (!sr.u32(n)) return false;
+        if (n > 1'000'000) {
+          sr.fail("too many tags");
+          return false;
+        }
+        out.tags.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+          uint8_t attr = 0;
+          if (!sr.u8(attr) || attr != 0) {
+            if (err.empty()) sr.fail("invalid tag attribute");
+            return false;
+          }
+          if (!sr.u32(out.tags[i])) return false;
+        }
         break;
       }
       case 11: {

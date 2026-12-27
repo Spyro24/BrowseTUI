@@ -2,12 +2,24 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <utility>
 
 namespace btui::wasm {
+
+// Opaque handle for a callable function (host import or wasm-defined). Tables
+// and funcref values hold shared handles so they work across instances.
+struct FunctionRef {
+  FuncType type;
+  bool is_host = false;
+  HostFunction host;
+  Instance* instance = nullptr;
+  uint32_t defined_index = 0;
+};
+
 namespace {
 
 struct Trap {
@@ -15,6 +27,11 @@ struct Trap {
 };
 
 [[noreturn]] void trap(std::string msg) { throw Trap{std::move(msg)}; }
+
+struct WasmException {
+  std::shared_ptr<Tag> tag;
+  std::vector<Value> values;
+};
 
 uint32_t shift32(uint32_t s) { return s & 31u; }
 uint32_t shift64(uint64_t s) { return static_cast<uint32_t>(s & 63u); }
@@ -93,24 +110,18 @@ uint64_t trunc_sat_i64_u(double x) {
   return static_cast<uint64_t>(t);
 }
 
-uint64_t eval_const_ref(const Module& mod, const std::vector<Instr>& expr) {
-  if (expr.empty()) return kNoIndex;
-  const Instr& ins = expr[0];
-  switch (ins.op) {
-    case Op::RefFunc:
-      return ins.a;
-    case Op::RefNull:
-      return kNoIndex;
-    case Op::GlobalGet:
-      if (ins.a < mod.imports.size()) return 0;
-      return kNoIndex;
-    default:
-      return kNoIndex;
-  }
+uint64_t now_ms() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(
+      duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-bool const_expr_value(const Module& mod, const std::vector<Instr>& expr, Value& out,
-                      std::string& err) {
+bool deadline_passed(const Instance& inst) {
+  return inst.deadline_ms != 0 && now_ms() >= inst.deadline_ms;
+}
+
+bool eval_const_value(Instance& inst, const Module& mod, const std::vector<Instr>& expr,
+                      Value& out, std::string& err) {
   if (expr.size() != 1) {
     err = "malformed constant expression";
     return false;
@@ -138,10 +149,21 @@ bool const_expr_value(const Module& mod, const std::vector<Instr>& expr, Value& 
       return true;
     }
     case Op::RefNull:
-      out = Value::ref(ins.val, kNoIndex);
+      out = Value::null_ref(ins.val);
       return true;
     case Op::RefFunc:
-      out = Value::ref(ValType::FuncRef, ins.a);
+      if (ins.a >= inst.function_refs.size()) {
+        err = "unknown function in constant expression";
+        return false;
+      }
+      out = Value::func_ref(inst.function_refs[ins.a]);
+      return true;
+    case Op::GlobalGet:
+      if (ins.a >= inst.globals.size()) {
+        err = "unknown global in constant expression";
+        return false;
+      }
+      out = inst.globals[ins.a]->value;
       return true;
     default:
       (void)mod;
@@ -151,12 +173,16 @@ bool const_expr_value(const Module& mod, const std::vector<Instr>& expr, Value& 
 }
 
 struct Label {
-  enum class Kind : uint8_t { Function, Block, Loop, If };
+  enum class Kind : uint8_t { Function, Block, Loop, If, Try };
   Kind kind = Kind::Block;
   uint32_t start_pc = 0;
   uint32_t end_pc = 0;
   size_t stack_height = 0;
   uint32_t arity = 0;
+  bool in_catch = false;
+  bool has_caught = false;
+  std::shared_ptr<Tag> caught_tag;
+  std::vector<Value> caught_values;
 };
 
 struct Exec {
@@ -171,7 +197,7 @@ struct Exec {
 
   Value pop() {
     if (stack.empty()) trap("operand stack underflow");
-    Value v = stack.back();
+    Value v = std::move(stack.back());
     stack.pop_back();
     return v;
   }
@@ -179,7 +205,7 @@ struct Exec {
   int64_t pop_i64() { return pop().as_i64(); }
   float pop_f32() { return pop().as_f32(); }
   double pop_f64() { return pop().as_f64(); }
-  void push(Value v) { stack.push_back(v); }
+  void push(Value v) { stack.push_back(std::move(v)); }
   void push_i32(int32_t v) { stack.push_back(Value::i32(v)); }
   void push_i64(int64_t v) { stack.push_back(Value::i64(v)); }
   void push_f32(float v) { stack.push_back(Value::f32(v)); }
@@ -187,24 +213,35 @@ struct Exec {
 
   std::vector<uint8_t>& mem(uint32_t idx) {
     if (idx >= inst.memories.size()) trap("unknown memory");
-    return inst.memories[idx];
+    return inst.memories[idx]->bytes;
   }
-  std::vector<uint64_t>& table(uint32_t idx) {
+  std::vector<Value>& table(uint32_t idx) {
     if (idx >= inst.tables.size()) trap("unknown table");
-    return inst.tables[idx];
+    return inst.tables[idx]->elems;
   }
+};
+
+struct TailCall {
+  std::shared_ptr<const FunctionRef> ref;
+  std::vector<Value> args;
 };
 
 bool numeric_op(Exec& ex, const Instr& ins);
 
-bool exec_function(Instance& inst, uint32_t func_index, const std::vector<Value>& args,
-                   std::vector<Value>& results, std::string& err, uint32_t depth);
+bool run_body(Instance& inst, uint32_t defined_index, const std::vector<Value>& args,
+              std::vector<Value>& results, std::string& err, uint32_t depth,
+              TailCall* tail);
 
-bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& args,
-              std::vector<Value>& results, std::string& err, uint32_t depth) {
+bool invoke_ref(Instance& caller, const std::shared_ptr<const FunctionRef>& ref,
+                const std::vector<Value>& args, std::vector<Value>& results,
+                std::string& err, uint32_t depth);
+
+bool run_body(Instance& inst, uint32_t defined_index, const std::vector<Value>& args,
+              std::vector<Value>& results, std::string& err, uint32_t depth,
+              TailCall* tail) {
   const Module& mod = *inst.module;
-  const FuncBody& body = mod.codes[func_index];
-  const FuncType& type = mod.types[mod.func_types[func_index]];
+  const FuncBody& body = mod.codes[defined_index];
+  const FuncType& type = mod.types[mod.func_types[defined_index]];
   if (args.size() != type.params.size()) {
     err = "argument count mismatch";
     return false;
@@ -273,14 +310,19 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
 
   const auto effective_addr = [&](const Instr& ins, uint32_t addr, size_t size) -> size_t {
     const uint64_t ea = static_cast<uint64_t>(addr) + ins.imm;
-    std::vector<uint8_t>& m = ex.mem(0);
+    std::vector<uint8_t>& m = ex.mem(ins.b);
     if (ea > m.size() || size > m.size() - static_cast<size_t>(ea)) {
       trap("out of bounds memory access");
     }
     return static_cast<size_t>(ea);
   };
 
+  uint32_t tick = 0;
   for (;;) {
+    if (inst.deadline_ms != 0 && (++tick & 0xFFu) == 0 && deadline_passed(inst)) {
+      err = "execution time limit exceeded";
+      return false;
+    }
     if (pc >= body.code.size()) {
       std::vector<Value> vals(static_cast<size_t>(ex.result_count));
       for (size_t i = vals.size(); i > 0; --i) vals[i - 1] = ex.pop();
@@ -304,7 +346,8 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           break;
         case Op::Block:
         case Op::Loop:
-        case Op::If: {
+        case Op::If:
+        case Op::Try: {
           if (ins.op == Op::If) {
             const int32_t cond = ex.pop_i32();
             const auto sig = block_sig(ins);
@@ -329,7 +372,9 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           }
           const auto sig = block_sig(ins);
           Label l;
-          l.kind = ins.op == Op::Loop ? Label::Kind::Loop : Label::Kind::Block;
+          l.kind = ins.op == Op::Loop ? Label::Kind::Loop
+                   : ins.op == Op::Try ? Label::Kind::Try
+                                       : Label::Kind::Block;
           l.start_pc = pc + 1;
           l.end_pc = ins.match;
           l.stack_height = ex.stack.size() - sig.first;
@@ -337,6 +382,31 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           labels.push_back(l);
           ++pc;
           break;
+        }
+        case Op::Catch:
+        case Op::CatchAll:
+          // Reached in normal flow only after the preceding arm completed.
+          pc = ins.match;
+          break;
+        case Op::Delegate:
+          if (labels.size() <= 1) trap("unexpected delegate");
+          labels.pop_back();
+          ++pc;
+          break;
+        case Op::Throw: {
+          if (ins.a >= inst.tags.size()) trap("unknown tag");
+          const FuncType& tt = inst.tags[ins.a]->type;
+          std::vector<Value> vals(tt.params.size());
+          for (size_t i = tt.params.size(); i > 0; --i) vals[i - 1] = ex.pop();
+          throw WasmException{inst.tags[ins.a], std::move(vals)};
+        }
+        case Op::Rethrow: {
+          if (ins.a >= labels.size()) trap("invalid rethrow target");
+          const Label& target = labels[labels.size() - 1 - ins.a];
+          if (target.kind != Label::Kind::Try || !target.has_caught) {
+            trap("invalid rethrow target");
+          }
+          throw WasmException{target.caught_tag, target.caught_values};
         }
         case Op::Else:
           pc = ins.match;
@@ -368,14 +438,13 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           if (branch(static_cast<uint32_t>(labels.size() - 1))) return true;
           break;
         case Op::Call: {
-          if (ins.a >= mod.total_funcs()) trap("unknown function");
-          if (ins.a < mod.imported_funcs()) trap("imported functions are not supported yet");
-          const uint32_t defined = ins.a - mod.imported_funcs();
-          const FuncType& ft = mod.types[mod.func_types[defined]];
+          if (ins.a >= inst.function_refs.size()) trap("unknown function");
+          const std::shared_ptr<const FunctionRef> ref = inst.function_refs[ins.a];
+          const FuncType& ft = ref->type;
           std::vector<Value> call_args(ft.params.size());
           for (size_t i = ft.params.size(); i > 0; --i) call_args[i - 1] = ex.pop();
           std::vector<Value> call_results;
-          if (!exec_function(inst, ins.a, call_args, call_results, err, depth + 1)) {
+          if (!invoke_ref(inst, ref, call_args, call_results, err, depth + 1)) {
             return false;
           }
           for (Value& v : call_results) ex.push(std::move(v));
@@ -386,28 +455,68 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           if (ins.b >= inst.tables.size() || ins.a >= mod.types.size()) {
             trap("unknown table or type");
           }
-          std::vector<uint64_t>& tab = inst.tables[ins.b];
+          std::vector<Value>& tab = ex.table(ins.b);
           const uint32_t slot = static_cast<uint32_t>(ex.pop_i32());
           if (slot >= tab.size()) trap("undefined element");
-          const uint64_t fn_idx = tab[slot];
-          if (fn_idx == kNoIndex) trap("uninitialized element");
-          if (fn_idx >= mod.total_funcs()) trap("invalid function index in table");
-          if (fn_idx < mod.imported_funcs()) trap("imported functions are not supported yet");
-          const FuncType& expected = mod.types[ins.a];
-          const FuncType& actual = mod.types[mod.func_types[fn_idx - mod.imported_funcs()]];
-          if (actual.params != expected.params || actual.results != expected.results) {
-            trap("indirect call type mismatch");
+          const Value refv = tab[slot];
+          if (refv.is_null() || refv.type != ValType::FuncRef || !refv.ref_handle) {
+            trap("uninitialized element");
           }
+          const FuncType& expected = mod.types[ins.a];
+          if (refv.ref_handle->type != expected) trap("indirect call type mismatch");
           std::vector<Value> call_args(expected.params.size());
           for (size_t i = expected.params.size(); i > 0; --i) call_args[i - 1] = ex.pop();
           std::vector<Value> call_results;
-          if (!exec_function(inst, static_cast<uint32_t>(fn_idx), call_args, call_results, err,
-                             depth + 1)) {
+          if (!invoke_ref(inst, refv.ref_handle, call_args, call_results, err, depth + 1)) {
             return false;
           }
           for (Value& v : call_results) ex.push(std::move(v));
           ++pc;
           break;
+        }
+        case Op::ReturnCall: {
+          if (ins.a >= inst.function_refs.size()) trap("unknown function");
+          const std::shared_ptr<const FunctionRef> ref = inst.function_refs[ins.a];
+          std::vector<Value> call_args(ref->type.params.size());
+          for (size_t i = ref->type.params.size(); i > 0; --i) call_args[i - 1] = ex.pop();
+          if (tail == nullptr) {
+            std::vector<Value> call_results;
+            if (!invoke_ref(inst, ref, call_args, call_results, err, depth)) return false;
+            results = std::move(call_results);
+            return true;
+          }
+          results.clear();
+          tail->ref = ref;
+          tail->args = std::move(call_args);
+          return true;
+        }
+        case Op::ReturnCallIndirect: {
+          if (ins.b >= inst.tables.size() || ins.a >= mod.types.size()) {
+            trap("unknown table or type");
+          }
+          std::vector<Value>& tab = ex.table(ins.b);
+          const uint32_t slot = static_cast<uint32_t>(ex.pop_i32());
+          if (slot >= tab.size()) trap("undefined element");
+          const Value refv = tab[slot];
+          if (refv.is_null() || refv.type != ValType::FuncRef || !refv.ref_handle) {
+            trap("uninitialized element");
+          }
+          const FuncType& expected = mod.types[ins.a];
+          if (refv.ref_handle->type != expected) trap("indirect call type mismatch");
+          std::vector<Value> call_args(expected.params.size());
+          for (size_t i = expected.params.size(); i > 0; --i) call_args[i - 1] = ex.pop();
+          if (tail == nullptr) {
+            std::vector<Value> call_results;
+            if (!invoke_ref(inst, refv.ref_handle, call_args, call_results, err, depth)) {
+              return false;
+            }
+            results = std::move(call_results);
+            return true;
+          }
+          results.clear();
+          tail->ref = refv.ref_handle;
+          tail->args = std::move(call_args);
+          return true;
         }
         case Op::Drop:
           (void)ex.pop();
@@ -443,31 +552,34 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
         }
         case Op::GlobalGet: {
           if (ins.a >= inst.globals.size()) trap("unknown global");
-          ex.push(inst.globals[ins.a]);
+          ex.push(inst.globals[ins.a]->value);
           ++pc;
           break;
         }
         case Op::GlobalSet: {
           if (ins.a >= inst.globals.size()) trap("unknown global");
-          inst.globals[ins.a] = ex.pop();
+          if (!inst.globals[ins.a]->type.mut) trap("global is immutable");
+          inst.globals[ins.a]->value = ex.pop();
           ++pc;
           break;
         }
         case Op::TableGet: {
-          std::vector<uint64_t>& tab = ex.table(ins.a);
+          std::vector<Value>& tab = ex.table(ins.a);
           const uint32_t i = static_cast<uint32_t>(ex.pop_i32());
           if (i >= tab.size()) trap("out of bounds table access");
-          const ValType et = mod.tables[ins.a].elem;
-          ex.push(Value::ref(et, tab[i]));
+          Value v = tab[i];
+          v.type = inst.tables[ins.a]->type.elem;
+          ex.push(std::move(v));
           ++pc;
           break;
         }
         case Op::TableSet: {
-          std::vector<uint64_t>& tab = ex.table(ins.a);
-          const Value val = ex.pop();
+          std::vector<Value>& tab = ex.table(ins.a);
+          Value val = ex.pop();
           const uint32_t i = static_cast<uint32_t>(ex.pop_i32());
           if (i >= tab.size()) trap("out of bounds table access");
-          tab[i] = val.bits;
+          val.type = inst.tables[ins.a]->type.elem;
+          tab[i] = std::move(val);
           ++pc;
           break;
         }
@@ -497,17 +609,17 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
         }
         case Op::MemorySize: {
           if (ins.a >= inst.memories.size()) trap("unknown memory");
-          ex.push_i32(static_cast<int32_t>(inst.memories[ins.a].size() / kPageSize));
+          ex.push_i32(static_cast<int32_t>(inst.memories[ins.a]->bytes.size() / kPageSize));
           ++pc;
           break;
         }
         case Op::MemoryGrow: {
           if (ins.a >= inst.memories.size()) trap("unknown memory");
           const uint32_t delta = static_cast<uint32_t>(ex.pop_i32());
-          std::vector<uint8_t>& m = inst.memories[ins.a];
+          std::vector<uint8_t>& m = inst.memories[ins.a]->bytes;
           const uint64_t old_pages = m.size() / kPageSize;
           const uint64_t new_pages = old_pages + delta;
-          const MemoryType& mt = mod.memories[ins.a];
+          const MemoryType& mt = inst.memories[ins.a]->type;
           bool ok = new_pages <= 65536;
           if (mt.limits.has_max && new_pages > mt.limits.max) ok = false;
           if (inst.config.max_memory_bytes != 0 &&
@@ -524,17 +636,18 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           break;
         }
         case Op::RefNull:
-          ex.push(Value::ref(ins.val, kNoIndex));
+          ex.push(Value::null_ref(ins.val));
           ++pc;
           break;
         case Op::RefIsNull: {
           const Value v = ex.pop();
-          ex.push_i32(v.bits == kNoIndex ? 1 : 0);
+          ex.push_i32(v.is_null() ? 1 : 0);
           ++pc;
           break;
         }
         case Op::RefFunc:
-          ex.push(Value::ref(ValType::FuncRef, ins.a));
+          if (ins.a >= inst.function_refs.size()) trap("unknown function");
+          ex.push(Value::func_ref(inst.function_refs[ins.a]));
           ++pc;
           break;
         case Op::MemoryInit: {
@@ -587,7 +700,7 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
         }
         case Op::TableInit: {
           if (ins.a >= mod.elems.size()) trap("unknown element segment");
-          std::vector<uint64_t>& tab = ex.table(ins.b);
+          std::vector<Value>& tab = ex.table(ins.b);
           const uint32_t n = static_cast<uint32_t>(ex.pop_i32());
           const uint32_t src = static_cast<uint32_t>(ex.pop_i32());
           const uint32_t dst = static_cast<uint32_t>(ex.pop_i32());
@@ -597,7 +710,9 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
             trap("out of bounds table access");
           }
           for (uint32_t i = 0; i < n; ++i) {
-            tab[dst + i] = eval_const_ref(mod, seg.init[src + i]);
+            Value v;
+            if (!eval_const_value(inst, mod, seg.init[src + i], v, err)) return false;
+            tab[dst + i] = std::move(v);
           }
           ++pc;
           break;
@@ -607,8 +722,8 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           ++pc;
           break;
         case Op::TableCopy: {
-          std::vector<uint64_t>& dstt = ex.table(ins.a);
-          std::vector<uint64_t>& srct = ex.table(ins.b);
+          std::vector<Value>& dstt = ex.table(ins.a);
+          std::vector<Value>& srct = ex.table(ins.b);
           const uint32_t n = static_cast<uint32_t>(ex.pop_i32());
           const uint32_t src = static_cast<uint32_t>(ex.pop_i32());
           const uint32_t dst = static_cast<uint32_t>(ex.pop_i32());
@@ -631,18 +746,18 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           break;
         }
         case Op::TableGrow: {
-          std::vector<uint64_t>& tab = ex.table(ins.a);
+          std::vector<Value>& tab = ex.table(ins.a);
           const uint32_t n = static_cast<uint32_t>(ex.pop_i32());
           const Value init = ex.pop();
           const uint64_t old_size = tab.size();
           const uint64_t new_size = old_size + n;
-          const TableType& tt = mod.tables[ins.a];
+          const TableType& tt = inst.tables[ins.a]->type;
           bool ok = new_size <= inst.config.max_table_elems;
           if (tt.limits.has_max && new_size > tt.limits.max) ok = false;
           if (!ok) {
             ex.push_i32(-1);
           } else {
-            tab.resize(static_cast<size_t>(new_size), init.bits);
+            tab.resize(static_cast<size_t>(new_size), init);
             ex.push_i32(static_cast<int32_t>(old_size));
           }
           ++pc;
@@ -653,12 +768,12 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           ++pc;
           break;
         case Op::TableFill: {
-          std::vector<uint64_t>& tab = ex.table(ins.a);
+          std::vector<Value>& tab = ex.table(ins.a);
           const uint32_t n = static_cast<uint32_t>(ex.pop_i32());
           const Value val = ex.pop();
           const uint32_t i = static_cast<uint32_t>(ex.pop_i32());
           if (i > tab.size() || n > tab.size() - i) trap("out of bounds table access");
-          for (uint32_t k = 0; k < n; ++k) tab[i + k] = val.bits;
+          for (uint32_t k = 0; k < n; ++k) tab[i + k] = val;
           ++pc;
           break;
         }
@@ -666,7 +781,7 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           const auto load = [&](ValType vt, size_t size, bool sign_ext, int bits) {
             const uint32_t addr = static_cast<uint32_t>(ex.pop_i32());
             const size_t ea = effective_addr(ins, addr, size);
-            const uint8_t* m = inst.memories[0].data();
+            const uint8_t* m = inst.memories[ins.b]->bytes.data();
             uint64_t raw = 0;
             for (size_t i = 0; i < size; ++i) {
               raw |= static_cast<uint64_t>(m[ea + i]) << (8 * i);
@@ -683,7 +798,7 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
           const auto store = [&](const Value& val, size_t size) {
             const uint32_t addr = static_cast<uint32_t>(ex.pop_i32());
             const size_t ea = effective_addr(ins, addr, size);
-            uint8_t* m = inst.memories[0].data();
+            uint8_t* m = inst.memories[ins.b]->bytes.data();
             for (size_t i = 0; i < size; ++i) {
               m[ea + i] = static_cast<uint8_t>(val.bits >> (8 * i));
             }
@@ -723,6 +838,54 @@ bool run_body(Instance& inst, uint32_t func_index, const std::vector<Value>& arg
     } catch (const Trap& t) {
       err = t.msg;
       return false;
+    } catch (const WasmException& we) {
+      bool handled = false;
+      size_t scan = labels.size();
+      while (scan > 1) {
+        const size_t idx = scan - 1;
+        Label& l = labels[idx];
+        if (l.kind == Label::Kind::Try && !l.in_catch) {
+          const Instr& opener = body.code[l.start_pc - 1];
+          uint32_t target_pc = kNoIndex;
+          for (uint32_t ci : opener.labels) {
+            const Instr& cins = body.code[ci];
+            if (cins.op == Op::Catch) {
+              if (cins.a < inst.tags.size() &&
+                  inst.tags[cins.a].get() == we.tag.get()) {
+                target_pc = ci;
+                break;
+              }
+            } else if (cins.op == Op::CatchAll) {
+              target_pc = ci;
+              break;
+            }
+          }
+          if (target_pc != kNoIndex) {
+            labels.resize(idx + 1);
+            ex.stack.resize(l.stack_height);
+            l.in_catch = true;
+            l.has_caught = true;
+            l.caught_tag = we.tag;
+            l.caught_values = we.values;
+            const Instr& cins = body.code[target_pc];
+            if (cins.op == Op::Catch) {
+              for (const Value& v : we.values) ex.stack.push_back(v);
+            }
+            pc = target_pc + 1;
+            handled = true;
+            break;
+          }
+          if (opener.match < body.code.size() &&
+              body.code[opener.match].op == Op::Delegate) {
+            const uint32_t d = body.code[opener.match].a;
+            if (d > idx - 1) throw;
+            scan = (idx - 1 - d) + 1;
+            continue;
+          }
+        }
+        --scan;
+      }
+      if (!handled) throw;
     }
   }
 }
@@ -1059,29 +1222,240 @@ bool numeric_op(Exec& ex, const Instr& ins) {
   return true;
 }
 
+bool invoke_ref(Instance& caller, const std::shared_ptr<const FunctionRef>& ref,
+                const std::vector<Value>& args, std::vector<Value>& results,
+                std::string& err, uint32_t depth) {
+  if (!ref) {
+    err = "invalid function reference";
+    return false;
+  }
+  std::shared_ptr<const FunctionRef> current = ref;
+  std::vector<Value> cur_args = args;
+  for (;;) {
+    if (depth > caller.config.max_call_depth) {
+      err = "call stack exhausted";
+      return false;
+    }
+    if (current->is_host) {
+      if (!current->host.call) {
+        err = "host function is not callable";
+        return false;
+      }
+      if (cur_args.size() != current->type.params.size()) {
+        err = "argument count mismatch";
+        return false;
+      }
+      for (size_t i = 0; i < cur_args.size(); ++i) {
+        if (cur_args[i].type != current->type.params[i]) {
+          err = "argument type mismatch";
+          return false;
+        }
+      }
+      results.clear();
+      err.clear();
+      bool ok = false;
+      try {
+        ok = current->host.call(caller, cur_args, results, err);
+      } catch (...) {
+        err = "host function threw an exception";
+        results.clear();
+        return false;
+      }
+      if (!ok) {
+        if (err.empty()) err = "host function failed";
+        results.clear();
+        return false;
+      }
+      if (results.size() != current->type.results.size()) {
+        err = "host function returned wrong number of results";
+        results.clear();
+        return false;
+      }
+      for (size_t i = 0; i < results.size(); ++i) {
+        if (results[i].type != current->type.results[i]) {
+          err = "host function returned wrong result type";
+          results.clear();
+          return false;
+        }
+      }
+      if (deadline_passed(caller)) {
+        err = "execution time limit exceeded";
+        results.clear();
+        return false;
+      }
+      return true;
+    }
+    if (current->instance == nullptr) {
+      err = "invalid function reference";
+      return false;
+    }
+    Instance& target = *current->instance;
+    if (depth > target.config.max_call_depth) {
+      err = "call stack exhausted";
+      return false;
+    }
+    if (deadline_passed(target)) {
+      err = "execution time limit exceeded";
+      return false;
+    }
+    TailCall tail;
+    if (!run_body(target, current->defined_index, cur_args, results, err, depth, &tail)) {
+      return false;
+    }
+    if (!tail.ref) return true;
+    current = std::move(tail.ref);
+    cur_args = std::move(tail.args);
+  }
+}
+
 bool exec_function(Instance& inst, uint32_t func_index, const std::vector<Value>& args,
                    std::vector<Value>& results, std::string& err, uint32_t depth) {
-  const Module& m = *inst.module;
-  if (depth > inst.config.max_call_depth) {
-    err = "call stack exhausted";
-    return false;
-  }
-  if (func_index < m.imported_funcs()) {
-    err = "imported functions are not supported yet";
-    return false;
-  }
-  const uint32_t defined = func_index - m.imported_funcs();
-  if (defined >= m.codes.size()) {
+  if (func_index >= inst.function_refs.size()) {
     err = "unknown function";
     return false;
   }
-  return run_body(inst, defined, args, results, err, depth);
+  return invoke_ref(inst, inst.function_refs[func_index], args, results, err, depth);
 }
 
 }  // namespace
 
-bool instantiate(std::shared_ptr<const Module> mod, Instance& out, std::string& err,
-                 const RuntimeConfig& config) {
+std::shared_ptr<Memory> make_memory(uint32_t min_pages, int64_t max_pages, bool shared,
+                                    std::string* err) {
+  if (err) err->clear();
+  constexpr uint64_t kMaxPages = 65536;
+  if (min_pages > kMaxPages) {
+    if (err) *err = "memory size must be at most 65536 pages";
+    return nullptr;
+  }
+  if (max_pages >= 0) {
+    if (static_cast<uint64_t>(max_pages) > kMaxPages ||
+        static_cast<uint64_t>(max_pages) < min_pages) {
+      if (err) *err = "memory maximum invalid";
+      return nullptr;
+    }
+  }
+  if (shared && max_pages < 0) {
+    if (err) *err = "shared memory requires a maximum";
+    return nullptr;
+  }
+  auto mem = std::make_shared<Memory>();
+  mem->type.limits.min = min_pages;
+  mem->type.limits.has_max = max_pages >= 0;
+  if (max_pages >= 0) mem->type.limits.max = static_cast<uint64_t>(max_pages);
+  mem->type.shared = shared;
+  mem->bytes.assign(static_cast<size_t>(min_pages) * kPageSize, static_cast<uint8_t>(0));
+  return mem;
+}
+
+std::shared_ptr<Table> make_table(ValType elem, uint32_t min, int64_t max, std::string* err) {
+  if (err) err->clear();
+  if (!is_ref(elem)) {
+    if (err) *err = "invalid table element type";
+    return nullptr;
+  }
+  if (max >= 0 && static_cast<uint64_t>(max) < min) {
+    if (err) *err = "table maximum invalid";
+    return nullptr;
+  }
+  auto table = std::make_shared<Table>();
+  table->type.elem = elem;
+  table->type.limits.min = min;
+  table->type.limits.has_max = max >= 0;
+  if (max >= 0) table->type.limits.max = static_cast<uint64_t>(max);
+  table->elems.assign(min, Value::null_ref(elem));
+  return table;
+}
+
+std::shared_ptr<Tag> make_tag(FuncType type) {
+  auto tag = std::make_shared<Tag>();
+  tag->type = std::move(type);
+  return tag;
+}
+
+std::shared_ptr<Global> make_global(ValType type, bool mut, Value value) {
+  auto glob = std::make_shared<Global>();
+  glob->type.type = type;
+  glob->type.mut = mut;
+  value.type = type;
+  glob->value = std::move(value);
+  return glob;
+}
+
+void ImportObject::add_function(std::string module, std::string name, FuncType type,
+                                HostFunction::Callback call) {
+  HostImport imp;
+  imp.module = std::move(module);
+  imp.name = std::move(name);
+  imp.kind = HostImport::Kind::Function;
+  imp.func_type = std::move(type);
+  imp.function.call = std::move(call);
+  imports.push_back(std::move(imp));
+}
+
+void ImportObject::add_table(std::string module, std::string name,
+                             std::shared_ptr<Table> table) {
+  HostImport imp;
+  imp.module = std::move(module);
+  imp.name = std::move(name);
+  imp.kind = HostImport::Kind::Table;
+  imp.table = std::move(table);
+  imports.push_back(std::move(imp));
+}
+
+void ImportObject::add_memory(std::string module, std::string name,
+                              std::shared_ptr<Memory> memory) {
+  HostImport imp;
+  imp.module = std::move(module);
+  imp.name = std::move(name);
+  imp.kind = HostImport::Kind::Memory;
+  imp.memory = std::move(memory);
+  imports.push_back(std::move(imp));
+}
+
+void ImportObject::add_global(std::string module, std::string name,
+                              std::shared_ptr<Global> global) {
+  HostImport imp;
+  imp.module = std::move(module);
+  imp.name = std::move(name);
+  imp.kind = HostImport::Kind::Global;
+  imp.global = std::move(global);
+  imports.push_back(std::move(imp));
+}
+
+void ImportObject::add_tag(std::string module, std::string name,
+                           std::shared_ptr<Tag> tag) {
+  HostImport imp;
+  imp.module = std::move(module);
+  imp.name = std::move(name);
+  imp.kind = HostImport::Kind::Tag;
+  imp.tag = std::move(tag);
+  imports.push_back(std::move(imp));
+}
+
+namespace {
+
+bool limits_match(const Limits& expected, const Limits& actual) {
+  if (actual.min < expected.min) return false;
+  if (expected.has_max) {
+    if (!actual.has_max || actual.max > expected.max) return false;
+  }
+  return true;
+}
+
+const HostImport* find_host_import(const ImportObject* obj, const std::string& module,
+                                   const std::string& name, uint8_t kind) {
+  if (obj == nullptr) return nullptr;
+  for (size_t i = obj->imports.size(); i > 0; --i) {
+    const HostImport& hi = obj->imports[i - 1];
+    if (static_cast<uint8_t>(hi.kind) == kind && hi.module == module && hi.name == name) {
+      return &hi;
+    }
+  }
+  return nullptr;
+}
+
+bool instantiate_impl(std::shared_ptr<const Module> mod, Instance& out, std::string& err,
+                      const ImportObject* imports, const RuntimeConfig& config) {
   out = Instance{};
   err.clear();
   if (!mod) {
@@ -1091,93 +1465,216 @@ bool instantiate(std::shared_ptr<const Module> mod, Instance& out, std::string& 
   if (!validate(*mod, err)) return false;
   out.module = std::move(mod);
   out.config = config;
+  out.fuel = config.fuel;
+  if (config.time_limit_ms != 0) out.deadline_ms = now_ms() + config.time_limit_ms;
   const Module& m = *out.module;
-  if (!m.imports.empty()) {
-    err = "imports are not supported yet";
+
+  const auto fail = [&](std::string msg) -> bool {
+    err = std::move(msg);
+    out = Instance{};
     return false;
+  };
+
+  // Resolve imports explicitly supplied by the host. There is no ambient
+  // import provider: anything not present in the ImportObject fails to link.
+  for (const Import& imp : m.imports) {
+    const HostImport* hi = find_host_import(imports, imp.module, imp.name, imp.kind);
+    if (hi == nullptr) return fail("unknown import: " + imp.module + "." + imp.name);
+    const std::string bad = "incompatible import type: " + imp.module + "." + imp.name;
+    switch (imp.kind) {
+      case 0: {
+        if (imp.type_index >= m.types.size()) return fail("invalid function import type");
+        const FuncType& expected = m.types[imp.type_index];
+        if (hi->func_type != expected || !hi->function.call) return fail(bad);
+        auto ref = std::make_shared<FunctionRef>();
+        ref->type = expected;
+        ref->is_host = true;
+        ref->host = hi->function;
+        out.function_refs.push_back(std::move(ref));
+        break;
+      }
+      case 1: {
+        if (!hi->table) return fail(bad);
+        const TableType& actual = hi->table->type;
+        if (actual.elem != imp.table.elem || !limits_match(imp.table.limits, actual.limits)) {
+          return fail(bad);
+        }
+        if (hi->table->elems.size() < actual.limits.min) return fail(bad);
+        if (actual.limits.has_max && hi->table->elems.size() > actual.limits.max) {
+          return fail(bad);
+        }
+        out.tables.push_back(hi->table);
+        break;
+      }
+      case 2: {
+        if (!hi->memory) return fail(bad);
+        const MemoryType& actual = hi->memory->type;
+        if (actual.shared != imp.memory.shared ||
+            !limits_match(imp.memory.limits, actual.limits)) {
+          return fail(bad);
+        }
+        const size_t bytes = hi->memory->bytes.size();
+        if (bytes % kPageSize != 0) return fail(bad);
+        const uint64_t pages = bytes / kPageSize;
+        if (pages < actual.limits.min || pages > 65536 ||
+            (actual.limits.has_max && pages > actual.limits.max)) {
+          return fail(bad);
+        }
+        out.memories.push_back(hi->memory);
+        break;
+      }
+      case 3: {
+        if (!hi->global) return fail(bad);
+        if (!(hi->global->type == imp.global) || hi->global->value.type != imp.global.type) {
+          return fail(bad);
+        }
+        out.globals.push_back(hi->global);
+        break;
+      }
+      case 4: {
+        if (!hi->tag) return fail(bad);
+        if (imp.type_index >= m.types.size()) return fail("invalid tag import type");
+        if (!(hi->tag->type == m.types[imp.type_index])) return fail(bad);
+        out.tags.push_back(hi->tag);
+        break;
+      }
+      default:
+        return fail("invalid import kind");
+    }
   }
-  out.globals.resize(m.globals.size());
-  for (size_t i = 0; i < m.globals.size(); ++i) {
-    if (!const_expr_value(m, m.globals[i].init, out.globals[i], err)) return false;
-    out.globals[i].type = m.globals[i].type.type;
+
+  // Function handles: imported functions first, then defined functions.
+  for (uint32_t d = 0; d < m.codes.size(); ++d) {
+    const uint32_t ti = m.func_types[d];
+    if (ti >= m.types.size()) return fail("function type index out of range");
+    auto ref = std::make_shared<FunctionRef>();
+    ref->type = m.types[ti];
+    ref->is_host = false;
+    ref->instance = &out;
+    ref->defined_index = d;
+    out.function_refs.push_back(std::move(ref));
   }
-  out.memories.resize(m.memories.size());
-  for (size_t i = 0; i < m.memories.size(); ++i) {
-    const MemoryType& mt = m.memories[i];
+
+  for (const GlobalDef& g : m.globals) {
+    Value v;
+    if (!eval_const_value(out, m, g.init, v, err)) {
+      out = Instance{};
+      return false;
+    }
+    v.type = g.type.type;
+    auto glob = std::make_shared<Global>();
+    glob->type = g.type;
+    glob->value = std::move(v);
+    out.globals.push_back(std::move(glob));
+  }
+
+  for (const MemoryType& mt : m.memories) {
     const uint64_t bytes = mt.limits.min * static_cast<uint64_t>(kPageSize);
     if (config.max_memory_bytes != 0 && bytes > config.max_memory_bytes) {
-      err = "memory size exceeds limit";
-      out = Instance{};
-      return false;
+      return fail("memory size exceeds limit");
     }
-    out.memories[i].assign(static_cast<size_t>(bytes), static_cast<uint8_t>(0));
+    auto mem = std::make_shared<Memory>();
+    mem->type = mt;
+    mem->bytes.assign(static_cast<size_t>(bytes), static_cast<uint8_t>(0));
+    out.memories.push_back(std::move(mem));
   }
-  out.tables.resize(m.tables.size());
-  for (size_t i = 0; i < m.tables.size(); ++i) {
-    const uint64_t n = m.tables[i].limits.min;
-    if (n > config.max_table_elems) {
-      err = "table size exceeds limit";
-      out = Instance{};
-      return false;
-    }
-    out.tables[i].assign(static_cast<size_t>(n), kNoIndex);
+
+  for (const TableType& tt : m.tables) {
+    const uint64_t n = tt.limits.min;
+    if (n > config.max_table_elems) return fail("table size exceeds limit");
+    auto table = std::make_shared<Table>();
+    table->type = tt;
+    table->elems.assign(static_cast<size_t>(n), Value::null_ref(tt.elem));
+    out.tables.push_back(std::move(table));
   }
+
+  for (uint32_t ti : m.tags) {
+    if (ti >= m.types.size()) return fail("tag type index out of range");
+    auto tag = std::make_shared<Tag>();
+    tag->type = m.types[ti];
+    out.tags.push_back(std::move(tag));
+  }
+
   out.elem_dropped.assign(m.elems.size(), false);
   out.data_dropped.assign(m.data.size(), false);
+
   // Active element segments.
   for (size_t i = 0; i < m.elems.size(); ++i) {
     const ElemSegment& seg = m.elems[i];
     if (seg.passive || seg.declarative) continue;
     Value off;
-    if (!const_expr_value(m, seg.offset, off, err)) {
+    if (!eval_const_value(out, m, seg.offset, off, err)) {
       out = Instance{};
       return false;
     }
     const uint64_t dst = static_cast<uint32_t>(off.as_i32());
-    std::vector<uint64_t>& tab = out.tables[seg.table_index];
+    std::vector<Value>& tab = out.tables[seg.table_index]->elems;
     if (dst > tab.size() || seg.init.size() > tab.size() - dst) {
-      err = "element segment does not fit";
-      out = Instance{};
-      return false;
+      return fail("element segment does not fit");
     }
     for (size_t k = 0; k < seg.init.size(); ++k) {
-      tab[dst + k] = eval_const_ref(m, seg.init[k]);
+      Value v;
+      if (!eval_const_value(out, m, seg.init[k], v, err)) {
+        out = Instance{};
+        return false;
+      }
+      v.type = seg.ref_type;
+      tab[static_cast<size_t>(dst) + k] = std::move(v);
     }
     out.elem_dropped[i] = true;
   }
   for (size_t i = 0; i < m.elems.size(); ++i) {
     if (m.elems[i].declarative) out.elem_dropped[i] = true;
   }
+
   // Active data segments.
   for (size_t i = 0; i < m.data.size(); ++i) {
     const DataSegment& seg = m.data[i];
     if (seg.passive) continue;
     Value off;
-    if (!const_expr_value(m, seg.offset, off, err)) {
+    if (!eval_const_value(out, m, seg.offset, off, err)) {
       out = Instance{};
       return false;
     }
     const uint64_t dst = static_cast<uint32_t>(off.as_i32());
-    std::vector<uint8_t>& mem = out.memories[seg.memory_index];
+    std::vector<uint8_t>& mem = out.memories[seg.memory_index]->bytes;
     if (dst > mem.size() || seg.bytes.size() > mem.size() - dst) {
-      err = "data segment does not fit";
-      out = Instance{};
-      return false;
+      return fail("data segment does not fit");
     }
     if (!seg.bytes.empty()) {
       std::memcpy(mem.data() + dst, seg.bytes.data(), seg.bytes.size());
     }
     out.data_dropped[i] = true;
   }
+
   if (m.has_start) {
     std::vector<Value> results;
-    out.fuel = config.fuel;
-    if (!exec_function(out, m.start, {}, results, err, 0)) {
+    bool started = false;
+    try {
+      started = exec_function(out, m.start, {}, results, err, 0);
+    } catch (const WasmException&) {
+      err = "uncaught exception";
+      out = Instance{};
+      return false;
+    }
+    if (!started) {
       out = Instance{};
       return false;
     }
   }
   return true;
+}
+
+}  // namespace
+
+bool instantiate(std::shared_ptr<const Module> mod, Instance& out, std::string& err,
+                 const RuntimeConfig& config) {
+  return instantiate_impl(std::move(mod), out, err, nullptr, config);
+}
+
+bool instantiate(std::shared_ptr<const Module> mod, Instance& out, std::string& err,
+                 const ImportObject& imports, const RuntimeConfig& config) {
+  return instantiate_impl(std::move(mod), out, err, &imports, config);
 }
 
 bool invoke(Instance& inst, uint32_t func_index, const std::vector<Value>& args,
@@ -1189,30 +1686,39 @@ bool invoke(Instance& inst, uint32_t func_index, const std::vector<Value>& args,
     return false;
   }
   const Module& m = *inst.module;
-  if (func_index >= m.total_funcs()) {
+  if (func_index >= m.total_funcs() || func_index >= inst.function_refs.size()) {
     err = "unknown function";
     return false;
   }
-  if (func_index < m.imported_funcs()) {
-    err = "imported functions are not supported yet";
+  const std::shared_ptr<const FunctionRef> ref = inst.function_refs[func_index];
+  if (!ref) {
+    err = "unknown function";
     return false;
   }
-  const uint32_t defined = func_index - m.imported_funcs();
-  const FuncType& ft = m.types[m.func_types[defined]];
-  if (args.size() != ft.params.size()) {
+  if (args.size() != ref->type.params.size()) {
     err = "argument count mismatch";
     return false;
   }
   for (size_t i = 0; i < args.size(); ++i) {
-    if (args[i].type != ft.params[i]) {
+    if (args[i].type != ref->type.params[i]) {
       err = "argument type mismatch";
       return false;
     }
   }
   inst.fuel = inst.config.fuel;
-  const bool ok = exec_function(inst, func_index, args, results, err, 0);
+  inst.deadline_ms = inst.config.time_limit_ms != 0
+                         ? now_ms() + inst.config.time_limit_ms
+                         : 0;
+  bool ok = false;
+  try {
+    ok = invoke_ref(inst, ref, args, results, err, 0);
+  } catch (const WasmException&) {
+    err = "uncaught exception";
+    results.clear();
+    return false;
+  }
   if (ok) {
-    results.resize(ft.results.size());
+    results.resize(ref->type.results.size());
   } else {
     results.clear();
   }

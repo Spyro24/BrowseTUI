@@ -21,7 +21,7 @@ Status values: `todo` · `partial` · `done`
 | JavaScript built-ins & Intl | ES2024 + ECMA-402 | todo | v0.3 → v0.5 | CLDR subset |
 | RegExp | ES2024 (v flag, lookbehind, \p) | todo | v0.3 → v0.5 | |
 | Modules & eval | import/export, import maps, eval/new Function | todo | v0.5 | CSP-gated |
-| WebAssembly | wasm 1.0 interpreter + proposals | partial | v0.9 | standalone engine in `src/wasm` (decoder, validator, interpreter): wasm 1.0 MVP, bulk memory, sign extension, non-trapping float→int, reference types, multi-value; SIMD/threads tier 3 (post-v1.0); imports and the JS `WebAssembly` API wait for the JS runtime; multi-memory, tail calls, exceptions pending |
+| WebAssembly | wasm 1.0 interpreter + proposals | partial | v0.9 | standalone engine in `src/wasm` (decoder, validator, interpreter): wasm 1.0 MVP, bulk memory, sign extension, non-trapping float→int, reference types, multi-value, multi-memory, tail calls, exception handling; capability-limited host imports (explicit `ImportObject`, no ambient or WASI imports; shared memory/table/global/tag across instances; host callbacks validated) with sandbox limits (fuel, memory, table, call depth, wall-clock timeout); SIMD/threads tier 3 (post-v1.0); JS `WebAssembly` API waits for the JS runtime |
 | Web APIs: DOM/HTML/CSSOM/events | see PLAN §10 | todo | v0.4 → v0.5 | |
 | Web APIs: fetch, XHR, streams, WebSocket, SSE, WebTransport | complete | todo | v0.4 → v0.9 | |
 | Web APIs: workers, service workers, IndexedDB, storage | complete | todo | v0.5 → v0.7 | SAB only under cross-origin isolation |
@@ -85,7 +85,7 @@ Status values: `todo` · `partial` · `done`
 | test262 Intl | ECMA-402 manifest | not yet run |
 | html5lib-tests | tree construction | passed at v0.1/M3+: 1792/1792 tests, 3549/3549 runs (3 scripted files skipped) via `btui_html5lib_test` |
 | WPT subset | DOM, HTML, CSS, URL, encoding, fetch, streams, workers, WebRTC, WebAuthn, payments | not yet run |
-| wasm spec tests | wasm 1.0 + supported proposals | engine unit tests passing (`btui_wasm_test`, 251 checks: decode/validate traps, numeric, control flow, memory, bulk memory, tables, globals/start); upstream spec-test runner not yet wired |
+| wasm spec tests | wasm 1.0 + supported proposals | engine unit tests passing (`btui_wasm_test`, 457 checks: decode/validate/traps, numeric, control flow, memory, bulk memory, reference types, tables, globals/start, host imports and sandbox limits, multi-memory, tail calls, exception handling) and own binary-module WAST runner passing (`btui_wasm_spec` on smoke and numeric fixtures: invoke/get, traps, NaN modes, exhaustion, malformed/invalid/unlinkable/uninstantiable, cross-module register/imports); upstream text-format spec suite needs a WAT assembler and is not yet wired |
 | WebGL conformance suite (subset) | v0.9 gate | not yet run |
 | WebGPU CTS (subset) | v0.9 gate | not yet run |
 | Media codec conformance vectors | v0.8 gate | not yet run |

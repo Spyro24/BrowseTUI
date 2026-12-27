@@ -89,11 +89,80 @@ Bytes instr_f32(float v) {
 }
 void append(Bytes& dst, const Bytes& src) { dst.insert(dst.end(), src.begin(), src.end()); }
 
+Bytes instr_call(uint32_t idx) {
+  Bytes b;
+  emit_op(b, Op::Call);
+  put_u32(b, idx);
+  return b;
+}
+Bytes instr_local_get(uint32_t idx) {
+  Bytes b;
+  emit_op(b, Op::LocalGet);
+  put_u32(b, idx);
+  return b;
+}
+Bytes instr_global_get(uint32_t idx) {
+  Bytes b;
+  emit_op(b, Op::GlobalGet);
+  put_u32(b, idx);
+  return b;
+}
+Bytes instr_global_set(uint32_t idx) {
+  Bytes b;
+  emit_op(b, Op::GlobalSet);
+  put_u32(b, idx);
+  return b;
+}
+Bytes instr_throw(uint32_t tag) {
+  Bytes b;
+  emit_op(b, Op::Throw);
+  put_u32(b, tag);
+  return b;
+}
+Bytes instr_rethrow(uint32_t depth) {
+  Bytes b;
+  emit_op(b, Op::Rethrow);
+  put_u32(b, depth);
+  return b;
+}
+Bytes instr_catch(uint32_t tag) {
+  Bytes b;
+  emit_op(b, Op::Catch);
+  put_u32(b, tag);
+  return b;
+}
+
+void put_limits(Bytes& b, uint32_t min, int64_t max) {
+  if (max < 0) {
+    b.push_back(0x00);
+    put_u32(b, min);
+  } else {
+    b.push_back(0x01);
+    put_u32(b, min);
+    put_u32(b, static_cast<uint32_t>(max));
+  }
+}
+
+void emit_blocktype(Bytes& b, int32_t bt) {
+  put_s32(b, bt);
+}
+
+void emit_memarg(Bytes& b, uint32_t align, uint32_t offset, uint32_t memidx = 0) {
+  if (memidx == 0) {
+    put_u32(b, align);
+  } else {
+    put_u32(b, align | 0x40u);
+    put_u32(b, memidx);
+  }
+  put_u32(b, offset);
+}
+
 struct ModBuilder {
   Bytes type_entries, func_entries, table_entries, mem_entries, global_entries,
-      export_entries, elem_entries, code_entries, data_entries, import_entries;
+      export_entries, elem_entries, code_entries, data_entries, import_entries,
+      tag_entries;
   uint32_t ntypes = 0, nfuncs = 0, ntables = 0, nmems = 0, nglobals = 0, nexports = 0,
-           nelems = 0, ncodes = 0, ndatas = 0, nimports = 0;
+           nelems = 0, ncodes = 0, ndatas = 0, nimports = 0, ntags = 0;
   bool has_start = false;
   uint32_t start = 0;
 
@@ -152,9 +221,47 @@ struct ModBuilder {
     put_u32(export_entries, index);
     ++nexports;
   }
+  uint32_t add_tag(uint32_t type_idx) {
+    tag_entries.push_back(0x00);
+    put_u32(tag_entries, type_idx);
+    return ntags++;
+  }
   void add_import_func(std::string_view mod, std::string_view name, uint32_t type_idx) {
     put_name(import_entries, mod);
     put_name(import_entries, name);
+    import_entries.push_back(0x00);
+    put_u32(import_entries, type_idx);
+    ++nimports;
+  }
+  void add_import_table(std::string_view mod, std::string_view name, uint8_t elem,
+                        uint32_t min, int64_t max = -1) {
+    put_name(import_entries, mod);
+    put_name(import_entries, name);
+    import_entries.push_back(0x01);
+    import_entries.push_back(elem);
+    put_limits(import_entries, min, max);
+    ++nimports;
+  }
+  void add_import_memory(std::string_view mod, std::string_view name, uint32_t min,
+                         int64_t max = -1) {
+    put_name(import_entries, mod);
+    put_name(import_entries, name);
+    import_entries.push_back(0x02);
+    put_limits(import_entries, min, max);
+    ++nimports;
+  }
+  void add_import_global(std::string_view mod, std::string_view name, uint8_t vt, bool mut) {
+    put_name(import_entries, mod);
+    put_name(import_entries, name);
+    import_entries.push_back(0x03);
+    import_entries.push_back(vt);
+    import_entries.push_back(mut ? 0x01 : 0x00);
+    ++nimports;
+  }
+  void add_import_tag(std::string_view mod, std::string_view name, uint32_t type_idx) {
+    put_name(import_entries, mod);
+    put_name(import_entries, name);
+    import_entries.push_back(0x04);
     import_entries.push_back(0x00);
     put_u32(import_entries, type_idx);
     ++nimports;
@@ -236,6 +343,7 @@ struct ModBuilder {
     if (nfuncs > 0) emit_section(out, 3, func_entries, nfuncs);
     if (ntables > 0) emit_section(out, 4, table_entries, ntables);
     if (nmems > 0) emit_section(out, 5, mem_entries, nmems);
+    if (ntags > 0) emit_section(out, 13, tag_entries, ntags);
     if (nglobals > 0) emit_section(out, 6, global_entries, nglobals);
     if (nexports > 0) emit_section(out, 7, export_entries, nexports);
     if (has_start) {
@@ -923,9 +1031,9 @@ void test_control_flow() {
     CHECK(instantiate(sp, inst, err));
     std::vector<Value> res;
     CHECK(invoke_export(inst, "f", {Value::i32(0)}, res, err));
-    CHECK(inst.globals[0].as_i32() == 0);
+    CHECK(inst.globals[0]->value.as_i32() == 0);
     CHECK(invoke_export(inst, "f", {Value::i32(1)}, res, err));
-    CHECK(inst.globals[0].as_i32() == 7);
+    CHECK(inst.globals[0]->value.as_i32() == 7);
   }
 
   // Loop computing sum 1..n.
@@ -1597,19 +1705,1282 @@ void test_globals_start_tables() {
     CHECK(invoke_export(inst, "drop", {}, res, err));
   }
 
-  // Imported functions are rejected at instantiate time.
+}
+
+void test_host_imports_and_sandbox() {
+  // Host function import: explicit capability, result validation, errors.
   {
     ModBuilder m;
+    const uint32_t t_add = m.add_type({0x7F, 0x7F}, {0x7F});
+    const uint32_t t_call = m.add_type({0x7F, 0x7F}, {0x7F});
+    m.add_import_func("env", "add", t_add);
+    Bytes body;
+    append(body, instr_local_get(0));
+    append(body, instr_local_get(1));
+    append(body, instr_call(0));
+    m.add_func(t_call, body);
+    m.add_export("call", 0, 1);
+    const Bytes bin = m.build();
+    Module mod;
+    std::string err;
+    CHECK(decode_and_validate(sv(bin), mod, err));
+    auto sp = std::make_shared<Module>(std::move(mod));
+
+    auto cb = [](Instance&, const std::vector<Value>& args, std::vector<Value>& results,
+                 std::string& herr) -> bool {
+      const int32_t a = args[0].as_i32();
+      const int32_t b = args[1].as_i32();
+      if (a == 999) return true;  // wrong result count
+      if (a == 998) {
+        results.push_back(Value::i64(1));  // wrong result type
+        return true;
+      }
+      if (a == 997) throw std::runtime_error("host boom");
+      if (a == 996) {
+        herr = "host refused";
+        return false;
+      }
+      results.push_back(Value::i32(a + b));
+      return true;
+    };
+
+    // Missing import fails link.
+    {
+      Instance inst;
+      ImportObject empty;
+      CHECK(!instantiate(sp, inst, err, empty));
+      CHECK(err.find("unknown import") != std::string::npos);
+    }
+    // Wrong function type fails link.
+    {
+      Instance inst;
+      ImportObject bad;
+      bad.add_function("env", "add", FuncType{{ValType::I32}, {ValType::I32}}, cb);
+      CHECK(!instantiate(sp, inst, err, bad));
+      CHECK(err.find("incompatible import type") != std::string::npos);
+    }
+    // Uncallable import fails link.
+    {
+      Instance inst;
+      ImportObject bad;
+      bad.add_function("env", "add",
+                       FuncType{{ValType::I32, ValType::I32}, {ValType::I32}}, nullptr);
+      CHECK(!instantiate(sp, inst, err, bad));
+      CHECK(err.find("incompatible import type") != std::string::npos);
+    }
+    // Correct import works.
+    ImportObject io;
+    io.add_function("env", "add",
+                    FuncType{{ValType::I32, ValType::I32}, {ValType::I32}}, cb);
+    Instance inst;
+    CHECK(instantiate(sp, inst, err, io));
+    std::vector<Value> res;
+    CHECK(invoke_export(inst, "call", {Value::i32(2), Value::i32(3)}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 5);
+    CHECK(!invoke_export(inst, "call", {Value::i32(999), Value::i32(0)}, res, err));
+    CHECK(err.find("wrong number of results") != std::string::npos);
+    CHECK(!invoke_export(inst, "call", {Value::i32(998), Value::i32(0)}, res, err));
+    CHECK(err.find("wrong result type") != std::string::npos);
+    CHECK(!invoke_export(inst, "call", {Value::i32(997), Value::i32(0)}, res, err));
+    CHECK(err.find("host function threw") != std::string::npos);
+    CHECK(!invoke_export(inst, "call", {Value::i32(996), Value::i32(0)}, res, err));
+    CHECK(err.find("host refused") != std::string::npos);
+  }
+
+  // Shared memory between two instances and the host.
+  {
+    ModBuilder ma;
+    ma.add_memory(1, 4);
+    const uint32_t t_ss = ma.add_type({0x7F, 0x7F}, {});
+    Bytes st;
+    append(st, instr_local_get(0));
+    append(st, instr_local_get(1));
+    emit_op(st, Op::I32Store);
+    emit_memarg(st, 2, 0);
+    ma.add_func(t_ss, st);
+    const uint32_t t_ld = ma.add_type({}, {0x7F});
+    Bytes ld;
+    append(ld, instr_i32(0));
+    emit_op(ld, Op::I32Load);
+    emit_memarg(ld, 2, 0);
+    ma.add_func(t_ld, ld);
+    ma.add_export("store", 0, 0);
+    ma.add_export("load", 0, 1);
+    Module moda;
+    std::string err;
+    CHECK(decode_and_validate(sv(ma.build()), moda, err));
+    auto spa = std::make_shared<Module>(std::move(moda));
+    Instance insta;
+    CHECK(instantiate(spa, insta, err));
+    std::vector<Value> res;
+    CHECK(invoke_export(insta, "store", {Value::i32(0), Value::i32(123)}, res, err));
+    CHECK(invoke_export(insta, "load", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 123);
+    CHECK(insta.memories.size() == 1 && insta.memories[0]->bytes.size() == 65536);
+    std::shared_ptr<Memory> shared_mem = insta.memories[0];
+
+    ModBuilder mb;
+    const uint32_t tb_ld = mb.add_type({}, {0x7F});
+    mb.add_import_memory("env", "mem", 1, 4);
+    Bytes ld2;
+    append(ld2, instr_i32(4));
+    emit_op(ld2, Op::I32Load);
+    emit_memarg(ld2, 2, 0);
+    mb.add_func(tb_ld, ld2);
+    const uint32_t tb_grow = mb.add_type({0x7F}, {0x7F});
+    Bytes grow;
+    append(grow, instr_local_get(0));
+    emit_op(grow, Op::MemoryGrow);
+    put_u32(grow, 0);
+    mb.add_func(tb_grow, grow);
+    mb.add_export("load4", 0, 0);
+    mb.add_export("grow", 0, 1);
+    Module modb;
+    CHECK(decode_and_validate(sv(mb.build()), modb, err));
+    auto spb = std::make_shared<Module>(std::move(modb));
+    ImportObject io;
+    io.add_memory("env", "mem", shared_mem);
+    Instance instb;
+    CHECK(instantiate(spb, instb, err, io));
+    const uint32_t val = 0x11223344u;
+    shared_mem->bytes[4] = static_cast<uint8_t>(val);
+    shared_mem->bytes[5] = static_cast<uint8_t>(val >> 8);
+    shared_mem->bytes[6] = static_cast<uint8_t>(val >> 16);
+    shared_mem->bytes[7] = static_cast<uint8_t>(val >> 24);
+    CHECK(invoke_export(instb, "load4", {}, res, err));
+    CHECK(res.size() == 1 && static_cast<uint32_t>(res[0].as_i32()) == val);
+    CHECK(invoke_export(instb, "grow", {Value::i32(1)}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 1);
+    CHECK(shared_mem->bytes.size() == 2u * 65536u);
+    CHECK(invoke_export(insta, "store", {Value::i32(8), Value::i32(77)}, res, err));
+    CHECK(shared_mem->bytes[8] == 77 && shared_mem->bytes[9] == 0);
+
+    // Import memory with larger minimum than supplied fails.
+    ModBuilder mc;
+    mc.add_import_memory("env", "mem", 3, 4);
+    Module modc;
+    CHECK(decode_and_validate(sv(mc.build()), modc, err));
+    auto spc = std::make_shared<Module>(std::move(modc));
+    Instance instc;
+    CHECK(!instantiate(spc, instc, err, io));
+    CHECK(err.find("incompatible import type") != std::string::npos);
+  }
+
+  // Shared mutable global.
+  {
+    ModBuilder ga;
+    ga.add_global(0x7F, true, instr_i32(10));
+    const uint32_t t_set = ga.add_type({0x7F}, {});
+    Bytes sb;
+    append(sb, instr_local_get(0));
+    append(sb, instr_global_set(0));
+    ga.add_func(t_set, sb);
+    const uint32_t t_get = ga.add_type({}, {0x7F});
+    Bytes gb;
+    append(gb, instr_global_get(0));
+    ga.add_func(t_get, gb);
+    ga.add_export("set", 0, 0);
+    ga.add_export("get", 0, 1);
+    Module moda;
+    std::string err;
+    CHECK(decode_and_validate(sv(ga.build()), moda, err));
+    auto spa = std::make_shared<Module>(std::move(moda));
+    Instance insta;
+    CHECK(instantiate(spa, insta, err));
+    std::vector<Value> res;
+    CHECK(invoke_export(insta, "get", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 10);
+    CHECK(invoke_export(insta, "set", {Value::i32(42)}, res, err));
+    CHECK(insta.globals.size() == 1 && insta.globals[0]->value.as_i32() == 42);
+    std::shared_ptr<Global> shared_glob = insta.globals[0];
+
+    ModBuilder gb2;
+    const uint32_t t_get_b = gb2.add_type({}, {0x7F});
+    const uint32_t t_set_b = gb2.add_type({0x7F}, {});
+    gb2.add_import_global("env", "g", 0x7F, true);
+    Bytes gbb;
+    append(gbb, instr_global_get(0));
+    gb2.add_func(t_get_b, gbb);
+    Bytes sbb;
+    append(sbb, instr_local_get(0));
+    append(sbb, instr_global_set(0));
+    gb2.add_func(t_set_b, sbb);
+    gb2.add_export("get", 0, 0);
+    gb2.add_export("set", 0, 1);
+    Module modb;
+    CHECK(decode_and_validate(sv(gb2.build()), modb, err));
+    auto spb = std::make_shared<Module>(std::move(modb));
+    ImportObject io;
+    io.add_global("env", "g", shared_glob);
+    Instance instb;
+    CHECK(instantiate(spb, instb, err, io));
+    CHECK(invoke_export(instb, "get", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 42);
+    CHECK(invoke_export(instb, "set", {Value::i32(7)}, res, err));
+    CHECK(shared_glob->value.as_i32() == 7);
+    CHECK(invoke_export(insta, "get", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 7);
+
+    // Mutability mismatch fails.
+    auto immut = make_global(ValType::I32, false, Value::i32(0));
+    ImportObject bad;
+    bad.add_global("env", "g", immut);
+    Instance instc;
+    CHECK(!instantiate(spb, instc, err, bad));
+    CHECK(err.find("incompatible import type") != std::string::npos);
+    auto wrong_type = make_global(ValType::I64, true, Value::i64(0));
+    ImportObject bad2;
+    bad2.add_global("env", "g", wrong_type);
+    CHECK(!instantiate(spb, instc, err, bad2));
+    CHECK(err.find("incompatible import type") != std::string::npos);
+  }
+
+  // Imported table: active elements from a module, call_indirect, cross-instance.
+  {
+    ModBuilder ta;
+    const uint32_t t_v = ta.add_type({}, {0x7F});
+    ta.add_import_table("env", "tbl", 0x70, 2, 4);
+    Bytes f0;
+    append(f0, instr_i32(10));
+    ta.add_func(t_v, f0);
+    Bytes f1;
+    append(f1, instr_i32(20));
+    ta.add_func(t_v, f1);
+    ta.add_elem_active(0, 0, {0, 1});
+    const uint32_t t_d = ta.add_type({0x7F}, {0x7F});
+    Bytes disp;
+    append(disp, instr_local_get(0));
+    emit_op(disp, Op::CallIndirect);
+    put_u32(disp, t_v);
+    put_u32(disp, 0);
+    ta.add_func(t_d, disp);
+    ta.add_export("dispatch", 0, 2);
+    Module moda;
+    std::string err;
+    CHECK(decode_and_validate(sv(ta.build()), moda, err));
+    auto spa = std::make_shared<Module>(std::move(moda));
+    auto tbl = make_table(ValType::FuncRef, 2, 4);
+    CHECK(tbl != nullptr && tbl->elems.size() == 2);
+    ImportObject io;
+    io.add_table("env", "tbl", tbl);
+    Instance insta;
+    CHECK(instantiate(spa, insta, err, io));
+    CHECK(!tbl->elems[0].is_null() && !tbl->elems[1].is_null());
+    std::vector<Value> res;
+    CHECK(invoke_export(insta, "dispatch", {Value::i32(0)}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 10);
+    CHECK(invoke_export(insta, "dispatch", {Value::i32(1)}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 20);
+    CHECK(!invoke_export(insta, "dispatch", {Value::i32(2)}, res, err));
+    CHECK(err.find("undefined element") != std::string::npos);
+
+    // Second instance shares the table and calls the first instance's functions.
+    ModBuilder tb;
+    const uint32_t t_vb = tb.add_type({}, {0x7F});
+    const uint32_t t_db = tb.add_type({0x7F}, {0x7F});
+    tb.add_import_table("env", "tbl", 0x70, 2, -1);
+    Bytes dispb;
+    append(dispb, instr_local_get(0));
+    emit_op(dispb, Op::CallIndirect);
+    put_u32(dispb, t_vb);
+    put_u32(dispb, 0);
+    tb.add_func(t_db, dispb);
+    tb.add_export("dispatch", 0, 0);
+    Module modb;
+    CHECK(decode_and_validate(sv(tb.build()), modb, err));
+    auto spb = std::make_shared<Module>(std::move(modb));
+    Instance instb;
+    CHECK(instantiate(spb, instb, err, io));
+    CHECK(invoke_export(instb, "dispatch", {Value::i32(1)}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 20);
+
+    // Type/limit mismatches fail.
+    ImportObject bad;
+    bad.add_table("env", "tbl", make_table(ValType::FuncRef, 1));
+    Instance instc;
+    CHECK(!instantiate(spa, instc, err, bad));
+    CHECK(err.find("incompatible import type") != std::string::npos);
+    ImportObject bad2;
+    bad2.add_table("env", "tbl", make_table(ValType::ExternRef, 2, 4));
+    CHECK(!instantiate(spa, instc, err, bad2));
+    CHECK(err.find("incompatible import type") != std::string::npos);
+    ImportObject bad3;
+    bad3.add_table("env", "tbl", make_table(ValType::FuncRef, 2, 5));
+    CHECK(!instantiate(spa, instc, err, bad3));
+    CHECK(err.find("incompatible import type") != std::string::npos);
+  }
+
+  // Imported tag and cross-instance exception propagation via a shared table.
+  {
+    ModBuilder ma;
+    const uint32_t t_throw = ma.add_type({0x7F}, {});
+    ma.add_tag(t_throw);
+    ma.add_table(0x70, 1);
+    ma.add_elem_active(0, 0, {0});
+    Bytes th;
+    append(th, instr_local_get(0));
+    append(th, instr_throw(0));
+    ma.add_func(t_throw, th);
+    ma.add_export("thrower", 0, 0);
+    ma.add_export("tag", 4, 0);
+    Module moda;
+    std::string err;
+    CHECK(decode_and_validate(sv(ma.build()), moda, err));
+    auto spa = std::make_shared<Module>(std::move(moda));
+    Instance insta;
+    CHECK(instantiate(spa, insta, err));
+    CHECK(insta.tags.size() == 1);
+    CHECK(insta.tags[0]->type.params == std::vector<ValType>{ValType::I32});
+    CHECK(insta.tags[0]->type.results.empty());
+    const Export* te = find_export(*spa, "tag");
+    CHECK(te != nullptr && te->kind == 4 && te->index == 0);
+
+    ModBuilder mb;
+    const uint32_t t_throw_b = mb.add_type({0x7F}, {});
+    const uint32_t t_ci = mb.add_type({0x7F}, {0x7F});
+    mb.add_import_table("env", "tbl", 0x70, 1, -1);
+    mb.add_import_tag("env", "t", t_throw_b);
+    Bytes body;
+    emit_op(body, Op::Try);
+    emit_blocktype(body, -1);
+    append(body, instr_local_get(0));
+    emit_op(body, Op::I32Const);
+    put_s32(body, 0);
+    emit_op(body, Op::CallIndirect);
+    put_u32(body, t_throw_b);
+    put_u32(body, 0);
+    append(body, instr_i32(-1));
+    append(body, instr_catch(0));
+    emit_op(body, Op::End);
+    mb.add_func(t_ci, body);
+    mb.add_export("catch_it", 0, 0);
+    Module modb;
+    CHECK(decode_and_validate(sv(mb.build()), modb, err));
+    auto spb = std::make_shared<Module>(std::move(modb));
+    ImportObject io;
+    io.add_table("env", "tbl", insta.tables[0]);
+    io.add_tag("env", "t", insta.tags[0]);
+    Instance instb;
+    CHECK(instantiate(spb, instb, err, io));
+    std::vector<Value> res;
+    CHECK(invoke_export(instb, "catch_it", {Value::i32(42)}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 42);
+
+    // Missing tag import and tag type mismatch fail link.
+    ImportObject no_tag;
+    no_tag.add_table("env", "tbl", insta.tables[0]);
+    Instance instc;
+    CHECK(!instantiate(spb, instc, err, no_tag));
+    CHECK(err.find("unknown import") != std::string::npos);
+    ImportObject bad_tag;
+    bad_tag.add_table("env", "tbl", insta.tables[0]);
+    bad_tag.add_tag("env", "t", make_tag(FuncType{{ValType::I64}, {}}));
+    CHECK(!instantiate(spb, instc, err, bad_tag));
+    CHECK(err.find("incompatible import type") != std::string::npos);
+  }
+
+  // Sandbox limits: fuel, memory, table, call depth, time.
+  {
+    // Fuel exhaustion in an infinite loop.
+    ModBuilder m;
     const uint32_t t = m.add_type({}, {});
-    m.add_import_func("env", "f", t);
-    m.add_func(t, Bytes{});
+    Bytes body;
+    body.push_back(0x03);  // loop void
+    body.push_back(0x40);
+    emit_op(body, Op::Br);
+    put_u32(body, 0);
+    body.push_back(0x0B);
+    m.add_func(t, body);
+    m.add_export("spin", 0, 0);
+    RuntimeConfig cfg;
+    cfg.fuel = 1000;
+    const RunResult r = run_module(m.build(), "spin", {}, cfg);
+    CHECK(!r.ok && r.err.find("out of fuel") != std::string::npos);
+
+    // Wall-clock limit even with unlimited fuel.
+    RuntimeConfig tcfg;
+    tcfg.fuel = 0;
+    tcfg.time_limit_ms = 30;
+    const RunResult rt = run_module(m.build(), "spin", {}, tcfg);
+    CHECK(!rt.ok && rt.err.find("execution time limit exceeded") != std::string::npos);
+  }
+  {
+    // Initial memory exceeds max_memory_bytes.
+    ModBuilder m;
+    m.add_memory(2);
     Module mod;
     std::string err;
     CHECK(decode_and_validate(sv(m.build()), mod, err));
     auto sp = std::make_shared<Module>(std::move(mod));
+    RuntimeConfig cfg;
+    cfg.max_memory_bytes = 65536;
     Instance inst;
-    CHECK(!instantiate(sp, inst, err));
-    CHECK(err.find("imports are not supported") != std::string::npos);
+    CHECK(!instantiate(sp, inst, err, cfg));
+    CHECK(err.find("memory size exceeds limit") != std::string::npos);
+  }
+  {
+    // memory.grow capped by max_memory_bytes, and uncapped when 0.
+    ModBuilder m;
+    m.add_memory(1);
+    const uint32_t t = m.add_type({0x7F}, {0x7F});
+    Bytes body;
+    append(body, instr_local_get(0));
+    emit_op(body, Op::MemoryGrow);
+    put_u32(body, 0);
+    m.add_func(t, body);
+    m.add_export("grow", 0, 0);
+    RuntimeConfig cfg;
+    cfg.max_memory_bytes = 65536;
+    const RunResult r = run_module(m.build(), "grow", {Value::i32(1)}, cfg);
+    CHECK(r.ok && r.vals[0].as_i32() == -1);
+    RuntimeConfig off;
+    off.max_memory_bytes = 0;
+    const RunResult r2 = run_module(m.build(), "grow", {Value::i32(1)}, off);
+    CHECK(r2.ok && r2.vals[0].as_i32() == 1);
+  }
+  {
+    // Initial table exceeds max_table_elems, and table.grow capped.
+    ModBuilder m;
+    m.add_table(0x70, 10);
+    Module mod;
+    std::string err;
+    CHECK(decode_and_validate(sv(m.build()), mod, err));
+    auto sp = std::make_shared<Module>(std::move(mod));
+    RuntimeConfig cfg;
+    cfg.max_table_elems = 5;
+    Instance inst;
+    CHECK(!instantiate(sp, inst, err, cfg));
+    CHECK(err.find("table size exceeds limit") != std::string::npos);
+
+    ModBuilder mg;
+    mg.add_table(0x70, 4);
+    const uint32_t t = mg.add_type({0x7F}, {0x7F});
+    Bytes body;
+    emit_op(body, Op::RefNull);
+    body.push_back(0x70);
+    append(body, instr_local_get(0));
+    emit_op(body, Op::TableGrow);
+    put_u32(body, 0);
+    mg.add_func(t, body);
+    mg.add_export("grow", 0, 0);
+    RuntimeConfig gcfg;
+    gcfg.max_table_elems = 5;
+    const RunResult r = run_module(mg.build(), "grow", {Value::i32(4)}, gcfg);
+    CHECK(r.ok && r.vals[0].as_i32() == -1);
+    const RunResult r2 = run_module(mg.build(), "grow", {Value::i32(1)}, gcfg);
+    CHECK(r2.ok && r2.vals[0].as_i32() == 4);
+  }
+  {
+    // Call depth limit (non-tail recursion) and fuel failure are clean errors.
+    ModBuilder m;
+    const uint32_t t = m.add_type({0x7F}, {0x7F});
+    Bytes body;
+    append(body, instr_local_get(0));
+    emit_op(body, Op::I32Eqz);
+    body.push_back(0x04);  // if (result i32)
+    body.push_back(0x7F);
+    append(body, instr_i32(1));
+    body.push_back(0x05);  // else
+    append(body, instr_local_get(0));
+    append(body, instr_i32(1));
+    emit_op(body, Op::I32Sub);
+    append(body, instr_call(0));
+    append(body, instr_i32(1));
+    emit_op(body, Op::I32Add);
+    body.push_back(0x0B);
+    m.add_func(t, body);
+    m.add_export("rec", 0, 0);
+    RuntimeConfig cfg;
+    cfg.max_call_depth = 16;
+    const RunResult r = run_module(m.build(), "rec", {Value::i32(100)}, cfg);
+    CHECK(!r.ok && r.err.find("call stack exhausted") != std::string::npos);
+    const RunResult r2 = run_module(m.build(), "rec", {Value::i32(5)}, cfg);
+    CHECK(r2.ok && r2.vals[0].as_i32() == 6);
+  }
+  {
+    // Traps are reported as errors, not crashes.
+    ModBuilder m;
+    const uint32_t t = m.add_type({0x7F}, {0x7F});
+    Bytes body;
+    append(body, instr_local_get(0));
+    append(body, instr_i32(0));
+    emit_op(body, Op::I32DivS);
+    m.add_func(t, body);
+    m.add_export("div", 0, 0);
+    const RunResult r = run_module(m.build(), "div", {Value::i32(1)});
+    CHECK(!r.ok && r.err.find("integer divide by zero") != std::string::npos);
+  }
+}
+
+void test_multi_memory() {
+  ModBuilder m;
+  m.add_memory(1, 2);
+  m.add_memory(1, 2);
+  m.add_data_active(1, 0, std::string_view("ABCD", 4));
+  m.add_data_passive(std::string_view("WXYZ", 4));
+
+  // store1(addr, val) and load1(addr) using explicit memidx 1.
+  const uint32_t t_st = m.add_type({0x7F, 0x7F}, {});
+  Bytes st;
+  append(st, instr_local_get(0));
+  append(st, instr_local_get(1));
+  emit_op(st, Op::I32Store);
+  emit_memarg(st, 2, 0, 1);
+  m.add_func(t_st, st);
+  const uint32_t t_ld = m.add_type({0x7F}, {0x7F});
+  Bytes ld;
+  append(ld, instr_local_get(0));
+  emit_op(ld, Op::I32Load);
+  emit_memarg(ld, 2, 0, 1);
+  m.add_func(t_ld, ld);
+
+  // store0(addr, val)
+  Bytes st0;
+  append(st0, instr_local_get(0));
+  append(st0, instr_local_get(1));
+  emit_op(st0, Op::I32Store);
+  emit_memarg(st0, 2, 0, 0);
+  m.add_func(t_st, st0);
+
+  // size0(), size1(), grow1(delta)
+  const uint32_t t_size = m.add_type({}, {0x7F});
+  Bytes s0;
+  emit_op(s0, Op::MemorySize);
+  put_u32(s0, 0);
+  m.add_func(t_size, s0);
+  Bytes s1;
+  emit_op(s1, Op::MemorySize);
+  put_u32(s1, 1);
+  m.add_func(t_size, s1);
+  const uint32_t t_grow = m.add_type({0x7F}, {0x7F});
+  Bytes g1;
+  append(g1, instr_local_get(0));
+  emit_op(g1, Op::MemoryGrow);
+  put_u32(g1, 1);
+  m.add_func(t_grow, g1);
+
+  // copy10(dst, src, n): memory.copy dstmem=1 srcmem=0
+  const uint32_t t_copy = m.add_type({0x7F, 0x7F, 0x7F}, {});
+  Bytes cp;
+  append(cp, instr_local_get(0));
+  append(cp, instr_local_get(1));
+  append(cp, instr_local_get(2));
+  emit_op(cp, Op::MemoryCopy);
+  put_u32(cp, 1);
+  put_u32(cp, 0);
+  m.add_func(t_copy, cp);
+
+  // init1(dst, src, n): memory.init memidx=1 data=0
+  Bytes ini;
+  append(ini, instr_local_get(0));
+  append(ini, instr_local_get(1));
+  append(ini, instr_local_get(2));
+  emit_op(ini, Op::MemoryInit);
+  put_u32(ini, 1);
+  put_u32(ini, 1);
+  m.add_func(t_copy, ini);
+
+  // fill1(dst, val, n): memory.fill memidx=1
+  Bytes fil;
+  append(fil, instr_local_get(0));
+  append(fil, instr_local_get(1));
+  append(fil, instr_local_get(2));
+  emit_op(fil, Op::MemoryFill);
+  put_u32(fil, 1);
+  m.add_func(t_copy, fil);
+
+  m.add_export("store1", 0, 0);
+  m.add_export("load1", 0, 1);
+  m.add_export("store0", 0, 2);
+  m.add_export("size0", 0, 3);
+  m.add_export("size1", 0, 4);
+  m.add_export("grow1", 0, 5);
+  m.add_export("copy10", 0, 6);
+  m.add_export("init1", 0, 7);
+  m.add_export("fill1", 0, 8);
+
+  const Bytes bin = m.build();
+  Module mod;
+  std::string err;
+  CHECK(decode_and_validate(sv(bin), mod, err));
+  auto sp = std::make_shared<Module>(std::move(mod));
+  Instance inst;
+  CHECK(instantiate(sp, inst, err));
+  CHECK(inst.memories.size() == 2);
+  std::vector<Value> res;
+
+  // Active data segment landed in memory 1 only.
+  CHECK(invoke_export(inst, "load1", {Value::i32(0)}, res, err));
+  CHECK(res.size() == 1 && res[0].as_i32() == 0x44434241);
+  CHECK(inst.memories[0]->bytes[0] == 0 && inst.memories[1]->bytes[0] == 'A');
+
+  // Writes via explicit memory index.
+  CHECK(invoke_export(inst, "store1", {Value::i32(4), Value::i32(0x11223344)}, res, err));
+  CHECK(inst.memories[1]->bytes[4] == 0x44 && inst.memories[1]->bytes[7] == 0x11);
+  CHECK(inst.memories[0]->bytes[4] == 0);
+  CHECK(invoke_export(inst, "store0", {Value::i32(0), Value::i32(0x55667788)}, res, err));
+  CHECK(inst.memories[0]->bytes[0] == static_cast<uint8_t>(0x88));
+  CHECK(inst.memories[1]->bytes[0] == 'A');
+
+  // Size and grow with explicit memory index and max limits.
+  CHECK(invoke_export(inst, "size0", {}, res, err));
+  CHECK(res.size() == 1 && res[0].as_i32() == 1);
+  CHECK(invoke_export(inst, "size1", {}, res, err));
+  CHECK(res.size() == 1 && res[0].as_i32() == 1);
+  CHECK(invoke_export(inst, "grow1", {Value::i32(1)}, res, err));
+  CHECK(res.size() == 1 && res[0].as_i32() == 1);
+  CHECK(invoke_export(inst, "size1", {}, res, err));
+  CHECK(res.size() == 1 && res[0].as_i32() == 2);
+  CHECK(invoke_export(inst, "grow1", {Value::i32(1)}, res, err));
+  CHECK(res.size() == 1 && res[0].as_i32() == -1);
+
+  // Cross-memory copy: memory 0 -> memory 1.
+  CHECK(invoke_export(inst, "copy10", {Value::i32(8), Value::i32(0), Value::i32(4)}, res, err));
+  CHECK(invoke_export(inst, "load1", {Value::i32(8)}, res, err));
+  CHECK(res.size() == 1 && res[0].as_i32() == 0x55667788);
+
+  // memory.init into memory 1 from passive segment.
+  CHECK(invoke_export(inst, "init1", {Value::i32(12), Value::i32(0), Value::i32(4)}, res, err));
+  CHECK(inst.memories[1]->bytes[12] == 'W' && inst.memories[1]->bytes[15] == 'Z');
+  CHECK(invoke_export(inst, "load1", {Value::i32(12)}, res, err));
+  CHECK(res.size() == 1 && res[0].as_i32() == 0x5A595857);
+
+  // memory.fill on memory 1.
+  CHECK(invoke_export(inst, "fill1", {Value::i32(20), Value::i32(0x7A), Value::i32(3)}, res, err));
+  CHECK(inst.memories[1]->bytes[20] == 0x7A && inst.memories[1]->bytes[22] == 0x7A);
+  CHECK(inst.memories[1]->bytes[23] == 0);
+
+  // Validation rejects an out-of-range memory index and bad alignment flags.
+  {
+    ModBuilder bad;
+    bad.add_memory(1);
+    const uint32_t t = bad.add_type({}, {0x7F});
+    Bytes b;
+    append(b, instr_i32(0));
+    emit_op(b, Op::I32Load);
+    emit_memarg(b, 2, 0, 1);
+    bad.add_func(t, b);
+    Module modb;
+    std::string errb;
+    CHECK(!decode_and_validate(sv(bad.build()), modb, errb));
+    CHECK(errb.find("unknown memory") != std::string::npos);
+  }
+  {
+    ModBuilder bad;
+    bad.add_memory(1);
+    const uint32_t t = bad.add_type({}, {0x7F});
+    Bytes b;
+    append(b, instr_i32(0));
+    emit_op(b, Op::I32Load);
+    emit_memarg(b, 3, 0, 0);
+    bad.add_func(t, b);
+    Module modb;
+    std::string errb;
+    CHECK(!decode_and_validate(sv(bad.build()), modb, errb));
+    CHECK(errb.find("alignment") != std::string::npos);
+  }
+}
+
+void test_tail_calls() {
+  // Deep tail recursion beyond max_call_depth.
+  {
+    ModBuilder m;
+    const uint32_t t = m.add_type({0x7F, 0x7F}, {0x7F});
+    Bytes body;
+    append(body, instr_local_get(0));
+    emit_op(body, Op::I32Eqz);
+    body.push_back(0x04);
+    body.push_back(0x7F);
+    append(body, instr_local_get(1));
+    body.push_back(0x05);
+    append(body, instr_local_get(0));
+    append(body, instr_i32(1));
+    emit_op(body, Op::I32Sub);
+    append(body, instr_local_get(1));
+    append(body, instr_i32(1));
+    emit_op(body, Op::I32Add);
+    emit_op(body, Op::ReturnCall);
+    put_u32(body, 0);
+    body.push_back(0x0B);
+    m.add_func(t, body);
+    m.add_export("sum", 0, 0);
+    RuntimeConfig cfg;
+    cfg.max_call_depth = 16;
+    const RunResult r = run_module(m.build(), "sum", {Value::i32(100000), Value::i32(0)}, cfg);
+    CHECK(r.ok && r.vals.size() == 1 && r.vals[0].as_i32() == 100000);
+  }
+
+  // Mutual tail recursion.
+  {
+    ModBuilder m;
+    const uint32_t t = m.add_type({0x7F, 0x7F}, {0x7F});
+    // even(n, acc): if n == 0 return acc; else return_call odd(n-1, acc+1)
+    Bytes even;
+    append(even, instr_local_get(0));
+    emit_op(even, Op::I32Eqz);
+    even.push_back(0x04);
+    even.push_back(0x7F);
+    append(even, instr_local_get(1));
+    even.push_back(0x05);
+    append(even, instr_local_get(0));
+    append(even, instr_i32(1));
+    emit_op(even, Op::I32Sub);
+    append(even, instr_local_get(1));
+    append(even, instr_i32(1));
+    emit_op(even, Op::I32Add);
+    emit_op(even, Op::ReturnCall);
+    put_u32(even, 1);
+    even.push_back(0x0B);
+    m.add_func(t, even);
+    Bytes odd;
+    append(odd, instr_local_get(0));
+    emit_op(odd, Op::I32Eqz);
+    odd.push_back(0x04);
+    odd.push_back(0x7F);
+    append(odd, instr_local_get(1));
+    odd.push_back(0x05);
+    append(odd, instr_local_get(0));
+    append(odd, instr_i32(1));
+    emit_op(odd, Op::I32Sub);
+    append(odd, instr_local_get(1));
+    append(odd, instr_i32(1));
+    emit_op(odd, Op::I32Add);
+    emit_op(odd, Op::ReturnCall);
+    put_u32(odd, 0);
+    odd.push_back(0x0B);
+    m.add_func(t, odd);
+    m.add_export("even", 0, 0);
+    RuntimeConfig cfg;
+    cfg.max_call_depth = 8;
+    const RunResult r = run_module(m.build(), "even", {Value::i32(50001), Value::i32(0)}, cfg);
+    CHECK(r.ok && r.vals.size() == 1 && r.vals[0].as_i32() == 50001);
+  }
+
+  // return_call_indirect dispatch through a table.
+  {
+    ModBuilder m;
+    const uint32_t tv = m.add_type({0x7F}, {0x7F});
+    const uint32_t tw = m.add_type({0x7F, 0x7F}, {0x7F});
+    m.add_table(0x70, 2);
+    // f0(x) = x + 1
+    Bytes b0;
+    append(b0, instr_local_get(0));
+    append(b0, instr_i32(1));
+    emit_op(b0, Op::I32Add);
+    m.add_func(tv, b0);
+    // f1(x) = x + 100
+    Bytes b1;
+    append(b1, instr_local_get(0));
+    append(b1, instr_i32(100));
+    emit_op(b1, Op::I32Add);
+    m.add_func(tv, b1);
+    m.add_elem_active(0, 0, {0, 1});
+    // tail_indirect(x, slot): return_call_indirect type 0 table 0
+    Bytes ti;
+    append(ti, instr_local_get(0));
+    append(ti, instr_local_get(1));
+    emit_op(ti, Op::ReturnCallIndirect);
+    put_u32(ti, tv);
+    put_u32(ti, 0);
+    m.add_func(tw, ti);
+    m.add_export("ti", 0, 2);
+    const Bytes bin = m.build();
+    Module mod;
+    std::string err;
+    CHECK(decode_and_validate(sv(bin), mod, err));
+    auto sp = std::make_shared<Module>(std::move(mod));
+    Instance inst;
+    CHECK(instantiate(sp, inst, err));
+    std::vector<Value> res;
+    CHECK(invoke_export(inst, "ti", {Value::i32(5), Value::i32(0)}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 6);
+    CHECK(invoke_export(inst, "ti", {Value::i32(5), Value::i32(1)}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 105);
+    CHECK(!invoke_export(inst, "ti", {Value::i32(5), Value::i32(2)}, res, err));
+    CHECK(err.find("undefined element") != std::string::npos);
+  }
+
+  // Tail call to a host import.
+  {
+    ModBuilder m;
+    const uint32_t t = m.add_type({0x7F}, {0x7F});
+    m.add_import_func("env", "inc", t);
+    Bytes body;
+    append(body, instr_local_get(0));
+    emit_op(body, Op::ReturnCall);
+    put_u32(body, 0);
+    m.add_func(t, body);
+    m.add_export("f", 0, 1);
+    Module mod;
+    std::string err;
+    CHECK(decode_and_validate(sv(m.build()), mod, err));
+    auto sp = std::make_shared<Module>(std::move(mod));
+    ImportObject io;
+    io.add_function("env", "inc", FuncType{{ValType::I32}, {ValType::I32}},
+                    [](Instance&, const std::vector<Value>& args, std::vector<Value>& out,
+                       std::string&) -> bool {
+                      out.push_back(Value::i32(args[0].as_i32() + 1));
+                      return true;
+                    });
+    Instance inst;
+    CHECK(instantiate(sp, inst, err, io));
+    std::vector<Value> res;
+    CHECK(invoke_export(inst, "f", {Value::i32(41)}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 42);
+  }
+
+  // Validation failures for tail calls.
+  {
+    // Result type mismatch: void function tail-calls i32 function.
+    ModBuilder m;
+    const uint32_t t_i = m.add_type({}, {0x7F});
+    const uint32_t t_v = m.add_type({}, {});
+    Bytes bi;
+    append(bi, instr_i32(1));
+    m.add_func(t_i, bi);
+    Bytes bv;
+    append(bv, instr_call(0));  // call_result discarded by void return_call below
+    // return_call i32 function from void function.
+    Bytes bv2;
+    emit_op(bv2, Op::ReturnCall);
+    put_u32(bv2, 0);
+    m.add_func(t_v, bv2);
+    Module mod;
+    std::string err;
+    CHECK(!decode_and_validate(sv(m.build()), mod, err));
+    CHECK(err.find("return_call result types") != std::string::npos);
+  }
+  {
+    // return_call_indirect result mismatch.
+    ModBuilder m;
+    const uint32_t t_i = m.add_type({}, {0x7F});
+    const uint32_t t_v = m.add_type({0x7F}, {});
+    m.add_table(0x70, 1);
+    Bytes b;
+    append(b, instr_i32(0));
+    emit_op(b, Op::ReturnCallIndirect);
+    put_u32(b, t_i);
+    put_u32(b, 0);
+    m.add_func(t_v, b);
+    Module mod;
+    std::string err;
+    CHECK(!decode_and_validate(sv(m.build()), mod, err));
+    CHECK(err.find("return_call_indirect result types") != std::string::npos);
+  }
+  {
+    // Unknown function in return_call.
+    ModBuilder m;
+    const uint32_t t = m.add_type({}, {});
+    Bytes b;
+    emit_op(b, Op::ReturnCall);
+    put_u32(b, 5);
+    m.add_func(t, b);
+    Module mod;
+    std::string err;
+    CHECK(!decode_and_validate(sv(m.build()), mod, err));
+    CHECK(err.find("unknown function") != std::string::npos);
+  }
+}
+
+void test_exception_handling() {
+  // Basic throw/catch, catch_all, tag ordering, nested rethrow, delegate.
+  {
+    ModBuilder m;
+    const uint32_t t_ri = m.add_type({}, {0x7F});
+    const uint32_t t_i_void = m.add_type({0x7F}, {});
+    // Two tags with i32 payload, tag 0 and tag 1.
+    m.add_tag(t_i_void);
+    m.add_tag(t_i_void);
+    // throw0(p): throw tag 0.
+    Bytes th0;
+    append(th0, instr_local_get(0));
+    append(th0, instr_throw(0));
+    m.add_func(t_i_void, th0);
+    // throw1(p): throw tag 1.
+    Bytes th1;
+    append(th1, instr_local_get(0));
+    append(th1, instr_throw(1));
+    m.add_func(t_i_void, th1);
+
+    // catch0(): try (result i32) i32.const 7 throw 0 catch 0 end
+    Bytes c0;
+    emit_op(c0, Op::Try);
+    emit_blocktype(c0, -1);
+    append(c0, instr_i32(7));
+    append(c0, instr_throw(0));
+    append(c0, instr_catch(0));
+    emit_op(c0, Op::End);
+    m.add_func(t_ri, c0);
+
+    // catch_all_fn(): try (result i32) i32.const 99 throw 0 catch_all i32.const 5 end
+    Bytes ca;
+    emit_op(ca, Op::Try);
+    emit_blocktype(ca, -1);
+    append(ca, instr_i32(99));
+    append(ca, instr_throw(0));
+    emit_op(ca, Op::CatchAll);
+    append(ca, instr_i32(5));
+    emit_op(ca, Op::End);
+    m.add_func(t_ri, ca);
+
+    // catch_order(): try (result i32) i32.const 8 throw 1 catch 0 (returns 0? unreachable)
+    // catch 1 returns param (8) end
+    Bytes co;
+    emit_op(co, Op::Try);
+    emit_blocktype(co, -1);
+    append(co, instr_i32(8));
+    append(co, instr_throw(1));
+    append(co, instr_catch(0));
+    append(co, instr_catch(1));
+    emit_op(co, Op::End);
+    m.add_func(t_ri, co);
+
+    // inner_rethrow(): outer try(result i32) { inner try(void) throw11 catch0 rethrow0 end;
+    //   i32.const 0 } catch 0 { param on stack } end
+    Bytes ir;
+    emit_op(ir, Op::Try);
+    emit_blocktype(ir, -1);  // outer result i32
+    emit_op(ir, Op::Try);
+    emit_blocktype(ir, -4);  // inner void blocktype -64? wait -64 is void
+    // Use 0x40 for void.
+    ir.pop_back();
+    ir.push_back(0x40);
+    append(ir, instr_i32(11));
+    append(ir, instr_throw(0));
+    append(ir, instr_catch(0));
+    append(ir, instr_rethrow(0));
+    emit_op(ir, Op::End);  // end inner try
+    append(ir, instr_i32(0));
+    append(ir, instr_catch(0));
+    emit_op(ir, Op::End);  // end outer try
+    m.add_func(t_ri, ir);
+
+    // delegate_fn(): outer try(result i32) { inner try(void) throw14 delegate 0; i32.const 0 }
+    //   catch 0 { param } end
+    Bytes df;
+    emit_op(df, Op::Try);
+    emit_blocktype(df, -1);
+    emit_op(df, Op::Try);
+    df.push_back(0x40);
+    append(df, instr_i32(14));
+    append(df, instr_throw(0));
+    emit_op(df, Op::Delegate);
+    put_u32(df, 0);
+    append(df, instr_i32(0));
+    append(df, instr_catch(0));
+    emit_op(df, Op::End);
+    m.add_func(t_ri, df);
+
+    // delegate_normal(): outer try(result i32) { inner try(void) delegate 0; i32.const 33 }
+    //   catch 0 { i32.const 0 } end
+    Bytes dn;
+    emit_op(dn, Op::Try);
+    emit_blocktype(dn, -1);
+    emit_op(dn, Op::Try);
+    dn.push_back(0x40);
+    emit_op(dn, Op::Delegate);
+    put_u32(dn, 0);
+    append(dn, instr_i32(33));
+    append(dn, instr_catch(0));
+    emit_op(dn, Op::End);
+    m.add_func(t_ri, dn);
+
+    // rethrow_outer(): outer try(result i32) { block { inner try(void) throw21 catch0
+    //   rethrow 0 end; br 1 } i32.const 0 } catch 0 { param } end
+    // Verify rethrow crosses a catch and nested try.
+    // (Simpler nested two tries, rethrow from inner catch caught by outer.)
+    // already covered in inner_rethrow.
+
+    // uncaught(p): throw 0 directly (exported).
+    Bytes unc;
+    append(unc, instr_local_get(0));
+    append(unc, instr_throw(0));
+    m.add_func(t_i_void, unc);
+
+    // propagate(): calls throw0(23) without a try.
+    Bytes pr;
+    append(pr, instr_i32(23));
+    append(pr, instr_call(0));
+    emit_op(pr, Op::Unreachable);
+    m.add_func(t_ri, pr);
+
+    // rethrow across function: caller has try catch, callee rethrows? covered by propagate.
+
+    m.add_export("catch0", 0, 2);
+    m.add_export("catch_all", 0, 3);
+    m.add_export("catch_order", 0, 4);
+    m.add_export("inner_rethrow", 0, 5);
+    m.add_export("delegate", 0, 6);
+    m.add_export("delegate_normal", 0, 7);
+    m.add_export("uncaught", 0, 8);
+    m.add_export("propagate", 0, 9);
+
+    const Bytes bin = m.build();
+    Module mod;
+    std::string err;
+    CHECK(decode_and_validate(sv(bin), mod, err));
+    auto sp = std::make_shared<Module>(std::move(mod));
+    Instance inst;
+    CHECK(instantiate(sp, inst, err));
+    std::vector<Value> res;
+    CHECK(invoke_export(inst, "catch0", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 7);
+    CHECK(invoke_export(inst, "catch_all", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 5);
+    CHECK(invoke_export(inst, "catch_order", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 8);
+    CHECK(invoke_export(inst, "inner_rethrow", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 11);
+    CHECK(invoke_export(inst, "delegate", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 14);
+    CHECK(invoke_export(inst, "delegate_normal", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 33);
+
+    // Uncaught exception at the API boundary is an error, not a crash.
+    CHECK(!invoke_export(inst, "uncaught", {Value::i32(1)}, res, err));
+    CHECK(err.find("uncaught exception") != std::string::npos);
+    CHECK(!invoke_export(inst, "propagate", {}, res, err));
+    CHECK(err.find("uncaught exception") != std::string::npos);
+    // Instance stays usable after a trap/exception failure.
+    CHECK(invoke_export(inst, "catch0", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 7);
+  }
+
+  // Catch with multiple parameters, void tag, no catch_all, cross-function throw.
+  {
+    ModBuilder m;
+    const uint32_t t_void = m.add_type({}, {});
+    const uint32_t t_two = m.add_type({0x7F, 0x7F}, {});
+    const uint32_t t_ri = m.add_type({}, {0x7F});
+    m.add_tag(t_void);  // tag 0, no params
+    m.add_tag(t_two);   // tag 1, two i32 params
+    // throw_void(): throw 0
+    Bytes tv;
+    append(tv, instr_throw(0));
+    m.add_func(t_void, tv);
+    // throw_two(a, b): throw 1
+    Bytes tt;
+    append(tt, instr_local_get(0));
+    append(tt, instr_local_get(1));
+    append(tt, instr_throw(1));
+    m.add_func(t_two, tt);
+    // catch_void(): try(result i32) call throw_void; i32.const 0 catch 0 i32.const 6 end
+    Bytes cv;
+    emit_op(cv, Op::Try);
+    emit_blocktype(cv, -1);
+    append(cv, instr_call(0));
+    append(cv, instr_i32(0));
+    append(cv, instr_catch(0));
+    append(cv, instr_i32(6));
+    emit_op(cv, Op::End);
+    m.add_func(t_ri, cv);
+    // catch_two(): try(result i32) i32.const 3 i32.const 4 call throw_two; i32.const 0
+    // catch 1 (params 3,4 on stack) i32.add end
+    Bytes c2;
+    emit_op(c2, Op::Try);
+    emit_blocktype(c2, -1);
+    append(c2, instr_i32(3));
+    append(c2, instr_i32(4));
+    append(c2, instr_call(1));
+    append(c2, instr_i32(0));
+    append(c2, instr_catch(1));
+    emit_op(c2, Op::I32Add);
+    emit_op(c2, Op::End);
+    m.add_func(t_ri, c2);
+    // throw_through(): try(result i32) call throw_two(5, 6); i32.const 0 catch 1
+    // i32.mul end -> 30
+    Bytes c3;
+    emit_op(c3, Op::Try);
+    emit_blocktype(c3, -1);
+    append(c3, instr_i32(5));
+    append(c3, instr_i32(6));
+    append(c3, instr_call(1));
+    append(c3, instr_i32(0));
+    append(c3, instr_catch(1));
+    emit_op(c3, Op::I32Mul);
+    emit_op(c3, Op::End);
+    m.add_func(t_ri, c3);
+    m.add_export("catch_void", 0, 2);
+    m.add_export("catch_two", 0, 3);
+    m.add_export("throw_through", 0, 4);
+    const Bytes bin = m.build();
+    Module mod;
+    std::string err;
+    CHECK(decode_and_validate(sv(bin), mod, err));
+    auto sp = std::make_shared<Module>(std::move(mod));
+    Instance inst;
+    CHECK(instantiate(sp, inst, err));
+    std::vector<Value> res;
+    CHECK(invoke_export(inst, "catch_void", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 6);
+    CHECK(invoke_export(inst, "catch_two", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 7);
+    CHECK(invoke_export(inst, "throw_through", {}, res, err));
+    CHECK(res.size() == 1 && res[0].as_i32() == 30);
+  }
+
+  // Exception thrown during host call is not swallowed by host error handling
+  // (host function calling back into wasm is a top-level boundary).
+  {
+    // Validation failures.
+    // 1. Tag type with results.
+    {
+      ModBuilder m;
+      const uint32_t t_bad = m.add_type({0x7F}, {0x7F});
+      m.add_tag(t_bad);
+      Module mod;
+      std::string err;
+      CHECK(!decode_and_validate(sv(m.build()), mod, err));
+      CHECK(err.find("tag type must not have results") != std::string::npos);
+    }
+    // 2. Try without catch or delegate.
+    {
+      ModBuilder m;
+      const uint32_t t = m.add_type({}, {});
+      Bytes b;
+      emit_op(b, Op::Try);
+      b.push_back(0x40);
+      emit_op(b, Op::End);
+      m.add_func(t, b);
+      Module mod;
+      std::string err;
+      CHECK(!decode_and_validate(sv(m.build()), mod, err));
+      CHECK(err.find("try without catch or delegate") != std::string::npos);
+    }
+    // 3. Throw unknown tag.
+    {
+      ModBuilder m;
+      const uint32_t t = m.add_type({}, {});
+      Bytes b;
+      append(b, instr_throw(0));
+      m.add_func(t, b);
+      Module mod;
+      std::string err;
+      CHECK(!decode_and_validate(sv(m.build()), mod, err));
+      CHECK(err.find("unknown tag") != std::string::npos);
+    }
+    // 4. Catch unknown tag.
+    {
+      ModBuilder m;
+      const uint32_t t = m.add_type({}, {});
+      Bytes b;
+      emit_op(b, Op::Try);
+      b.push_back(0x40);
+      append(b, instr_catch(0));
+      emit_op(b, Op::End);
+      m.add_func(t, b);
+      Module mod;
+      std::string err;
+      CHECK(!decode_and_validate(sv(m.build()), mod, err));
+      CHECK(err.find("unknown tag") != std::string::npos);
+    }
+    // 5. Throw operand type mismatch.
+    {
+      ModBuilder m;
+      const uint32_t t_void = m.add_type({}, {});
+      const uint32_t t_tag = m.add_type({0x7C}, {});  // (f32)->()
+      m.add_tag(t_tag);
+      Bytes b;
+      append(b, instr_i32(1));
+      append(b, instr_throw(0));
+      m.add_func(t_void, b);
+      Module mod;
+      std::string err;
+      CHECK(!decode_and_validate(sv(m.build()), mod, err));
+      CHECK(err.find("type mismatch") != std::string::npos);
+    }
+    // 6. Rethrow outside catch.
+    {
+      ModBuilder m;
+      const uint32_t t_void = m.add_type({}, {});
+      const uint32_t t_tag = m.add_type({}, {});
+      m.add_tag(t_tag);
+      Bytes b;
+      emit_op(b, Op::Try);
+      b.push_back(0x40);
+      append(b, instr_rethrow(0));
+      append(b, instr_catch(0));
+      emit_op(b, Op::End);
+      m.add_func(t_void, b);
+      Module mod;
+      std::string err;
+      CHECK(!decode_and_validate(sv(m.build()), mod, err));
+      CHECK(err.find("rethrow target must be a catch block label") != std::string::npos);
+    }
+    // 7. Rethrow depth out of range.
+    {
+      ModBuilder m;
+      const uint32_t t_void = m.add_type({}, {});
+      const uint32_t t_tag = m.add_type({}, {});
+      m.add_tag(t_tag);
+      Bytes b;
+      emit_op(b, Op::Try);
+      b.push_back(0x40);
+      append(b, instr_throw(0));
+      append(b, instr_catch(0));
+      append(b, instr_rethrow(5));
+      emit_op(b, Op::End);
+      m.add_func(t_void, b);
+      Module mod;
+      std::string err;
+      CHECK(!decode_and_validate(sv(m.build()), mod, err));
+      CHECK(err.find("unknown label") != std::string::npos);
+    }
+    // 8. Catch after catch_all is a decode error.
+    {
+      ModBuilder m;
+      const uint32_t t_void = m.add_type({}, {});
+      const uint32_t t_tag = m.add_type({}, {});
+      m.add_tag(t_tag);
+      Bytes b;
+      emit_op(b, Op::Try);
+      b.push_back(0x40);
+      emit_op(b, Op::CatchAll);
+      append(b, instr_catch(0));
+      emit_op(b, Op::End);
+      m.add_func(t_void, b);
+      Module mod;
+      std::string err;
+      CHECK(!decode(sv(m.build()), mod, err));
+      CHECK(err.find("catch after catch_all") != std::string::npos);
+    }
+    // 9. Delegate after catch is a decode error.
+    {
+      ModBuilder m;
+      const uint32_t t_void = m.add_type({}, {});
+      const uint32_t t_tag = m.add_type({}, {});
+      m.add_tag(t_tag);
+      Bytes b;
+      emit_op(b, Op::Try);
+      b.push_back(0x40);
+      append(b, instr_catch(0));
+      emit_op(b, Op::Delegate);
+      put_u32(b, 0);
+      m.add_func(t_void, b);
+      Module mod;
+      std::string err;
+      CHECK(!decode(sv(m.build()), mod, err));
+      CHECK(err.find("delegate cannot follow catch") != std::string::npos);
+    }
+    // 10. Imported tag type with results is rejected.
+    {
+      ModBuilder m;
+      const uint32_t t_bad = m.add_type({0x7F}, {0x7F});
+      m.add_import_tag("env", "t", t_bad);
+      Module mod;
+      std::string err;
+      CHECK(!decode_and_validate(sv(m.build()), mod, err));
+      CHECK(err.find("tag type must not have results") != std::string::npos);
+    }
+    // 11. Export tag index out of range.
+    {
+      ModBuilder m;
+      m.add_export("t", 4, 0);
+      Module mod;
+      std::string err;
+      CHECK(!decode_and_validate(sv(m.build()), mod, err));
+      CHECK(err.find("export index out of range") != std::string::npos);
+    }
   }
 }
 
@@ -1623,6 +2994,10 @@ int main() {
   test_control_flow();
   test_memory_and_bulk();
   test_globals_start_tables();
+  test_host_imports_and_sandbox();
+  test_multi_memory();
+  test_tail_calls();
+  test_exception_handling();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

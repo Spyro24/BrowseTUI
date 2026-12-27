@@ -14,6 +14,7 @@ struct Ctx {
   std::vector<TableType> tables;
   std::vector<MemoryType> memories;
   std::vector<GlobalType> globals;
+  std::vector<uint32_t> tag_types;  // imported + defined tag function type indices
   uint32_t imported_globals = 0;
   mutable std::string err;
 
@@ -89,6 +90,9 @@ struct Frame {
   size_t height = 0;
   bool unreachable = false;
   bool has_else = false;
+  bool in_catch = false;
+  bool has_catch = false;
+  bool has_catch_all = false;
 };
 
 class BodyValidator {
@@ -277,7 +281,7 @@ class BodyValidator {
   }
 
   bool memarg_ok(const Instr& ins, uint32_t natural_align) {
-    if (ctx_.memories.empty()) {
+    if (ins.b >= ctx_.memories.size()) {
       ctx_.fail("unknown memory");
       return false;
     }
@@ -298,7 +302,8 @@ class BodyValidator {
         return true;
       case Op::Block:
       case Op::Loop:
-      case Op::If: {
+      case Op::If:
+      case Op::Try: {
         std::vector<ValType> in, out;
         if (!block_sig(ins, in, out)) return false;
         if (op == Op::If) {
@@ -312,6 +317,88 @@ class BodyValidator {
         f.height = stack_.size();
         frames_.push_back(std::move(f));
         push_vals(in);
+        return true;
+      }
+      case Op::Catch:
+      case Op::CatchAll: {
+        if (frames_.size() <= 1 || frame().op != Op::Try) {
+          ctx_.fail("catch without matching try");
+          return false;
+        }
+        Frame& f = frame();
+        if (f.has_catch_all) {
+          ctx_.fail("catch after catch_all");
+          return false;
+        }
+        if (!pop_vals(f.end)) return false;
+        if (stack_.size() != f.height) {
+          ctx_.fail("type mismatch at catch");
+          return false;
+        }
+        if (op == Op::Catch) {
+          if (ins.a >= ctx_.tag_types.size()) {
+            ctx_.fail("unknown tag");
+            return false;
+          }
+          const FuncType& tt = ctx_.mod.types[ctx_.tag_types[ins.a]];
+          if (!tt.results.empty()) {
+            ctx_.fail("tag type must not have results");
+            return false;
+          }
+          push_vals(tt.params);
+        } else {
+          f.has_catch_all = true;
+        }
+        f.unreachable = false;
+        f.has_catch = true;
+        f.in_catch = true;
+        return true;
+      }
+      case Op::Throw: {
+        if (ins.a >= ctx_.tag_types.size()) {
+          ctx_.fail("unknown tag");
+          return false;
+        }
+        const FuncType& tt = ctx_.mod.types[ctx_.tag_types[ins.a]];
+        if (!tt.results.empty()) {
+          ctx_.fail("tag type must not have results");
+          return false;
+        }
+        if (!pop_vals(tt.params)) return false;
+        mark_unreachable();
+        return true;
+      }
+      case Op::Rethrow: {
+        size_t idx = 0;
+        if (!target_frame(ins.a, idx)) return false;
+        if (frames_[idx].op != Op::Try || !frames_[idx].in_catch) {
+          ctx_.fail("rethrow target must be a catch block label");
+          return false;
+        }
+        mark_unreachable();
+        return true;
+      }
+      case Op::Delegate: {
+        if (frames_.size() <= 1 || frame().op != Op::Try) {
+          ctx_.fail("delegate without matching try");
+          return false;
+        }
+        Frame& f = frame();
+        if (f.has_catch || f.in_catch) {
+          ctx_.fail("delegate cannot follow catch");
+          return false;
+        }
+        if (!pop_vals(f.end)) return false;
+        if (stack_.size() != f.height) {
+          ctx_.fail("type mismatch at delegate");
+          return false;
+        }
+        frames_.pop_back();
+        if (ins.a >= frames_.size()) {
+          ctx_.fail("unknown label in delegate");
+          return false;
+        }
+        push_vals(f.end);
         return true;
       }
       case Op::Else: {
@@ -347,6 +434,10 @@ class BodyValidator {
             ctx_.fail("if without else must have matching parameter and result types");
             return false;
           }
+        }
+        if (cur.op == Op::Try && !cur.has_catch) {
+          ctx_.fail("try without catch or delegate");
+          return false;
         }
         Frame f = std::move(frames_.back());
         frames_.pop_back();
@@ -418,6 +509,43 @@ class BodyValidator {
         if (!pop_expect(ValType::I32)) return false;
         if (!pop_vals(ft.params)) return false;
         push_vals(ft.results);
+        return true;
+      }
+      case Op::ReturnCall: {
+        if (ins.a >= ctx_.func_types.size()) {
+          ctx_.fail("unknown function");
+          return false;
+        }
+        const FuncType& ft = ctx_.mod.types[ctx_.func_types[ins.a]];
+        if (ft.results != frames_.front().end) {
+          ctx_.fail("return_call result types do not match caller");
+          return false;
+        }
+        if (!pop_vals(ft.params)) return false;
+        mark_unreachable();
+        return true;
+      }
+      case Op::ReturnCallIndirect: {
+        if (ins.b >= ctx_.tables.size()) {
+          ctx_.fail("unknown table");
+          return false;
+        }
+        if (ctx_.tables[ins.b].elem != ValType::FuncRef) {
+          ctx_.fail("return_call_indirect table must have funcref element type");
+          return false;
+        }
+        if (ins.a >= ctx_.mod.types.size()) {
+          ctx_.fail("unknown type");
+          return false;
+        }
+        const FuncType& ft = ctx_.mod.types[ins.a];
+        if (ft.results != frames_.front().end) {
+          ctx_.fail("return_call_indirect result types do not match caller");
+          return false;
+        }
+        if (!pop_expect(ValType::I32)) return false;
+        if (!pop_vals(ft.params)) return false;
+        mark_unreachable();
         return true;
       }
       case Op::Drop: {
@@ -676,6 +804,7 @@ bool build_ctx(const Module& mod, Ctx& ctx) {
   ctx.tables.clear();
   ctx.memories.clear();
   ctx.globals.clear();
+  ctx.tag_types.clear();
   ctx.imported_globals = 0;
   for (const Import& imp : mod.imports) {
     switch (imp.kind) {
@@ -696,6 +825,11 @@ bool build_ctx(const Module& mod, Ctx& ctx) {
         if (!is_num(imp.global.type) && !is_ref(imp.global.type)) return ctx.fail("invalid global type");
         ctx.globals.push_back(imp.global);
         ++ctx.imported_globals;
+        break;
+      case 4:
+        if (imp.type_index >= mod.types.size()) return ctx.fail("tag import type index out of range");
+        if (!mod.types[imp.type_index].results.empty()) return ctx.fail("tag type must not have results");
+        ctx.tag_types.push_back(imp.type_index);
         break;
       default:
         return ctx.fail("invalid import kind");
@@ -718,6 +852,11 @@ bool build_ctx(const Module& mod, Ctx& ctx) {
     if (!is_num(g.type.type) && !is_ref(g.type.type)) return ctx.fail("invalid global type");
     ctx.globals.push_back(g.type);
   }
+  for (uint32_t ti : mod.tags) {
+    if (ti >= mod.types.size()) return ctx.fail("tag type index out of range");
+    if (!mod.types[ti].results.empty()) return ctx.fail("tag type must not have results");
+    ctx.tag_types.push_back(ti);
+  }
   return true;
 }
 
@@ -725,7 +864,7 @@ bool build_ctx(const Module& mod, Ctx& ctx) {
 
 bool validate(const Module& mod, std::string& err) {
   err.clear();
-  Ctx ctx{mod, {}, {}, {}, {}, 0, {}};
+  Ctx ctx{mod, {}, {}, {}, {}, {}, 0, {}};
   if (!build_ctx(mod, ctx)) {
     err = ctx.err;
     return false;
@@ -757,6 +896,7 @@ bool validate(const Module& mod, std::string& err) {
       case 1: ok = e.index < ctx.tables.size(); break;
       case 2: ok = e.index < ctx.memories.size(); break;
       case 3: ok = e.index < ctx.globals.size(); break;
+      case 4: ok = e.index < ctx.tag_types.size(); break;
       default: ok = false; break;
     }
     if (!ok) {
