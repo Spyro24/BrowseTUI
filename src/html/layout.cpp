@@ -850,6 +850,13 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
     for (char c : q) add(static_cast<unsigned char>(c));
   }
   add(reinterpret_cast<uintptr_t>(s.custom_props.get()));
+  add(static_cast<uint64_t>(s.container_type));
+  add(s.container_names.size());
+  for (const auto& cn : s.container_names) {
+    add(cn.size());
+    for (char c : cn) add(static_cast<unsigned char>(c));
+  }
+  add(reinterpret_cast<uintptr_t>(s.query_containers.get()));
   add(s.visible ? 1u : 0u);
   return h;
 }
@@ -1066,10 +1073,27 @@ class Engine {
     ctx.viewport_cols = std::max(1, width_);
     ctx.viewport_rows = std::max(1, viewport_rows_);
     ctx.prefers_dark = media_.prefers_dark;
+    ctx.query_containers = parent.query_containers;
     const std::string* style_attr = el.attr("style");
     const MatchedRules& matched = matched_rules(el, PseudoElement::None);
     sheet_.apply_cascade(el, st, ctx, style_attr != nullptr ? std::string_view(*style_attr) : std::string_view(),
                          &matched);
+    if (st.container_type != ComputedStyle::ContainerType::None || !st.container_names.empty()) {
+      auto info = std::make_shared<ComputedStyle::QueryContainerInfo>();
+      info->type = st.container_type;
+      info->names = st.container_names;
+      const int eff_cb_cols = cb_cols > 0 ? cb_cols : width_;
+      info->width_px = st.width >= 0 ? st.width * 8 : std::max(1, eff_cb_cols) * 8;
+      if (st.container_type == ComputedStyle::ContainerType::Size) {
+        const int eff_cb_rows = cb_rows >= 0 ? cb_rows : (cb_rows == -2 ? viewport_rows_ : 0);
+        info->height_px = st.height >= 0 ? st.height * 16 : std::max(0, eff_cb_rows) * 16;
+      }
+      info->custom_props = st.custom_props;
+      info->parent = parent.query_containers;
+      st.query_containers = std::move(info);
+    } else {
+      st.query_containers = parent.query_containers;
+    }
     st.fingerprint = style_fingerprint(st);
     style_cache_.emplace(key, st);
     return st;
@@ -1937,6 +1961,7 @@ class Engine {
     ctx.viewport_cols = std::max(1, width_);
     ctx.viewport_rows = std::max(1, viewport_rows_);
     ctx.prefers_dark = media_.prefers_dark;
+    ctx.query_containers = elst.query_containers;
     sheet_.apply_pseudo(el, gst, pe, ctx, &matched);
     return gst;
   }

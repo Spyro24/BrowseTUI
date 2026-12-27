@@ -16,7 +16,7 @@ spec behaviour.
 | `@counter-style` | ignored; only the built-in `list-style-type` set works |
 | `@font-feature-values`, `@font-palette-values` | ignored |
 | `@namespace` | not parsed (namespace prefixes in selectors are not resolved) |
-| `@container` | size query syntax is stored and a basic explicit-inline-style width query path is implemented; named/type support is partial, and style()/full feature grammar/container-unit context remain incomplete |
+| `@container` | implemented for size queries (`min-`/`max-`/`width`/`height`/`inline-size`/`block-size`, range syntax, `orientation`, `aspect-ratio`, `not`/`and`/`or`, nested parens, comma lists, named containers, `container` shorthand, `container-type: inline-size/size`), `style(--prop: value)` / `style(--prop)` queries, and container query units (`cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` with viewport fallback); `scroll-state()` queries and writing-mode-relative `cqi`/`cqb` axes remain missing |
 | `@scope` | start selectors, optional end limits, nested grouped blocks, and scoped `:scope` matching are enforced; cascade scope proximity and nested-root-relative starts are partial |
 | `@starting-style` | parsed by unwrapping; treated as normal style rules instead of pre-transition state |
 | `@view-transition`, `@position-try` | not parsed |
@@ -55,7 +55,7 @@ Missing or not honoured:
 
 ## Values, units, functions, colours
 
-- Units missing: container query units (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`), `rex`/`rch`/`ric`/`rcap`, `rlh` is mapped to the current em rather than the root line-height; `ch`/`ex`/`ic`/`cap` are all approximated as 8 px rather than real font metrics; `rem` is hard-coded to 16 px instead of the root element's font size.
+- Units missing: `rex`/`rch`/`ric`/`rcap` (approximated from root font size), `rlh` is mapped to the current em rather than the root line-height; `ch`/`ex`/`ic`/`cap` are all approximated as 8 px rather than real font metrics; `rem` is hard-coded to 16 px instead of the root element's font size; container query units (`cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`) assume `horizontal-tb`.
 - `vi`/`vb`/`s*`/`l*`/`d*` viewport units are approximated from the terminal cell grid; no virtual keyboard/small-large-dynamic distinction.
 - Math functions: `calc()`, `min()`, `max()`, `clamp()`, `abs()`, `round()`, `mod()`, `rem()`, `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()`, `log()`, and `exp()` are evaluated by the calc parser; `progress()`, `random()`, `calc-size()`, anchor functions (`anchor()`, `anchor-size()`), and `if()` remain missing. Advanced dimensional/type checking is approximate.
 - `calc()` percentages are resolved eagerly against one base and cannot stay unresolved for layout-dependent resolution; `fr` is only allowed in grid track lists.
@@ -105,7 +105,7 @@ Missing or not honoured:
 
 ## Media queries
 
-- Container queries absent; `@container` rules are skipped rather than evaluated.
+- `@container` evaluates size queries (`width`/`inline-size`/`height`/`block-size`, range syntax, `orientation`, `aspect-ratio`, `not`/`and`/`or`, nested parens, comma lists, named containers, `container` shorthand) and `style(--prop[: value])` queries against computed ancestor container styles with Kleene 3-valued logic; `scroll-state()` queries and non-`horizontal-tb` logical axes are not modelled.
 - `@media` supports width/height/min/max, range syntax, orientation, aspect-ratio, resolution, colour bits, monochrome, grid, hover/pointer, prefers-color-scheme/reduced-motion/contrast/reduced-transparency/reduced-data, forced-colors, inverted-colors, scripting, update, display-mode, overflow-block/inline, dynamic-range, color-gamut, environment-blending, nav-controls, device-posture with static/forced values.
 - Missing or unmodelled media features: `prefers-reduced-data` only static; `any-pointer`/`hover` are fixed; `color-gamut` only srgb; `video-color-gamut`; `monochrome`/`grid` static; `scan`; `light-level`; `pointer`/`hover` capability negotiation; `overflow-block`/`overflow-inline` from actual viewport; `scripting` from whether scripts are enabled; `display-mode` from actual display mode; `prefers-color-scheme` driven by media context only (not live OS/terminal theme changes unless re-layout is triggered); no media query change events.
 - Media types: only `screen`, `all`, `print`, `not`/`only` handled; other types (`speech`, `tv`, `projection`, etc.) fall through as false.

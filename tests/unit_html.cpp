@@ -5639,6 +5639,222 @@ void test_css_background_images_and_shorthands() {
   }
 }
 
+void test_css_container_queries_and_units() {
+  const int red = xterm_rgb(255, 0, 0);
+  const int green = xterm_rgb(0, 255, 0);
+  const int blue = xterm_rgb(0, 0, 255);
+
+  // Stylesheet container-type + width: applies inside wide container, not
+  // outside, not on container itself, not inside narrow container.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><style>"
+        ".card{container-type:inline-size;width:40ch}"
+        ".narrow{container-type:inline-size;width:10ch}"
+        "@container (min-width:20ch){.t{color:#ff0000}}"
+        "</style><body>"
+        "<div class=\"card\"><span class=\"t\">inside</span></div>"
+        "<div class=\"narrow\"><span class=\"t\">narrow</span></div>"
+        "<div class=\"card t\">self</div>"
+        "<span class=\"t\">outside</span>"
+        "</body>",
+        ps, 80);
+    const PageRun* r_in = find_run(rp, "inside");
+    const PageRun* r_nar = find_run(rp, "narrow");
+    const PageRun* r_self = find_run(rp, "self");
+    const PageRun* r_out = find_run(rp, "outside");
+    CHECK(r_in != nullptr && r_in->style.fg.v == red);
+    CHECK(r_nar != nullptr && r_nar->style.fg.v != red);
+    CHECK(r_self != nullptr && r_self->style.fg.v != red);
+    CHECK(r_out != nullptr && r_out->style.fg.v != red);
+  }
+
+  // Nested unnamed containers: nearest eligible container wins.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><style>"
+        ".outer{container-type:inline-size;width:50ch}"
+        ".inner{container-type:inline-size;width:12ch}"
+        "@container (min-width:30ch){.t{color:#ff0000}}"
+        "@container (max-width:15ch){.t{color:#00ff00}}"
+        "</style><body>"
+        "<div class=\"outer\"><span class=\"t\">outert</span>"
+        "<div class=\"inner\"><span class=\"t\">innert</span></div></div>"
+        "</body>",
+        ps, 80);
+    const PageRun* r_outer = find_run(rp, "outert");
+    const PageRun* r_inner = find_run(rp, "innert");
+    CHECK(r_outer != nullptr && r_outer->style.fg.v == red);
+    CHECK(r_inner != nullptr && r_inner->style.fg.v == green);
+  }
+
+  // Named containers (longhand and shorthand): exact token match and lookup
+  // across an inner container.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><style>"
+        ".outer{container-name:card;container-type:inline-size;width:45ch}"
+        ".inner{container:sub / inline-size;width:10ch}"
+        "@container card (min-width:30ch){.t{color:#ff0000}}"
+        "@container car (min-width:1ch){.t{color:#0000ff}}"
+        "@container Card (min-width:1ch){.t{color:#0000ff}}"
+        "@container sub (max-width:15ch){.s{color:#00ff00}}"
+        "</style><body>"
+        "<div class=\"outer\"><div class=\"inner\">"
+        "<span class=\"t\">named</span>"
+        "<span class=\"s\">subhit</span>"
+        "</div></div></body>",
+        ps, 80);
+    const PageRun* r_named = find_run(rp, "named");
+    const PageRun* r_sub = find_run(rp, "subhit");
+    CHECK(r_named != nullptr && r_named->style.fg.v == red);
+    CHECK(r_sub != nullptr && r_sub->style.fg.v == green);
+  }
+
+  // Range syntax, orientation, aspect-ratio, not/and/or, nested parens.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><style>"
+        ".wide{container-type:size;width:50ch;height:10em}"
+        ".tall{container-type:size;width:20ch;height:20em}"
+        ".isize{container-type:inline-size;width:50ch;height:10em}"
+        "@container (width >= 400px){.rng1{color:#ff0000}}"
+        "@container (100px <= width <= 500px){.rng2{color:#00ff00}}"
+        "@container (orientation: landscape){.land{color:#0000ff}}"
+        "@container (orientation: portrait){.port{color:#ff0000}}"
+        "@container (aspect-ratio >= 2/1){.ar{color:#00ff00}}"
+        "@container ((inline-size >= 40ch) and (not (block-size > 15em))){.logic{color:#0000ff}}"
+        "@container (not (min-height: 1em)){.nomatch{color:#ff0000}}"
+        "@container (min-width: 60ch) or (max-height: 12em){.orelse{color:#00ff00}}"
+        "</style><body>"
+        "<div class=\"wide\">"
+        "<span class=\"rng1\">r1</span>"
+        "<span class=\"rng2\">r2</span>"
+        "<span class=\"land\">ln</span>"
+        "<span class=\"port\">pt</span>"
+        "<span class=\"ar\">ar</span>"
+        "<span class=\"logic\">lg</span>"
+        "<span class=\"orelse\">or</span>"
+        "</div>"
+        "<div class=\"tall\">"
+        "<span class=\"land\">tln</span>"
+        "<span class=\"port\">tpt</span>"
+        "</div>"
+        "<div class=\"isize\">"
+        "<span class=\"nomatch\">nm</span>"
+        "</div>"
+        "<span class=\"nomatch\">nmo</span>"
+        "</body>",
+        ps, 80);
+    CHECK(find_run(rp, "r1") != nullptr && find_run(rp, "r1")->style.fg.v == red);
+    CHECK(find_run(rp, "r2") != nullptr && find_run(rp, "r2")->style.fg.v == green);
+    CHECK(find_run(rp, "ln") != nullptr && find_run(rp, "ln")->style.fg.v == blue);
+    CHECK(find_run(rp, "pt") != nullptr && find_run(rp, "pt")->style.fg.v != red);
+    // 50ch * 8 = 400px, 10em * 16 = 160px -> aspect-ratio = 2.5 >= 2/1.
+    CHECK(find_run(rp, "ar") != nullptr && find_run(rp, "ar")->style.fg.v == green);
+    CHECK(find_run(rp, "lg") != nullptr && find_run(rp, "lg")->style.fg.v == blue);
+    CHECK(find_run(rp, "or") != nullptr && find_run(rp, "or")->style.fg.v == green);
+    CHECK(find_run(rp, "tln") != nullptr && find_run(rp, "tln")->style.fg.v != blue);
+    CHECK(find_run(rp, "tpt") != nullptr && find_run(rp, "tpt")->style.fg.v == red);
+    // No size container -> (not (min-height: 1em)) is Unknown -> false.
+    CHECK(find_run(rp, "nm") != nullptr && find_run(rp, "nm")->style.fg.v != red);
+    CHECK(find_run(rp, "nmo") != nullptr && find_run(rp, "nmo")->style.fg.v != red);
+  }
+
+  // Container-type: inline-size inside size: height query skips inline-size
+  // container and queries outer size container.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><style>"
+        ".outer{container-type:size;width:60ch;height:20em}"
+        ".inner{container-type:inline-size;width:20ch}"
+        "@container (min-height: 15em){.h{color:#ff0000}}"
+        "@container (min-width: 40ch){.w{color:#00ff00}}"
+        "</style><body>"
+        "<div class=\"outer\"><div class=\"inner\">"
+        "<span class=\"h\">hh</span><span class=\"w\">ww</span>"
+        "</div></div></body>",
+        ps, 80);
+    CHECK(find_run(rp, "hh") != nullptr && find_run(rp, "hh")->style.fg.v == red);
+    CHECK(find_run(rp, "ww") != nullptr && find_run(rp, "ww")->style.fg.v != green);
+  }
+
+  // Container query units: cqw/cqi/cqh/cqb/cqmin/cqmax in padding/width, with
+  // viewport fallback when outside any container.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><style>"
+        "body{margin:0}"
+        ".box{container-type:size;width:40ch;height:10em}"
+        ".p1{padding-left:25cqw}"
+        ".p2{padding-left:25cqi}"
+        ".p3{padding-left:10cqh}"
+        ".p4{padding-left:10cqmin}"
+        ".p5{padding-left:10cqmax}"
+        ".vp{padding-left:25cqw}"
+        "</style><body>"
+        "<div class=\"box\">"
+        "<div class=\"p1\">cqw1</div>"
+        "<div class=\"p2\">cqi2</div>"
+        "<div class=\"p3\">cqh3</div>"
+        "<div class=\"p4\">min4</div>"
+        "<div class=\"p5\">max5</div>"
+        "</div>"
+        "<div class=\"vp\">vp6</div>"
+        "</body>",
+        ps, 80);
+    // box width = 40ch = 320px, height = 10em = 160px.
+    // 25cqw/cqi = 80px = 10 cells; 10cqh = 16px = 2 cells.
+    // 10cqmin = 16px = 2 cells; 10cqmax = 32px = 4 cells.
+    // vp (no container, 80 cols = 640px): 25cqw = 160px = 20 cells.
+    const int l1 = line_with(rp, "cqw1");
+    const int l2 = line_with(rp, "cqi2");
+    const int l3 = line_with(rp, "cqh3");
+    const int l4 = line_with(rp, "min4");
+    const int l5 = line_with(rp, "max5");
+    const int l6 = line_with(rp, "vp6");
+    CHECK(l1 >= 0 && col_of(rp, l1, "cqw1") == 10);
+    CHECK(l2 >= 0 && col_of(rp, l2, "cqi2") == 10);
+    CHECK(l3 >= 0 && col_of(rp, l3, "cqh3") == 2);
+    CHECK(l4 >= 0 && col_of(rp, l4, "min4") == 2);
+    CHECK(l5 >= 0 && col_of(rp, l5, "max5") == 4);
+    CHECK(l6 >= 0 && col_of(rp, l6, "vp6") == 20);
+  }
+
+  // Container style() queries (unnamed parent, named normal container,
+  // existence check, combined with size query, negation).
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><style>"
+        ".dark{--theme:dark;--flag:yes}"
+        ".light{--theme:light}"
+        ".themebox{container-name:panel;--theme:dark;width:40ch;container-type:inline-size}"
+        "@container style(--theme: dark){.st{color:#ff0000}}"
+        "@container style(--flag){.fl{color:#00ff00}}"
+        "@container panel (min-width: 20ch) and style(--theme: dark){.cb{color:#0000ff}}"
+        "@container style(not (--theme: dark)){.nt{color:#00ff00}}"
+        "</style><body>"
+        "<div class=\"dark\"><span class=\"st\">dk</span><span class=\"fl\">fg</span></div>"
+        "<div class=\"light\"><span class=\"st\">lt</span><span class=\"nt\">nl</span></div>"
+        "<div class=\"themebox\"><div class=\"light\"><span class=\"cb\">ncb</span></div></div>"
+        "</body>",
+        ps, 80);
+    CHECK(find_run(rp, "dk") != nullptr && find_run(rp, "dk")->style.fg.v == red);
+    CHECK(find_run(rp, "fg") != nullptr && find_run(rp, "fg")->style.fg.v == green);
+    CHECK(find_run(rp, "lt") != nullptr && find_run(rp, "lt")->style.fg.v != red);
+    CHECK(find_run(rp, "nl") != nullptr && find_run(rp, "nl")->style.fg.v == green);
+    // Named query "panel" reads --theme:dark from .themebox even through .light!
+    CHECK(find_run(rp, "ncb") != nullptr && find_run(rp, "ncb")->style.fg.v == blue);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5691,6 +5907,7 @@ int main() {
   test_style_index_correctness();
   test_wikipedia_rendering_fixes();
   test_css_background_images_and_shorthands();
+  test_css_container_queries_and_units();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

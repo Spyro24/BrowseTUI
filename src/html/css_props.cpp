@@ -187,6 +187,8 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "counter-increment") dst.counter_increment = src.counter_increment;
   else if (n == "counter-set") dst.counter_set = src.counter_set;
   else if (n == "filter") dst.dim = src.dim;
+  else if (n == "container-name") dst.container_names = src.container_names;
+  else if (n == "container-type") dst.container_type = src.container_type;
 }
 
 bool parse_an_plus_b(std::string_view text, int& a, int& b) {

@@ -287,6 +287,18 @@ struct ComputedStyle {
   using CustomProps = std::map<std::string, std::string>;
   std::shared_ptr<const CustomProps> custom_props;
 
+  // Ancestor query container chain (includes this element when it establishes
+  // a query container or carries a container-name, for descendants).
+  struct QueryContainerInfo {
+    ContainerType type = ContainerType::None;
+    std::vector<std::string> names;
+    int width_px = 0;
+    int height_px = 0;
+    std::shared_ptr<const CustomProps> custom_props;
+    std::shared_ptr<const QueryContainerInfo> parent;
+  };
+  std::shared_ptr<const QueryContainerInfo> query_containers;
+
   // Deterministic fingerprint used to key the layout style cache.
   uint64_t fingerprint = 0;
 };
@@ -477,8 +489,8 @@ struct StyleRule {
   PseudoElement pseudo = PseudoElement::None;
   std::shared_ptr<SelectorList> scope_start;
   std::shared_ptr<SelectorList> scope_end;
-  std::string container_name_query;
-  std::string container_condition;
+  // Each entry is one enclosing @container prelude; all must match.
+  std::vector<std::string> container_queries;
   std::shared_ptr<SelectorList> outer_scope_start;
   std::shared_ptr<SelectorList> outer_scope_end;
 };
@@ -518,6 +530,7 @@ struct CascadeContext {
   bool prefers_dark = false;
   int container_width_px = 0;
   int container_height_px = 0;
+  std::shared_ptr<const ComputedStyle::QueryContainerInfo> query_containers;
   int root_font_size_px = 16;
 };
 
@@ -559,7 +572,7 @@ class StyleSheet {
   // (rule index, selector index) pairs with the best specificity for each
   // rule. Keeps the cascade proportional to matching rules, not all rules.
   void matching_rules(const Node& element, const MatchState& state, PseudoElement target,
-                      std::vector<std::pair<uint32_t, uint32_t>>& out) const;
+                      std::vector<std::pair<uint32_t, uint32_t>>& out, const CascadeContext* ctx = nullptr) const;
   bool has_pseudo_rules(PseudoElement target) const;
   // Bitmask of pseudo-class categories that depend on live form/focus state:
   // 1 = :checked/:indeterminate, 2 = :placeholder-shown/:valid/:invalid,
@@ -569,6 +582,10 @@ class StyleSheet {
     return live_state_pseudo_;
   }
   bool has_live_state_classes() const { return live_state_mask() != 0; }
+  bool has_container_queries() const {
+    ensure_rule_index();
+    return has_container_queries_;
+  }
 
  private:
   friend struct CssParser;
@@ -607,6 +624,7 @@ class StyleSheet {
   mutable size_t indexed_rules_ = 0;
   mutable uint32_t pseudo_mask_ = 0;
   mutable unsigned live_state_pseudo_ = 0;
+  mutable bool has_container_queries_ = false;
   std::vector<std::string> layer_names_;
   std::map<std::string, int> layer_ids_;
   std::map<int, int> layer_order_;

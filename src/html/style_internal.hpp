@@ -125,5 +125,8 @@ bool matches_complex(const ComplexSelector& sel, const Node& el, const MatchStat
 // ------------------------------------------------------------------ supports
 
 bool supports_condition_matches(std::string_view cond, const MediaContext& media);
+bool container_query_matches(std::string_view prelude, const CascadeContext& ctx);
+void resolve_container_units(const CascadeContext& ctx, int vw_px, int vh_px,
+                             int& out_cw_px, int& out_ch_px);
 
 }  // namespace btui::html::detail

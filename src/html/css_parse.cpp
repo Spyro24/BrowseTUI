@@ -850,6 +850,496 @@ bool supports_condition_matches(std::string_view cond, const MediaContext& media
   p.ws();
   return r && p.i == c.size();
 }
+
+namespace {
+
+enum class CqTri : uint8_t { False, True, Unknown };
+
+CqTri cq_not(CqTri a) {
+  if (a == CqTri::True) return CqTri::False;
+  if (a == CqTri::False) return CqTri::True;
+  return CqTri::Unknown;
+}
+
+CqTri cq_and(CqTri a, CqTri b) {
+  if (a == CqTri::False || b == CqTri::False) return CqTri::False;
+  if (a == CqTri::True && b == CqTri::True) return CqTri::True;
+  return CqTri::Unknown;
+}
+
+CqTri cq_or(CqTri a, CqTri b) {
+  if (a == CqTri::True || b == CqTri::True) return CqTri::True;
+  if (a == CqTri::False && b == CqTri::False) return CqTri::False;
+  return CqTri::Unknown;
+}
+
+bool cq_name_matches(const ComputedStyle::QueryContainerInfo& info, std::string_view name) {
+  if (name.empty()) return true;
+  for (const std::string& nm : info.names) {
+    if (nm == name) return true;
+  }
+  return false;
+}
+
+const ComputedStyle::QueryContainerInfo* find_size_container(const CascadeContext& ctx, std::string_view name,
+                                                             bool need_block) {
+  for (const auto* cur = ctx.query_containers.get(); cur != nullptr; cur = cur->parent.get()) {
+    if (!cq_name_matches(*cur, name)) continue;
+    if (need_block) {
+      if (cur->type == ComputedStyle::ContainerType::Size) return cur;
+    } else {
+      if (cur->type == ComputedStyle::ContainerType::InlineSize ||
+          cur->type == ComputedStyle::ContainerType::Size) {
+        return cur;
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool find_style_container(const CascadeContext& ctx, std::string_view name,
+                          const ComputedStyle::CustomProps*& out_props) {
+  if (name.empty()) {
+    out_props = ctx.parent != nullptr ? ctx.parent->custom_props.get() : nullptr;
+    return true;
+  }
+  for (const auto* cur = ctx.query_containers.get(); cur != nullptr; cur = cur->parent.get()) {
+    if (cq_name_matches(*cur, name)) {
+      out_props = cur->custom_props.get();
+      return true;
+    }
+  }
+  out_props = nullptr;
+  return false;
+}
+
+bool cq_is_size_feature_name(std::string_view name, bool& need_block) {
+  if (name == "width" || name == "inline-size") return true;
+  if (name == "height" || name == "block-size" || name == "aspect-ratio") {
+    need_block = true;
+    return true;
+  }
+  return false;
+}
+
+bool cq_compare(double a, std::string_view op, double b) {
+  if (op == "<") return a < b - 1e-9;
+  if (op == "<=") return a <= b + 1e-9;
+  if (op == ">") return a > b + 1e-9;
+  if (op == ">=") return a >= b - 1e-9;
+  if (op == "=") return std::fabs(a - b) < 1e-9;
+  return false;
+}
+
+CqTri eval_cq_range_feature(std::string_view t, const CascadeContext& ctx, std::string_view name,
+                            int vw_px, int vh_px, int unit_cw_px, int unit_ch_px) {
+  std::vector<std::string_view> operands;
+  std::vector<std::string_view> ops;
+  size_t start = 0;
+  for (size_t i = 0; i < t.size(); ++i) {
+    const char c = t[i];
+    if (c == '<' || c == '>' || c == '=') {
+      operands.push_back(trim_sv(t.substr(start, i - start)));
+      size_t op_end = i + 1;
+      std::string_view op_sv;
+      if (c == '=') {
+        if (i + 1 < t.size() && t[i + 1] == '=') return CqTri::Unknown;
+        op_sv = "=";
+      } else if (i + 1 < t.size() && t[i + 1] == '=') {
+        op_end = i + 2;
+        ++i;
+        op_sv = (c == '<') ? std::string_view("<=") : std::string_view(">=");
+      } else {
+        op_sv = (c == '<') ? std::string_view("<") : std::string_view(">");
+      }
+      ops.push_back(op_sv);
+      start = op_end;
+    }
+  }
+  operands.push_back(trim_sv(t.substr(start)));
+  if (ops.empty() || ops.size() > 2 || operands.size() != ops.size() + 1) return CqTri::Unknown;
+  for (std::string_view o : operands) {
+    if (o.empty()) return CqTri::Unknown;
+  }
+  if (ops.size() == 2) {
+    const bool both_lt = (ops[0] == "<" || ops[0] == "<=") && (ops[1] == "<" || ops[1] == "<=");
+    const bool both_gt = (ops[0] == ">" || ops[0] == ">=") && (ops[1] == ">" || ops[1] == ">=");
+    if (!both_lt && !both_gt) return CqTri::Unknown;
+  }
+
+  int feat_idx = -1;
+  bool need_block = false;
+  for (size_t k = 0; k < operands.size(); ++k) {
+    if (cq_is_size_feature_name(operands[k], need_block)) {
+      if (feat_idx >= 0) return CqTri::Unknown;
+      feat_idx = static_cast<int>(k);
+    }
+  }
+  if (feat_idx < 0) return CqTri::Unknown;
+  if (ops.size() == 2 && feat_idx != 1) return CqTri::Unknown;
+
+  const ComputedStyle::QueryContainerInfo* c = find_size_container(ctx, name, need_block);
+  if (c == nullptr) return CqTri::Unknown;
+
+  const std::string_view fname = operands[static_cast<size_t>(feat_idx)];
+  const double w = static_cast<double>(c->width_px);
+  const double h = static_cast<double>(c->height_px);
+  double metric = 0.0;
+  bool is_ratio = false;
+  if (fname == "width" || fname == "inline-size") {
+    metric = w;
+  } else if (fname == "height" || fname == "block-size") {
+    metric = h;
+  } else if (fname == "aspect-ratio") {
+    if (h <= 0.0) return CqTri::Unknown;
+    metric = w / h;
+    is_ratio = true;
+  } else {
+    return CqTri::Unknown;
+  }
+
+  const double em_px = ctx.parent != nullptr ? static_cast<double>(std::max(1, ctx.parent->font_size_px)) : 16.0;
+  const double root_px = static_cast<double>(std::max(1, ctx.root_font_size_px));
+  std::vector<double> vals(operands.size(), 0.0);
+  for (size_t k = 0; k < operands.size(); ++k) {
+    if (static_cast<int>(k) == feat_idx) {
+      vals[k] = metric;
+    } else if (is_ratio) {
+      if (!parse_ratio_val(operands[k], vals[k])) return CqTri::Unknown;
+    } else {
+      const auto px = eval_length_px(operands[k], em_px, 0.0, vw_px, vh_px, root_px, unit_cw_px, unit_ch_px);
+      if (!px) return CqTri::Unknown;
+      vals[k] = *px;
+    }
+  }
+  for (size_t k = 0; k < ops.size(); ++k) {
+    if (!cq_compare(vals[k], ops[k], vals[k + 1])) return CqTri::False;
+  }
+  return CqTri::True;
+}
+
+CqTri eval_cq_size_feature(std::string_view inner, const CascadeContext& ctx, std::string_view name,
+                           int vw_px, int vh_px, int unit_cw_px, int unit_ch_px) {
+  const std::string t = lower_str(trim_sv(inner));
+  if (t.empty()) return CqTri::Unknown;
+  if (t.find('<') != std::string::npos || t.find('>') != std::string::npos || t.find('=') != std::string::npos) {
+    return eval_cq_range_feature(t, ctx, name, vw_px, vh_px, unit_cw_px, unit_ch_px);
+  }
+  const size_t colon = t.find(':');
+  if (colon == std::string::npos) {
+    bool need_block = false;
+    if (!cq_is_size_feature_name(t, need_block)) return CqTri::Unknown;
+    const ComputedStyle::QueryContainerInfo* c = find_size_container(ctx, name, need_block);
+    if (c == nullptr) return CqTri::Unknown;
+    if (t == "width" || t == "inline-size") return c->width_px > 0 ? CqTri::True : CqTri::False;
+    if (t == "height" || t == "block-size") return c->height_px > 0 ? CqTri::True : CqTri::False;
+    if (t == "aspect-ratio") return (c->width_px > 0 && c->height_px > 0) ? CqTri::True : CqTri::False;
+    return CqTri::Unknown;
+  }
+
+  const std::string_view tv(t);
+  const std::string_view raw_name = trim_sv(tv.substr(0, colon));
+  const std::string_view val = trim_sv(tv.substr(colon + 1));
+  if (raw_name.empty() || val.empty()) return CqTri::Unknown;
+
+  std::string base_name(raw_name);
+  int mode = 0;  // 0 exact, 1 min, 2 max
+  if (base_name.rfind("min-", 0) == 0) {
+    mode = 1;
+    base_name = base_name.substr(4);
+  } else if (base_name.rfind("max-", 0) == 0) {
+    mode = 2;
+    base_name = base_name.substr(4);
+  }
+
+  const double em_px = ctx.parent != nullptr ? static_cast<double>(std::max(1, ctx.parent->font_size_px)) : 16.0;
+  const double root_px = static_cast<double>(std::max(1, ctx.root_font_size_px));
+
+  if (base_name == "width" || base_name == "inline-size" || base_name == "height" || base_name == "block-size") {
+    const bool need_block = (base_name == "height" || base_name == "block-size");
+    const ComputedStyle::QueryContainerInfo* c = find_size_container(ctx, name, need_block);
+    if (c == nullptr) return CqTri::Unknown;
+    const auto px = eval_length_px(val, em_px, 0.0, vw_px, vh_px, root_px, unit_cw_px, unit_ch_px);
+    if (!px) return CqTri::Unknown;
+    const double cur = need_block ? static_cast<double>(c->height_px) : static_cast<double>(c->width_px);
+    if (mode == 1) return cur >= *px - 1e-9 ? CqTri::True : CqTri::False;
+    if (mode == 2) return cur <= *px + 1e-9 ? CqTri::True : CqTri::False;
+    return std::fabs(cur - *px) < 1e-9 ? CqTri::True : CqTri::False;
+  }
+
+  if (raw_name == "orientation") {
+    const ComputedStyle::QueryContainerInfo* c = find_size_container(ctx, name, true);
+    if (c == nullptr) return CqTri::Unknown;
+    if (val == "portrait") return c->height_px >= c->width_px ? CqTri::True : CqTri::False;
+    if (val == "landscape") return c->width_px > c->height_px ? CqTri::True : CqTri::False;
+    return CqTri::Unknown;
+  }
+
+  if (base_name == "aspect-ratio") {
+    const ComputedStyle::QueryContainerInfo* c = find_size_container(ctx, name, true);
+    if (c == nullptr || c->height_px <= 0) return CqTri::Unknown;
+    double target = 0.0;
+    if (!parse_ratio_val(val, target)) return CqTri::Unknown;
+    const double cur = static_cast<double>(c->width_px) / static_cast<double>(c->height_px);
+    if (mode == 1) return cur >= target - 1e-9 ? CqTri::True : CqTri::False;
+    if (mode == 2) return cur <= target + 1e-9 ? CqTri::True : CqTri::False;
+    return std::fabs(cur - target) < 1e-9 ? CqTri::True : CqTri::False;
+  }
+
+  return CqTri::Unknown;
+}
+
+bool cq_has_top_level_logic(std::string_view inner) {
+  const std::string_view t = trim_sv(inner);
+  if (t.empty()) return false;
+  if (t.front() == '(') return true;
+  if (t.size() >= 6 && ieq(t.substr(0, 6), "style(")) return true;
+  if (t.size() >= 4 && ieq(t.substr(0, 3), "not") && (is_ws(t[3]) || t[3] == '(')) return true;
+  int depth = 0;
+  char quote = 0;
+  for (size_t k = 0; k < t.size(); ++k) {
+    const char ch = t[k];
+    if (quote != 0) {
+      if (ch == '\\') { ++k; continue; }
+      if (ch == quote) quote = 0;
+      continue;
+    }
+    if (ch == '"' || ch == '\'') { quote = ch; continue; }
+    if (ch == '(') { ++depth; continue; }
+    if (ch == ')' && depth > 0) { --depth; continue; }
+    if (depth == 0 && k > 0 && (is_ws(t[k - 1]) || t[k - 1] == ')')) {
+      if (k + 3 < t.size() && ieq(t.substr(k, 3), "and") && (is_ws(t[k + 3]) || t[k + 3] == '(')) return true;
+      if (k + 2 < t.size() && ieq(t.substr(k, 2), "or") && (is_ws(t[k + 2]) || t[k + 2] == '(')) return true;
+    }
+  }
+  return false;
+}
+
+struct StyleQueryParser {
+  std::string_view s;
+  bool have_container = false;
+  const ComputedStyle::CustomProps* props = nullptr;
+  size_t i = 0;
+
+  void ws() {
+    while (i < s.size() && is_ws(s[i])) ++i;
+  }
+  bool consume_word(std::string_view w) {
+    ws();
+    if (i + w.size() > s.size()) return false;
+    if (!ieq(s.substr(i, w.size()), w)) return false;
+    if (i + w.size() < s.size()) {
+      const char c = s[i + w.size()];
+      if (!(is_ws(c) || c == '(')) return false;
+    }
+    i += w.size();
+    return true;
+  }
+  CqTri eval_decl(std::string_view decl) const {
+    if (!have_container) return CqTri::Unknown;
+    const std::string_view d = trim_sv(decl);
+    if (d.empty()) return CqTri::Unknown;
+    const size_t colon = d.find(':');
+    if (colon == std::string_view::npos) {
+      if (d.size() < 2 || d[0] != '-' || d[1] != '-') return CqTri::Unknown;
+      if (props == nullptr) return CqTri::False;
+      return props->find(std::string(d)) != props->end() ? CqTri::True : CqTri::False;
+    }
+    const std::string_view prop = trim_sv(d.substr(0, colon));
+    const std::string_view expected = trim_sv(d.substr(colon + 1));
+    if (prop.size() < 2 || prop[0] != '-' || prop[1] != '-') return CqTri::Unknown;
+    const bool is_initial = ieq(expected, "initial");
+    if (props == nullptr) return is_initial ? CqTri::True : CqTri::False;
+    const auto it = props->find(std::string(prop));
+    if (it == props->end()) return is_initial ? CqTri::True : CqTri::False;
+    if (is_initial) return CqTri::False;
+    return trim_sv(it->second) == expected ? CqTri::True : CqTri::False;
+  }
+  CqTri parse_or() {
+    CqTri left = parse_and();
+    while (consume_word("or")) {
+      left = cq_or(left, parse_and());
+    }
+    return left;
+  }
+  CqTri parse_and() {
+    CqTri left = parse_not();
+    while (consume_word("and")) {
+      left = cq_and(left, parse_not());
+    }
+    return left;
+  }
+  CqTri parse_not() {
+    if (consume_word("not")) return cq_not(parse_not());
+    return parse_unit();
+  }
+  CqTri parse_unit() {
+    ws();
+    if (i >= s.size()) return CqTri::Unknown;
+    if (s[i] == '(') {
+      const size_t close = matching_paren(s, i);
+      if (close == std::string_view::npos) { i = s.size(); return CqTri::Unknown; }
+      const std::string_view inner = trim_sv(s.substr(i + 1, close - i - 1));
+      i = close + 1;
+      if (cq_has_top_level_logic(inner)) {
+        StyleQueryParser sub{inner, have_container, props, 0};
+        const CqTri r = sub.parse_or();
+        sub.ws();
+        return sub.i == inner.size() ? r : CqTri::Unknown;
+      }
+      return eval_decl(inner);
+    }
+    // Bare declaration inside style(--prop: val) or style(--prop).
+    const std::string_view rest = trim_sv(s.substr(i));
+    i = s.size();
+    return eval_decl(rest);
+  }
+};
+
+struct ContainerCondParser {
+  std::string_view s;
+  const CascadeContext& ctx;
+  std::string_view name;
+  int vw_px;
+  int vh_px;
+  int unit_cw_px;
+  int unit_ch_px;
+  size_t i = 0;
+
+  void ws() {
+    while (i < s.size() && is_ws(s[i])) ++i;
+  }
+  bool consume_word(std::string_view w) {
+    ws();
+    if (i + w.size() > s.size()) return false;
+    if (!ieq(s.substr(i, w.size()), w)) return false;
+    if (i + w.size() < s.size()) {
+      const char c = s[i + w.size()];
+      if (!(is_ws(c) || c == '(')) return false;
+    }
+    i += w.size();
+    return true;
+  }
+  CqTri parse_or() {
+    CqTri left = parse_and();
+    while (consume_word("or")) {
+      left = cq_or(left, parse_and());
+    }
+    return left;
+  }
+  CqTri parse_and() {
+    CqTri left = parse_not();
+    while (consume_word("and")) {
+      left = cq_and(left, parse_not());
+    }
+    return left;
+  }
+  CqTri parse_not() {
+    if (consume_word("not")) return cq_not(parse_not());
+    return parse_unit();
+  }
+  CqTri parse_unit() {
+    ws();
+    if (i >= s.size()) return CqTri::Unknown;
+    if (s[i] == '(') {
+      const size_t close = matching_paren(s, i);
+      if (close == std::string_view::npos) { i = s.size(); return CqTri::Unknown; }
+      const std::string_view inner = trim_sv(s.substr(i + 1, close - i - 1));
+      i = close + 1;
+      if (cq_has_top_level_logic(inner)) {
+        ContainerCondParser sub{inner, ctx, name, vw_px, vh_px, unit_cw_px, unit_ch_px, 0};
+        const CqTri r = sub.parse_or();
+        sub.ws();
+        return sub.i == inner.size() ? r : CqTri::Unknown;
+      }
+      return eval_cq_size_feature(inner, ctx, name, vw_px, vh_px, unit_cw_px, unit_ch_px);
+    }
+    // Function token such as style(...).
+    size_t fn_start = i;
+    while (i < s.size() && is_ident_char(s[i])) ++i;
+    if (i == fn_start || i >= s.size() || s[i] != '(') {
+      i = s.size();
+      return CqTri::Unknown;
+    }
+    const std::string_view fn_name = s.substr(fn_start, i - fn_start);
+    const size_t close = matching_paren(s, i);
+    if (close == std::string_view::npos) { i = s.size(); return CqTri::Unknown; }
+    const std::string_view arg = trim_sv(s.substr(i + 1, close - i - 1));
+    i = close + 1;
+    if (ieq(fn_name, "style")) {
+      const ComputedStyle::CustomProps* props = nullptr;
+      const bool have = find_style_container(ctx, name, props);
+      StyleQueryParser sp{arg, have, props, 0};
+      const CqTri r = sp.parse_or();
+      sp.ws();
+      return sp.i == arg.size() ? r : CqTri::Unknown;
+    }
+    return CqTri::Unknown;
+  }
+};
+
+bool eval_single_container_query(std::string_view raw, const CascadeContext& ctx) {
+  const std::string_view t = trim_sv(raw);
+  if (t.empty()) return false;
+  std::string_view name;
+  std::string_view cond = t;
+  if (t.front() != '(') {
+    size_t k = 0;
+    while (k < t.size() && is_ident_char(t[k])) ++k;
+    if (k > 0) {
+      const std::string_view tok = t.substr(0, k);
+      const std::string tok_lo = lower_str(tok);
+      const bool is_kw = (tok_lo == "not" || tok_lo == "and" || tok_lo == "or");
+      const bool is_fn = (k < t.size() && t[k] == '(');
+      if (!is_kw && !is_fn) {
+        if (tok_lo == "none") return false;
+        name = tok;
+        cond = trim_sv(t.substr(k));
+      }
+    }
+  }
+  if (cond.empty()) return false;
+  const int vw_px = std::max(1, ctx.viewport_cols) * 8;
+  const int vh_px = std::max(1, ctx.viewport_rows) * 16;
+  int cw_px = vw_px;
+  int ch_px = vh_px;
+  resolve_container_units(ctx, vw_px, vh_px, cw_px, ch_px);
+  ContainerCondParser p{cond, ctx, name, vw_px, vh_px, cw_px, ch_px, 0};
+  const CqTri r = p.parse_or();
+  p.ws();
+  return r == CqTri::True && p.i == cond.size();
+}
+
+}  // namespace
+
+void resolve_container_units(const CascadeContext& ctx, int vw_px, int vh_px,
+                             int& out_cw_px, int& out_ch_px) {
+  bool found_w = false;
+  bool found_h = false;
+  for (const auto* cur = ctx.query_containers.get(); cur != nullptr; cur = cur->parent.get()) {
+    if (!found_w && (cur->type == ComputedStyle::ContainerType::InlineSize ||
+                     cur->type == ComputedStyle::ContainerType::Size)) {
+      out_cw_px = cur->width_px;
+      found_w = true;
+    }
+    if (!found_h && cur->type == ComputedStyle::ContainerType::Size) {
+      out_ch_px = cur->height_px;
+      found_h = true;
+    }
+    if (found_w && found_h) break;
+  }
+  if (!found_w) out_cw_px = ctx.container_width_px > 0 ? ctx.container_width_px : vw_px;
+  if (!found_h) out_ch_px = ctx.container_height_px > 0 ? ctx.container_height_px : vh_px;
+}
+
+bool container_query_matches(std::string_view prelude, const CascadeContext& ctx) {
+  const std::string_view q = trim_sv(prelude);
+  if (q.empty()) return false;
+  for (const std::string_view part : split_top_level(q, ',')) {
+    if (eval_single_container_query(part, ctx)) return true;
+  }
+  return false;
+}
 }  // namespace detail
 
 // --------------------------------------------------------------- CssParser
@@ -865,8 +1355,7 @@ struct CssParser {
   int initial_layer_order = 0;
   std::shared_ptr<SelectorList> current_scope_start;
   std::shared_ptr<SelectorList> current_scope_end;
-  std::string current_container_name;
-  std::string current_container_condition;
+  std::vector<std::string> current_container_queries;
 
   struct LayerCtx {
     int id = -1;  // -1 unlayered, >= 0 layer id
@@ -1088,13 +1577,11 @@ struct CssParser {
         return;
       }
       if (lo == "container") {
-        std::string_view cond = rest; std::string qname;
-        const size_t par = rest.find('(');
-        if (par != std::string_view::npos) { qname = std::string(trim_sv(rest.substr(0,par))); cond = trim_sv(rest.substr(par)); }
-        auto old_name=current_container_name; auto old_cond=current_container_condition;
-        current_container_name=std::move(qname); current_container_condition=std::string(cond);
-        parse_block(block,ctx,parent_selectors,parent_pseudo,order_counter,depth+1);
-        current_container_name=std::move(old_name); current_container_condition=std::move(old_cond);
+        if (!rest.empty()) {
+          current_container_queries.emplace_back(rest);
+          parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);
+          current_container_queries.pop_back();
+        }
         return;
       }
       if (lo == "layer") {
@@ -1262,8 +1749,7 @@ struct CssParser {
       rule.pseudo = static_cast<PseudoElement>(g.first);
       rule.scope_start = current_scope_start;
       rule.scope_end = current_scope_end;
-      rule.container_name_query = current_container_name;
-      rule.container_condition = current_container_condition;
+      rule.container_queries = current_container_queries;
       rule.declarations = decls;
       rule.order = rule_order;
       rule.layer = ctx.id >= 0 ? ctx.id : -1;

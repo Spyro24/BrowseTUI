@@ -381,8 +381,18 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   if (v.empty()) return false;
   const std::string lo = lower_str(v);
   if (n == "container-name") {
-    st.container_names.clear();
-    if (lo != "none") for (auto part : split_top_level_ws(v)) st.container_names.emplace_back(part);
+    if (lo == "none") {
+      st.container_names.clear();
+      return true;
+    }
+    std::vector<std::string> parsed;
+    for (auto part : split_top_level_ws(v)) {
+      const std::string plo = lower_str(part);
+      if (plo == "none" || plo == "and" || plo == "or" || plo == "not") return false;
+      parsed.emplace_back(part);
+    }
+    if (parsed.empty()) return false;
+    st.container_names = std::move(parsed);
     return true;
   }
   if (n == "container-type") {
@@ -393,15 +403,26 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "container") {
-    const size_t slash = v.find('/');
-    const auto names = split_top_level_ws(trim_sv(v.substr(0, slash)));
-    st.container_names.clear();
-    for (auto part : names) if (!ieq(part,"none")) st.container_names.emplace_back(part);
-    const std::string t = slash == std::string_view::npos ? "normal" : lower_str(trim_sv(v.substr(slash+1)));
-    if (t == "size") st.container_type = ComputedStyle::ContainerType::Size;
-    else if (t == "inline-size") st.container_type = ComputedStyle::ContainerType::InlineSize;
-    else if (t == "normal") st.container_type = ComputedStyle::ContainerType::None;
+    const auto parts = split_top_level(v, '/');
+    if (parts.size() > 2) return false;
+    const std::string t = parts.size() == 1 ? "normal" : lower_str(trim_sv(parts[1]));
+    ComputedStyle::ContainerType ctype = ComputedStyle::ContainerType::None;
+    if (t == "size") ctype = ComputedStyle::ContainerType::Size;
+    else if (t == "inline-size") ctype = ComputedStyle::ContainerType::InlineSize;
+    else if (t == "normal") ctype = ComputedStyle::ContainerType::None;
     else return false;
+    std::vector<std::string> parsed;
+    const std::string_view name_part = trim_sv(parts[0]);
+    if (!ieq(name_part, "none")) {
+      for (auto part : split_top_level_ws(name_part)) {
+        const std::string plo = lower_str(part);
+        if (plo == "none" || plo == "and" || plo == "or" || plo == "not") return false;
+        parsed.emplace_back(part);
+      }
+      if (parsed.empty()) return false;
+    }
+    st.container_names = std::move(parsed);
+    st.container_type = ctype;
     return true;
   }
 
@@ -413,7 +434,10 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       else if (lo == "medium") px = 3;
       else if (lo == "thick") px = 5;
       else {
-        const auto lpx = eval_length_px(v, static_cast<double>(st.font_size_px), 0.0, env.viewport_w_px, env.viewport_h_px);
+        const auto lpx = eval_length_px(v, static_cast<double>(st.font_size_px), 0.0,
+                                          env.viewport_w_px, env.viewport_h_px,
+                                          static_cast<double>(env.root_font_px),
+                                          env.container_w_px, env.container_h_px);
         if (!lpx) return false;
         px = *lpx;
       }
@@ -780,7 +804,10 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       st.letter_spacing = 0;
       return true;
     }
-    const auto px = eval_length_px(v, static_cast<double>(st.font_size_px), 0.0, env.viewport_w_px, env.viewport_h_px);
+    const auto px = eval_length_px(v, static_cast<double>(st.font_size_px), 0.0,
+                                   env.viewport_w_px, env.viewport_h_px,
+                                   static_cast<double>(env.root_font_px),
+                                   env.container_w_px, env.container_h_px);
     if (!px) return false;
     const double ratio = st.font_size_px > 0 ? *px / static_cast<double>(st.font_size_px) : 0.0;
     int cells = static_cast<int>(std::lround(*px / 8.0));
@@ -812,7 +839,9 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       ratio = num;
     } else {
       const auto px = eval_length_px(v, static_cast<double>(st.font_size_px), static_cast<double>(st.font_size_px) * 1.2,
-                                     env.viewport_w_px, env.viewport_h_px);
+                                     env.viewport_w_px, env.viewport_h_px,
+                                     static_cast<double>(env.root_font_px),
+                                     env.container_w_px, env.container_h_px);
       if (!px) return false;
       ratio = static_cast<double>(st.font_size_px) > 0 ? *px / static_cast<double>(st.font_size_px) : 1.2;
     }
@@ -943,7 +972,10 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       else if (lo == "math") { px = parent_px; found = true; }
     }
     if (!found) {
-      const auto parsed = eval_length_px(v, parent_px, parent_px, env.viewport_w_px, env.viewport_h_px);
+      const auto parsed = eval_length_px(v, parent_px, parent_px,
+                                         env.viewport_w_px, env.viewport_h_px,
+                                         static_cast<double>(env.root_font_px),
+                                         env.container_w_px, env.container_h_px);
       if (!parsed) return false;
       px = *parsed;
     }
@@ -1056,7 +1088,10 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else if (lo == "text-bottom") st.vertical_align = VerticalAlign::TextBottom;
     else if (lo == "sub") st.vertical_align = VerticalAlign::Sub;
     else if (lo == "super") st.vertical_align = VerticalAlign::Super;
-    else if (eval_length_px(v, static_cast<double>(st.font_size_px), 0.0, env.viewport_w_px, env.viewport_h_px))
+    else if (eval_length_px(v, static_cast<double>(st.font_size_px), 0.0,
+                            env.viewport_w_px, env.viewport_h_px,
+                            static_cast<double>(env.root_font_px),
+                            env.container_w_px, env.container_h_px))
       return true;
     else return false;
     return true;

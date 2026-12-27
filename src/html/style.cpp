@@ -668,6 +668,7 @@ void StyleSheet::rebuild_rule_index() const {
   other_index_.clear();
   pseudo_mask_ = 0;
   live_state_pseudo_ = 0;
+  has_container_queries_ = false;
   auto live_bit = [](PseudoClassKind k) -> unsigned {
     if (k == PseudoClassKind::Checked || k == PseudoClassKind::Indeterminate) return 1u;
     if (k == PseudoClassKind::PlaceholderShown || k == PseudoClassKind::Valid || k == PseudoClassKind::Invalid ||
@@ -725,6 +726,7 @@ void StyleSheet::rebuild_rule_index() const {
   const SimpleSelector* tag = nullptr;
   for (size_t ri = 0; ri < rules_.size(); ++ri) {
     const StyleRule& rule = rules_[ri];
+    if (!rule.container_queries.empty()) has_container_queries_ = true;
     const unsigned pe = static_cast<unsigned>(rule.pseudo);
     if (pe < 32) pseudo_mask_ |= (1u << pe);
     for (const ComplexSelector& sel : rule.selectors) {
@@ -824,7 +826,7 @@ bool StyleSheet::has_pseudo_rules(PseudoElement target) const {
 }
 
 void StyleSheet::matching_rules(const Node& element, const MatchState& state, PseudoElement target,
-                                std::vector<std::pair<uint32_t, uint32_t>>& out) const {
+                                std::vector<std::pair<uint32_t, uint32_t>>& out, const CascadeContext* ctx) const {
   out.clear();
   ensure_rule_index();
   auto consider = [&](const std::vector<RuleIndexEntry>& entries) {
@@ -832,39 +834,15 @@ void StyleSheet::matching_rules(const Node& element, const MatchState& state, Ps
       if (entry.rule >= rules_.size()) continue;
       const StyleRule& rule = rules_[entry.rule];
       if (rule.pseudo != target || entry.sel >= rule.selectors.size()) continue;
-      if (!rule.container_condition.empty()) {
-        bool passed = false;
-        for (const Node* anc = element.parent; anc != nullptr && !passed; anc = anc->parent) {
-          const std::string* st = anc->attr("style");
-          if (st == nullptr) continue;
-          const auto ds = detail::parse_declaration_list(*st);
-          std::string ctype = "normal", cname, width;
-          for (const auto& d : ds) {
-            if (d.name == "container-type") ctype = d.value;
-            else if (d.name == "container-name") cname = d.value;
-            else if (d.name == "container") { ctype = d.value.substr(d.value.find('/') == std::string::npos ? d.value.size() : d.value.find('/')+1); cname = d.value.substr(0,d.value.find('/')); }
-            else if (d.name == "width") width = d.value;
-          }
-          if (ctype.find("size") == std::string::npos && ctype.find("inline-size") == std::string::npos) continue;
-          if (!rule.container_name_query.empty() && cname.find(rule.container_name_query) == std::string::npos) continue;
-          const auto px = detail::eval_length_px(width,16,0,640,384);
-          if (!px) continue;
-          const std::string cond = detail::lower_str(rule.container_condition);
-          double threshold = 0;
-          const size_t colon=cond.find(':');
-          if (colon != std::string::npos) {
-            const size_t u=cond.find("px",colon);
-            if (u != std::string::npos) { const std::string num=cond.substr(colon+1,u-colon-1); threshold=std::strtod(num.c_str(),nullptr); }
-            if (cond.find("min-width") != std::string::npos) passed=*px >= threshold;
-            else if (cond.find("max-width") != std::string::npos) passed=*px <= threshold;
-            else if (cond.find("width") != std::string::npos) passed=std::fabs(*px-threshold)<0.5;
-          } else {
-            const size_t ge=cond.find(">="); const size_t le=cond.find("<=");
-            const size_t op=ge!=std::string::npos?ge:le;
-            if (op!=std::string::npos) { const std::string num=cond.substr(op+2); threshold=std::strtod(num.c_str(),nullptr); passed=ge!=std::string::npos?*px>=threshold:*px<=threshold; }
+      if (!rule.container_queries.empty() && ctx != nullptr) {
+        bool cq_ok = true;
+        for (const std::string& q : rule.container_queries) {
+          if (!detail::container_query_matches(q, *ctx)) {
+            cq_ok = false;
+            break;
           }
         }
-        if (!passed) continue;
+        if (!cq_ok) continue;
       }
       const Node* scope_root = nullptr;
       if (rule.scope_start) {
@@ -982,8 +960,8 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   if (!rules_.empty()) {
     std::vector<std::pair<uint32_t, uint32_t>> local_matched;
     const std::vector<std::pair<uint32_t, uint32_t>>* matched = prematched;
-    if (matched == nullptr) {
-      matching_rules(element, state, PseudoElement::None, local_matched);
+    if (matched == nullptr || has_container_queries()) {
+      matching_rules(element, state, PseudoElement::None, local_matched, &ctx);
       matched = &local_matched;
     }
     collect_rule_candidates(rules_, *matched, PseudoElement::None, layer_order_, cands, seq);
@@ -1006,8 +984,8 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   env.prefers_dark = ctx.prefers_dark;
   env.viewport_w_px = std::max(1, ctx.viewport_cols) * 8;
   env.viewport_h_px = std::max(1, ctx.viewport_rows) * 16;
-  env.container_w_px = ctx.container_width_px > 0 ? ctx.container_width_px : env.viewport_w_px;
-  env.container_h_px = ctx.container_height_px > 0 ? ctx.container_height_px : env.viewport_h_px;
+  detail::resolve_container_units(ctx, env.viewport_w_px, env.viewport_h_px,
+                                  env.container_w_px, env.container_h_px);
   env.root_font_px = std::max(1, ctx.root_font_size_px);
 
   bool any_custom = false;
@@ -1074,8 +1052,8 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
   const MatchState& state = ctx.state != nullptr ? *ctx.state : empty_state;
   std::vector<std::pair<uint32_t, uint32_t>> local_matched;
   const std::vector<std::pair<uint32_t, uint32_t>>* matched = prematched;
-  if (matched == nullptr) {
-    matching_rules(element, state, pe, local_matched);
+  if (matched == nullptr || has_container_queries()) {
+    matching_rules(element, state, pe, local_matched, &ctx);
     matched = &local_matched;
   }
   if (matched->empty()) return;
@@ -1088,6 +1066,9 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
   env.prefers_dark = ctx.prefers_dark;
   env.viewport_w_px = std::max(1, ctx.viewport_cols) * 8;
   env.viewport_h_px = std::max(1, ctx.viewport_rows) * 16;
+  detail::resolve_container_units(ctx, env.viewport_w_px, env.viewport_h_px,
+                                  env.container_w_px, env.container_h_px);
+  env.root_font_px = std::max(1, ctx.root_font_size_px);
 
   std::vector<Candidate> cands;
   uint32_t seq = 0;

@@ -243,6 +243,21 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
   const std::string_view v = trim_sv(value);
   if (v.empty()) return false;
   const int kw = wide_keyword(v);
+  if (nm == "container") {
+    if (kw) {
+      emit_kw(out, {"container-name", "container-type"}, v);
+      return true;
+    }
+    const auto parts = split_top_level(v, '/');
+    if (parts.size() > 2) return true;
+    const std::string_view name_part = trim_sv(parts[0]);
+    const std::string_view type_part = parts.size() == 2 ? trim_sv(parts[1]) : std::string_view("normal");
+    const std::string type_lo = lower_str(type_part);
+    if (type_lo != "normal" && type_lo != "inline-size" && type_lo != "size") return true;
+    out.emplace_back("container-name", name_part.empty() ? std::string("none") : std::string(name_part));
+    out.emplace_back("container-type", type_lo);
+    return true;
+  }
   if (nm == "margin" || nm == "padding" || nm == "inset") {
     if (kw) {
       if (nm == "margin") emit_kw(out, {"margin-top", "margin-right", "margin-bottom", "margin-left"}, v);
