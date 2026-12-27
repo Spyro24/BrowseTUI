@@ -473,6 +473,14 @@ const char* bootstrap_js() {
   }
   var cssProto = CSSStyleDeclaration.prototype;
   function camelToCss(name) {
+    if (name === 'cssFloat' || name === 'styleFloat') return 'float';
+    if (/^(webkit|Webkit|Moz|moz|ms|O|o)[A-Z]/.test(name)) {
+      var prefix = name.indexOf('webkit') === 0 || name.indexOf('Webkit') === 0 ? '-webkit-' :
+        name.indexOf('Moz') === 0 || name.indexOf('moz') === 0 ? '-moz-' :
+        name.indexOf('ms') === 0 ? '-ms-' : '-o-';
+      var rest = name.replace(/^(webkit|Webkit|Moz|moz|ms|O|o)/, '');
+      return prefix + rest.charAt(0).toLowerCase() + rest.slice(1).replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); });
+    }
     var out = '';
     for (var i = 0; i < name.length; i++) {
       var c = name.charAt(i);
@@ -512,7 +520,34 @@ const char* bootstrap_js() {
     'flexWrap','flexGrow','flexShrink','flexBasis','justifyContent','alignItems','alignSelf','alignContent','gap','rowGap','columnGap',
     'gridTemplateColumns','gridTemplateRows','gridColumn','gridRow','order','transform','transition','boxShadow','boxSizing','outline',
     'clip','clipPath','direction','unicodeBidi','tableLayout','captionSide','emptyCells','quotes','counterReset','counterIncrement',
-    'resize','userSelect','pointerEvents','fill','stroke','strokeWidth'];
+    'resize','userSelect','pointerEvents','fill','stroke','strokeWidth','aspectRatio','objectFit','objectPosition',
+    'animation','animationName','animationDuration','animationTimingFunction','animationDelay','animationIterationCount',
+    'animationDirection','animationFillMode','animationPlayState','animationComposition','animationTimeline','animationRange',
+    'transition','transitionProperty','transitionDuration','transitionTimingFunction','transitionDelay','transitionBehavior',
+    'filter','backdropFilter','mask','maskImage','maskMode','maskRepeat','maskPosition','maskSize','maskClip','maskOrigin',
+    'maskComposite','objectViewBox','inset','insetBlock','insetInline','insetBlockStart','insetBlockEnd','insetInlineStart','insetInlineEnd',
+    'borderTopLeftRadius','borderTopRightRadius','borderBottomLeftRadius','borderBottomRightRadius','boxShadow','textShadow',
+    'outlineColor','outlineStyle','outlineWidth','outlineOffset','columnCount','columnWidth','columnGap','columnFill','columnSpan',
+    'columnRule','columnRuleColor','columnRuleStyle','columnRuleWidth','grid','gridTemplate','gridTemplateAreas','gridAutoColumns',
+    'gridAutoRows','gridAutoFlow','gridColumnStart','gridColumnEnd','gridRowStart','gridRowEnd','gridArea','placeItems','placeContent',
+    'placeSelf','justifyItems','justifySelf','flexFlow','alignContent','alignSelf','order','rowGap','columnGap','gap',
+    'textOverflow','textWrap','whiteSpaceCollapse','hyphens','tabSize','fontKerning','fontFeatureSettings','fontVariationSettings',
+    'fontStretch','fontSynthesis','fontOpticalSizing','textDecorationColor','textDecorationStyle','textDecorationThickness',
+    'textUnderlineOffset','textEmphasis','textEmphasisColor','textEmphasisStyle','writingMode','textOrientation','unicodeBidi',
+    'contain','contentVisibility','willChange','zoom','scrollBehavior','scrollMargin','scrollPadding','scrollSnapType',
+    'scrollSnapAlign','overscrollBehavior','clipRule','transformOrigin','transformStyle','backfaceVisibility','perspective',
+    'rotate','scale','translate','accentColor','appearance','caretColor','colorScheme','forcedColorAdjust','printColorAdjust',
+    'touchAction','userSelect','pointerEvents','visibility','verticalAlign','tableLayout','borderCollapse','borderSpacing',
+    'captionSide','emptyCells','listStyleImage','listStylePosition','counterReset','counterIncrement','counterSet','quotes',
+    'float','cssFloat','WebkitTransform','webkitTransform','MozTransform','mozTransform','msTransform','OTransform',
+    'WebkitTransition','webkitTransition','WebkitAnimation','webkitAnimation','all','marginInline','marginBlock',
+    'marginInlineStart','marginInlineEnd','marginBlockStart','marginBlockEnd','paddingInline','paddingBlock',
+    'paddingInlineStart','paddingInlineEnd','paddingBlockStart','paddingBlockEnd','insetInline','insetBlock',
+    'insetInlineStart','insetInlineEnd','insetBlockStart','insetBlockEnd','borderInline','borderBlock',
+    'borderInlineWidth','borderInlineStyle','borderInlineColor','borderBlockWidth','borderBlockStyle','borderBlockColor',
+    'columns','scrollbarColor','scrollbarWidth','breakBefore','breakAfter','breakInside','isolation','mixBlendMode',
+    'lineClamp','boxOrient','boxFlex','boxAlign','boxPack','userDrag','tapHighlightColor','textSizeAdjust',
+    'imageRendering','overflowAnchor','textRendering','opacityFilter','gridAreaName'];
   (function () {
     for (var i = 0; i < cssProps.length; i++) {
       (function (prop) {

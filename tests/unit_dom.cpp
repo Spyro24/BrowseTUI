@@ -70,6 +70,20 @@ std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const 
 
 int main() {
   {
+    auto sp = make_session("<!doctype html><html><body><div id='sty'></div><script>"
+        "var s=document.getElementById('sty').style; s.backgroundColor='red'; s.columnCount='2'; s.gridTemplateColumns='1fr 2fr';"
+        "s.maskImage='url(x)'; s.outlineOffset='3px'; s.animationName='pulse'; s.transitionDuration='2s'; s.zIndex='7';"
+        "s.cssFloat='left'; s.webkitTransform='translateX(1px)'; s.setProperty('--tone','blue','important');"
+        "var e=document.getElementById('sty'); e.setAttribute('data-style',s.getPropertyValue('background-color')+'|'+s.getPropertyValue('column-count')+'|'+s.getPropertyValue('grid-template-columns')+'|'+s.getPropertyValue('mask-image')+'|'+s.getPropertyValue('outline-offset')+'|'+s.getPropertyValue('animation-name')+'|'+s.getPropertyValue('transition-duration')+'|'+s.getPropertyValue('z-index')+'|'+s.getPropertyValue('float')+'|'+s.getPropertyValue('-webkit-transform')+'|'+s.getPropertyValue('--tone')+'|'+s.getPropertyPriority('--tone'));"
+        "e.setAttribute('data-list',String(s.length)+':'+s.item(0)+':'+s.item(s.length-1)+':'+String(s.cssText.indexOf('background-color')>=0));"
+        "</script></body></html>", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "sty");
+    const std::string* v = el ? el->attr("data-style") : nullptr;
+    CHECK(v && v->find("red|2|1fr 2fr|url(x)|3px|pulse|2s|7|left|translateX(1px)|blue|important") == 0);
+    v = el ? el->attr("data-list") : nullptr;
+    CHECK(v && v->find("11:background-color:--tone:true") == 0);
+  }
+  {
     auto sp = make_session("<!doctype html><html><body><div id='mq'></div><script>"
         "var e=document.getElementById('mq'), q=matchMedia('(min-width: 700px) and (orientation: landscape)');"
         "e.setAttribute('data-mm',String(q.matches)+':'+innerWidth+':'+innerHeight+':'+matchMedia('(color)').matches+':'+matchMedia('invalid query').matches);"
