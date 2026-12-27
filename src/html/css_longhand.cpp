@@ -721,6 +721,18 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else return false;
     return true;
   }
+  if (n == "text-align-last") {
+    if (lo == "auto") st.align_last = TextAlignLast::Auto;
+    else if (lo == "start") st.align_last = TextAlignLast::Start;
+    else if (lo == "end") st.align_last = TextAlignLast::End;
+    else if (lo == "left") st.align_last = TextAlignLast::Left;
+    else if (lo == "right") st.align_last = TextAlignLast::Right;
+    else if (lo == "center") st.align_last = TextAlignLast::Center;
+    else if (lo == "justify") st.align_last = TextAlignLast::Justify;
+    else if (lo == "match-parent") st.align_last = TextAlignLast::MatchParent;
+    else return false;
+    return true;
+  }
   if (n == "text-transform") {
     if (lo == "none") st.transform = TextTransform::None;
     else if (lo == "uppercase") st.transform = TextTransform::Uppercase;

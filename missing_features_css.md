@@ -96,7 +96,7 @@ Missing or not honoured:
 - `hyphens` ignored (no hyphenation dictionaries).
 - `text-wrap: balance/pretty/stable` treated as plain wrapping.
 - `text-decoration-color`, `text-decoration-style`, `text-decoration-thickness`, `text-underline-offset`, `text-decoration-skip-ink` ignored (decorations are drawn with one simple style).
-- `text-emphasis`, `text-stroke`, `text-shadow`, `text-align-last`, `text-justify`, `hanging-punctuation`, `initial-letter` missing/ignored.
+- `text-emphasis`, `text-stroke`, `text-shadow`, `text-justify`, `hanging-punctuation`, `initial-letter` missing/ignored.
 - `font-family`, `font-stretch`, `font-size-adjust`, `font-kerning`, `font-feature-settings`, `font-variant` beyond `small-caps`, `font-synthesis`, `font-optical-sizing` ignored; only a rough size->cell map with bold/italic/small-caps and underline exists.
 - `list-style-image` ignored; `list-style-type` supports only the built-in set (disc, circle, square, decimal, decimal-leading-zero, alpha/latin, roman, lower-greek, none); no CJK/ethiopic/armenian/georgian/counter styles, no `@counter-style`, no `symbols()`.
 - `content`: supports strings, `attr()` (plain string), `counter()`/`counters()` with built-in style, quotes; missing `url()`, `attr()` typed values, `target-counter()`, `leader()`, `string()`, `content: / "alt"` alternates; `counter-set` works.

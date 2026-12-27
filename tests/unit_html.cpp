@@ -4748,6 +4748,26 @@ void test_dom_layout_fixes() {
   {
     PageState ps;
     const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style='width:20ch;text-align:left;text-align-last:center'>"
+        "ab<br>cd</div></body>", ps, 20);
+    CHECK(col_of(rp, 1, "cd") > 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style='width:20ch;text-align-last:right'>x<br>y</div></body>", ps, 20);
+    CHECK(col_of(rp, 1, "y") == 19);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style='width:20ch;text-align:center'>"
+        "<p style='text-align-last:match-parent'>x</p></div></body>", ps, 20);
+    CHECK(col_of(rp, 0, "x") > 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
         "<!doctype html><body><div style=\"width:20ch\">"
         "<div style=\"position:relative; left:2ch\">R</div>"
         "<div style=\"position:absolute; left:3ch\">X</div>"
