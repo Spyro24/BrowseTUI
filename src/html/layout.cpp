@@ -732,6 +732,11 @@ struct LayoutScope {
   BfcCtx* bfc = nullptr;
   int base_y = 0;
   int x_off = 0;
+  bool positioned = false;
+  int cb_x = 0;
+  int cb_y = 0;
+  int cb_w = 0;
+  int cb_h = -1;
 };
 
 static uint64_t style_fp_mix(uint64_t h, uint64_t v) {
@@ -2137,6 +2142,12 @@ class Engine {
     if (!deferred_abs.empty()) {
       const int target_h = explicit_content_height(st, content_w);
       const int final_h = target_h >= 0 ? target_h : static_cast<int>(sink.size());
+      LayoutScope* self_scope = st.position != Position::Static && !scopes_.empty() ? &scopes_.back() : nullptr;
+      const bool set_cb_h = self_scope != nullptr && self_scope->positioned && self_scope->cb_h < 0;
+      const int saved_cb_h = set_cb_h ? self_scope->cb_h : -1;
+      if (set_cb_h) {
+        self_scope->cb_h = final_h + std::max(0, st.padding_top) + std::max(0, st.padding_bottom);
+      }
       for (const auto& da : deferred_abs) {
         const ComputedStyle& cst = da.second;
         const int local_h = cst.position == Position::Absolute
@@ -2144,6 +2155,7 @@ class Engine {
                                 : 0;
         render_abs_with_geometry(da.first, cst, st, content_w, local_h, depth + 1);
       }
+      if (set_cb_h) self_scope->cb_h = saved_cb_h;
     }
     out_ = saved_out;
     cur_flow_ = saved_flow;
@@ -2521,6 +2533,22 @@ class Engine {
 
   // Multi-column layout: content wraps at the column width, then the
   // resulting lines are balanced across the columns and placed side by side.
+  LayoutScope make_layout_scope(BfcCtx* bfc, int base_y, int x_off, const ComputedStyle& st,
+                               int origin_x, int origin_y, int content_w, int content_h) const {
+    LayoutScope sc;
+    sc.bfc = bfc;
+    sc.base_y = base_y;
+    sc.x_off = x_off;
+    if (st.position != Position::Static) {
+      sc.positioned = true;
+      sc.cb_x = origin_x + (st.border_left.visible() ? 1 : 0);
+      sc.cb_y = origin_y + (st.border_top.visible() ? 1 : 0);
+      sc.cb_w = std::max(1, content_w) + std::max(0, st.padding_left) + std::max(0, st.padding_right);
+      sc.cb_h = content_h >= 0 ? content_h + std::max(0, st.padding_top) + std::max(0, st.padding_bottom) : -1;
+    }
+    return sc;
+  }
+
   void render_multicol_box(const Node* n, const ComputedStyle& st, const Flow& parent_flow, int depth) {
     flush();
     const BoxGeom g = block_geom(st, parent_flow);
@@ -2542,10 +2570,11 @@ class Engine {
     const int pre = (st.margin_before > 0 && !out_->empty() && !out_->back().runs.empty()) ? 1 : 0;
     const int frame_top = (st.border_top.visible() ? 1 : 0) + std::max(0, st.padding_top);
     const int frame_left = (st.border_left.visible() ? 1 : 0) + std::max(0, st.padding_left);
-    scopes_.push_back(LayoutScope{
-        scopes_.empty() ? nullptr : scopes_.back().bfc,
-        scope_base_y() + static_cast<int>(out_->size()) + pre + g.vertical_shift + frame_top,
-        scope_x_off() + g.box_left + frame_left});
+    const int origin_y = scope_base_y() + static_cast<int>(out_->size()) + pre + g.vertical_shift;
+    const int origin_x = scope_x_off() + g.box_left;
+    scopes_.push_back(make_layout_scope(scopes_.empty() ? nullptr : scopes_.back().bfc,
+                                        origin_y + frame_top, origin_x + frame_left, st, origin_x, origin_y,
+                                        g.content_w, explicit_content_height(st, g.content_w)));
     std::vector<PageLine> raw = box_content(n, st, cw, depth, BlockContent::Normal);
     scopes_.pop_back();
     apply_block_pseudos(n, st, raw);
@@ -2601,10 +2630,11 @@ class Engine {
     const int pre = (st.margin_before > 0 && !out_->empty() && !out_->back().runs.empty()) ? 1 : 0;
     const int frame_top = (st.border_top.visible() ? 1 : 0) + std::max(0, st.padding_top);
     const int frame_left = (st.border_left.visible() ? 1 : 0) + std::max(0, st.padding_left);
-    scopes_.push_back(LayoutScope{
-        scopes_.empty() ? nullptr : scopes_.back().bfc,
-        scope_base_y() + static_cast<int>(out_->size()) + pre + g.vertical_shift + frame_top,
-        scope_x_off() + g.box_left + frame_left});
+    const int origin_y = scope_base_y() + static_cast<int>(out_->size()) + pre + g.vertical_shift;
+    const int origin_x = scope_x_off() + g.box_left;
+    scopes_.push_back(make_layout_scope(scopes_.empty() ? nullptr : scopes_.back().bfc,
+                                        origin_y + frame_top, origin_x + frame_left, st, origin_x, origin_y,
+                                        g.content_w, explicit_content_height(st, g.content_w)));
     std::vector<PageLine> raw_content = box_content(n, st, g.content_w, depth, kind);
     scopes_.pop_back();
     if (kind == BlockContent::Normal) apply_block_pseudos(n, st, raw_content);
@@ -2637,7 +2667,8 @@ class Engine {
     std::vector<InlineItem> outer_pend = std::move(pend_);
     pend_.clear();
     BfcCtx item_bfc;
-    scopes_.push_back(LayoutScope{&item_bfc, 0, 0});
+    scopes_.push_back(make_layout_scope(&item_bfc, 0, 0, st, 0, 0, content_w,
+                                        explicit_content_height(st, content_w)));
     std::vector<PageLine> raw = box_content(n, st, content_w, depth, kind);
     scopes_.pop_back();
     composite_layers(raw, item_bfc.layers);
@@ -3201,7 +3232,8 @@ class Engine {
 
   std::vector<PageLine> layout_item_bfc(const FlexItem& it, int content_w, int depth) {
     BfcCtx item_bfc;
-    scopes_.push_back(LayoutScope{&item_bfc, 0, 0});
+    scopes_.push_back(make_layout_scope(&item_bfc, 0, 0, it.cs, 0, 0, content_w,
+                                        explicit_content_height(it.cs, content_w)));
     std::vector<PageLine> lines = layout_item_content(it, content_w, depth);
     scopes_.pop_back();
     composite_layers(lines, item_bfc.layers);
@@ -5564,7 +5596,8 @@ class Engine {
     out_ = &sink;
     cur_flow_ = cf;
     pend_.clear();
-    scopes_.push_back(LayoutScope{&cell_bfc, 0, 0});
+    scopes_.push_back(make_layout_scope(&cell_bfc, 0, 0, cst, 0, 0, col_width,
+                                        explicit_content_height(cst, col_width)));
     walk_children(cell, cst, depth + 1);
     flush();
     scopes_.pop_back();
@@ -6361,8 +6394,7 @@ class Engine {
   }
 
   // Renders an absolutely or fixed positioned element out of flow and queues
-  // it as an overlay layer. Absolute boxes anchor at the current containing
-  // block flow position; fixed boxes pin to the viewport origin.
+  // it as an overlay layer. Absolute boxes use the nearest positioned scope.
   void render_absolute(const Node* n, const ComputedStyle& st, const ComputedStyle& pst, const Flow& flow, int depth) {
     // A hidden out-of-flow box (visibility:hidden) paints nothing and must not
     // expand the page's line bounds through an overlay layer.
@@ -6373,7 +6405,13 @@ class Engine {
     const int mr = std::max(0, st.margin_right);
     const int box_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
                       (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
-    const int cb_w = fixed ? width_ : std::max(1, flow.avail);
+    const LayoutScope* positioned = nullptr;
+    if (!fixed) {
+      for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+        if (it->positioned) { positioned = &*it; break; }
+      }
+    }
+    const int cb_w = fixed ? width_ : positioned != nullptr ? std::max(1, positioned->cb_w) : width_;
     int avail = std::max(1, cb_w - ml - mr);
     if (!fixed && st.has_left && st.has_right) {
       avail = std::max(1, cb_w - ml - mr - std::max(0, st.left) - std::max(0, st.right));
@@ -6410,30 +6448,38 @@ class Engine {
       FloatLayer layer;
       layer.y = y;
       layer.x = x;
-      layer.z = st.z_index_auto ? 0 : st.z_index;
+      layer.z = st.z_index_auto ? 1 : (st.z_index >= 0 ? st.z_index + 1 : st.z_index);
       layer.lines = std::move(sink);
       page_bfc_.layers.push_back(std::move(layer));
       return;
     }
     if (scopes_.empty() || scopes_.back().bfc == nullptr) return;
-    const LayoutScope& sc = scopes_.back();
-    const int cur_y = sc.base_y + static_cast<int>(out_->size());
-    int y = st.has_top ? sc.base_y + st.top : cur_y;
-    if (!st.has_top && st.has_bottom) y = std::max(0, y - st.bottom - h);
+    const LayoutScope& owner = scopes_.back();
+    const int cb_x = positioned != nullptr ? positioned->cb_x : 0;
+    const int cb_y = positioned != nullptr ? positioned->cb_y : 0;
+    const int cb_h = positioned != nullptr && positioned->cb_h >= 0 ? positioned->cb_h : viewport_rows_;
+    const int static_x = owner.x_off + flow.base;
+    const int static_y = owner.base_y + static_cast<int>(out_->size());
+    int y = static_y;
+    if (st.has_top) y = cb_y + st.top;
+    else if (st.has_bottom) y = cb_y + cb_h - st.bottom - h;
     y += st.translate_y;
     if (y < 0) y = 0;
-    const int cb_left = sc.x_off + flow.base;
-    int x = cb_left;
-    if (st.has_left) x = cb_left + st.left;
-    else if (st.has_right) x = cb_left + cb_w - st.right - w;
+    int x = static_x;
+    if (st.has_left) x = cb_x + st.left;
+    else if (st.has_right) x = cb_x + cb_w - st.right - w;
     x += st.translate_x;
-    x = std::max(cb_left, x);
+    x = std::max(0, x);
     FloatLayer layer;
     layer.y = y;
     layer.x = x;
-    layer.z = st.z_index_auto ? 0 : st.z_index;
+    layer.z = st.z_index_auto ? 1 : (st.z_index >= 0 ? st.z_index + 1 : st.z_index);
     layer.lines = std::move(sink);
-    sc.bfc->layers.push_back(std::move(layer));
+    BfcCtx* target = owner.bfc;
+    if (fixed) target = &page_bfc_;
+    else if (positioned != nullptr) target = positioned->bfc;
+    else target = &page_bfc_;
+    if (target != nullptr) target->layers.push_back(std::move(layer));
   }
 
   // Positions an already-rendered floated box among the containing block's

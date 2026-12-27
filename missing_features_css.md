@@ -90,7 +90,7 @@ Missing or not honoured:
 - Logical properties are aliased assuming horizontal-tb: `float: inline-start/end` and `clear` work, but logical properties do not follow `writing-mode`; logical border radii and `inset` variants are incomplete.
 - `writing-mode` (vertical-rl/vertical-lr/sideways), `text-orientation`, `unicode-bidi` ignored (only `direction: rtl` with compact bidi reordering).
 - `direction: rtl` only performs compact UAX#9 reordering (strong RTL/LTR runs, digits, neutrals, two embedding levels); full Unicode bidi algorithm, isolates/overrides, and bidi in all layout modes are missing.
-- `position: sticky` behaves like static; `position: absolute` anchors to the current containing block rather than the nearest positioned ancestor (`position: relative/absolute/fixed/sticky` ancestor tracking missing); `position: fixed` is pinned to the viewport during layout but scrolls with the page because scrolling is a whole-page line offset.
+- `position: absolute` uses the nearest positioned ancestor (relative/absolute/fixed/sticky) padding box, or the initial containing block; bottom resolution uses explicit ancestor height when known and falls back to viewport height for auto-height ancestors. `position: sticky` acts as a positioned containing block/stacking layer but its offsets are ignored (no scroll-aware sticking because scrolling is a whole-page line offset); `position: fixed` is pinned to the viewport during layout but scrolls with the page because scrolling is a whole-page line offset.
 - `contain`, `content-visibility`, `will-change`, `zoom`, `scroll-behavior`, `scroll-margin`/`scroll-padding`, `scroll-snap-*`, `overscroll-behavior` ignored.
 - `line-clamp` ignored.
 - `hyphens` ignored (no hyphenation dictionaries).

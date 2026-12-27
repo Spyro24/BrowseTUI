@@ -4747,6 +4747,26 @@ void test_dom_layout_fixes() {
   {
     PageState ps;
     const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style='position:relative;left:32px;top:32px;width:12ch'>"
+        "<div><span style='position:absolute;left:16px;top:16px'>A</span></div></div></body>", ps, 30, 12);
+    CHECK(col_of(rp, 3, "A") == 6);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><span style='position:absolute;right:0;top:0'>R</span></body>", ps, 20, 8);
+    CHECK(col_of(rp, 0, "R") == 19);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style='position:relative;width:12ch;height:96px'>"
+        "<span style='position:absolute;bottom:0;left:0'>B</span></div></body>", ps, 20, 12);
+    CHECK(col_of(rp, 5, "B") == 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
         "<!doctype html><body><div style=\"width:20ch\">hello<br>"
         "<span style=\"position:absolute; left:4ch; top:0\">ABS</span>world</div></body>", ps, 20);
     CHECK(rp.lines.size() >= 2);
