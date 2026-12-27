@@ -641,6 +641,7 @@ def main():
     check("request sends User-Agent btui", "user-agent: btui/" in txt, txt[:300])
     check("request sends gzip, deflate", "accept-encoding: gzip, deflate" in txt, txt[:300])
     check("request sends Accept", "accept: text/html" in txt, txt[:300])
+    check("request sends Accept-Language", "accept-language: en-US,en;q=0.9" in txt, txt[:400])
     check("request sends Connection: close", "connection: close" in txt, txt[:300])
     check("request sends no body", out.count(b"HTTP/1.1") == 1)
 

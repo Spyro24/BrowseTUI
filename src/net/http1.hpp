@@ -20,6 +20,7 @@ struct RequestOptions {
   int max_redirects = 10;
   bool follow_redirects = true;
   std::string user_agent = "btui/0.0.1";
+  std::string accept_language = "en-US,en;q=0.9";
   // Request method (default "GET"), request body and its Content-Type.
   // Any method token is sent as given; GET/HEAD/OPTIONS/DELETE requests carry
   // no body (the body is sent for the other methods, even when empty).
@@ -30,7 +31,8 @@ struct RequestOptions {
   std::string content_type = "application/x-www-form-urlencoded";
   // Extra request headers in addition to the defaults. Names that would
   // conflict with framing or the Host header are ignored; Content-Type,
-  // Accept and User-Agent override the defaults of the same name.
+  // Accept, Accept-Language and User-Agent override the defaults of the
+  // same name (an empty Accept-Language omits the header).
   std::vector<std::pair<std::string, std::string>> headers;
 };
 

@@ -1058,11 +1058,15 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
     const std::string* custom_accept = find_header("accept");
     req += "Accept: " + (custom_accept != nullptr ? *custom_accept
                                                  : std::string("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")) + "\r\n";
+    const std::string* custom_lang = find_header("accept-language");
+    const std::string& accept_lang = custom_lang != nullptr ? *custom_lang : opts.accept_language;
+    if (!accept_lang.empty()) req += "Accept-Language: " + accept_lang + "\r\n";
     req += "Accept-Encoding: gzip, deflate\r\n";
     for (const auto& kv : custom_headers) {
       if (eq_ci(kv.first, "host") || eq_ci(kv.first, "content-length") || eq_ci(kv.first, "connection") ||
           eq_ci(kv.first, "transfer-encoding") || eq_ci(kv.first, "content-type") || eq_ci(kv.first, "accept") ||
-          eq_ci(kv.first, "user-agent") || eq_ci(kv.first, "accept-encoding")) {
+          eq_ci(kv.first, "user-agent") || eq_ci(kv.first, "accept-encoding") ||
+          eq_ci(kv.first, "accept-language")) {
         continue;
       }
       req += kv.first + ": " + kv.second + "\r\n";
