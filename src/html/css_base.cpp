@@ -1177,4 +1177,278 @@ std::optional<int> len_cells(std::string_view text, bool vertical, const PropEnv
   return static_cast<int>(v);
 }
 
+bool parse_css_number(std::string_view text, double& out) {
+  const std::string_view t = trim_sv(text);
+  if (t.empty()) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (t[i] == '+' || t[i] == '-') {
+    neg = (t[i] == '-');
+    ++i;
+  }
+  double v = 0.0;
+  bool digits = false;
+  while (i < t.size() && is_digit(t[i])) {
+    v = v * 10.0 + static_cast<double>(t[i] - '0');
+    digits = true;
+    ++i;
+  }
+  if (i < t.size() && t[i] == '.') {
+    ++i;
+    double scale = 0.1;
+    while (i < t.size() && is_digit(t[i])) {
+      v += static_cast<double>(t[i] - '0') * scale;
+      scale *= 0.1;
+      digits = true;
+      ++i;
+    }
+  }
+  if (digits && i < t.size() && (t[i] == 'e' || t[i] == 'E')) {
+    ++i;
+    bool eneg = false;
+    if (i < t.size() && (t[i] == '+' || t[i] == '-')) {
+      eneg = (t[i] == '-');
+      ++i;
+    }
+    int exp = 0;
+    bool edig = false;
+    while (i < t.size() && is_digit(t[i])) {
+      exp = std::min(300, exp * 10 + (t[i] - '0'));
+      edig = true;
+      ++i;
+    }
+    if (!edig) return false;
+    v *= std::pow(10.0, eneg ? -exp : exp);
+  }
+  if (!digits || i != t.size() || !std::isfinite(v)) return false;
+  out = neg ? -v : v;
+  return true;
+}
+
+bool is_css_wide_or_reserved_name(std::string_view lo) {
+  return lo == "none" || lo == "initial" || lo == "inherit" || lo == "unset" || lo == "revert" ||
+         lo == "revert-layer" || lo == "default";
+}
+
+bool parse_css_time_s(std::string_view token, double& out_seconds) {
+  const std::string_view t = trim_sv(token);
+  if (t.empty()) return false;
+  std::string_view num_part;
+  double scale = 1.0;
+  if (t.size() >= 2 && ieq(t.substr(t.size() - 2), "ms")) {
+    num_part = t.substr(0, t.size() - 2);
+    scale = 0.001;
+  } else if (t.size() >= 1 && (t.back() == 's' || t.back() == 'S')) {
+    num_part = t.substr(0, t.size() - 1);
+    scale = 1.0;
+  } else {
+    return false;
+  }
+  double val = 0.0;
+  if (!parse_css_number(num_part, val)) return false;
+  out_seconds = val * scale;
+  return std::isfinite(out_seconds);
+}
+
+bool parse_timing_function(std::string_view token, TimingFunction& out) {
+  const std::string_view t = trim_sv(token);
+  if (t.empty()) return false;
+  const std::string lo = lower_str(t);
+  out = TimingFunction{};
+  if (lo == "ease") {
+    out.kind = TimingFunction::Kind::Ease;
+    out.x1 = 0.25; out.y1 = 0.1; out.x2 = 0.25; out.y2 = 1.0;
+    return true;
+  }
+  if (lo == "linear") {
+    out.kind = TimingFunction::Kind::Linear;
+    out.x1 = 0.0; out.y1 = 0.0; out.x2 = 1.0; out.y2 = 1.0;
+    return true;
+  }
+  if (lo == "ease-in") {
+    out.kind = TimingFunction::Kind::EaseIn;
+    out.x1 = 0.42; out.y1 = 0.0; out.x2 = 1.0; out.y2 = 1.0;
+    return true;
+  }
+  if (lo == "ease-out") {
+    out.kind = TimingFunction::Kind::EaseOut;
+    out.x1 = 0.0; out.y1 = 0.0; out.x2 = 0.58; out.y2 = 1.0;
+    return true;
+  }
+  if (lo == "ease-in-out") {
+    out.kind = TimingFunction::Kind::EaseInOut;
+    out.x1 = 0.42; out.y1 = 0.0; out.x2 = 0.58; out.y2 = 1.0;
+    return true;
+  }
+  if (lo == "step-start") {
+    out.kind = TimingFunction::Kind::StepStart;
+    out.steps = 1;
+    out.step_position = TimingFunction::StepPosition::Start;
+    return true;
+  }
+  if (lo == "step-end") {
+    out.kind = TimingFunction::Kind::StepEnd;
+    out.steps = 1;
+    out.step_position = TimingFunction::StepPosition::End;
+    return true;
+  }
+  if (lo.rfind("steps(", 0) == 0 && lo.back() == ')') {
+    const std::string_view arg = trim_sv(std::string_view(lo).substr(6, lo.size() - 7));
+    const auto parts = split_top_level(arg, ',');
+    if (parts.empty() || parts.size() > 2) return false;
+    double n = 0.0;
+    if (!parse_css_number(parts[0], n)) return false;
+    const int ni = static_cast<int>(std::llround(n));
+    if (std::fabs(n - static_cast<double>(ni)) > 1e-9 || ni < 1) return false;
+    TimingFunction::StepPosition pos = TimingFunction::StepPosition::End;
+    if (parts.size() == 2) {
+      const std::string_view p = trim_sv(parts[1]);
+      if (p == "jump-start") pos = TimingFunction::StepPosition::JumpStart;
+      else if (p == "jump-end") pos = TimingFunction::StepPosition::JumpEnd;
+      else if (p == "jump-none") pos = TimingFunction::StepPosition::JumpNone;
+      else if (p == "jump-both") pos = TimingFunction::StepPosition::JumpBoth;
+      else if (p == "start") pos = TimingFunction::StepPosition::Start;
+      else if (p == "end") pos = TimingFunction::StepPosition::End;
+      else return false;
+    }
+    if (pos == TimingFunction::StepPosition::JumpNone && ni < 2) return false;
+    out.kind = TimingFunction::Kind::Steps;
+    out.steps = ni;
+    out.step_position = pos;
+    return true;
+  }
+  if (lo.rfind("cubic-bezier(", 0) == 0 && lo.back() == ')') {
+    const std::string_view arg = trim_sv(std::string_view(lo).substr(13, lo.size() - 14));
+    const auto parts = split_top_level(arg, ',');
+    if (parts.size() != 4) return false;
+    double vals[4];
+    for (int k = 0; k < 4; ++k) {
+      if (!parse_css_number(parts[static_cast<size_t>(k)], vals[k])) return false;
+    }
+    if (vals[0] < 0.0 || vals[0] > 1.0 || vals[2] < 0.0 || vals[2] > 1.0) return false;
+    out.kind = TimingFunction::Kind::CubicBezier;
+    out.x1 = vals[0];
+    out.y1 = vals[1];
+    out.x2 = vals[2];
+    out.y2 = vals[3];
+    return true;
+  }
+  return false;
+}
+
+bool parse_animation_iteration_count(std::string_view token, double& out) {
+  const std::string_view t = trim_sv(token);
+  if (ieq(t, "infinite")) {
+    out = -1.0;
+    return true;
+  }
+  double val = 0.0;
+  if (!parse_css_number(t, val) || val < 0.0) return false;
+  out = val;
+  return true;
+}
+
+bool parse_animation_direction(std::string_view token, AnimationDirection& out) {
+  const std::string lo = lower_str(trim_sv(token));
+  if (lo == "normal") { out = AnimationDirection::Normal; return true; }
+  if (lo == "reverse") { out = AnimationDirection::Reverse; return true; }
+  if (lo == "alternate") { out = AnimationDirection::Alternate; return true; }
+  if (lo == "alternate-reverse") { out = AnimationDirection::AlternateReverse; return true; }
+  return false;
+}
+
+bool parse_animation_fill_mode(std::string_view token, AnimationFillMode& out) {
+  const std::string lo = lower_str(trim_sv(token));
+  if (lo == "none") { out = AnimationFillMode::None; return true; }
+  if (lo == "forwards") { out = AnimationFillMode::Forwards; return true; }
+  if (lo == "backwards") { out = AnimationFillMode::Backwards; return true; }
+  if (lo == "both") { out = AnimationFillMode::Both; return true; }
+  return false;
+}
+
+bool parse_animation_play_state(std::string_view token, AnimationPlayState& out) {
+  const std::string lo = lower_str(trim_sv(token));
+  if (lo == "running") { out = AnimationPlayState::Running; return true; }
+  if (lo == "paused") { out = AnimationPlayState::Paused; return true; }
+  return false;
+}
+
+bool parse_transition_behavior(std::string_view token, TransitionBehavior& out) {
+  const std::string lo = lower_str(trim_sv(token));
+  if (lo == "normal") { out = TransitionBehavior::Normal; return true; }
+  if (lo == "allow-discrete") { out = TransitionBehavior::AllowDiscrete; return true; }
+  return false;
+}
+
+bool is_valid_keyframe_name(std::string_view raw, std::string& out_name) {
+  const std::string_view t = trim_sv(raw);
+  if (t.empty()) return false;
+  if (t.size() >= 2 && (t.front() == '"' || t.front() == '\'') && t.back() == t.front()) {
+    out_name = std::string(t.substr(1, t.size() - 2));
+    return !out_name.empty();
+  }
+  const std::string lo = lower_str(t);
+  if (is_css_wide_or_reserved_name(lo)) return false;
+  // Must be a single valid CSS identifier (no leading digit, no whitespace/punctuation).
+  if (is_digit(t[0])) return false;
+  if (t.size() >= 2 && t[0] == '-' && is_digit(t[1])) return false;
+  for (char c : t) {
+    if (!is_ident_char(c)) return false;
+  }
+  out_name = std::string(t);
+  return true;
+}
+
+bool parse_animation_timeline_token(std::string_view token, std::string& out) {
+  const std::string_view t = trim_sv(token);
+  if (t.empty()) return false;
+  const std::string lo = lower_str(t);
+  if (lo == "auto" || lo == "none") {
+    out = lo;
+    return true;
+  }
+  if ((lo.rfind("scroll(", 0) == 0 || lo.rfind("view(", 0) == 0) && t.back() == ')') {
+    out = std::string(t);
+    return true;
+  }
+  if (t.size() >= 3 && t[0] == '-' && t[1] == '-') {
+    for (char c : t) {
+      if (!is_ident_char(c)) return false;
+    }
+    out = std::string(t);
+    return true;
+  }
+  return false;
+}
+
+bool parse_animation_range_token(std::string_view token, std::string& out) {
+  const std::string_view t = trim_sv(token);
+  if (t.empty()) return false;
+  const std::string lo = lower_str(t);
+  if (lo == "normal") {
+    out = "normal";
+    return true;
+  }
+  auto is_range_name = [](std::string_view s) {
+    return s == "cover" || s == "contain" || s == "entry" || s == "exit" ||
+           s == "entry-crossing" || s == "exit-crossing";
+  };
+  const auto parts = split_top_level_ws(t);
+  if (parts.empty() || parts.size() > 2) return false;
+  if (parts.size() == 1) {
+    const std::string p0 = lower_str(parts[0]);
+    if (is_range_name(p0) || eval_length_px(parts[0], 16.0, 100.0, 640, 384).has_value()) {
+      out = std::string(t);
+      return true;
+    }
+    return false;
+  }
+  const std::string p0 = lower_str(parts[0]);
+  if (is_range_name(p0) && eval_length_px(parts[1], 16.0, 100.0, 640, 384).has_value()) {
+    out = std::string(t);
+    return true;
+  }
+  return false;
+}
+
 }  // namespace btui::html::detail

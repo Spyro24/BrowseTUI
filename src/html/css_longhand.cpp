@@ -425,6 +425,155 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     st.container_type = ctype;
     return true;
   }
+  if (n == "animation-name") {
+    if (lo == "none") {
+      st.animation_names.clear();
+      return true;
+    }
+    std::vector<std::string> names;
+    for (const std::string_view part : split_top_level(v, ',')) {
+      const std::string_view t = trim_sv(part);
+      if (t.empty()) return false;
+      if (ieq(t, "none")) {
+        names.emplace_back("none");
+        continue;
+      }
+      std::string kname;
+      if (!is_valid_keyframe_name(t, kname)) return false;
+      names.push_back(std::move(kname));
+    }
+    if (names.empty()) return false;
+    st.animation_names = std::move(names);
+    return true;
+  }
+  if (n == "animation-duration" || n == "transition-duration" ||
+      n == "animation-delay" || n == "transition-delay") {
+    const bool is_duration = n == "animation-duration" || n == "transition-duration";
+    std::vector<double> vals;
+    for (const std::string_view part : split_top_level(v, ',')) {
+      const std::string_view t = trim_sv(part);
+      double secs = 0.0;
+      if (!parse_css_time_s(t, secs)) return false;
+      if (is_duration && secs < 0.0) return false;
+      vals.push_back(secs);
+    }
+    if (vals.empty()) return false;
+    if (n == "animation-duration") st.animation_durations = std::move(vals);
+    else if (n == "animation-delay") st.animation_delays = std::move(vals);
+    else if (n == "transition-duration") st.transition_durations = std::move(vals);
+    else st.transition_delays = std::move(vals);
+    return true;
+  }
+  if (n == "animation-timing-function" || n == "transition-timing-function") {
+    std::vector<TimingFunction> vals;
+    for (const std::string_view part : split_top_level(v, ',')) {
+      TimingFunction tf;
+      if (!parse_timing_function(trim_sv(part), tf)) return false;
+      vals.push_back(tf);
+    }
+    if (vals.empty()) return false;
+    if (n == "animation-timing-function") st.animation_timings = std::move(vals);
+    else st.transition_timings = std::move(vals);
+    return true;
+  }
+  if (n == "animation-iteration-count") {
+    std::vector<double> vals;
+    for (const std::string_view part : split_top_level(v, ',')) {
+      double c = 0.0;
+      if (!parse_animation_iteration_count(trim_sv(part), c)) return false;
+      vals.push_back(c);
+    }
+    if (vals.empty()) return false;
+    st.animation_iteration_counts = std::move(vals);
+    return true;
+  }
+  if (n == "animation-direction" || n == "animation-fill-mode" || n == "animation-play-state") {
+    std::vector<AnimationDirection> dirs;
+    std::vector<AnimationFillMode> fills;
+    std::vector<AnimationPlayState> plays;
+    for (const std::string_view part : split_top_level(v, ',')) {
+      const std::string_view t = trim_sv(part);
+      if (n == "animation-direction") {
+        AnimationDirection d;
+        if (!parse_animation_direction(t, d)) return false;
+        dirs.push_back(d);
+      } else if (n == "animation-fill-mode") {
+        AnimationFillMode f;
+        if (!parse_animation_fill_mode(t, f)) return false;
+        fills.push_back(f);
+      } else {
+        AnimationPlayState ps;
+        if (!parse_animation_play_state(t, ps)) return false;
+        plays.push_back(ps);
+      }
+    }
+    if (n == "animation-direction") {
+      if (dirs.empty()) return false;
+      st.animation_directions = std::move(dirs);
+    } else if (n == "animation-fill-mode") {
+      if (fills.empty()) return false;
+      st.animation_fill_modes = std::move(fills);
+    } else {
+      if (plays.empty()) return false;
+      st.animation_play_states = std::move(plays);
+    }
+    return true;
+  }
+  if (n == "animation-timeline") {
+    std::vector<std::string> vals;
+    for (const std::string_view part : split_top_level(v, ',')) {
+      std::string out;
+      if (!parse_animation_timeline_token(trim_sv(part), out)) return false;
+      vals.push_back(std::move(out));
+    }
+    if (vals.empty()) return false;
+    st.animation_timelines = std::move(vals);
+    return true;
+  }
+  if (n == "animation-range-start" || n == "animation-range-end") {
+    std::vector<std::string> vals;
+    for (const std::string_view part : split_top_level(v, ',')) {
+      std::string out;
+      if (!parse_animation_range_token(trim_sv(part), out)) return false;
+      vals.push_back(std::move(out));
+    }
+    if (vals.empty()) return false;
+    if (n == "animation-range-start") st.animation_range_starts = std::move(vals);
+    else st.animation_range_ends = std::move(vals);
+    return true;
+  }
+  if (n == "transition-property") {
+    if (lo == "none") {
+      st.transition_properties.clear();
+      return true;
+    }
+    std::vector<std::string> props;
+    for (const std::string_view part : split_top_level(v, ',')) {
+      const std::string_view t = trim_sv(part);
+      if (t.empty() || ieq(t, "none")) return false;
+      if (ieq(t, "all")) {
+        props.emplace_back("all");
+        continue;
+      }
+      std::string pname;
+      if (!is_valid_keyframe_name(t, pname)) return false;
+      props.push_back(std::move(pname));
+    }
+    if (props.empty()) return false;
+    st.transition_properties = std::move(props);
+    return true;
+  }
+  if (n == "transition-behavior") {
+    std::vector<TransitionBehavior> vals;
+    for (const std::string_view part : split_top_level(v, ',')) {
+      TransitionBehavior b;
+      if (!parse_transition_behavior(trim_sv(part), b)) return false;
+      vals.push_back(b);
+    }
+    if (vals.empty()) return false;
+    st.transition_behaviors = std::move(vals);
+    return true;
+  }
 
   auto color_of = [&](term::Color current) -> std::optional<term::Color> { return resolve_color(v, env, current); };
   auto set_border_side = [&](BorderSide& side, std::string_view which) -> bool {

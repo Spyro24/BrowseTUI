@@ -204,9 +204,11 @@ bool known_property(std::string_view name) {
       "container", "container-name", "container-type",
       "mask-image", "mask-repeat", "mask-position", "mask-size", "mask-mode", "mask-composite", "mask-origin",
       "perspective", "backface-visibility", "writing-mode", "transition", "transition-property",
-      "transition-duration", "transition-timing-function", "transition-delay", "animation", "animation-name",
-      "animation-duration", "animation-timing-function", "animation-delay", "animation-iteration-count",
-      "animation-direction", "animation-fill-mode", "animation-play-state", "opacity-filter", "zoom", "line-clamp",
+      "transition-duration", "transition-timing-function", "transition-delay", "transition-behavior",
+      "animation", "animation-name", "animation-duration", "animation-timing-function", "animation-delay",
+      "animation-iteration-count", "animation-direction", "animation-fill-mode", "animation-play-state",
+      "animation-timeline", "animation-range-start", "animation-range-end",
+      "opacity-filter", "zoom", "line-clamp",
       "box-orient", "box-flex", "box-align", "box-pack", "user-drag", "tap-highlight-color", "text-size-adjust",
       "touch-action", "overscroll-behavior", "scroll-margin", "scroll-padding", "image-rendering", "overflow-anchor",
       "forced-color-adjust", "color-scheme", "print-color-adjust", "text-rendering", "font-synthesis",
@@ -237,6 +239,8 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
         else if (rest == "flex-flow") nm = "flex-flow";
         else if (rest == "text-decoration") nm = "text-decoration";
         else if (rest == "box-sizing") nm = "box-sizing";
+        else if (rest == "animation") nm = "animation";
+        else if (rest == "transition") nm = "transition";
       }
     }
   }
@@ -781,6 +785,167 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
       out.emplace_back("grid-template-rows", std::string(trim_sv(parts[0])));
       out.emplace_back("grid-template-columns", std::string(trim_sv(parts[1])));
     }
+    return true;
+  }
+  if (nm == "animation") {
+    if (kw) {
+      emit_kw(out, {"animation-name", "animation-duration", "animation-timing-function", "animation-delay",
+                    "animation-iteration-count", "animation-direction", "animation-fill-mode",
+                    "animation-play-state"}, v);
+      return true;
+    }
+    std::vector<std::string> names, durations, timings, delays, counts, dirs, fills, plays;
+    for (const std::string_view layer : split_top_level(v, ',')) {
+      const std::string_view l = trim_sv(layer);
+      if (l.empty()) return true;
+      std::string anim_name = "none", duration = "0s", timing = "ease", delay = "0s", count = "1",
+                  dir = "normal", fill = "none", play = "running";
+      int time_count = 0;
+      for (const std::string_view tok : split_top_level_ws(l)) {
+        double secs = 0.0;
+        if (parse_css_time_s(tok, secs)) {
+          if (time_count >= 2) return true;
+          if (time_count == 0) {
+            if (secs < 0.0) return true;
+            duration = std::string(tok);
+          } else {
+            delay = std::string(tok);
+          }
+          ++time_count;
+          continue;
+        }
+        TimingFunction tf;
+        if (parse_timing_function(tok, tf)) {
+          timing = std::string(tok);
+          continue;
+        }
+        double ic = 0.0;
+        if (parse_animation_iteration_count(tok, ic)) {
+          count = std::string(tok);
+          continue;
+        }
+        AnimationDirection ad;
+        if (parse_animation_direction(tok, ad)) {
+          dir = std::string(tok);
+          continue;
+        }
+        AnimationFillMode af;
+        if (parse_animation_fill_mode(tok, af)) {
+          fill = std::string(tok);
+          continue;
+        }
+        AnimationPlayState ap;
+        if (parse_animation_play_state(tok, ap)) {
+          play = std::string(tok);
+          continue;
+        }
+        if (ieq(tok, "none")) {
+          anim_name = "none";
+          continue;
+        }
+        std::string kname;
+        if (!is_valid_keyframe_name(tok, kname)) return true;
+        anim_name = std::move(kname);
+      }
+      names.push_back(std::move(anim_name));
+      durations.push_back(std::move(duration));
+      timings.push_back(std::move(timing));
+      delays.push_back(std::move(delay));
+      counts.push_back(std::move(count));
+      dirs.push_back(std::move(dir));
+      fills.push_back(std::move(fill));
+      plays.push_back(std::move(play));
+    }
+    auto join = [](const std::vector<std::string>& xs) {
+      std::string res;
+      for (const std::string& x : xs) {
+        if (!res.empty()) res += ", ";
+        res += x;
+      }
+      return res;
+    };
+    out.emplace_back("animation-name", join(names));
+    out.emplace_back("animation-duration", join(durations));
+    out.emplace_back("animation-timing-function", join(timings));
+    out.emplace_back("animation-delay", join(delays));
+    out.emplace_back("animation-iteration-count", join(counts));
+    out.emplace_back("animation-direction", join(dirs));
+    out.emplace_back("animation-fill-mode", join(fills));
+    out.emplace_back("animation-play-state", join(plays));
+    return true;
+  }
+  if (nm == "transition") {
+    if (kw) {
+      emit_kw(out, {"transition-property", "transition-duration", "transition-timing-function",
+                    "transition-delay", "transition-behavior"}, v);
+      return true;
+    }
+    std::vector<std::string> props, durations, timings, delays, behaviors;
+    for (const std::string_view layer : split_top_level(v, ',')) {
+      const std::string_view l = trim_sv(layer);
+      if (l.empty()) return true;
+      std::string prop = "all", duration = "0s", timing = "ease", delay = "0s", behavior = "normal";
+      bool has_prop = false;
+      int time_count = 0;
+      size_t idx = 0;
+      for (const std::string_view tok : split_top_level_ws(l)) {
+        double secs = 0.0;
+        if (parse_css_time_s(tok, secs)) {
+          if (time_count >= 2) return true;
+          if (time_count == 0) {
+            if (secs < 0.0) return true;
+            duration = std::string(tok);
+          } else {
+            delay = std::string(tok);
+          }
+          ++time_count;
+          ++idx;
+          continue;
+        }
+        TimingFunction tf;
+        if (parse_timing_function(tok, tf)) {
+          timing = std::string(tok);
+          ++idx;
+          continue;
+        }
+        TransitionBehavior tb;
+        if (idx > 0 && parse_transition_behavior(tok, tb)) {
+          behavior = std::string(tok);
+          ++idx;
+          continue;
+        }
+        if (has_prop) return true;
+        if (ieq(tok, "none")) {
+          prop = "none";
+        } else if (ieq(tok, "all")) {
+          prop = "all";
+        } else {
+          std::string pname;
+          if (!is_valid_keyframe_name(tok, pname)) return true;
+          prop = std::move(pname);
+        }
+        has_prop = true;
+        ++idx;
+      }
+      props.push_back(std::move(prop));
+      durations.push_back(std::move(duration));
+      timings.push_back(std::move(timing));
+      delays.push_back(std::move(delay));
+      behaviors.push_back(std::move(behavior));
+    }
+    auto join = [](const std::vector<std::string>& xs) {
+      std::string res;
+      for (const std::string& x : xs) {
+        if (!res.empty()) res += ", ";
+        res += x;
+      }
+      return res;
+    };
+    out.emplace_back("transition-property", join(props));
+    out.emplace_back("transition-duration", join(durations));
+    out.emplace_back("transition-timing-function", join(timings));
+    out.emplace_back("transition-delay", join(delays));
+    out.emplace_back("transition-behavior", join(behaviors));
     return true;
   }
   return false;

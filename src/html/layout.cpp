@@ -5,6 +5,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -897,6 +898,57 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
     for (char c : cn) add(static_cast<unsigned char>(c));
   }
   add(reinterpret_cast<uintptr_t>(s.query_containers.get()));
+  auto add_d = [&](double d) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &d, sizeof bits);
+    add(bits);
+  };
+  auto add_timing = [&](const TimingFunction& tf) {
+    add(static_cast<uint64_t>(tf.kind));
+    add(static_cast<uint64_t>(tf.step_position));
+    add_i(tf.steps);
+    add_d(tf.x1);
+    add_d(tf.y1);
+    add_d(tf.x2);
+    add_d(tf.y2);
+  };
+  add(s.animation_names.size());
+  for (const auto& an : s.animation_names)
+    for (char c : an) add(static_cast<unsigned char>(c));
+  add(s.animation_durations.size());
+  for (double d : s.animation_durations) add_d(d);
+  add(s.animation_timings.size());
+  for (const auto& tf : s.animation_timings) add_timing(tf);
+  add(s.animation_delays.size());
+  for (double d : s.animation_delays) add_d(d);
+  add(s.animation_iteration_counts.size());
+  for (double d : s.animation_iteration_counts) add_d(d);
+  add(s.animation_directions.size());
+  for (auto d : s.animation_directions) add(static_cast<uint64_t>(d));
+  add(s.animation_fill_modes.size());
+  for (auto f : s.animation_fill_modes) add(static_cast<uint64_t>(f));
+  add(s.animation_play_states.size());
+  for (auto p : s.animation_play_states) add(static_cast<uint64_t>(p));
+  add(s.animation_timelines.size());
+  for (const auto& t : s.animation_timelines)
+    for (char c : t) add(static_cast<unsigned char>(c));
+  add(s.animation_range_starts.size());
+  for (const auto& t : s.animation_range_starts)
+    for (char c : t) add(static_cast<unsigned char>(c));
+  add(s.animation_range_ends.size());
+  for (const auto& t : s.animation_range_ends)
+    for (char c : t) add(static_cast<unsigned char>(c));
+  add(s.transition_properties.size());
+  for (const auto& t : s.transition_properties)
+    for (char c : t) add(static_cast<unsigned char>(c));
+  add(s.transition_durations.size());
+  for (double d : s.transition_durations) add_d(d);
+  add(s.transition_timings.size());
+  for (const auto& tf : s.transition_timings) add_timing(tf);
+  add(s.transition_delays.size());
+  for (double d : s.transition_delays) add_d(d);
+  add(s.transition_behaviors.size());
+  for (auto b : s.transition_behaviors) add(static_cast<uint64_t>(b));
   add(s.visible ? 1u : 0u);
   return h;
 }

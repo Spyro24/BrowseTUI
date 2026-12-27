@@ -127,6 +127,22 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   }
   else if (n == "text-overflow") dst.text_ellipsis = src.text_ellipsis;
   else if (n == "line-clamp") dst.line_clamp = src.line_clamp;
+  else if (n == "animation-name") dst.animation_names = src.animation_names;
+  else if (n == "animation-duration") dst.animation_durations = src.animation_durations;
+  else if (n == "animation-timing-function") dst.animation_timings = src.animation_timings;
+  else if (n == "animation-delay") dst.animation_delays = src.animation_delays;
+  else if (n == "animation-iteration-count") dst.animation_iteration_counts = src.animation_iteration_counts;
+  else if (n == "animation-direction") dst.animation_directions = src.animation_directions;
+  else if (n == "animation-fill-mode") dst.animation_fill_modes = src.animation_fill_modes;
+  else if (n == "animation-play-state") dst.animation_play_states = src.animation_play_states;
+  else if (n == "animation-timeline") dst.animation_timelines = src.animation_timelines;
+  else if (n == "animation-range-start") dst.animation_range_starts = src.animation_range_starts;
+  else if (n == "animation-range-end") dst.animation_range_ends = src.animation_range_ends;
+  else if (n == "transition-property") dst.transition_properties = src.transition_properties;
+  else if (n == "transition-duration") dst.transition_durations = src.transition_durations;
+  else if (n == "transition-timing-function") dst.transition_timings = src.transition_timings;
+  else if (n == "transition-delay") dst.transition_delays = src.transition_delays;
+  else if (n == "transition-behavior") dst.transition_behaviors = src.transition_behaviors;
   else if (n == "text-align") dst.align = src.align;
   else if (n == "text-align-last") dst.align_last = src.align_last;
   else if (n == "text-justify") dst.text_justify = src.text_justify;
@@ -459,7 +475,11 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "column-rule-style", "column-rule-color", "grid-template-columns", "grid-template-rows", "grid-template-areas",
       "grid-auto-flow", "grid-auto-columns", "grid-auto-rows", "grid-column-start", "grid-column-end",
       "grid-row-start", "grid-row-end", "transform", "content", "quotes", "counter-reset", "counter-increment",
-      "counter-set", "filter",
+      "counter-set", "filter", "animation-name", "animation-duration", "animation-timing-function",
+      "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode",
+      "animation-play-state", "animation-timeline", "animation-range-start", "animation-range-end",
+      "transition-property", "transition-duration", "transition-timing-function", "transition-delay",
+      "transition-behavior",
   };
   for (const char* p : kAll) {
     const ComputedStyle* src = nullptr;

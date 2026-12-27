@@ -118,6 +118,23 @@ struct CounterOp {
   int value = 0;
 };
 
+struct TimingFunction {
+  enum class Kind : uint8_t { Ease, Linear, EaseIn, EaseOut, EaseInOut, StepStart, StepEnd, Steps, CubicBezier };
+  enum class StepPosition : uint8_t { JumpStart, JumpEnd, JumpNone, JumpBoth, Start, End };
+  Kind kind = Kind::Ease;
+  int steps = 1;
+  StepPosition step_position = StepPosition::End;
+  double x1 = 0.25;
+  double y1 = 0.1;
+  double x2 = 0.25;
+  double y2 = 1.0;
+};
+
+enum class AnimationDirection : uint8_t { Normal, Reverse, Alternate, AlternateReverse };
+enum class AnimationFillMode : uint8_t { None, Forwards, Backwards, Both };
+enum class AnimationPlayState : uint8_t { Running, Paused };
+enum class TransitionBehavior : uint8_t { Normal, AllowDiscrete };
+
 // The computed style of one element for the parts of CSS btui renders.
 struct ComputedStyle {
   enum class ContainerType : uint8_t { None, InlineSize, Size };
@@ -283,6 +300,66 @@ struct ComputedStyle {
   int translate_x = 0;
   int translate_y = 0;
   bool rtl = false;
+
+  // animations (parsed & stored; no runtime interpolation yet)
+  std::vector<std::string> animation_names;
+  std::vector<double> animation_durations;
+  std::vector<TimingFunction> animation_timings;
+  std::vector<double> animation_delays;
+  std::vector<double> animation_iteration_counts;  // -1.0 = infinite
+  std::vector<AnimationDirection> animation_directions;
+  std::vector<AnimationFillMode> animation_fill_modes;
+  std::vector<AnimationPlayState> animation_play_states;
+  std::vector<std::string> animation_timelines;
+  std::vector<std::string> animation_range_starts;
+  std::vector<std::string> animation_range_ends;
+
+  // transitions (parsed & stored; no runtime interpolation yet)
+  std::vector<std::string> transition_properties;
+  std::vector<double> transition_durations;
+  std::vector<TimingFunction> transition_timings;
+  std::vector<double> transition_delays;
+  std::vector<TransitionBehavior> transition_behaviors;
+
+  // Cyclic lookup helpers (CSS list-valued animation/transition properties).
+  double effective_animation_duration(size_t i) const {
+    return animation_durations.empty() ? 0.0 : animation_durations[i % animation_durations.size()];
+  }
+  TimingFunction effective_animation_timing(size_t i) const {
+    return animation_timings.empty() ? TimingFunction{} : animation_timings[i % animation_timings.size()];
+  }
+  double effective_animation_delay(size_t i) const {
+    return animation_delays.empty() ? 0.0 : animation_delays[i % animation_delays.size()];
+  }
+  double effective_animation_iteration_count(size_t i) const {
+    return animation_iteration_counts.empty() ? 1.0
+                                              : animation_iteration_counts[i % animation_iteration_counts.size()];
+  }
+  AnimationDirection effective_animation_direction(size_t i) const {
+    return animation_directions.empty() ? AnimationDirection::Normal
+                                        : animation_directions[i % animation_directions.size()];
+  }
+  AnimationFillMode effective_animation_fill_mode(size_t i) const {
+    return animation_fill_modes.empty() ? AnimationFillMode::None
+                                        : animation_fill_modes[i % animation_fill_modes.size()];
+  }
+  AnimationPlayState effective_animation_play_state(size_t i) const {
+    return animation_play_states.empty() ? AnimationPlayState::Running
+                                         : animation_play_states[i % animation_play_states.size()];
+  }
+  double effective_transition_duration(size_t i) const {
+    return transition_durations.empty() ? 0.0 : transition_durations[i % transition_durations.size()];
+  }
+  TimingFunction effective_transition_timing(size_t i) const {
+    return transition_timings.empty() ? TimingFunction{} : transition_timings[i % transition_timings.size()];
+  }
+  double effective_transition_delay(size_t i) const {
+    return transition_delays.empty() ? 0.0 : transition_delays[i % transition_delays.size()];
+  }
+  TransitionBehavior effective_transition_behavior(size_t i) const {
+    return transition_behaviors.empty() ? TransitionBehavior::Normal
+                                        : transition_behaviors[i % transition_behaviors.size()];
+  }
 
   // custom properties resolved on this element (inherited)
   using CustomProps = std::map<std::string, std::string>;
@@ -480,6 +557,17 @@ struct Declaration {
   bool important = false;
 };
 
+struct KeyframeBlock {
+  std::vector<double> offsets;           // normalized 0.0..1.0 (from=0, to=1, p%=clamp(p,0,100)/100)
+  std::vector<std::string> selectors;    // normalized selector tokens ("0%", "50%", "100%", ...)
+  std::vector<Declaration> declarations; // !important declarations ignored per CSS Animations spec
+};
+
+struct KeyframeRuleSet {
+  std::string name;
+  std::vector<KeyframeBlock> blocks;
+};
+
 // One style rule of a stylesheet (or an inline rule produced by nesting).
 struct StyleRule {
   std::vector<ComplexSelector> selectors;
@@ -587,12 +675,20 @@ class StyleSheet {
     ensure_rule_index();
     return has_container_queries_;
   }
+  const std::map<std::string, KeyframeRuleSet>& keyframes() const { return keyframes_; }
+  const KeyframeRuleSet* find_keyframes(std::string_view name) const {
+    const auto it = keyframes_.find(std::string(name));
+    return it != keyframes_.end() ? &it->second : nullptr;
+  }
 
  private:
   friend struct CssParser;
   int intern_layer(const std::string& name);
   int anonymous_layer();
-  void register_keyframes(const std::string& name) { keyframes_.insert(name); }
+  void register_keyframes(KeyframeRuleSet ruleset) {
+    std::string key = ruleset.name;
+    keyframes_[std::move(key)] = std::move(ruleset);
+  }
   void note_layer_order(int id, int order) {
     if (layer_order_.find(id) == layer_order_.end()) layer_order_[id] = order;
   }
@@ -629,7 +725,7 @@ class StyleSheet {
   std::vector<std::string> layer_names_;
   std::map<std::string, int> layer_ids_;
   std::map<int, int> layer_order_;
-  std::set<std::string> keyframes_;
+  std::map<std::string, KeyframeRuleSet> keyframes_;
   std::map<std::string, PropertyRegistration> property_registrations_;
   uint32_t next_order_ = 0;
   int anonymous_layers_ = 0;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <set>
@@ -1622,10 +1623,65 @@ struct CssParser {
         return;
       }
       if (lo == "keyframes" || lo == "-webkit-keyframes" || lo == "-moz-keyframes" || lo == "-o-keyframes") {
-        std::string kname = std::string(trim_sv(rest));
-        if (kname.size() >= 2 && (kname.front() == '"' || kname.front() == '\'') && kname.back() == kname.front())
-          kname = kname.substr(1, kname.size() - 2);
-        if (!kname.empty()) sheet.register_keyframes(kname);
+        KeyframeRuleSet ruleset;
+        if (!is_valid_keyframe_name(rest, ruleset.name)) return;
+        if (parse_depth > 8) return;
+        size_t kpos = 0;
+        while (kpos < block.size()) {
+          while (kpos < block.size() && (is_ws(block[kpos]) || block[kpos] == ';')) ++kpos;
+          if (kpos >= block.size()) break;
+          char kk = 0;
+          const size_t kdelim = find_next_delim(block, kpos, kk);
+          if (kk != '{') {
+            kpos = kk == 0 ? block.size() : kdelim + 1;
+            continue;
+          }
+          const std::string_view sel = trim_sv(block.substr(kpos, kdelim - kpos));
+          const size_t kclose = find_block_end(block, kdelim);
+          const std::string_view kbody = block.substr(kdelim + 1, kclose > kdelim + 1 ? kclose - kdelim - 1 : 0);
+          kpos = kclose < block.size() ? kclose + 1 : block.size();
+          if (sel.empty()) continue;
+          KeyframeBlock kblock;
+          bool kvalid = true;
+          for (const std::string_view part : split_top_level(sel, ',')) {
+            const std::string_view st = trim_sv(part);
+            if (st.empty()) { kvalid = false; break; }
+            const std::string slo = lower_str(st);
+            if (slo == "from") {
+              kblock.offsets.push_back(0.0);
+              kblock.selectors.emplace_back("0%");
+            } else if (slo == "to") {
+              kblock.offsets.push_back(1.0);
+              kblock.selectors.emplace_back("100%");
+            } else if (st.back() == '%') {
+              double pct = 0.0;
+              if (!parse_css_number(st.substr(0, st.size() - 1), pct) || pct < 0.0 || pct > 100.0) {
+                kvalid = false;
+                break;
+              }
+              kblock.offsets.push_back(pct / 100.0);
+              if (pct == std::floor(pct)) {
+                kblock.selectors.push_back(std::to_string(static_cast<int>(pct)) + "%");
+              } else {
+                char buf[48];
+                std::snprintf(buf, sizeof buf, "%g%%", pct);
+                kblock.selectors.emplace_back(buf);
+              }
+            } else {
+              kvalid = false;
+              break;
+            }
+          }
+          if (!kvalid || kblock.offsets.empty()) continue;
+          for (Declaration d : parse_declaration_list(kbody)) {
+            if (d.important) continue;  // !important is ignored in keyframes
+            if (d.value.find("url(") != std::string::npos) d.value = resolve_css_url_refs(d.value, base_url);
+            kblock.declarations.push_back(std::move(d));
+          }
+          if (kblock.declarations.empty()) continue;
+          ruleset.blocks.push_back(std::move(kblock));
+        }
+        sheet.register_keyframes(std::move(ruleset));
         return;
       }
       if (lo == "starting-style" || lo == "document" || lo == "-moz-document") {

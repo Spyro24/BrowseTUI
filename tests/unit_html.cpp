@@ -3,6 +3,7 @@
 #include <zlib.h>
 
 #include <clocale>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -5927,6 +5928,262 @@ void test_css_container_queries_and_units() {
   }
 }
 
+void test_css_animations_and_transitions() {
+  // @keyframes block storage, selector normalization, !important drop, last wins.
+  {
+    StyleSheet sheet;
+    sheet.add_css(
+        "@keyframes fade { from { opacity: 0 } 50% { opacity: 0.5 } to { opacity: 1 } }"
+        "@keyframes pair { 0%, 100% { color: red } 25.5% { color: blue; opacity: 0 !important } }"
+        "@keyframes \"quoted-name\" { from { transform: translate(1px) } }"
+        "@keyframes 123bad { from { opacity: 0 } }"
+        "@keyframes dup { from { opacity: 0 } to { opacity: 1 } }"
+        "@keyframes dup { 50% { opacity: 0.2 } }"
+        "@keyframes invalid-sel { 50 { opacity: 0 } 120% { opacity: 1 } from { opacity: 0.4 } }"
+        "@media screen { @keyframes screen-kf { from { opacity: 0 } } }"
+        "@media print { @keyframes print-kf { from { opacity: 0 } } }");
+    const KeyframeRuleSet* fade = sheet.find_keyframes("fade");
+    CHECK(fade != nullptr);
+    if (fade != nullptr) {
+      CHECK(fade->name == "fade");
+      CHECK(fade->blocks.size() == 3);
+      if (fade->blocks.size() == 3) {
+        CHECK(fade->blocks[0].offsets.size() == 1 && fade->blocks[0].offsets[0] == 0.0);
+        CHECK(fade->blocks[0].selectors.size() == 1 && fade->blocks[0].selectors[0] == "0%");
+        CHECK(fade->blocks[1].offsets.size() == 1 && fade->blocks[1].offsets[0] == 0.5);
+        CHECK(fade->blocks[1].selectors.size() == 1 && fade->blocks[1].selectors[0] == "50%");
+        CHECK(fade->blocks[2].offsets.size() == 1 && fade->blocks[2].offsets[0] == 1.0);
+        CHECK(fade->blocks[0].declarations.size() == 1 && fade->blocks[0].declarations[0].name == "opacity");
+      }
+    }
+    const KeyframeRuleSet* pair = sheet.find_keyframes("pair");
+    CHECK(pair != nullptr);
+    if (pair != nullptr) {
+      CHECK(pair->blocks.size() == 2);
+      if (pair->blocks.size() == 2) {
+        CHECK(pair->blocks[0].offsets.size() == 2 && pair->blocks[0].offsets[0] == 0.0 &&
+              pair->blocks[0].offsets[1] == 1.0);
+        CHECK(pair->blocks[0].selectors.size() == 2 && pair->blocks[0].selectors[0] == "0%" &&
+              pair->blocks[0].selectors[1] == "100%");
+        CHECK(pair->blocks[1].offsets.size() == 1 && pair->blocks[1].offsets[0] == 0.255);
+        // !important declaration is dropped; non-important kept.
+        CHECK(pair->blocks[1].declarations.size() == 1 && pair->blocks[1].declarations[0].name == "color");
+      }
+    }
+    const KeyframeRuleSet* quoted = sheet.find_keyframes("quoted-name");
+    CHECK(quoted != nullptr && quoted->blocks.size() == 1);
+    CHECK(sheet.find_keyframes("123bad") == nullptr);
+    const KeyframeRuleSet* dup = sheet.find_keyframes("dup");
+    CHECK(dup != nullptr && dup->blocks.size() == 1);  // last definition wins
+    if (dup != nullptr && dup->blocks.size() == 1) CHECK(dup->blocks[0].offsets[0] == 0.5);
+    const KeyframeRuleSet* badsel = sheet.find_keyframes("invalid-sel");
+    CHECK(badsel != nullptr && badsel->blocks.size() == 1);
+    if (badsel != nullptr && badsel->blocks.size() == 1) CHECK(badsel->blocks[0].offsets[0] == 0.0);
+    CHECK(sheet.find_keyframes("screen-kf") != nullptr);
+    CHECK(sheet.find_keyframes("print-kf") == nullptr);
+  }
+
+  auto styled = [](const std::string& css, const std::string& html) {
+    const PageContent pc = parse_page(html, "text/html");
+    const Node* el = find_first(pc.doc.root.get(), "div");
+    ComputedStyle st = root_style();
+    StyleSheet sheet;
+    sheet.add_css(css);
+    if (el != nullptr) sheet.apply(*el, st);
+    return st;
+  };
+
+  // Longhands: seconds/ms conversion, lists, timing functions, enum keywords.
+  {
+    ComputedStyle st = styled(
+        "div {"
+        " animation-name: fade, slide;"
+        " animation-duration: 1s, 250ms;"
+        " animation-timing-function: ease-in, cubic-bezier(0.1, 0.2, 0.3, 0.4);"
+        " animation-delay: -0.5s, 100ms;"
+        " animation-iteration-count: infinite, 2.5;"
+        " animation-direction: alternate, reverse;"
+        " animation-fill-mode: both, forwards;"
+        " animation-play-state: paused, running;"
+        " animation-timeline: scroll(), --tl;"
+        " animation-range-start: entry 20%;"
+        " animation-range-end: normal;"
+        "}",
+        "<!doctype html><div>x</div>");
+    CHECK(st.animation_names.size() == 2 && st.animation_names[0] == "fade" && st.animation_names[1] == "slide");
+    CHECK(st.animation_durations.size() == 2 && st.animation_durations[0] == 1.0 &&
+          std::fabs(st.animation_durations[1] - 0.25) < 1e-9);
+    CHECK(st.animation_timings.size() == 2);
+    if (st.animation_timings.size() == 2) {
+      CHECK(st.animation_timings[0].kind == TimingFunction::Kind::EaseIn);
+      CHECK(st.animation_timings[1].kind == TimingFunction::Kind::CubicBezier);
+      CHECK(std::fabs(st.animation_timings[1].x1 - 0.1) < 1e-9 &&
+            std::fabs(st.animation_timings[1].y2 - 0.4) < 1e-9);
+    }
+    CHECK(st.animation_delays.size() == 2 && st.animation_delays[0] == -0.5 &&
+          std::fabs(st.animation_delays[1] - 0.1) < 1e-9);
+    CHECK(st.animation_iteration_counts.size() == 2 && st.animation_iteration_counts[0] == -1.0 &&
+          std::fabs(st.animation_iteration_counts[1] - 2.5) < 1e-9);
+    CHECK(st.animation_directions.size() == 2 &&
+          st.animation_directions[0] == AnimationDirection::Alternate &&
+          st.animation_directions[1] == AnimationDirection::Reverse);
+    CHECK(st.animation_fill_modes.size() == 2 &&
+          st.animation_fill_modes[0] == AnimationFillMode::Both &&
+          st.animation_fill_modes[1] == AnimationFillMode::Forwards);
+    CHECK(st.animation_play_states.size() == 2 &&
+          st.animation_play_states[0] == AnimationPlayState::Paused &&
+          st.animation_play_states[1] == AnimationPlayState::Running);
+    CHECK(st.animation_timelines.size() == 2 && st.animation_timelines[0] == "scroll()" &&
+          st.animation_timelines[1] == "--tl");
+    CHECK(st.animation_range_starts.size() == 1 && st.animation_range_starts[0] == "entry 20%");
+    CHECK(st.animation_range_ends.size() == 1 && st.animation_range_ends[0] == "normal");
+  }
+
+  // Timing steps()/step-start/cubic-bezier validation and list cycling helpers.
+  {
+    ComputedStyle st = styled(
+        "div { animation-name: a, b; animation-duration: 2s;"
+        " animation-timing-function: steps(4, jump-start), step-end, cubic-bezier(0.1, 0.2, 0.3, 0.4); }",
+        "<!doctype html><div>x</div>");
+    CHECK(st.animation_timings.size() == 3);
+    if (st.animation_timings.size() == 3) {
+      CHECK(st.animation_timings[0].kind == TimingFunction::Kind::Steps && st.animation_timings[0].steps == 4 &&
+            st.animation_timings[0].step_position == TimingFunction::StepPosition::JumpStart);
+      CHECK(st.animation_timings[1].kind == TimingFunction::Kind::StepEnd);
+    }
+    CHECK(st.effective_animation_duration(1) == 2.0);  // duration list cycles
+    CHECK(st.effective_animation_iteration_count(1) == 1.0);
+    ComputedStyle bad = styled(
+        "div { animation-duration: -1s; animation-timing-function: cubic-bezier(2, 0, 0, 1);"
+        " animation-iteration-count: -2; transition-duration: -3s; }",
+        "<!doctype html><div>x</div>");
+    CHECK(bad.animation_durations.empty());
+    CHECK(bad.animation_timings.empty());
+    CHECK(bad.animation_iteration_counts.empty());
+    CHECK(bad.transition_durations.empty());
+  }
+
+  // animation shorthand resets all longhands and handles layers/defaults.
+  {
+    ComputedStyle st = styled(
+        "div { animation: slide 2s linear 1s 3 alternate both paused; }",
+        "<!doctype html><div>x</div>");
+    CHECK(st.animation_names.size() == 1 && st.animation_names[0] == "slide");
+    CHECK(st.animation_durations.size() == 1 && st.animation_durations[0] == 2.0);
+    CHECK(st.animation_delays.size() == 1 && st.animation_delays[0] == 1.0);
+    CHECK(st.animation_iteration_counts.size() == 1 && st.animation_iteration_counts[0] == 3.0);
+    CHECK(st.animation_directions.size() == 1 && st.animation_directions[0] == AnimationDirection::Alternate);
+    CHECK(st.animation_fill_modes.size() == 1 && st.animation_fill_modes[0] == AnimationFillMode::Both);
+    CHECK(st.animation_play_states.size() == 1 && st.animation_play_states[0] == AnimationPlayState::Paused);
+    CHECK(st.animation_timings.size() == 1 && st.animation_timings[0].kind == TimingFunction::Kind::Linear);
+
+    ComputedStyle two = styled(
+        "div { animation: 300ms ease-in 2s fade, spin 1s; }",
+        "<!doctype html><div>x</div>");
+    CHECK(two.animation_names.size() == 2 && two.animation_names[0] == "fade" && two.animation_names[1] == "spin");
+    CHECK(two.animation_durations.size() == 2 && std::fabs(two.animation_durations[0] - 0.3) < 1e-9 &&
+          two.animation_durations[1] == 1.0);
+    CHECK(two.animation_delays.size() == 2 && two.animation_delays[0] == 2.0 && two.animation_delays[1] == 0.0);
+    CHECK(two.animation_timings.size() == 2 && two.animation_timings[0].kind == TimingFunction::Kind::EaseIn &&
+          two.animation_timings[1].kind == TimingFunction::Kind::Ease);
+
+    ComputedStyle only_time = styled("div { animation: 2s; }", "<!doctype html><div>x</div>");
+    CHECK(only_time.animation_names.empty());
+    CHECK(only_time.animation_durations.size() == 1 && only_time.animation_durations[0] == 2.0);
+
+    ComputedStyle invalid = styled(
+        "div { animation-duration: 1s; animation: 1s 2s 3s fade; }", "<!doctype html><div>x</div>");
+    CHECK(invalid.animation_durations.size() == 1 && invalid.animation_durations[0] == 1.0);
+    CHECK(invalid.animation_names.empty());
+  }
+
+  // transition longhands and shorthand.
+  {
+    ComputedStyle st = styled(
+        "div { transition-property: opacity, transform; transition-duration: 1s, 200ms;"
+        " transition-timing-function: ease-out, steps(4, jump-end); transition-delay: 50ms, -100ms;"
+        " transition-behavior: allow-discrete, normal; }",
+        "<!doctype html><div>x</div>");
+    CHECK(st.transition_properties.size() == 2 && st.transition_properties[0] == "opacity" &&
+          st.transition_properties[1] == "transform");
+    CHECK(st.transition_durations.size() == 2 && st.transition_durations[0] == 1.0 &&
+          std::fabs(st.transition_durations[1] - 0.2) < 1e-9);
+    CHECK(st.transition_timings.size() == 2 && st.transition_timings[0].kind == TimingFunction::Kind::EaseOut &&
+          st.transition_timings[1].kind == TimingFunction::Kind::Steps && st.transition_timings[1].steps == 4);
+    CHECK(st.transition_delays.size() == 2 && std::fabs(st.transition_delays[0] - 0.05) < 1e-9 &&
+          std::fabs(st.transition_delays[1] + 0.1) < 1e-9);
+    CHECK(st.transition_behaviors.size() == 2 &&
+          st.transition_behaviors[0] == TransitionBehavior::AllowDiscrete &&
+          st.transition_behaviors[1] == TransitionBehavior::Normal);
+
+    ComputedStyle sh = styled(
+        "div { transition: opacity 200ms ease-in 50ms allow-discrete, 1s; }",
+        "<!doctype html><div>x</div>");
+    CHECK(sh.transition_properties.size() == 2 && sh.transition_properties[0] == "opacity" &&
+          sh.transition_properties[1] == "all");
+    CHECK(sh.transition_durations.size() == 2 && std::fabs(sh.transition_durations[0] - 0.2) < 1e-9 &&
+          sh.transition_durations[1] == 1.0);
+    CHECK(sh.transition_delays.size() == 2 && std::fabs(sh.transition_delays[0] - 0.05) < 1e-9 &&
+          sh.transition_delays[1] == 0.0);
+    CHECK(sh.transition_timings.size() == 2 && sh.transition_timings[0].kind == TimingFunction::Kind::EaseIn &&
+          sh.transition_timings[1].kind == TimingFunction::Kind::Ease);
+    CHECK(sh.transition_behaviors.size() == 2 &&
+          sh.transition_behaviors[0] == TransitionBehavior::AllowDiscrete &&
+          sh.transition_behaviors[1] == TransitionBehavior::Normal);
+
+    ComputedStyle none = styled("div { transition: none 1s; }", "<!doctype html><div>x</div>");
+    CHECK(none.transition_properties.empty());
+    CHECK(none.transition_durations.size() == 1 && none.transition_durations[0] == 1.0);
+  }
+
+  // CSS-wide keywords and all copy/reset animation and transition fields.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><div class=\"parent\"><span class=\"child\">x</span></div>", "text/html");
+    const Node* outer = find_first(pc.doc.root.get(), "div");
+    const Node* inner = outer != nullptr ? find_in(outer, "span") : nullptr;
+    CHECK(outer != nullptr && inner != nullptr);
+    if (outer != nullptr && inner != nullptr) {
+      StyleSheet sheet;
+      sheet.add_css(
+          ".parent { animation-name: fade; animation-duration: 2s; animation-delay: 1s;"
+          " transition-property: opacity; transition-duration: 500ms; }"
+          ".parent .child { animation-duration: inherit; }");
+      ComputedStyle parent = root_style();
+      sheet.apply_cascade(*outer, parent, CascadeContext{});
+      ComputedStyle child = root_style();
+      CascadeContext ctx;
+      ctx.parent = &parent;
+      sheet.apply_cascade(*inner, child, ctx);
+      CHECK(child.animation_names.empty());  // non-inherited
+      CHECK(child.animation_durations.size() == 1 && child.animation_durations[0] == 2.0);  // explicit inherit
+      CHECK(child.animation_delays.empty());
+
+      StyleSheet all_sheet;
+      all_sheet.add_css(".parent { animation-name: fade; animation-duration: 2s; transition-property: opacity; }"
+                        ".parent .child { all: inherit; }");
+      ComputedStyle p2 = root_style();
+      all_sheet.apply_cascade(*outer, p2, CascadeContext{});
+      ComputedStyle c2 = root_style();
+      CascadeContext ctx2;
+      ctx2.parent = &p2;
+      all_sheet.apply_cascade(*inner, c2, ctx2);
+      CHECK(c2.animation_names.size() == 1 && c2.animation_names[0] == "fade");
+      CHECK(c2.animation_durations.size() == 1 && c2.animation_durations[0] == 2.0);
+      CHECK(c2.transition_properties.size() == 1 && c2.transition_properties[0] == "opacity");
+
+      StyleSheet init_sheet;
+      init_sheet.add_css(".parent { animation-name: fade; animation-duration: 2s; transition-property: opacity; }"
+                         ".parent .child { all: initial; }");
+      ComputedStyle c3 = root_style();
+      init_sheet.apply_cascade(*inner, c3, CascadeContext{});
+      CHECK(c3.animation_names.empty());
+      CHECK(c3.animation_durations.empty());
+      CHECK(c3.transition_properties.empty());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5980,6 +6237,7 @@ int main() {
   test_wikipedia_rendering_fixes();
   test_css_background_images_and_shorthands();
   test_css_container_queries_and_units();
+  test_css_animations_and_transitions();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

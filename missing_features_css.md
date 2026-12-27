@@ -21,7 +21,7 @@ spec behaviour.
 | `@starting-style` | parsed by unwrapping; treated as normal style rules instead of pre-transition state |
 | `@view-transition`, `@position-try` | not parsed |
 | `@charset` / stylesheet encoding | not handled; stylesheets are assumed UTF-8 with no `@charset` decoding |
-| `@keyframes` | keyframe names are registered, but keyframe blocks are not stored or run (see Animations) |
+| `@keyframes` | keyframe blocks are parsed and stored (from/to/percentage selectors, comma lists, !important ignored, last definition wins, grouped inside matching at-rules); keyframes are not yet evaluated at runtime |
 | `@document` / `-moz-document` | unwrapped without evaluating URL predicates |
 | `@supports` | supports `not`/`and`/`or`, declaration tests, `selector()`, and rejects `font-tech()`/`font-format()`; no general function/value grammar support |
 | `@media` | see Media queries |
@@ -112,8 +112,8 @@ Missing or not honoured:
 
 ## Animations, transitions, Web Animations
 
-- `animation-*` and `transition-*` properties are recognized but ignored; no keyframe evaluation, timing functions, delays, iterations, fill modes, direction, play state, or transition interpolation.
-- `@keyframes` blocks are not stored (only the name is registered).
+- `animation-*` and `transition-*` longhands and shorthands (`animation`, `transition`, `animation-name`, `animation-duration`, `animation-timing-function`, `animation-delay`, `animation-iteration-count`, `animation-direction`, `animation-fill-mode`, `animation-play-state`, `animation-timeline` tokens, `animation-range-start`/`end` tokens, `transition-property`, `transition-duration`, `transition-timing-function`, `transition-delay`, `transition-behavior`) are parsed and stored on computed styles (seconds/ms conversion, comma lists with cyclic effective-value helpers, ease/linear/steps()/cubic-bezier timing functions, infinite iterations, CSS-wide keywords and `all` copying). Runtime keyframe evaluation, interpolation, transitions between style changes, and animated painting are not implemented.
+- `@keyframes` blocks are stored in the stylesheet (normalized `0%`..`100%` offsets/selectors per keyframe rule, declarations with `!important` dropped, last same-name definition wins).
 - No `element.animate()`, `getAnimations()`, `Animation`/`KeyframeEffect` APIs, Web Animations timeline, or scroll-driven animations.
 - No CSS transitions on pseudo-class/style changes.
 - No CSS motion path (`offset-path`, `offset-distance`, `offset-rotate`, `offset-anchor`).

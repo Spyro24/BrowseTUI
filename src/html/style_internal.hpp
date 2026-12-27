@@ -113,6 +113,20 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
 // Parses "An+B" (whitespace allowed). Returns false on invalid syntax.
 bool parse_an_plus_b(std::string_view text, int& a, int& b);
 
+// --------------------------------------------------- animations/transitions
+
+bool parse_css_number(std::string_view text, double& out);
+bool parse_css_time_s(std::string_view token, double& out_seconds);
+bool parse_timing_function(std::string_view token, TimingFunction& out);
+bool parse_animation_iteration_count(std::string_view token, double& out);
+bool parse_animation_direction(std::string_view token, AnimationDirection& out);
+bool parse_animation_fill_mode(std::string_view token, AnimationFillMode& out);
+bool parse_animation_play_state(std::string_view token, AnimationPlayState& out);
+bool parse_transition_behavior(std::string_view token, TransitionBehavior& out);
+bool is_valid_keyframe_name(std::string_view raw, std::string& out_name);
+bool parse_animation_timeline_token(std::string_view token, std::string& out);
+bool parse_animation_range_token(std::string_view token, std::string& out);
+
 // ---------------------------------------------------------------- selectors
 
 // Parses a comma-separated selector list. forgiving ignores invalid entries
