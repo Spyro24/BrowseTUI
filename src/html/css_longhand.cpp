@@ -372,6 +372,172 @@ void apply_transform(ComputedStyle& st, std::string_view value, const PropEnv& e
   }
 }
 
+bool pure_percentage(std::string_view tok, double& fraction) {
+  tok = trim_sv(tok);
+  if (tok.size() < 2 || tok.back() != '%') return false;
+  double n = 0.0;
+  if (!parse_css_number(tok.substr(0, tok.size() - 1), n)) return false;
+  fraction = n / 100.0;
+  return true;
+}
+
+bool is_position_length(std::string_view tok, double em_px, const PropEnv& env) {
+  tok = trim_sv(tok);
+  if (tok.empty()) return false;
+  return eval_length_px(tok, em_px, 100.0, env.viewport_w_px, env.viewport_h_px,
+                        static_cast<double>(env.root_font_px), 640, 384).has_value();
+}
+
+bool set_position_keyword(ObjectPositionAxis& axis, std::string_view tok, bool horizontal) {
+  const std::string kw = lower_str(trim_sv(tok));
+  if (kw == "center") {
+    axis.anchor = 0.5;
+    return true;
+  }
+  if (horizontal) {
+    if (kw == "left") axis.anchor = 0.0;
+    else if (kw == "right") axis.anchor = 1.0;
+    else return false;
+  } else {
+    if (kw == "top") axis.anchor = 0.0;
+    else if (kw == "bottom") axis.anchor = 1.0;
+    else return false;
+  }
+  axis.offset.clear();
+  axis.has_offset = false;
+  axis.subtract = false;
+  return true;
+}
+
+void set_position_coord(ObjectPositionAxis& axis, std::string_view tok) {
+  double pct = 0.0;
+  if (pure_percentage(tok, pct)) {
+    axis.anchor = pct;
+    axis.offset.clear();
+    axis.has_offset = false;
+    axis.subtract = false;
+    return;
+  }
+  axis.anchor = 0.0;
+  axis.offset = std::string(trim_sv(tok));
+  axis.has_offset = true;
+  axis.subtract = false;
+}
+
+bool parse_object_position(std::string_view value, const PropEnv& env, const ComputedStyle& st,
+                           ObjectPosition& out) {
+  const auto toks = split_top_level_ws(value);
+  if (toks.empty() || toks.size() == 3 || toks.size() > 4) return false;
+  const double em_px = st.font_size_px > 0 ? static_cast<double>(st.font_size_px) : 16.0;
+  auto keyword_axis = [](std::string_view tok) {
+    const std::string kw = lower_str(trim_sv(tok));
+    if (kw == "left" || kw == "right") return 0;
+    if (kw == "top" || kw == "bottom") return 1;
+    if (kw == "center") return 2;
+    return -1;
+  };
+  ObjectPosition pos;
+  if (toks.size() == 1) {
+    const int ka = keyword_axis(toks[0]);
+    if (ka == 2) return true;  // center center (defaults)
+    if (ka == 0) {
+      if (!set_position_keyword(pos.x, toks[0], true)) return false;
+      out = std::move(pos);
+      return true;
+    }
+    if (ka == 1) {
+      if (!set_position_keyword(pos.y, toks[0], false)) return false;
+      out = std::move(pos);
+      return true;
+    }
+    if (!is_position_length(toks[0], em_px, env)) return false;
+    set_position_coord(pos.x, toks[0]);
+    out = std::move(pos);
+    return true;
+  }
+  if (toks.size() == 2) {
+    const int ka = keyword_axis(toks[0]);
+    const int kb = keyword_axis(toks[1]);
+    if (ka >= 0 && kb >= 0) {
+      if (ka == 2 && kb == 2) return true;
+      if (ka == 2) {
+        if (kb == 0) {
+          set_position_keyword(pos.x, toks[1], true);
+          set_position_keyword(pos.y, "center", false);
+        } else {
+          set_position_keyword(pos.x, "center", true);
+          set_position_keyword(pos.y, toks[1], false);
+        }
+        out = std::move(pos);
+        return true;
+      }
+      if (kb == 2) {
+        if (ka == 0) {
+          set_position_keyword(pos.x, toks[0], true);
+          set_position_keyword(pos.y, "center", false);
+        } else {
+          set_position_keyword(pos.x, "center", true);
+          set_position_keyword(pos.y, toks[0], false);
+        }
+        out = std::move(pos);
+        return true;
+      }
+      if (ka == kb) return false;
+      if (ka == 0) {
+        set_position_keyword(pos.x, toks[0], true);
+        set_position_keyword(pos.y, toks[1], false);
+      } else {
+        set_position_keyword(pos.x, toks[1], true);
+        set_position_keyword(pos.y, toks[0], false);
+      }
+      out = std::move(pos);
+      return true;
+    }
+    if (ka >= 0) {
+      // A keyword followed by a length/percentage: keyword is horizontal.
+      if (ka == 1 || !is_position_length(toks[1], em_px, env)) return false;
+      set_position_keyword(pos.x, toks[0], true);
+      set_position_coord(pos.y, toks[1]);
+      out = std::move(pos);
+      return true;
+    }
+    if (kb >= 0) {
+      // A length/percentage followed by a keyword: keyword must be vertical.
+      if (kb == 0 || !is_position_length(toks[0], em_px, env)) return false;
+      set_position_coord(pos.x, toks[0]);
+      set_position_keyword(pos.y, toks[1], false);
+      out = std::move(pos);
+      return true;
+    }
+    if (!is_position_length(toks[0], em_px, env) || !is_position_length(toks[1], em_px, env)) return false;
+    set_position_coord(pos.x, toks[0]);
+    set_position_coord(pos.y, toks[1]);
+    out = std::move(pos);
+    return true;
+  }
+  // Four values: two edge-keyword + offset pairs (one per axis).
+  bool seen_x = false, seen_y = false;
+  for (size_t i = 0; i < toks.size(); i += 2) {
+    const std::string kw = lower_str(trim_sv(toks[i]));
+    int axis = -1;
+    if (kw == "left" || kw == "right") axis = 0;
+    else if (kw == "top" || kw == "bottom") axis = 1;
+    if (axis < 0 || !is_position_length(toks[i + 1], em_px, env)) return false;
+    ObjectPositionAxis& target = axis == 0 ? pos.x : pos.y;
+    bool& seen = axis == 0 ? seen_x : seen_y;
+    if (seen) return false;
+    seen = true;
+    const bool far = kw == "right" || kw == "bottom";
+    target.anchor = far ? 1.0 : 0.0;
+    target.offset = std::string(trim_sv(toks[i + 1]));
+    target.has_offset = true;
+    target.subtract = far;
+  }
+  if (!seen_x || !seen_y) return false;
+  out = std::move(pos);
+  return true;
+}
+
 }  // namespace
 
 bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view value, const PropEnv& env) {
@@ -423,6 +589,21 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     }
     st.container_names = std::move(parsed);
     st.container_type = ctype;
+    return true;
+  }
+  if (n == "object-fit") {
+    if (lo == "fill") st.object_fit = ObjectFit::Fill;
+    else if (lo == "contain") st.object_fit = ObjectFit::Contain;
+    else if (lo == "cover") st.object_fit = ObjectFit::Cover;
+    else if (lo == "none") st.object_fit = ObjectFit::None;
+    else if (lo == "scale-down") st.object_fit = ObjectFit::ScaleDown;
+    else return false;
+    return true;
+  }
+  if (n == "object-position") {
+    ObjectPosition pos;
+    if (!parse_object_position(v, env, st, pos)) return false;
+    st.object_position = std::move(pos);
     return true;
   }
   if (n == "animation-name") {
@@ -1678,7 +1859,6 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction",
       "animation-fill-mode", "animation-play-state", "cursor", "user-select", "pointer-events", "resize",
       "appearance", "accent-color", "caret-color", "scroll-behavior", "scrollbar-color", "scrollbar-width",
-      "object-fit", "object-position",
       "break-before", "break-after", "break-inside", "contain", "content-visibility", "will-change", "isolation",
       "mix-blend-mode", "mask", "perspective", "backface-visibility", "writing-mode", "unicode-bidi",
       "zoom", "box-orient", "box-flex", "box-align", "box-pack", "user-drag", "tap-highlight-color",

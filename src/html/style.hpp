@@ -48,6 +48,7 @@ enum class Position { Static, Relative, Absolute, Fixed, Sticky };
 enum class FloatMode { None, Left, Right };
 enum class ClearMode { None, Left, Right, Both };
 enum class BoxSizing { ContentBox, BorderBox };
+enum class ObjectFit : uint8_t { Fill, Contain, Cover, None, ScaleDown };
 enum class FlexDirection { Row, RowReverse, Column, ColumnReverse };
 enum class FlexWrap { NoWrap, Wrap, WrapReverse };
 enum class JustifyContent { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly };
@@ -135,6 +136,19 @@ enum class AnimationFillMode : uint8_t { None, Forwards, Backwards, Both };
 enum class AnimationPlayState : uint8_t { Running, Paused };
 enum class TransitionBehavior : uint8_t { Normal, AllowDiscrete };
 
+// One axis of object-position: an alignment anchor (0 = left/top, 0.5 = center,
+// 1 = right/bottom) plus an optional length/percentage offset from an edge.
+struct ObjectPositionAxis {
+  double anchor = 0.5;
+  std::string offset;
+  bool has_offset = false;
+  bool subtract = false;
+};
+struct ObjectPosition {
+  ObjectPositionAxis x{};
+  ObjectPositionAxis y{};
+};
+
 // The computed style of one element for the parts of CSS btui renders.
 struct ComputedStyle {
   enum class ContainerType : uint8_t { None, InlineSize, Size };
@@ -204,6 +218,8 @@ struct ComputedStyle {
   BoxSizing box_sizing = BoxSizing::ContentBox;
   int aspect_w = 0;
   int aspect_h = 0;
+  ObjectFit object_fit = ObjectFit::Fill;
+  ObjectPosition object_position{};
 
   // borders and outline
   BorderSide border_top{};

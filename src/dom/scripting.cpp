@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1175,6 +1176,16 @@ struct ScriptSession::Impl {
       put("text-align", st.align == html::TextAlign::Center ? "center" : st.align == html::TextAlign::Right ? "right" : st.align == html::TextAlign::Justify ? "justify" : "left");
       put("white-space", st.nowrap ? "nowrap" : st.pre_space ? "pre" : st.pre_line ? "pre-line" : "normal");
       put("overflow-x", "visible"); put("overflow-y", "visible");
+      static const char* object_fits[] = {"fill", "contain", "cover", "none", "scale-down"};
+      put("object-fit", object_fits[static_cast<int>(st.object_fit)]);
+      auto axis_text = [](const html::ObjectPositionAxis& ax, const char* lo, const char* hi) {
+        if (ax.has_offset) return std::string(ax.anchor >= 0.5 ? hi : lo) + " " + ax.offset;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.6g%%", ax.anchor * 100.0);
+        return std::string(buf);
+      };
+      put("object-position", axis_text(st.object_position.x, "left", "right") + " " +
+                                 axis_text(st.object_position.y, "top", "bottom"));
       if (st.custom_props) for (const auto& kv : *st.custom_props) put(kv.first.c_str(), kv.second);
       result = obj; return true;
     }

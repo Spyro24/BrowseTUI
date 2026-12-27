@@ -88,6 +88,8 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "max-height") dst.max_height = src.max_height;
   else if (n == "box-sizing") dst.box_sizing = src.box_sizing;
   else if (n == "aspect-ratio") { dst.aspect_w = src.aspect_w; dst.aspect_h = src.aspect_h; }
+  else if (n == "object-fit") dst.object_fit = src.object_fit;
+  else if (n == "object-position") dst.object_position = src.object_position;
   else if (n == "margin-top") { dst.margin_before = src.margin_before; dst.margin_top_auto = src.margin_top_auto; }
   else if (n == "margin-right") { dst.margin_right = src.margin_right; dst.margin_right_auto = src.margin_right_auto; }
   else if (n == "margin-bottom") { dst.margin_after = src.margin_after; dst.margin_bottom_auto = src.margin_bottom_auto; }
@@ -460,7 +462,7 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
   static const char* const kAll[] = {
       "display", "visibility", "opacity", "color", "background-color", "background-image", "background-position",
       "background-size", "background-repeat", "width", "height", "min-width", "min-height",
-      "max-width", "max-height", "box-sizing", "aspect-ratio", "margin-top", "margin-right", "margin-bottom",
+      "max-width", "max-height", "box-sizing", "aspect-ratio", "object-fit", "object-position", "margin-top", "margin-right", "margin-bottom",
       "margin-left", "padding-top", "padding-right", "padding-bottom", "padding-left", "border-top-width",
       "border-top-style", "border-top-color", "border-right-width", "border-right-style", "border-right-color",
       "border-bottom-width", "border-bottom-style", "border-bottom-color", "border-left-width", "border-left-style",

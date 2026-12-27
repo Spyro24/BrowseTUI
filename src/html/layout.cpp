@@ -843,6 +843,15 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(static_cast<uint64_t>(s.box_sizing));
   add_i(s.aspect_w);
   add_i(s.aspect_h);
+  add(static_cast<uint64_t>(s.object_fit));
+  auto add_pos_axis = [&](const ObjectPositionAxis& a) {
+    add_i(static_cast<int>(std::lround(a.anchor * 1000000.0)));
+    add(a.has_offset ? 1u : 0u);
+    add(a.subtract ? 1u : 0u);
+    for (char ch : a.offset) add(static_cast<unsigned char>(ch));
+  };
+  add_pos_axis(s.object_position.x);
+  add_pos_axis(s.object_position.y);
   auto add_border = [&](const BorderSide& b) {
     add_i(b.width);
     add_i(static_cast<int>(b.style));
@@ -4712,14 +4721,103 @@ class Engine {
   void render_image_art(const image::Image& img, const ComputedStyle& st, int disp_w = 0, int disp_h = 0,
                         bool allow_inline = false) {
     const Flow f = cur_flow_;
+    if (img.width <= 0 || img.height <= 0) return;
+    const int cell_w = std::max(1, cell_px_.w > 0 ? cell_px_.w : 8);
+    const int cell_h = std::max(1, cell_px_.h > 0 ? cell_px_.h : 18);
+    const double iw = static_cast<double>(img.width);
+    const double ih = static_cast<double>(img.height);
+    const double box_w = disp_w > 0 ? static_cast<double>(disp_w) : iw;
+    const double box_h = disp_h > 0 ? static_cast<double>(disp_h) : ih;
+    double content_w = box_w;
+    double content_h = box_h;
+    switch (st.object_fit) {
+      case ObjectFit::Fill:
+        break;
+      case ObjectFit::Contain: {
+        const double s = std::min(box_w / iw, box_h / ih);
+        content_w = iw * s;
+        content_h = ih * s;
+        break;
+      }
+      case ObjectFit::Cover: {
+        const double s = std::max(box_w / iw, box_h / ih);
+        content_w = iw * s;
+        content_h = ih * s;
+        break;
+      }
+      case ObjectFit::None:
+        content_w = iw;
+        content_h = ih;
+        break;
+      case ObjectFit::ScaleDown: {
+        const double s = std::min(1.0, std::min(box_w / iw, box_h / ih));
+        content_w = iw * s;
+        content_h = ih * s;
+        break;
+      }
+    }
+    if (!(content_w > 0.0) || !(content_h > 0.0)) return;
+    // object-position: align the content box inside the object box, then add
+    // any length/percentage offset (percentages resolve against the box size).
+    const double em_px = st.font_size_px > 0 ? static_cast<double>(st.font_size_px) : 16.0;
+    const int vw_px = width_ * 8;
+    const int vh_px = viewport_rows_ * 16;
+    auto axis_offset = [&](const ObjectPositionAxis& ax, double box_px) {
+      double v = 0.0;
+      if (ax.has_offset && !ax.offset.empty()) {
+        if (const auto px = detail::eval_length_px(ax.offset, em_px, box_px, vw_px, vh_px)) v = *px;
+      }
+      if (ax.subtract) v = -v;
+      return v;
+    };
+    const double off_x_px =
+        st.object_position.x.anchor * (box_w - content_w) + axis_offset(st.object_position.x, box_w);
+    const double off_y_px =
+        st.object_position.y.anchor * (box_h - content_h) + axis_offset(st.object_position.y, box_h);
+    auto cell_count = [](double px, int cell) {
+      return std::max(1, static_cast<int>(std::ceil(px / static_cast<double>(cell))));
+    };
+    const int raw_box_cols = cell_count(box_w, cell_w);
+    const int raw_box_rows = cell_count(box_h, cell_h);
+    const int avail = std::max(1, f.avail);
+    const double fit_scale = std::min(1.0, static_cast<double>(avail) / static_cast<double>(raw_box_cols));
+    int box_cols = std::max(1, static_cast<int>(std::lround(static_cast<double>(raw_box_cols) * fit_scale)));
+    if (box_cols > avail) box_cols = avail;
+    const int box_rows = std::max(1, static_cast<int>(std::lround(static_cast<double>(raw_box_rows) * fit_scale)));
+    const int raw_content_cols = cell_count(content_w, cell_w);
+    const int raw_content_rows = cell_count(content_h, cell_h);
+    const int content_cols =
+        std::max(1, static_cast<int>(std::lround(static_cast<double>(raw_content_cols) * fit_scale)));
+    const int content_rows =
+        std::max(1, static_cast<int>(std::lround(static_cast<double>(raw_content_rows) * fit_scale)));
+    auto cell_offset = [](double cells) {
+      if (!std::isfinite(cells)) return 0;
+      return static_cast<int>(std::clamp(std::llround(cells), -1000000LL, 1000000LL));
+    };
+    const int off_x = cell_offset(off_x_px * fit_scale / static_cast<double>(cell_w));
+    const int off_y = cell_offset(off_y_px * fit_scale / static_cast<double>(cell_h));
     image::ArtSpec spec;
-    spec.max_cols = std::max(1, f.avail);
-    spec.cell_w = cell_px_.w;
-    spec.cell_h = cell_px_.h;
-    spec.disp_w = disp_w;
-    spec.disp_h = disp_h;
-    const image::Art art = image::render_ascii(img, spec);
-    if (art.empty()) return;
+    spec.max_cols = content_cols;
+    spec.cell_w = cell_w;
+    spec.cell_h = cell_h;
+    spec.disp_w = content_cols * cell_w;
+    spec.disp_h = content_rows * cell_h;
+    const image::Art content = image::render_ascii(img, spec);
+    if (content.empty()) return;
+    image::Art art;
+    art.cols = box_cols;
+    art.rows = box_rows;
+    art.cells.assign(static_cast<size_t>(box_cols) * static_cast<size_t>(box_rows), image::ArtCell{});
+    for (int y = 0; y < content.rows; ++y) {
+      const int ty = off_y + y;
+      if (ty < 0 || ty >= box_rows) continue;
+      for (int x = 0; x < content.cols; ++x) {
+        const int tx = off_x + x;
+        if (tx < 0 || tx >= box_cols) continue;
+        art.cells[static_cast<size_t>(ty) * static_cast<size_t>(box_cols) + static_cast<size_t>(tx)] =
+            content.at(x, y);
+      }
+    }
     const term::Style base = run_style(st);
     if (allow_inline && art.rows == 1) {
       // A one-line image (small icons, badges) stays in the inline flow so

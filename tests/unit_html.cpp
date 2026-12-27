@@ -3575,6 +3575,259 @@ void test_layout_remote_images() {
   }
 }
 
+void test_css_object_fit_position() {
+  // Parsing and style copying of object-fit / object-position.
+  {
+    const PageContent pc = parse_page("<!doctype html><div>x</div>", "text/html");
+    const Node* el = find_first(pc.doc.root.get(), "div");
+    CHECK(el != nullptr);
+    auto styled = [&](const std::string& css) {
+      ComputedStyle st = root_style();
+      StyleSheet sheet;
+      sheet.add_css(css);
+      if (el != nullptr) sheet.apply(*el, st);
+      return st;
+    };
+    auto fit_of = [&](const std::string& value) {
+      return styled("div { object-fit: " + value + "; }").object_fit;
+    };
+    CHECK(fit_of("fill") == ObjectFit::Fill);
+    CHECK(fit_of("contain") == ObjectFit::Contain);
+    CHECK(fit_of("cover") == ObjectFit::Cover);
+    CHECK(fit_of("none") == ObjectFit::None);
+    CHECK(fit_of("scale-down") == ObjectFit::ScaleDown);
+    CHECK(styled("div { object-fit: cover; object-fit: bogus; }").object_fit == ObjectFit::Cover);
+    CHECK(fit_of("contain fill") == ObjectFit::Fill);
+
+    const ComputedStyle def = styled("div { color: red; }");
+    CHECK(def.object_fit == ObjectFit::Fill);
+    CHECK(def.object_position.x.anchor == 0.5 && def.object_position.y.anchor == 0.5);
+    CHECK(!def.object_position.x.has_offset && !def.object_position.y.has_offset);
+
+    struct PosCase {
+      const char* css;
+      double xa, ya;
+    };
+    const PosCase pos_cases[] = {
+        {"left top", 0.0, 0.0},       {"top left", 0.0, 0.0},
+        {"right bottom", 1.0, 1.0},   {"center", 0.5, 0.5},
+        {"center left", 0.0, 0.5},    {"top center", 0.5, 0.0},
+        {"25% 75%", 0.25, 0.75},      {"50%", 0.5, 0.5},
+        {"10px 20px", 0.0, 0.0},      {"left 15px", 0.0, 0.0},
+        {"10px top", 0.0, 0.0},       {"center 10px", 0.5, 0.0},
+        {"10px center", 0.0, 0.5},
+    };
+    for (const PosCase& c : pos_cases) {
+      const ComputedStyle st = styled(std::string("div { object-position: ") + c.css + "; }");
+      CHECK(st.object_position.x.anchor == c.xa && st.object_position.y.anchor == c.ya);
+    }
+    {
+      const ComputedStyle st = styled("div { object-position: 25% 75%; }");
+      CHECK(!st.object_position.x.has_offset && !st.object_position.y.has_offset);
+    }
+    {
+      const ComputedStyle st = styled("div { object-position: 10px 20px; }");
+      CHECK(st.object_position.x.anchor == 0.0 && st.object_position.x.has_offset &&
+            st.object_position.x.offset == "10px" && !st.object_position.x.subtract);
+      CHECK(st.object_position.y.anchor == 0.0 && st.object_position.y.has_offset &&
+            st.object_position.y.offset == "20px" && !st.object_position.y.subtract);
+    }
+    {
+      const ComputedStyle st = styled("div { object-position: left 15px; }");
+      CHECK(st.object_position.x.anchor == 0.0 && !st.object_position.x.has_offset);
+      CHECK(st.object_position.y.anchor == 0.0 && st.object_position.y.has_offset &&
+            st.object_position.y.offset == "15px");
+    }
+    {
+      const ComputedStyle st = styled("div { object-position: 10px top; }");
+      CHECK(st.object_position.x.anchor == 0.0 && st.object_position.x.has_offset &&
+            st.object_position.x.offset == "10px");
+      CHECK(st.object_position.y.anchor == 0.0 && !st.object_position.y.has_offset);
+    }
+    {
+      const ComputedStyle st = styled("div { object-position: right 10px bottom 20%; }");
+      CHECK(st.object_position.x.anchor == 1.0 && st.object_position.x.has_offset &&
+            st.object_position.x.offset == "10px" && st.object_position.x.subtract);
+      CHECK(st.object_position.y.anchor == 1.0 && st.object_position.y.has_offset &&
+            st.object_position.y.offset == "20%" && st.object_position.y.subtract);
+    }
+    {
+      const ComputedStyle st = styled("div { object-position: bottom 20px right 10px; }");
+      CHECK(st.object_position.x.anchor == 1.0 && st.object_position.x.offset == "10px");
+      CHECK(st.object_position.y.anchor == 1.0 && st.object_position.y.offset == "20px");
+    }
+    // Three-value syntax belongs to background-position only; two-value
+    // keyword/length combinations cannot be reordered.
+    for (const char* bad : {"left 10px top", "top 10px", "10px left", "left right", "left 10px right 20px",
+                            "center 10px top 20px", "bogus"}) {
+      const ComputedStyle st = styled(std::string("div { object-position: right bottom; object-position: ") + bad + "; }");
+      CHECK(st.object_position.x.anchor == 1.0 && st.object_position.y.anchor == 1.0);
+    }
+  }
+  {
+    // CSS-wide keywords and 'all' copy/reset the new fields.
+    const PageContent pc = parse_page(
+        "<!doctype html><div class=\"parent\"><span class=\"child\">x</span></div>", "text/html");
+    const Node* outer = find_first(pc.doc.root.get(), "div");
+    const Node* inner = outer != nullptr ? find_in(outer, "span") : nullptr;
+    CHECK(outer != nullptr && inner != nullptr);
+    if (outer != nullptr && inner != nullptr) {
+      StyleSheet sheet;
+      sheet.add_css(".parent { object-fit: cover; object-position: right 10px bottom 20px; }"
+                    ".parent .child { object-fit: inherit; object-position: inherit; }"
+                    ".parent .child.init { all: initial; }");
+      ComputedStyle parent = root_style();
+      sheet.apply_cascade(*outer, parent, CascadeContext{});
+      ComputedStyle child = root_style();
+      CascadeContext ctx;
+      ctx.parent = &parent;
+      sheet.apply_cascade(*inner, child, ctx);
+      CHECK(child.object_fit == ObjectFit::Cover);
+      CHECK(child.object_position.x.anchor == 1.0 && child.object_position.x.offset == "10px");
+      CHECK(child.object_position.y.anchor == 1.0 && child.object_position.y.offset == "20px");
+
+      StyleSheet init_sheet;
+      init_sheet.add_css(".parent .child { all: initial; }");
+      ComputedStyle init = root_style();
+      init_sheet.apply_cascade(*inner, init, ctx);
+      CHECK(init.object_fit == ObjectFit::Fill);
+      CHECK(init.object_position.x.anchor == 0.5 && init.object_position.y.anchor == 0.5 &&
+            !init.object_position.x.has_offset && !init.object_position.y.has_offset);
+      StyleSheet inherit_sheet;
+      inherit_sheet.add_css(".parent .child { all: inherit; }");
+      ComputedStyle inherit_all = root_style();
+      inherit_sheet.apply_cascade(*inner, inherit_all, ctx);
+      CHECK(inherit_all.object_fit == ObjectFit::Cover);
+      CHECK(inherit_all.object_position.x.offset == "10px" &&
+            inherit_all.object_position.y.offset == "20px");
+    }
+  }
+
+  // Layout rendering: the 4x2 PNG has two red columns then two blue columns.
+  // With 1x2 pixel cells, box dimensions in CSS pixels map directly to cells.
+  auto layout_img = [&](const std::string& css, int attr_w, int attr_h, int width = 20) {
+    PageState ps;
+    const std::string html = "<!doctype html><head><style>img { display: block; " + css +
+                             " }</style></head><body><img src=\"data:image/png;base64," +
+                             std::string(kPng4x2B64) + "\" width=\"" + std::to_string(attr_w) +
+                             "\" height=\"" + std::to_string(attr_h) + "\"></body>";
+    const PageContent pc = parse_page(html, "text/html; charset=utf-8");
+    return layout_document(pc.doc, ps, "http://example.com/", width, nullptr, ImageCellPixels{1, 2});
+  };
+  using CellGrid = std::vector<std::vector<std::pair<int, int>>>;
+  auto grid_of = [](const RenderedPage& rp) {
+    CellGrid grid;
+    for (const PageLine& line : rp.lines) {
+      std::vector<std::pair<int, int>> row;
+      for (const PageRun& run : line.runs) {
+        size_t i = 0;
+        while (i < run.text.size()) {
+          (void)btui::term::next_cp(run.text, i);
+          row.emplace_back(run.style.fg.v, run.style.bg.v);
+        }
+      }
+      grid.push_back(std::move(row));
+    }
+    return grid;
+  };
+  const int red = xterm_rgb(255, 0, 0);
+  const int blue = xterm_rgb(0, 0, 255);
+  auto solid = [](int c) { return std::make_pair(c, c); };
+  auto blank = []() { return std::make_pair(-1, -1); };
+  auto row_matches = [](const std::vector<std::pair<int, int>>& row,
+                        const std::vector<std::pair<int, int>>& expected) {
+    return row == expected;
+  };
+  {
+    // fill stretches the image to the whole object box.
+    const CellGrid fill = grid_of(layout_img("object-fit: fill;", 8, 4));
+    CHECK(fill.size() == 2);
+    const std::vector<std::pair<int, int>> expected = {solid(red), solid(red), solid(red), solid(red),
+                                                       solid(blue), solid(blue), solid(blue), solid(blue)};
+    CHECK(fill.size() == 2 && row_matches(fill[0], expected) && row_matches(fill[1], expected));
+
+    // contain letterboxes: 4x2 px content centred in a 4x8 px box (4x4 cells).
+    const CellGrid contain = grid_of(layout_img("object-fit: contain;", 4, 8));
+    CHECK(contain.size() == 4);
+    if (contain.size() == 4) {
+      const std::vector<std::pair<int, int>> art = {solid(red), solid(red), solid(blue), solid(blue)};
+      const std::vector<std::pair<int, int>> empty(4, blank());
+      CHECK(row_matches(contain[0], empty));
+      CHECK(row_matches(contain[1], empty));
+      CHECK(row_matches(contain[2], art));
+      CHECK(row_matches(contain[3], empty));
+    }
+    // object-position: top / bottom moves the contained content vertically.
+    const CellGrid top = grid_of(layout_img("object-fit: contain; object-position: top;", 4, 8));
+    const CellGrid bottom = grid_of(layout_img("object-fit: contain; object-position: bottom;", 4, 8));
+    CHECK(top.size() == 4 && bottom.size() == 4);
+    if (top.size() == 4 && bottom.size() == 4) {
+      const std::vector<std::pair<int, int>> art = {solid(red), solid(red), solid(blue), solid(blue)};
+      const std::vector<std::pair<int, int>> empty(4, blank());
+      CHECK(row_matches(top[0], art) && row_matches(top[3], empty));
+      CHECK(row_matches(bottom[0], empty) && row_matches(bottom[3], art));
+    }
+  }
+  {
+    // Horizontal object-position in an 8x1-cell box containing 4x1 cells.
+    auto concat = [&](std::initializer_list<std::pair<int, int>> cells) {
+      return std::vector<std::pair<int, int>>(cells);
+    };
+    const CellGrid left = grid_of(layout_img("object-fit: contain; object-position: left;", 8, 2));
+    const CellGrid center = grid_of(layout_img("object-fit: contain; object-position: center;", 8, 2));
+    const CellGrid right = grid_of(layout_img("object-fit: contain; object-position: right;", 8, 2));
+    const CellGrid offset = grid_of(layout_img("object-fit: contain; object-position: 2px center;", 8, 2));
+    const CellGrid pct = grid_of(layout_img("object-fit: contain; object-position: 25% 50%;", 8, 2));
+    const CellGrid edge_pct =
+        grid_of(layout_img("object-fit: contain; object-position: right 25% top 0px;", 8, 2));
+    auto expect_row = [&](const CellGrid& g, const std::vector<std::pair<int, int>>& expected) {
+      return g.size() == 1 && row_matches(g[0], expected);
+    };
+    CHECK(expect_row(left, concat({solid(red), solid(red), solid(blue), solid(blue), blank(), blank(), blank(), blank()})));
+    CHECK(expect_row(center, concat({blank(), blank(), solid(red), solid(red), solid(blue), solid(blue), blank(), blank()})));
+    CHECK(expect_row(right, concat({blank(), blank(), blank(), blank(), solid(red), solid(red), solid(blue), solid(blue)})));
+    CHECK(expect_row(offset, concat({blank(), blank(), solid(red), solid(red), solid(blue), solid(blue), blank(), blank()})));
+    // 25% of (box - content) = 1 cell.
+    CHECK(expect_row(pct, concat({blank(), solid(red), solid(red), solid(blue), solid(blue), blank(), blank(), blank()})));
+    // right 25% offset from the right edge = 2 cells (25% of the 8px box).
+    CHECK(expect_row(edge_pct, concat({blank(), blank(), solid(red), solid(red), solid(blue), solid(blue), blank(), blank()})));
+  }
+  {
+    // cover scales to fill the box and crops overflow according to object-position.
+    const std::vector<std::pair<int, int>> rb = {solid(red), solid(blue)};
+    const std::vector<std::pair<int, int>> rr2 = {solid(red), solid(red)};
+    const std::vector<std::pair<int, int>> bb2 = {solid(blue), solid(blue)};
+    const CellGrid center = grid_of(layout_img("object-fit: cover;", 2, 2));
+    const CellGrid left = grid_of(layout_img("object-fit: cover; object-position: left;", 2, 2));
+    const CellGrid right = grid_of(layout_img("object-fit: cover; object-position: right;", 2, 2));
+    CHECK(center.size() == 1 && row_matches(center[0], rb));
+    CHECK(left.size() == 1 && row_matches(left[0], rr2));
+    CHECK(right.size() == 1 && row_matches(right[0], bb2));
+
+    // none uses intrinsic size (4x1 cells) in a 2x2-cell box, cropping right.
+    const CellGrid none_lb = grid_of(layout_img("object-fit: none; object-position: left bottom;", 2, 4));
+    const CellGrid none_rb = grid_of(layout_img("object-fit: none; object-position: right bottom;", 2, 4));
+    CHECK(none_lb.size() == 2 && none_rb.size() == 2);
+    if (none_lb.size() == 2 && none_rb.size() == 2) {
+      CHECK(row_matches(none_lb[0], std::vector<std::pair<int, int>>{blank(), blank()}));
+      CHECK(row_matches(none_lb[1], rr2));
+      CHECK(row_matches(none_rb[0], std::vector<std::pair<int, int>>{blank(), blank()}));
+      CHECK(row_matches(none_rb[1], bb2));
+    }
+
+    // scale-down never scales up: box 8x2 cells, intrinsic 4x1, top-left.
+    const CellGrid sd = grid_of(layout_img("object-fit: scale-down; object-position: left top;", 8, 4));
+    const CellGrid fill = grid_of(layout_img("object-fit: fill; object-position: left top;", 8, 4));
+    CHECK(sd.size() == 2 && fill.size() == 2);
+    if (sd.size() == 2 && fill.size() == 2) {
+      CHECK(row_matches(sd[0], std::vector<std::pair<int, int>>{solid(red), solid(red), solid(blue), solid(blue), blank(), blank(), blank(), blank()}));
+      CHECK(row_matches(sd[1], std::vector<std::pair<int, int>>(8, blank())));
+      CHECK(row_matches(fill[0], std::vector<std::pair<int, int>>{solid(red), solid(red), solid(red), solid(red), solid(blue), solid(blue), solid(blue), solid(blue)}));
+      CHECK(row_matches(fill[1], std::vector<std::pair<int, int>>{solid(red), solid(red), solid(red), solid(red), solid(blue), solid(blue), solid(blue), solid(blue)}));
+    }
+  }
+}
+
 void test_layout_png_img() {
   PageState st;
   {
@@ -6225,6 +6478,7 @@ int main() {
   test_layout_html_legacy();
   test_layout_png_img();
   test_layout_remote_images();
+  test_css_object_fit_position();
   test_fuzz();
   test_css_selectors_advanced();
   test_css_layout_flex_grid();

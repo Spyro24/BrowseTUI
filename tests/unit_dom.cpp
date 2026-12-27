@@ -421,6 +421,19 @@ int main() {
       CHECK(it->second.initial_value.has_value() && *it->second.initial_value == "red");
     }
   }
+  {
+    // getComputedStyle exposes object-fit and object-position for replaced elements.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "#pic { object-fit: contain; object-position: right 10px bottom 20px; }"
+        "</style></head><body><img id='pic'><script>"
+        "var e=document.getElementById('pic'), c=getComputedStyle(e);"
+        "e.setAttribute('data-obj', c.objectFit+'|'+c.objectPosition+'|'+c.getPropertyValue('object-fit')+'|'+c.getPropertyValue('object-position'));"
+        "</script></body></html>", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "pic");
+    const std::string* v = el ? el->attr("data-obj") : nullptr;
+    CHECK(v && *v == "contain|right 10px bottom 20px|contain|right 10px bottom 20px");
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

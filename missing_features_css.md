@@ -77,7 +77,7 @@ Missing or not honoured:
 - `outline`: drawn as a box; `outline-style` variants are not rendered differently and `outline-offset` has limited effect; `outline-color: auto`/invert not modelled.
 - `opacity`: boolean dim below 0.5 and invisible at 0; no per-cell alpha blending/compositing.
 - `z-index` orders overlay layers (positioned/float boxes) within their BFC, but there are no full stacking contexts, nested-context paint order, or `isolation` interaction.
-- `object-fit`, `object-position` ignored for replaced elements.
+- `object-fit` and `object-position` apply to `<img>` and `<video>` poster character art; inline SVG and other replaced elements do not use them yet.
 - `aspect-ratio` supported for basic boxes but not as a general replaced-element constraint.
 - `overflow: scroll`/`auto` behave like clipped boxes; no scrollable boxes, scrollbars, `overflow-clip-margin`, or overscroll behaviour.
 - `display`: table-column / table-column-group not represented; `ruby`* display values collapse to inline; `math` maps to inline-block.
