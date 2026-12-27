@@ -61,7 +61,7 @@ Missing or not honoured:
 - `calc()` percentages are resolved eagerly against one base and cannot stay unresolved for layout-dependent resolution; `fr` is only allowed in grid track lists.
 - `attr()` in CSS values (with type/fallback) missing; `env()` (safe-area insets etc.) missing.
 - Functions missing: `image-set()`, `cross-fade()`, `element()`, `paint()`, `src()`, `url()` inside `content`, `target-counter()`, `target-counters()`, `leader()`, `string()`, `symbols()`.
-- Colours: named/hex/`rgb`/`hsl`/`hwb`/`lab`/`lch`/`oklab`/`oklch`/`color()`/`color-mix()`/`light-dark()`/`currentColor` and some system colours work; missing relative colour syntax (`rgb(from ...)`, `oklch(from ...)`), `contrast-color()`, `device-cmyk()`, full system colour keywords, and `color-mix()` with non-sRGB interpolation spaces (`in oklch`, hue interpolation methods).
+- Colours: named/hex/`rgb`/`hsl`/`hwb`/`lab`/`lch`/`oklab`/`oklch`/`color()`/`color-mix()`/`light-dark()`/`currentColor`, basic relative rgb/hsl/hwb syntax, `contrast-color()`, approximate `device-cmyk()`, and legacy/system colour names resolve. `color-mix()` supports sRGB and sRGB-linear; perceptual interpolation spaces, full relative channel math, and hue interpolation methods remain incomplete.
 - Gradients (`linear-gradient()`, `radial-gradient()`, `conic-gradient()`, repeating variants) are parsed only as an average solid colour in colour contexts and are not painted as backgrounds or masks; `repeating-conic-gradient()` is missing.
 - `light-dark()` always takes the first branch rather than following the colour scheme outside media contexts.
 

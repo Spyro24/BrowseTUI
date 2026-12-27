@@ -308,6 +308,14 @@ static bool lookup_named(std::string_view lo, double& r, double& g, double& b) {
       {"fieldtext", -1},    {"highlight", 0xffff00}, {"highlighttext", 0x000000}, {"graytext", 0x808080},
       {"mark", 0xffff00},   {"marktext", 0x000000}, {"selecteditem", 0xffff00}, {"selecteditemtext", 0x000000},
       {"buttonborder", 0x808080}, {"accentcolor", 0x0066cc}, {"activetext", 0xee0000},
+      {"accentcolortext", 0xffffff}, {"activeborder", 0x808080}, {"activecaption", 0x000080},
+      {"appworkspace", 0x808080}, {"background", 0x000000}, {"buttonhighlight", 0xffffff},
+      {"buttonshadow", 0x404040}, {"captiontext", -1}, {"inactiveborder", 0x808080},
+      {"inactivecaption", 0x808080}, {"inactivecaptiontext", 0xffffff}, {"infobackground", 0xffffe1},
+      {"infotext", 0x000000}, {"menu", -2}, {"menutext", -1}, {"scrollbar", 0xc0c0c0},
+      {"threeddarkshadow", 0x404040}, {"threedface", 0xc0c0c0}, {"threedhighlight", 0xffffff},
+      {"threedlightshadow", 0xe0e0e0}, {"threedshadow", 0x808080}, {"window", -2},
+      {"windowframe", 0x404040}, {"windowtext", -1},
   };
   for (const Sys& s : kSys) {
     if (lo == s.name) {
@@ -564,6 +572,29 @@ static bool gradient_avg_color(std::string_view inner, double& r, double& g, dou
 }
 
 static bool color_function(std::string_view name, std::string_view inner, double& r, double& g, double& b, double& a) {
+  if (name == "contrast-color") {
+    const auto parts = split_top_level(inner, ',');
+    if (parts.empty() || !parse_color_rgb(parts[0], r, g, b, a)) return false;
+    if (r < 0) { r = g = b = 0; }
+    auto lin = [](double x) { x /= 255.0; return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4); };
+    const double lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    r = g = b = lum > 0.179 ? 0.0 : 255.0; a = 1.0; return true;
+  }
+  if (name == "device-cmyk") {
+    std::vector<std::string_view> cc; std::string_view al;
+    if (!split_color_args(inner, cc, al)) return false;
+    if (cc.size() == 3 && !al.empty()) cc.push_back(al);
+    if (cc.size() != 4) return false;
+    al = {};
+    double c = 0, m = 0, y = 0, k = 0;
+    if (!parse_pct_or_num(cc[0], 1, c) || !parse_pct_or_num(cc[1], 1, m) || !parse_pct_or_num(cc[2], 1, y) || !parse_pct_or_num(cc[3], 1, k)) return false;
+    if (c > 1) c /= 100;
+    if (m > 1) m /= 100;
+    if (y > 1) y /= 100;
+    if (k > 1) k /= 100;
+    r = 255 * (1 - std::clamp(c + k, 0.0, 1.0)); g = 255 * (1 - std::clamp(m + k, 0.0, 1.0)); b = 255 * (1 - std::clamp(y + k, 0.0, 1.0));
+    a = 1; if (!al.empty() && !parse_alpha(al, a)) return false; return true;
+  }
   if (name == "light-dark") {
     const auto parts = split_top_level(inner, ',');
     if (parts.size() < 2) return false;
@@ -572,6 +603,9 @@ static bool color_function(std::string_view name, std::string_view inner, double
   if (name == "color-mix") {
     const auto parts = split_top_level(inner, ',');
     if (parts.size() < 3) return false;
+    std::string space = "srgb";
+    const auto head = split_top_level_ws(parts[0]);
+    if (head.size() >= 2 && ieq(head[0], "in")) space = lower_str(head[1]);
     auto parse_part = [](std::string_view p, double& cr, double& cg, double& cb, double& ca, double& weight, bool& has_w) {
       const auto toks = split_top_level_ws(p);
       has_w = false;
@@ -599,9 +633,11 @@ static bool color_function(std::string_view name, std::string_view inner, double
     if (sum <= 0) return false;
     w1 /= sum;
     w2 /= sum;
-    r = r1 * w1 + r2 * w2;
-    g = g1 * w1 + g2 * w2;
-    b = b1 * w1 + b2 * w2;
+    if (space == "srgb-linear") {
+      auto dec = [](double x) { x /= 255.0; return x <= .04045 ? x / 12.92 : std::pow((x + .055) / 1.055, 2.4); };
+      auto enc = [](double x) { return (x <= .0031308 ? 12.92*x : 1.055*std::pow(x, 1/2.4)-.055) * 255; };
+      r = enc(dec(r1)*w1 + dec(r2)*w2); g = enc(dec(g1)*w1 + dec(g2)*w2); b = enc(dec(b1)*w1 + dec(b2)*w2);
+    } else { r = r1 * w1 + r2 * w2; g = g1 * w1 + g2 * w2; b = b1 * w1 + b2 * w2; }
     a = a1 * w1 + a2 * w2;
     clamp_rgb(r, g, b);
     return true;
@@ -609,6 +645,40 @@ static bool color_function(std::string_view name, std::string_view inner, double
   if (name == "linear-gradient" || name == "radial-gradient" || name == "conic-gradient" ||
       name == "repeating-linear-gradient" || name == "repeating-radial-gradient") {
     return gradient_avg_color(inner, r, g, b, a);
+  }
+  if (inner.size() > 5 && lower_str(inner.substr(0, 5)) == "from ") {
+    size_t split = inner.find_first_of(" \t", 5);
+    if (split == std::string_view::npos) return false;
+    double or_ = 0, og = 0, ob = 0, oa = 1;
+    if (!parse_color_rgb(trim_sv(inner.substr(5, split - 5)), or_, og, ob, oa)) return false;
+    const std::string_view tail = trim_sv(inner.substr(split));
+    std::vector<std::string_view> ch; std::string_view av;
+    if (!split_color_args(tail, ch, av) || ch.size() != 3) return false;
+    if (!av.empty()) { if (av == "a") a = oa; else if (!parse_alpha(av, a)) return false; } else a = oa;
+    if (name == "rgb" || name == "rgba") {
+      double vals[3] = {or_, og, ob};
+      for (size_t j = 0; j < 3; ++j) {
+        std::string_view v = ch[j];
+        if (v == "r") vals[j] = or_; else if (v == "g") vals[j] = og; else if (v == "b") vals[j] = ob;
+        else if (!parse_pct_or_num(v, 255.0, vals[j])) return false;
+      }
+      r = vals[0]; g = vals[1]; b = vals[2]; clamp_rgb(r, g, b); return true;
+    }
+    if (name == "hsl" || name == "hsla" || name == "hwb") {
+      double oh = 0, os = 0, ol = 0;
+      // Convert origin to HSL; channel references use source-space values.
+      double mx = std::max({or_, og, ob}) / 255.0, mn = std::min({or_, og, ob}) / 255.0, d = mx - mn;
+      ol = (mx + mn) / 2.0;
+      if (d != 0) { os = d / (1 - std::fabs(2 * ol - 1)); if (mx == or_ / 255.0) oh = 60 * std::fmod((og - ob) / 255.0 / d, 6.0); else if (mx == og / 255.0) oh = 60 * ((ob - or_) / 255.0 / d + 2); else oh = 60 * ((or_ - og) / 255.0 / d + 4); }
+      double vals[3] = {oh, os * 100, ol * 100};
+      for (size_t j = 0; j < 3; ++j) {
+        if (ch[j] == "h") vals[j] = oh; else if (ch[j] == "s") vals[j] = os * 100; else if (ch[j] == "l") vals[j] = ol * 100;
+        else if (!parse_pct_or_num(ch[j], j == 0 ? 360 : 100, vals[j])) return false;
+      }
+      if (name == "hwb") { hsl_to_rgb(vals[0], 1, .5, r, g, b); double w = vals[1] / 100, bk = vals[2] / 100; r = r * (1-w-bk) + w*255; g = g * (1-w-bk) + w*255; b = b * (1-w-bk) + w*255; }
+      else hsl_to_rgb(vals[0], vals[1] / 100, vals[2] / 100, r, g, b);
+      return true;
+    }
   }
   std::vector<std::string_view> comps;
   std::string_view alpha_sv;

@@ -3703,6 +3703,11 @@ void test_css_selectors_advanced() {
   CHECK(p_fg("p { color: rgb(calc(100 + 155), max(0, 0), min(255, 0)) }") == xterm_rgb(255, 0, 0));
   CHECK(p_fg("p { color: rgb(calc(255 - env(safe-area-inset-left)), 0, 0) }") == xterm_rgb(255, 0, 0));
   CHECK(p_fg("p { color: ButtonText }") == -1);
+  CHECK(p_fg("p { color: rgb(from red r g b) }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("p { color: hsl(from red h s l) }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("p { color: contrast-color(white) }") == xterm_rgb(0, 0, 0));
+  CHECK(p_fg("p { color: device-cmyk(0% 100% 100% 0%) }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("p { color: color-mix(in srgb-linear, red, blue) }") == xterm_rgb(188, 0, 188));
   CHECK(p_fg("p { color: rgb(calc(round(4.6) * 50), calc(pow(2, 2) * 25), calc(sqrt(25) * 51)) }") ==
         xterm_rgb(255, 100, 255));
   CHECK(p_fg("p { color: hsl(120 100% 25%) }") == rgb_to_xterm(0, 128, 0));
