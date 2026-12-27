@@ -6549,10 +6549,15 @@ class Engine {
     const int mr = std::max(0, st.margin_right);
     const int box_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
                       (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
+    LayoutScope positioned_copy;
     const LayoutScope* positioned = nullptr;
     if (!fixed) {
       for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-        if (it->positioned) { positioned = &*it; break; }
+        if (it->positioned) {
+          positioned_copy = *it;
+          positioned = &positioned_copy;
+          break;
+        }
       }
     }
     const int cb_w = fixed ? width_ : positioned != nullptr ? std::max(1, positioned->cb_w) : width_;
