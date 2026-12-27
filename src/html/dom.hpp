@@ -63,8 +63,19 @@ struct Node {
   Node* append_text(std::string_view s);
 };
 
+struct Document;
+std::unique_ptr<Document> clone_document(const Document& src);
+
 std::unique_ptr<Node> make_element(std::string name, Namespace ns = Namespace::Html);
 std::unique_ptr<Node> make_text(std::string text);
+
+// Sets/replaces an attribute by local name, or removes it.
+void set_attr(Node& node, std::string_view n, std::string value);
+void remove_attr(Node& node, std::string_view n);
+
+// Deep or shallow copy of a node (parent left null). Iterative so deeply
+// nested documents cannot overflow the stack.
+std::unique_ptr<Node> clone_node(const Node& src, bool deep);
 
 struct Document {
   std::unique_ptr<Node> root;  // always a Document node once parsed

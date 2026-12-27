@@ -1,0 +1,2214 @@
+#include "dom/scripting.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "dom/bootstrap_js.hpp"
+#include "html/parser.hpp"
+#include "html/style_internal.hpp"
+#include "js/js.hpp"
+#include "net/cors.hpp"
+#include "net/fetch.hpp"
+#include "net/http1.hpp"
+#include "net/url.hpp"
+
+namespace btui::dom {
+namespace {
+
+std::string lower_ascii(std::string_view s) {
+  std::string out(s);
+  for (char& c : out) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return out;
+}
+
+std::string upper_ascii(std::string_view s) {
+  std::string out(s);
+  for (char& c : out) {
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+  }
+  return out;
+}
+
+std::string trim_ws(std::string_view s) {
+  size_t a = 0;
+  size_t b = s.size();
+  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r' || s[a] == '\f')) ++a;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r' || s[b - 1] == '\f')) --b;
+  return std::string(s.substr(a, b - a));
+}
+
+bool is_space_char(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+std::vector<std::string> split_ws(std::string_view s) {
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i < s.size()) {
+    while (i < s.size() && is_space_char(s[i])) ++i;
+    const size_t start = i;
+    while (i < s.size() && !is_space_char(s[i])) ++i;
+    if (i > start) out.emplace_back(s.substr(start, i - start));
+  }
+  return out;
+}
+
+std::string escape_text(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else out.push_back(c);
+  }
+  return out;
+}
+
+std::string escape_attr(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if (c == '&') out += "&amp;";
+    else if (c == '"') out += "&quot;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else out.push_back(c);
+  }
+  return out;
+}
+
+bool is_void_element(const std::string& name) {
+  static const char* const kVoid[] = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                                      "link", "meta", "param", "source", "track", "wbr"};
+  for (const char* v : kVoid) {
+    if (name == v) return true;
+  }
+  return false;
+}
+
+bool is_raw_text_element(const std::string& name) {
+  return name == "script" || name == "style" || name == "xmp" || name == "iframe" ||
+         name == "noembed" || name == "noframes" || name == "plaintext" || name == "noscript";
+}
+
+void serialize_node(const html::Node& n, std::string& out) {
+  switch (n.type) {
+    case html::NodeType::Text:
+      out += escape_text(n.text);
+      return;
+    case html::NodeType::Comment:
+      out += "<!--";
+      out += n.text;
+      out += "-->";
+      return;
+    case html::NodeType::Doctype:
+      out += "<!DOCTYPE ";
+      out += n.name;
+      out += ">";
+      return;
+    case html::NodeType::Fragment:
+    case html::NodeType::Document:
+      for (const auto& c : n.children) {
+        if (c) serialize_node(*c, out);
+      }
+      return;
+    case html::NodeType::Element: {
+      out += '<';
+      out += n.name;
+      for (const auto& a : n.attrs) {
+        out += ' ';
+        out += a.name;
+        out += "=\"";
+        out += escape_attr(a.value);
+        out += '"';
+      }
+      out += '>';
+      if (is_void_element(n.name)) return;
+      if (is_raw_text_element(n.name)) {
+        for (const auto& c : n.children) {
+          if (c && c->type == html::NodeType::Text) out += c->text;
+        }
+        out += "</";
+        out += n.name;
+        out += '>';
+        return;
+      }
+      for (const auto& c : n.children) {
+        if (c) serialize_node(*c, out);
+      }
+      out += "</";
+      out += n.name;
+      out += '>';
+      return;
+    }
+  }
+}
+
+std::string serialize_children(const html::Node& n) {
+  std::string out;
+  for (const auto& c : n.children) {
+    if (c) serialize_node(*c, out);
+  }
+  return out;
+}
+
+std::string serialize_outer(const html::Node& n) {
+  std::string out;
+  serialize_node(n, out);
+  return out;
+}
+
+bool parse_port(std::string_view s, uint16_t& out) {
+  if (s.empty() || s.size() > 5) return false;
+  unsigned long v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    v = v * 10 + static_cast<unsigned long>(c - '0');
+  }
+  if (v > 65535) return false;
+  out = static_cast<uint16_t>(v);
+  return true;
+}
+
+html::Namespace ns_from_url(std::string_view ns) {
+  if (ns == "http://www.w3.org/2000/svg") return html::Namespace::Svg;
+  if (ns == "http://www.w3.org/1998/Math/MathML") return html::Namespace::MathMl;
+  return html::Namespace::Html;
+}
+
+}  // namespace
+
+struct ScriptSession::Impl {
+  struct AsyncJob {
+    std::mutex mu;
+    bool done = false;
+    net::FetchResponse response;
+    bool script_ok = false;
+    std::string script_body;
+    std::string script_error;
+  };
+  struct PendingRequest {
+    int id = 0;
+    std::shared_ptr<AsyncJob> job;
+    bool delivered = false;
+  };
+  struct Timer {
+    int id = 0;
+    std::chrono::steady_clock::time_point due;
+    int interval_ms = 0;
+    bool repeating = false;
+    bool cancelled = false;
+    bool has_func = false;
+    js::Value func;
+    std::string code;
+    std::vector<js::Value> args;
+  };
+  struct InlineHandler {
+    std::string source;
+    js::Value fn;
+  };
+
+  std::unique_ptr<html::Document> doc_;
+  std::string url_;
+  net::Url base_;
+  bool base_ok_ = false;
+
+  js::Runtime rt_;
+
+  std::unordered_map<const html::Node*, int> node_ids_;
+  std::vector<html::Node*> id_nodes_;
+  std::unordered_map<html::Node*, std::unique_ptr<html::Node>> detached_;
+  std::unordered_set<const html::Node*> executed_scripts_;
+  std::map<const html::Node*, std::shared_ptr<AsyncJob>> script_jobs_;
+  std::unordered_map<const html::Node*, std::unordered_map<std::string, InlineHandler>> inline_cache_;
+  std::vector<PendingRequest> requests_;
+  int next_request_id_ = 1;
+  std::map<int, std::shared_ptr<Timer>> timers_;
+  int next_timer_id_ = 1;
+  std::vector<Navigation> navs_;
+  std::vector<std::string> errors_;
+  uint64_t revision_ = 1;
+  std::string ready_state_ = "loading";
+  bool started_ = false;
+  bool events_fired_ = false;
+  std::chrono::steady_clock::time_point start_time_;
+  std::string cookie_;
+
+  Impl(const html::Document& source, std::string document_url)
+      : doc_(html::clone_document(source)), url_(std::move(document_url)) {
+    start_time_ = std::chrono::steady_clock::now();
+    if (!doc_) doc_ = std::make_unique<html::Document>();
+    if (!doc_->root) doc_->root = std::make_unique<html::Node>(html::NodeType::Document);
+    if (auto pu = net::parse_url(url_)) {
+      base_ = *pu;
+      base_ok_ = true;
+    }
+    id_nodes_.push_back(nullptr);
+    id_of(doc_->root.get());
+
+    rt_.define_global_function("__btui_host", 1,
+                               [this](const std::vector<js::Value>& args, js::Value& result,
+                                      std::string& err) { return host_call(args, result, err); },
+                               nullptr);
+    js::Value ignored;
+    std::string berr;
+    if (!rt_.eval(bootstrap_js(), "<btui-bootstrap>", ignored, berr)) {
+      errors_.push_back(berr);
+    }
+  }
+
+  // ------------------------------------------------------------ node ids
+  int id_of(const html::Node* n) {
+    if (n == nullptr) return 0;
+    auto it = node_ids_.find(n);
+    if (it != node_ids_.end()) return it->second;
+    const int id = static_cast<int>(id_nodes_.size());
+    id_nodes_.push_back(const_cast<html::Node*>(n));
+    node_ids_[n] = id;
+    return id;
+  }
+
+  html::Node* node_of(int id) {
+    if (id <= 0 || static_cast<size_t>(id) >= id_nodes_.size()) return nullptr;
+    return id_nodes_[static_cast<size_t>(id)];
+  }
+
+  // ---------------------------------------------------------- ownership
+  std::unique_ptr<html::Node> take_node(html::Node* n) {
+    if (n == nullptr) return nullptr;
+    if (n->parent != nullptr) {
+      html::Node* p = n->parent;
+      for (auto it = p->children.begin(); it != p->children.end(); ++it) {
+        if (it->get() == n) {
+          std::unique_ptr<html::Node> up = std::move(*it);
+          p->children.erase(it);
+          n->parent = nullptr;
+          return up;
+        }
+      }
+      return nullptr;
+    }
+    auto it = detached_.find(n);
+    if (it != detached_.end()) {
+      std::unique_ptr<html::Node> up = std::move(it->second);
+      detached_.erase(it);
+      n->parent = nullptr;
+      return up;
+    }
+    return nullptr;
+  }
+
+  void keep_detached(std::unique_ptr<html::Node> up) {
+    if (!up) return;
+    html::Node* raw = up.get();
+    up->parent = nullptr;
+    detached_[raw] = std::move(up);
+  }
+
+  void keep_subtree_scripts_handled(html::Node* root) {
+    if (root == nullptr) return;
+    std::vector<html::Node*> stack;
+    stack.push_back(root);
+    while (!stack.empty()) {
+      html::Node* cur = stack.back();
+      stack.pop_back();
+      if (cur->is_html("script")) executed_scripts_.insert(cur);
+      for (auto& c : cur->children) {
+        if (c) stack.push_back(c.get());
+      }
+    }
+  }
+
+  bool contains_node(const html::Node* ancestor, const html::Node* n) const {
+    for (const html::Node* cur = n; cur != nullptr; cur = cur->parent) {
+      if (cur == ancestor) return true;
+    }
+    return false;
+  }
+
+  bool is_connected(const html::Node* n) const {
+    return doc_ && doc_->root && contains_node(doc_->root.get(), n);
+  }
+
+  size_t index_in_parent(html::Node* parent, html::Node* child) const {
+    for (size_t i = 0; i < parent->children.size(); ++i) {
+      if (parent->children[i].get() == child) return i;
+    }
+    return parent->children.size();
+  }
+
+  // Inserts an owned node at index; DocumentFragments insert their children.
+  void insert_owned_at(html::Node* parent, std::unique_ptr<html::Node> up, size_t index) {
+    if (!up || !parent) return;
+    if (index > parent->children.size()) index = parent->children.size();
+    if (up->type == html::NodeType::Fragment) {
+      html::Node* frag_raw = up.get();
+      std::vector<std::unique_ptr<html::Node>> kids = std::move(up->children);
+      up->children.clear();
+      detached_[frag_raw] = std::move(up);
+      for (auto& k : kids) {
+        if (!k) continue;
+        k->parent = parent;
+        parent->children.insert(parent->children.begin() + static_cast<std::ptrdiff_t>(index), std::move(k));
+        ++index;
+      }
+      return;
+    }
+    up->parent = parent;
+    parent->children.insert(parent->children.begin() + static_cast<std::ptrdiff_t>(index), std::move(up));
+  }
+
+  bool move_into(html::Node* parent, html::Node* child, html::Node* ref, std::string& err) {
+    if (parent == nullptr || child == nullptr) {
+      err = "HierarchyRequestError: invalid node";
+      return false;
+    }
+    if (ref != nullptr && ref != child && ref->parent != parent) {
+      err = "NotFoundError: reference node is not a child";
+      return false;
+    }
+    if (child == parent || contains_node(child, parent)) {
+      err = "HierarchyRequestError: the new child is an ancestor of the parent";
+      return false;
+    }
+    if (child == ref) return true;
+    std::unique_ptr<html::Node> up = take_node(child);
+    if (!up) {
+      err = "HierarchyRequestError: node is not owned by the document";
+      return false;
+    }
+    size_t idx = parent->children.size();
+    if (ref != nullptr) idx = index_in_parent(parent, ref);
+    insert_owned_at(parent, std::move(up), idx);
+    ++revision_;
+    return true;
+  }
+
+  void detach_children_into_pool(html::Node* parent) {
+    if (parent == nullptr) return;
+    std::vector<std::unique_ptr<html::Node>> kids = std::move(parent->children);
+    parent->children.clear();
+    for (auto& k : kids) {
+      if (k) keep_detached(std::move(k));
+    }
+  }
+
+  html::Node* template_content_target(html::Node* n) {
+    if (n && n->is_html("template")) {
+      if (html::Node* c = n->content()) return c;
+    }
+    return n;
+  }
+
+  // ---------------------------------------------------------- parsing html
+  std::vector<std::unique_ptr<html::Node>> parse_fragment_nodes(std::string_view html,
+                                                                std::string_view context_tag,
+                                                                html::Namespace context_ns) {
+    html::ParseOptions opts;
+    opts.scripting = true;
+    html::ParseResult res = html::parse_fragment(std::string(html), context_tag, context_ns, opts);
+    std::vector<std::unique_ptr<html::Node>> out;
+    if (!res.doc.root) return out;
+    html::Node* container = nullptr;
+    for (auto& c : res.doc.root->children) {
+      if (c && c->is_element()) {
+        container = c.get();
+        break;
+      }
+    }
+    if (!container) return out;
+    out = std::move(container->children);
+    container->children.clear();
+    for (auto& k : out) {
+      if (k) k->parent = nullptr;
+    }
+    return out;
+  }
+
+  void replace_children_with(html::Node* target, std::vector<std::unique_ptr<html::Node>> nodes) {
+    detach_children_into_pool(target);
+    for (auto& up : nodes) {
+      if (!up) continue;
+      html::Node* raw = up.get();
+      if (raw->type == html::NodeType::Fragment) {
+        insert_owned_at(target, std::move(up), target->children.size());
+      } else {
+        raw->parent = target;
+        target->children.push_back(std::move(up));
+      }
+    }
+  }
+
+  // -------------------------------------------------------------- strings
+  bool value_to_string(const js::Value& v, std::string& out, std::string& err) {
+    out.clear();
+    if (v.is_string()) {
+      out = v.to_utf8();
+      return true;
+    }
+    if (v.is_number()) {
+      return rt_.to_string(v, out, err);
+    }
+    if (v.is_boolean()) {
+      out = v.boolean() ? "true" : "false";
+      return true;
+    }
+    if (v.is_null()) {
+      out = "null";
+      return true;
+    }
+    if (v.is_undefined()) {
+      out = "undefined";
+      return true;
+    }
+    return rt_.to_string(v, out, err);
+  }
+
+  bool arg_string(const std::vector<js::Value>& a, size_t i, std::string& out, std::string& err) {
+    if (i >= a.size() || a[i].is_undefined() || a[i].is_null()) {
+      out.clear();
+      return true;
+    }
+    return value_to_string(a[i], out, err);
+  }
+
+  bool arg_number(const std::vector<js::Value>& a, size_t i, double& out, std::string& err) {
+    out = 0.0;
+    if (i >= a.size() || a[i].is_undefined() || a[i].is_null()) return true;
+    if (a[i].is_number()) {
+      out = a[i].number();
+      return true;
+    }
+    if (a[i].is_boolean()) {
+      out = a[i].boolean() ? 1.0 : 0.0;
+      return true;
+    }
+    if (a[i].is_string()) {
+      return rt_.to_number(a[i], out, err);
+    }
+    return rt_.to_number(a[i], out, err);
+  }
+
+  bool arg_bool(const std::vector<js::Value>& a, size_t i, bool def) {
+    if (i >= a.size()) return def;
+    bool out = false;
+    if (!rt_.to_boolean(a[i], out)) return def;
+    return out;
+  }
+
+  html::Node* need_node(const std::vector<js::Value>& a, size_t i, std::string& err) {
+    double num = 0.0;
+    if (!arg_number(a, i, num, err)) return nullptr;
+    html::Node* n = node_of(static_cast<int>(num));
+    if (!n) err = "NotFoundError: no such node";
+    return n;
+  }
+
+  js::Value ids_value(const std::vector<int>& ids) {
+    std::vector<js::Value> vals;
+    vals.reserve(ids.size());
+    for (int id : ids) vals.push_back(js::Value::number(static_cast<double>(id)));
+    return rt_.make_array(std::move(vals));
+  }
+
+  js::Value strings_value(const std::vector<std::string>& strs) {
+    std::vector<js::Value> vals;
+    vals.reserve(strs.size());
+    for (const std::string& s : strs) vals.push_back(js::Value::string_utf8(s));
+    return rt_.make_array(std::move(vals));
+  }
+
+  // ------------------------------------------------------------ url helpers
+  std::string resolve_url_str(std::string_view input) {
+    auto pu = net::parse_url(input, base_ok_ ? &base_ : nullptr);
+    if (!pu) return {};
+    return pu->serialize();
+  }
+
+  // --------------------------------------------------------------- scripts
+  void execute_script(std::string_view source, const std::string& filename) {
+    if (source.empty()) return;
+    js::Value result;
+    std::string err;
+    if (!rt_.eval(source, filename, result, err)) {
+      errors_.push_back("[" + filename + "] " + err);
+    }
+  }
+
+  std::shared_ptr<AsyncJob> start_script_job(const std::string& resolved, bool cors_mode,
+                                             const std::string& url_for_fetch) {
+    auto job = std::make_shared<AsyncJob>();
+    net::Url base_copy = base_;
+    const bool base_ok = base_ok_;
+    std::thread([this, job, resolved, cors_mode, base_copy, base_ok]() {
+      (void)this;
+      if (cors_mode) {
+        net::FetchRequest req;
+        auto pu = net::parse_url(resolved);
+        if (pu) {
+          req.url = *pu;
+          req.method = "GET";
+          req.mode = net::CorsMode::Cors;
+          req.credentials = net::CredentialsMode::SameOrigin;
+          net::Url doc_url = base_ok ? base_copy : *pu;
+          net::FetchResponse resp = net::perform_fetch(req, doc_url);
+          std::lock_guard<std::mutex> lk(job->mu);
+          if (resp.ok) {
+            job->script_ok = true;
+            job->script_body = std::move(resp.body);
+          } else {
+            job->script_ok = false;
+            job->script_error = resp.error.empty() ? std::string("Failed to fetch script") : resp.error;
+          }
+          job->done = true;
+          return;
+        }
+      }
+      net::RequestOptions ro;
+      ro.method = "GET";
+      ro.follow_redirects = true;
+      ro.max_body_bytes = 16u * 1024u * 1024u;
+      net::HttpClient client;
+      auto sorted_url = net::parse_url(resolved);
+      if (!sorted_url) {
+        std::lock_guard<std::mutex> lk(job->mu);
+        job->script_ok = false;
+        job->script_error = "Invalid script URL";
+        job->done = true;
+        return;
+      }
+      auto res = client.fetch(*sorted_url, ro);
+      std::lock_guard<std::mutex> lk(job->mu);
+      if (res) {
+        job->script_ok = true;
+        job->script_body = res->body;
+      } else {
+        job->script_ok = false;
+        job->script_error = res.error().message.empty() ? std::string("Failed to load script")
+                                                        : res.error().message;
+      }
+      job->done = true;
+    }).detach();
+    (void)url_for_fetch;
+    return job;
+  }
+
+  std::vector<html::Node*> collect_scripts() {
+    std::vector<html::Node*> out;
+    if (!doc_ || !doc_->root) return out;
+    std::vector<html::Node*> stack;
+    stack.push_back(doc_->root.get());
+    while (!stack.empty()) {
+      html::Node* cur = stack.back();
+      stack.pop_back();
+      if (cur->is_html("script")) out.push_back(cur);
+      for (auto it = cur->children.rbegin(); it != cur->children.rend(); ++it) {
+        if (*it) stack.push_back(it->get());
+      }
+    }
+    return out;
+  }
+
+  static bool is_js_type(const std::string& type) {
+    if (type.empty()) return true;
+    static const char* const kTypes[] = {"text/javascript", "application/javascript", "application/ecmascript",
+                                         "text/ecmascript", "text/jscript", "text/livescript"};
+    for (const char* t : kTypes) {
+      if (type == t) return true;
+    }
+    return false;
+  }
+
+  // Returns false when an external script fetch is still pending.
+  bool advance_scripts() {
+    std::vector<html::Node*> scripts = collect_scripts();
+    for (html::Node* s : scripts) {
+      if (executed_scripts_.count(s)) continue;
+      if (!is_connected(s)) {
+        executed_scripts_.insert(s);
+        continue;
+      }
+      std::string type;
+      if (const std::string* t = s->attr("type")) type = lower_ascii(trim_ws(*t));
+      if (!is_js_type(type)) {
+        executed_scripts_.insert(s);
+        continue;
+      }
+      const std::string* src_attr = s->attr("src");
+      if (src_attr != nullptr && !trim_ws(*src_attr).empty()) {
+        const std::string resolved = resolve_url_str(*src_attr);
+        if (resolved.empty()) {
+          executed_scripts_.insert(s);
+          errors_.push_back("Failed to load script: invalid URL " + *src_attr);
+          continue;
+        }
+        auto jt = script_jobs_.find(s);
+        if (jt == script_jobs_.end()) {
+          const bool cors = s->has_attr("crossorigin");
+          auto job = start_script_job(resolved, cors, resolved);
+          script_jobs_[s] = job;
+          return false;
+        }
+        auto job = jt->second;
+        std::string body;
+        bool ok = false;
+        std::string serr;
+        {
+          std::lock_guard<std::mutex> lk(job->mu);
+          if (!job->done) return false;
+          ok = job->script_ok;
+          body = std::move(job->script_body);
+          serr = job->script_error;
+        }
+        script_jobs_.erase(jt);
+        executed_scripts_.insert(s);
+        if (!ok) {
+          errors_.push_back("Failed to load script " + resolved + ": " + serr);
+          continue;
+        }
+        execute_script(body, resolved);
+        continue;
+      }
+      executed_scripts_.insert(s);
+      const std::string code = text_content(s);
+      execute_script(code, url_);
+    }
+    return true;
+  }
+
+  // ------------------------------------------------------------ text/html
+  std::string text_content(const html::Node* n) const {
+    if (n == nullptr) return {};
+    if (n->type == html::NodeType::Text || n->type == html::NodeType::Comment) return n->text;
+    if (n->type == html::NodeType::Doctype || n->type == html::NodeType::Document) {
+      if (n->type == html::NodeType::Doctype) return {};
+    }
+    std::string out;
+    std::vector<const html::Node*> stack;
+    for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) {
+      if (*it) stack.push_back(it->get());
+    }
+    while (!stack.empty()) {
+      const html::Node* cur = stack.back();
+      stack.pop_back();
+      if (cur->type == html::NodeType::Text) {
+        out += cur->text;
+      } else {
+        for (auto it = cur->children.rbegin(); it != cur->children.rend(); ++it) {
+          if (*it) stack.push_back(it->get());
+        }
+      }
+    }
+    return out;
+  }
+
+  void set_text_content(html::Node* n, const std::string& text) {
+    if (n == nullptr) return;
+    if (n->type == html::NodeType::Text || n->type == html::NodeType::Comment) {
+      n->text = text;
+      ++revision_;
+      return;
+    }
+    if (n->type == html::NodeType::Element || n->type == html::NodeType::Fragment) {
+      html::Node* target = template_content_target(n);
+      detach_children_into_pool(target);
+      if (!text.empty()) {
+        auto t = html::make_text(text);
+        t->parent = target;
+        target->children.push_back(std::move(t));
+      }
+      ++revision_;
+    }
+  }
+
+  void set_inner_html(html::Node* n, const std::string& html) {
+    if (n == nullptr) return;
+    if (n->type != html::NodeType::Element && n->type != html::NodeType::Fragment) return;
+    html::Node* target = template_content_target(n);
+    std::string_view ctx_tag = "body";
+    html::Namespace ctx_ns = html::Namespace::Html;
+    if (n->type == html::NodeType::Element) {
+      ctx_tag = n->name;
+      ctx_ns = n->ns;
+    }
+    auto nodes = parse_fragment_nodes(html, ctx_tag, ctx_ns);
+    replace_children_with(target, std::move(nodes));
+    for (auto& k : target->children) {
+      if (k) keep_subtree_scripts_handled(k.get());
+    }
+    ++revision_;
+  }
+
+  void set_outer_html(html::Node* n, const std::string& html) {
+    if (n == nullptr || n->type != html::NodeType::Element) return;
+    html::Node* parent = n->parent;
+    if (parent == nullptr) return;
+    std::string_view ctx_tag = "body";
+    html::Namespace ctx_ns = html::Namespace::Html;
+    if (parent->type == html::NodeType::Element) {
+      ctx_tag = parent->name;
+      ctx_ns = parent->ns;
+    }
+    auto nodes = parse_fragment_nodes(html, ctx_tag, ctx_ns);
+    const size_t idx = index_in_parent(parent, n);
+    std::unique_ptr<html::Node> old = take_node(n);
+    keep_detached(std::move(old));
+    size_t at = idx;
+    for (auto& up : nodes) {
+      if (!up) continue;
+      const size_t before = parent->children.size();
+      insert_owned_at(parent, std::move(up), at);
+      at += parent->children.size() - before;
+    }
+    for (auto& k : parent->children) {
+      if (k) keep_subtree_scripts_handled(k.get());
+    }
+    ++revision_;
+  }
+
+  void insert_adjacent_html(html::Node* n, const std::string& position, const std::string& html) {
+    if (n == nullptr || n->type != html::NodeType::Element) return;
+    html::Node* parent = n->parent;
+    if (position == "beforebegin" || position == "afterend") {
+      if (parent == nullptr) return;
+      std::string_view ctx_tag = "body";
+      html::Namespace ctx_ns = html::Namespace::Html;
+      if (parent->type == html::NodeType::Element) {
+        ctx_tag = parent->name;
+        ctx_ns = parent->ns;
+      }
+      auto nodes = parse_fragment_nodes(html, ctx_tag, ctx_ns);
+      size_t at = position == "beforebegin" ? index_in_parent(parent, n) : index_in_parent(parent, n) + 1;
+      for (auto& up : nodes) {
+        if (!up) continue;
+        const size_t before = parent->children.size();
+        insert_owned_at(parent, std::move(up), at);
+        at += parent->children.size() - before;
+      }
+      for (auto& k : parent->children) {
+        if (k) keep_subtree_scripts_handled(k.get());
+      }
+      ++revision_;
+      return;
+    }
+    if (position == "afterbegin" || position == "beforeend") {
+      auto nodes = parse_fragment_nodes(html, n->name, n->ns);
+      size_t at = position == "afterbegin" ? 0 : n->children.size();
+      for (auto& up : nodes) {
+        if (!up) continue;
+        const size_t before = n->children.size();
+        insert_owned_at(n, std::move(up), at);
+        at += n->children.size() - before;
+      }
+      for (auto& k : n->children) {
+        if (k) keep_subtree_scripts_handled(k.get());
+      }
+      ++revision_;
+    }
+  }
+
+  // ------------------------------------------------------------- selectors
+  bool parse_selector(std::string_view sel, html::SelectorList& list, std::string& err) {
+    if (!html::detail::parse_selector_list(sel, false, false, list)) {
+      err = "SyntaxError: '" + std::string(sel) + "' is not a valid selector";
+      return false;
+    }
+    return true;
+  }
+
+  template <typename Fn>
+  void walk_descendants(html::Node* root, Fn&& fn) {
+    if (root == nullptr) return;
+    std::vector<html::Node*> stack;
+    for (auto it = root->children.rbegin(); it != root->children.rend(); ++it) {
+      if (*it) stack.push_back(it->get());
+    }
+    while (!stack.empty()) {
+      html::Node* cur = stack.back();
+      stack.pop_back();
+      if (cur->is_element()) {
+        if (fn(cur)) return;
+      }
+      for (auto it = cur->children.rbegin(); it != cur->children.rend(); ++it) {
+        if (*it) stack.push_back(it->get());
+      }
+    }
+  }
+
+  // ------------------------------------------------------------ async fetch
+  struct RequestParts {
+    net::FetchRequest req;
+    bool ok = true;
+    std::string error;
+  };
+
+  RequestParts parse_fetch_args(const std::vector<js::Value>& a, size_t start) {
+    RequestParts parts;
+    std::string err;
+    std::string url_s, method, body_s, mode, creds, redirect;
+    if (!arg_string(a, start, url_s, err) || !arg_string(a, start + 1, method, err) ||
+        !arg_string(a, start + 3, body_s, err) || !arg_string(a, start + 4, mode, err) ||
+        !arg_string(a, start + 5, creds, err) || !arg_string(a, start + 6, redirect, err)) {
+      parts.ok = false;
+      parts.error = err.empty() ? std::string("Failed to fetch") : err;
+      return parts;
+    }
+    (void)redirect;
+    if (method.empty()) method = "GET";
+    auto pu = net::parse_url(url_s);
+    if (!pu || !pu->is_http()) {
+      parts.ok = false;
+      parts.error = "Failed to parse URL from " + url_s;
+      return parts;
+    }
+    parts.req.url = *pu;
+    parts.req.method = method;
+    if (mode == "no-cors") parts.req.mode = net::CorsMode::NoCors;
+    else if (mode == "same-origin") parts.req.mode = net::CorsMode::SameOrigin;
+    else parts.req.mode = net::CorsMode::Cors;
+    if (creds == "include") parts.req.credentials = net::CredentialsMode::Include;
+    else if (creds == "omit") parts.req.credentials = net::CredentialsMode::Omit;
+    else parts.req.credentials = net::CredentialsMode::SameOrigin;
+
+    // Headers array of [name, value] pairs.
+    if (start + 2 < a.size() && a[start + 2].is_object()) {
+      const js::Value& harr = a[start + 2];
+      js::Value lenv;
+      double len = 0.0;
+      if (rt_.get_property(harr, "length", lenv) && rt_.to_number(lenv, len, err)) {
+        const int n = static_cast<int>(len);
+        for (int i = 0; i < n; ++i) {
+          js::Value pair;
+          if (!rt_.get_element(harr, static_cast<uint32_t>(i), pair)) continue;
+          js::Value nv, vv;
+          if (!rt_.get_element(pair, 0, nv) || !rt_.get_element(pair, 1, vv)) continue;
+          std::string ns, vs;
+          if (!value_to_string(nv, ns, err) || !value_to_string(vv, vs, err)) continue;
+          parts.req.headers.push_back(net::FetchHeader{ns, vs});
+        }
+      }
+    }
+    if (start + 3 < a.size() && !a[start + 3].is_null() && !a[start + 3].is_undefined()) {
+      parts.req.has_body = true;
+      parts.req.body = body_s;
+    }
+    return parts;
+  }
+
+  int start_fetch_job(const net::FetchRequest& req) {
+    auto job = std::make_shared<AsyncJob>();
+    net::Url base_copy = base_;
+    const bool base_ok = base_ok_;
+    std::thread([job, req, base_copy, base_ok]() {
+      net::Url doc_url = base_ok ? base_copy : req.url;
+      net::FetchResponse resp = net::perform_fetch(req, doc_url);
+      std::lock_guard<std::mutex> lk(job->mu);
+      job->response = std::move(resp);
+      job->done = true;
+    }).detach();
+    PendingRequest pr;
+    pr.id = next_request_id_++;
+    pr.job = job;
+    requests_.push_back(pr);
+    return pr.id;
+  }
+
+  js::Value build_result(const net::FetchResponse& r) {
+    js::Value obj = rt_.make_object();
+    if (!r.ok) {
+      rt_.define_property(obj, "error", js::Value::string_utf8(r.error.empty() ? "Failed to fetch" : r.error));
+      return obj;
+    }
+    rt_.define_property(obj, "error", js::Value::null());
+    rt_.define_property(obj, "opaque", js::Value::boolean(r.opaque));
+    rt_.define_property(obj, "status", js::Value::number(static_cast<double>(r.status)));
+    rt_.define_property(obj, "statusText", js::Value::string_utf8(r.status_text));
+    rt_.define_property(obj, "url", js::Value::string_utf8(r.url.serialize()));
+    std::vector<js::Value> pairs;
+    pairs.reserve(r.headers.size());
+    if (!r.opaque) {
+      for (const auto& h : r.headers) {
+        pairs.push_back(rt_.make_array({js::Value::string_utf8(h.name), js::Value::string_utf8(h.value)}));
+      }
+    }
+    rt_.define_property(obj, "headers", rt_.make_array(std::move(pairs)));
+    rt_.define_property(obj, "body", r.opaque ? js::Value::string_utf8("") : js::Value::string_utf8(r.body));
+    return obj;
+  }
+
+  void deliver_requests() {
+    for (PendingRequest& pr : requests_) {
+      if (pr.delivered) continue;
+      net::FetchResponse resp;
+      bool done = false;
+      {
+        std::lock_guard<std::mutex> lk(pr.job->mu);
+        done = pr.job->done;
+        if (done) resp = std::move(pr.job->response);
+      }
+      if (!done) continue;
+      pr.delivered = true;
+      js::Value result = build_result(resp);
+      js::Value fn;
+      if (rt_.get_property(rt_.global_object(), "__btui_request_done", fn) &&
+          rt_.is_callable_value(fn)) {
+        js::Value out;
+        std::string derr;
+        if (!rt_.invoke(fn, rt_.global_object(),
+                        {js::Value::number(static_cast<double>(pr.id)), result}, out, derr)) {
+          errors_.push_back(derr);
+        }
+      }
+    }
+    requests_.erase(std::remove_if(requests_.begin(), requests_.end(),
+                                   [](const PendingRequest& p) { return p.delivered; }),
+                    requests_.end());
+  }
+
+  // --------------------------------------------------------------- events
+  bool fire_event_id(int id, const std::string& type, bool bubbles, bool cancelable) {
+    js::Value fn;
+    if (!rt_.get_property(rt_.global_object(), "__btui_fire_event", fn) ||
+        !rt_.is_callable_value(fn)) {
+      return true;
+    }
+    js::Value out;
+    std::string err;
+    if (!rt_.invoke(fn, rt_.global_object(),
+                    {js::Value::number(static_cast<double>(id)), js::Value::string_utf8(type),
+                     js::Value::boolean(bubbles), js::Value::boolean(cancelable)},
+                    out, err)) {
+      errors_.push_back(err);
+      return true;
+    }
+    bool not_canceled = true;
+    if (out.is_boolean()) not_canceled = out.boolean();
+    else rt_.to_boolean(out, not_canceled);
+    return not_canceled;
+  }
+
+  js::Value inline_handler(html::Node* n, const std::string& type) {
+    const std::string attr_name = "on" + type;
+    const std::string* src = n->attr(attr_name);
+    if (src == nullptr || trim_ws(*src).empty()) return js::Value::null();
+    auto& by_type = inline_cache_[n];
+    auto it = by_type.find(type);
+    if (it != by_type.end() && it->second.source == *src) return it->second.fn;
+    const std::string code = "(function(event){\n" + *src + "\n})";
+    js::Value fn;
+    std::string err;
+    if (!rt_.eval(code, "<inline " + attr_name + ">", fn, err) || !rt_.is_callable_value(fn)) {
+      errors_.push_back(err.empty() ? "Failed to compile inline handler" : err);
+      fn = js::Value::null();
+    }
+    InlineHandler ih;
+    ih.source = *src;
+    ih.fn = fn;
+    by_type[type] = std::move(ih);
+    return fn;
+  }
+
+  // --------------------------------------------------------------- timers
+  void tick_timers() {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<int> due;
+    for (auto& kv : timers_) {
+      if (kv.second && kv.second->due <= now && !kv.second->cancelled) due.push_back(kv.first);
+    }
+    for (int id : due) {
+      auto it = timers_.find(id);
+      if (it == timers_.end()) continue;
+      std::shared_ptr<Timer> t = it->second;
+      if (t->cancelled) continue;
+      if (t->repeating) {
+        t->due = now + std::chrono::milliseconds(std::max(1, t->interval_ms));
+      } else {
+        timers_.erase(it);
+      }
+      js::Value out;
+      std::string err;
+      if (t->has_func) {
+        if (!rt_.invoke(t->func, rt_.global_object(), t->args, out, err)) {
+          errors_.push_back(err.empty() ? "Uncaught error in timer" : err);
+        }
+      } else if (!t->code.empty()) {
+        if (!rt_.eval(t->code, "<timer>", out, err)) {
+          errors_.push_back(err.empty() ? "Uncaught error in timer" : err);
+        }
+      }
+      if (t->repeating && t->cancelled) timers_.erase(t->id);
+    }
+  }
+
+  // ------------------------------------------------------------- host ops
+  bool host_call(const std::vector<js::Value>& a, js::Value& result, std::string& err) {
+    if (a.empty() || !a[0].is_string()) {
+      err = "Bad host call";
+      return false;
+    }
+    const std::string op = a[0].to_utf8();
+
+    // ---- basic node queries
+    if (op == "root") {
+      result = js::Value::number(static_cast<double>(id_of(doc_->root.get())));
+      return true;
+    }
+    if (op == "kind") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      const char* k = "element";
+      switch (n->type) {
+        case html::NodeType::Document: k = "document"; break;
+        case html::NodeType::Element: k = "element"; break;
+        case html::NodeType::Text: k = "text"; break;
+        case html::NodeType::Comment: k = "comment"; break;
+        case html::NodeType::Doctype: k = "doctype"; break;
+        case html::NodeType::Fragment: k = "fragment"; break;
+      }
+      result = js::Value::string_utf8(k);
+      return true;
+    }
+    if (op == "type") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      int t = 1;
+      switch (n->type) {
+        case html::NodeType::Element: t = 1; break;
+        case html::NodeType::Text: t = 3; break;
+        case html::NodeType::Comment: t = 8; break;
+        case html::NodeType::Document: t = 9; break;
+        case html::NodeType::Doctype: t = 10; break;
+        case html::NodeType::Fragment: t = 11; break;
+      }
+      result = js::Value::number(static_cast<double>(t));
+      return true;
+    }
+    if (op == "node_name") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string out;
+      switch (n->type) {
+        case html::NodeType::Element: out = n->ns == html::Namespace::Html ? upper_ascii(n->name) : n->name; break;
+        case html::NodeType::Text: out = "#text"; break;
+        case html::NodeType::Comment: out = "#comment"; break;
+        case html::NodeType::Document: out = "#document"; break;
+        case html::NodeType::Doctype: out = n->name; break;
+        case html::NodeType::Fragment: out = "#document-fragment"; break;
+      }
+      result = js::Value::string_utf8(out);
+      return true;
+    }
+    if (op == "local_name") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      result = js::Value::string_utf8(n->is_element() ? n->name : std::string());
+      return true;
+    }
+    if (op == "node_value") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      if (n->type == html::NodeType::Text || n->type == html::NodeType::Comment) {
+        result = js::Value::string_utf8(n->text);
+      } else {
+        result = js::Value::null();
+      }
+      return true;
+    }
+    if (op == "set_node_value") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string v;
+      if (!arg_string(a, 2, v, err)) return false;
+      if (n->type == html::NodeType::Text || n->type == html::NodeType::Comment) {
+        n->text = v;
+        ++revision_;
+      }
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "namespace") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      const char* ns = "http://www.w3.org/1999/xhtml";
+      if (n->ns == html::Namespace::Svg) ns = "http://www.w3.org/2000/svg";
+      else if (n->ns == html::Namespace::MathMl) ns = "http://www.w3.org/1998/Math/MathML";
+      result = js::Value::string_utf8(ns);
+      return true;
+    }
+    if (op == "parent") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      result = js::Value::number(static_cast<double>(id_of(n->parent)));
+      return true;
+    }
+    if (op == "children") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::vector<int> ids;
+      ids.reserve(n->children.size());
+      for (auto& c : n->children) {
+        if (c) ids.push_back(id_of(c.get()));
+      }
+      result = ids_value(ids);
+      return true;
+    }
+
+    // ---- attributes
+    if (op == "attr_names") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::vector<std::string> names;
+      for (const auto& at : n->attrs) names.push_back(at.name);
+      result = strings_value(names);
+      return true;
+    }
+    if (op == "get_attr") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string name;
+      if (!arg_string(a, 2, name, err)) return false;
+      const std::string lo = lower_ascii(name);
+      const std::string* v = n->attr(lo);
+      if (v == nullptr) v = n->attr(name);
+      result = v ? js::Value::string_utf8(*v) : js::Value::null();
+      return true;
+    }
+    if (op == "set_attr") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      if (!n->is_element()) {
+        err = "InvalidCharacterError: setAttribute is only valid on elements";
+        return false;
+      }
+      std::string name, value;
+      if (!arg_string(a, 2, name, err) || !arg_string(a, 3, value, err)) return false;
+      if (name.empty()) {
+        err = "InvalidCharacterError: attribute name is empty";
+        return false;
+      }
+      html::set_attr(*n, lower_ascii(name), value);
+      inline_cache_.erase(n);
+      ++revision_;
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "remove_attr") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string name;
+      if (!arg_string(a, 2, name, err)) return false;
+      html::remove_attr(*n, lower_ascii(name));
+      inline_cache_.erase(n);
+      ++revision_;
+      result = js::Value::undefined();
+      return true;
+    }
+
+    // ---- creation
+    if (op == "create_element") {
+      std::string tag;
+      if (!arg_string(a, 1, tag, err)) return false;
+      const std::string lo = lower_ascii(trim_ws(tag));
+      if (lo.empty()) {
+        err = "InvalidCharacterError: tag name is empty";
+        return false;
+      }
+      auto up = html::make_element(lo, html::Namespace::Html);
+      const int id = id_of(up.get());
+      keep_detached(std::move(up));
+      result = js::Value::number(static_cast<double>(id));
+      return true;
+    }
+    if (op == "create_element_ns") {
+      std::string ns_url, tag;
+      if (!arg_string(a, 1, ns_url, err) || !arg_string(a, 2, tag, err)) return false;
+      const html::Namespace ns = ns_from_url(ns_url);
+      const std::string name = ns == html::Namespace::Html ? lower_ascii(tag) : tag;
+      auto up = html::make_element(name, ns);
+      const int id = id_of(up.get());
+      keep_detached(std::move(up));
+      result = js::Value::number(static_cast<double>(id));
+      return true;
+    }
+    if (op == "create_text" || op == "create_comment" || op == "create_fragment") {
+      std::string text;
+      if (op != "create_fragment" && !arg_string(a, 1, text, err)) return false;
+      std::unique_ptr<html::Node> up;
+      if (op == "create_text") up = html::make_text(text);
+      else if (op == "create_comment") {
+        up = std::make_unique<html::Node>(html::NodeType::Comment);
+        up->text = text;
+      } else {
+        up = std::make_unique<html::Node>(html::NodeType::Fragment);
+        up->name = "content";
+      }
+      const int id = id_of(up.get());
+      keep_detached(std::move(up));
+      result = js::Value::number(static_cast<double>(id));
+      return true;
+    }
+    if (op == "clone_node") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      const bool deep = arg_bool(a, 2, false);
+      std::unique_ptr<html::Node> up = html::clone_node(*n, deep);
+      if (up->is_element() || deep) {
+        if (up->is_html("script")) executed_scripts_.insert(up.get());
+        if (deep) keep_subtree_scripts_handled(up.get());
+      } else if (up->is_html("script")) {
+        executed_scripts_.insert(up.get());
+      }
+      const int id = id_of(up.get());
+      keep_detached(std::move(up));
+      result = js::Value::number(static_cast<double>(id));
+      return true;
+    }
+
+    // ---- tree mutation
+    if (op == "append_child") {
+      html::Node* parent = need_node(a, 1, err);
+      html::Node* child = need_node(a, 2, err);
+      if (!parent || !child) return false;
+      if (!move_into(parent, child, nullptr, err)) return false;
+      result = js::Value::number(static_cast<double>(id_of(child)));
+      return true;
+    }
+    if (op == "insert_before") {
+      html::Node* parent = need_node(a, 1, err);
+      html::Node* child = need_node(a, 2, err);
+      if (!parent || !child) return false;
+      double refnum = 0.0;
+      if (!arg_number(a, 3, refnum, err)) return false;
+      html::Node* ref = refnum == 0.0 ? nullptr : node_of(static_cast<int>(refnum));
+      if (refnum != 0.0 && ref == nullptr) {
+        err = "NotFoundError: reference node does not exist";
+        return false;
+      }
+      if (!move_into(parent, child, ref, err)) return false;
+      result = js::Value::number(static_cast<double>(id_of(child)));
+      return true;
+    }
+    if (op == "remove_child") {
+      html::Node* parent = need_node(a, 1, err);
+      html::Node* child = need_node(a, 2, err);
+      if (!parent || !child) return false;
+      if (child->parent != parent) {
+        err = "NotFoundError: node is not a child of this parent";
+        return false;
+      }
+      std::unique_ptr<html::Node> up = take_node(child);
+      keep_detached(std::move(up));
+      ++revision_;
+      result = js::Value::number(static_cast<double>(id_of(child)));
+      return true;
+    }
+    if (op == "replace_child") {
+      html::Node* parent = need_node(a, 1, err);
+      html::Node* newc = need_node(a, 2, err);
+      html::Node* oldc = need_node(a, 3, err);
+      if (!parent || !newc || !oldc) return false;
+      if (oldc->parent != parent) {
+        err = "NotFoundError: old child is not a child of this parent";
+        return false;
+      }
+      if (newc == oldc) {
+        result = js::Value::number(static_cast<double>(id_of(oldc)));
+        return true;
+      }
+      if (newc == parent || contains_node(newc, parent)) {
+        err = "HierarchyRequestError: the new child is an ancestor of the parent";
+        return false;
+      }
+      const size_t old_idx = index_in_parent(parent, oldc);
+      const bool new_in_parent = newc->parent == parent;
+      const size_t new_idx = new_in_parent ? index_in_parent(parent, newc) : parent->children.size();
+      std::unique_ptr<html::Node> old_up = take_node(oldc);
+      keep_detached(std::move(old_up));
+      std::unique_ptr<html::Node> new_up = take_node(newc);
+      if (!new_up) {
+        err = "HierarchyRequestError: node is not owned by the document";
+        return false;
+      }
+      size_t at = old_idx;
+      if (new_in_parent && new_idx < old_idx) at = old_idx - 1;
+      if (at > parent->children.size()) at = parent->children.size();
+      insert_owned_at(parent, std::move(new_up), at);
+      ++revision_;
+      result = js::Value::number(static_cast<double>(id_of(oldc)));
+      return true;
+    }
+    if (op == "contains") {
+      html::Node* an = need_node(a, 1, err);
+      html::Node* bn = need_node(a, 2, err);
+      if (!an || !bn) return false;
+      result = js::Value::boolean(contains_node(an, bn));
+      return true;
+    }
+    if (op == "is_connected") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      result = js::Value::boolean(is_connected(n));
+      return true;
+    }
+
+    // ---- content
+    if (op == "text_content") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      if (n->type == html::NodeType::Document) {
+        result = js::Value::string_utf8("");
+        return true;
+      }
+      result = js::Value::string_utf8(text_content(n));
+      return true;
+    }
+    if (op == "set_text_content") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string text;
+      if (!arg_string(a, 2, text, err)) return false;
+      set_text_content(n, text);
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "inner_html") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      result = js::Value::string_utf8(serialize_children(*n));
+      return true;
+    }
+    if (op == "set_inner_html") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string html;
+      if (!arg_string(a, 2, html, err)) return false;
+      set_inner_html(n, html);
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "outer_html") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      result = js::Value::string_utf8(serialize_outer(*n));
+      return true;
+    }
+    if (op == "set_outer_html") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string html;
+      if (!arg_string(a, 2, html, err)) return false;
+      set_outer_html(n, html);
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "insert_adjacent_html") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string pos, html;
+      if (!arg_string(a, 2, pos, err) || !arg_string(a, 3, html, err)) return false;
+      insert_adjacent_html(n, pos, html);
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "parse_fragment_html") {
+      std::string html;
+      if (!arg_string(a, 1, html, err)) return false;
+      auto nodes = parse_fragment_nodes(html, "body", html::Namespace::Html);
+      auto frag = std::make_unique<html::Node>(html::NodeType::Fragment);
+      frag->name = "content";
+      for (auto& up : nodes) {
+        if (!up) continue;
+        if (up->is_html("script")) executed_scripts_.insert(up.get());
+        up->parent = frag.get();
+        if (up->type == html::NodeType::Fragment) {
+          // Flatten nested fragments.
+          std::vector<std::unique_ptr<html::Node>> kids = std::move(up->children);
+          up->children.clear();
+          for (auto& k : kids) {
+            if (!k) continue;
+            k->parent = frag.get();
+            frag->children.push_back(std::move(k));
+          }
+        } else {
+          frag->children.push_back(std::move(up));
+        }
+      }
+      const int id = id_of(frag.get());
+      keep_detached(std::move(frag));
+      result = js::Value::number(static_cast<double>(id));
+      return true;
+    }
+
+    // ---- selectors
+    if (op == "matches") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string sel;
+      if (!arg_string(a, 2, sel, err)) return false;
+      html::SelectorList list;
+      if (!parse_selector(sel, list, err)) return false;
+      html::MatchState state;
+      result = js::Value::boolean(n->is_element() && html::detail::matches_selector_list(list, *n, state));
+      return true;
+    }
+    if (op == "query_selector" || op == "query_selector_all") {
+      html::Node* root = need_node(a, 1, err);
+      if (!root) return false;
+      std::string sel;
+      if (!arg_string(a, 2, sel, err)) return false;
+      html::SelectorList list;
+      if (!parse_selector(sel, list, err)) return false;
+      html::MatchState state;
+      const bool all = op == "query_selector_all";
+      std::vector<int> found;
+      int first = 0;
+      walk_descendants(root, [&](html::Node* el) {
+        if (!html::detail::matches_selector_list(list, *el, state)) return false;
+        if (!all) {
+          first = id_of(el);
+          return true;
+        }
+        found.push_back(id_of(el));
+        return false;
+      });
+      if (all) result = ids_value(found);
+      else result = js::Value::number(static_cast<double>(first));
+      return true;
+    }
+    if (op == "get_element_by_id") {
+      html::Node* root = need_node(a, 1, err);
+      if (!root) return false;
+      std::string id_s;
+      if (!arg_string(a, 2, id_s, err)) return false;
+      int found = 0;
+      walk_descendants(root, [&](html::Node* el) {
+        const std::string* val = el->attr("id");
+        if (val != nullptr && *val == id_s) {
+          found = id_of(el);
+          return true;
+        }
+        return false;
+      });
+      result = js::Value::number(static_cast<double>(found));
+      return true;
+    }
+    if (op == "get_elements_by_tag_name") {
+      html::Node* root = need_node(a, 1, err);
+      if (!root) return false;
+      std::string tag;
+      if (!arg_string(a, 2, tag, err)) return false;
+      const std::string lo = lower_ascii(tag);
+      const bool any = tag == "*";
+      std::vector<int> found;
+      walk_descendants(root, [&](html::Node* el) {
+        if (any || (el->ns == html::Namespace::Html ? lower_ascii(el->name) == lo : el->name == tag)) {
+          found.push_back(id_of(el));
+        }
+        return false;
+      });
+      result = ids_value(found);
+      return true;
+    }
+    if (op == "get_elements_by_class_name") {
+      html::Node* root = need_node(a, 1, err);
+      if (!root) return false;
+      std::string cls;
+      if (!arg_string(a, 2, cls, err)) return false;
+      const std::vector<std::string> want = split_ws(cls);
+      if (want.empty()) {
+        result = ids_value({});
+        return true;
+      }
+      std::vector<int> found;
+      walk_descendants(root, [&](html::Node* el) {
+        const std::string* c = el->attr("class");
+        if (c == nullptr) return false;
+        const std::vector<std::string> have = split_ws(*c);
+        bool all_found = true;
+        for (const std::string& w : want) {
+          if (std::find(have.begin(), have.end(), w) == have.end()) {
+            all_found = false;
+            break;
+          }
+        }
+        if (all_found) found.push_back(id_of(el));
+        return false;
+      });
+      result = ids_value(found);
+      return true;
+    }
+    if (op == "get_elements_by_name") {
+      html::Node* root = need_node(a, 1, err);
+      if (!root) return false;
+      std::string name;
+      if (!arg_string(a, 2, name, err)) return false;
+      std::vector<int> found;
+      walk_descendants(root, [&](html::Node* el) {
+        const std::string* v = el->attr("name");
+        if (v != nullptr && *v == name) found.push_back(id_of(el));
+        return false;
+      });
+      result = ids_value(found);
+      return true;
+    }
+
+    // ---- document
+    if (op == "document_title") {
+      result = js::Value::string_utf8(html::find_title(*doc_));
+      return true;
+    }
+    if (op == "set_document_title") {
+      std::string title;
+      if (!arg_string(a, 2, title, err)) return false;
+      html::Node* root = doc_->root.get();
+      html::Node* html_el = nullptr;
+      for (auto& c : root->children) {
+        if (c && c->is_html("html")) {
+          html_el = c.get();
+          break;
+        }
+      }
+      if (html_el == nullptr) {
+        html_el = root->append(html::make_element("html"));
+      }
+      html::Node* head = nullptr;
+      for (auto& c : html_el->children) {
+        if (c && c->is_html("head")) {
+          head = c.get();
+          break;
+        }
+      }
+      if (head == nullptr) {
+        head = html_el->append(html::make_element("head"));
+      }
+      html::Node* title_el = nullptr;
+      for (auto& c : head->children) {
+        if (c && c->is_html("title")) {
+          title_el = c.get();
+          break;
+        }
+      }
+      if (title_el == nullptr) title_el = head->append(html::make_element("title"));
+      set_text_content(title_el, title);
+      ++revision_;
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "doc_url") {
+      result = js::Value::string_utf8(url_);
+      return true;
+    }
+    if (op == "resolve_url") {
+      std::string rel;
+      if (!arg_string(a, 1, rel, err)) return false;
+      result = js::Value::string_utf8(resolve_url_str(rel));
+      return true;
+    }
+    if (op == "ready_state") {
+      result = js::Value::string_utf8(ready_state_);
+      return true;
+    }
+    if (op == "viewport") {
+      double dim = 0.0;
+      if (!arg_number(a, 1, dim, err)) return false;
+      result = js::Value::number(dim == 0.0 ? 80.0 : 24.0);
+      return true;
+    }
+    if (op == "cookie_get") {
+      result = js::Value::string_utf8(cookie_);
+      return true;
+    }
+    if (op == "cookie_set") {
+      std::string v;
+      if (!arg_string(a, 1, v, err)) return false;
+      const size_t semi = v.find(';');
+      const std::string pair = trim_ws(semi == std::string::npos ? v : v.substr(0, semi));
+      const size_t eq = pair.find('=');
+      if (eq != std::string::npos && eq > 0) {
+        const std::string name = trim_ws(pair.substr(0, eq));
+        const std::string value = trim_ws(pair.substr(eq + 1));
+        std::vector<std::string> parts;
+        for (const std::string& p : split_ws(cookie_)) parts.push_back(p);
+        // cookie_ stored as "a=b; c=d"
+        std::vector<std::string> entries;
+        size_t pos = 0;
+        while (pos < cookie_.size()) {
+          size_t next = cookie_.find(';', pos);
+          const std::string seg = trim_ws(next == std::string::npos ? cookie_.substr(pos)
+                                                                   : cookie_.substr(pos, next - pos));
+          if (!seg.empty()) entries.push_back(seg);
+          if (next == std::string::npos) break;
+          pos = next + 1;
+        }
+        bool replaced = false;
+        for (std::string& e : entries) {
+          const size_t e_eq = e.find('=');
+          const std::string en = e_eq == std::string::npos ? e : trim_ws(e.substr(0, e_eq));
+          if (en == name) {
+            e = name + "=" + value;
+            replaced = true;
+            break;
+          }
+        }
+        if (!replaced) entries.push_back(name + "=" + value);
+        cookie_.clear();
+        for (size_t i = 0; i < entries.size(); ++i) {
+          if (i) cookie_ += "; ";
+          cookie_ += entries[i];
+        }
+      }
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "location_part") {
+      std::string part;
+      if (!arg_string(a, 1, part, err)) return false;
+      net::Url u = base_;
+      if (auto pu = net::parse_url(url_)) u = *pu;
+      std::string out;
+      if (part == "protocol") out = u.scheme + ":";
+      else if (part == "host") out = u.host_header();
+      else if (part == "hostname") out = u.host_serialized();
+      else if (part == "port") out = (u.has_port && u.port != u.default_port()) ? std::to_string(u.port) : "";
+      else if (part == "pathname") out = u.path.empty() ? std::string("/") : u.path;
+      else if (part == "search") out = u.has_query ? "?" + u.query : "";
+      else if (part == "hash") out = u.has_fragment ? "#" + u.fragment : "";
+      else if (part == "origin") out = u.origin();
+      else out = url_;
+      result = js::Value::string_utf8(out);
+      return true;
+    }
+    if (op == "location_set") {
+      std::string part, value;
+      if (!arg_string(a, 1, part, err) || !arg_string(a, 2, value, err)) return false;
+      net::Url u = base_;
+      if (auto pu = net::parse_url(url_)) u = *pu;
+      if (part == "protocol") {
+        std::string s = lower_ascii(value);
+        if (!s.empty() && s.back() == ':') s.pop_back();
+        u.scheme = s;
+      } else if (part == "host" || part == "hostname") {
+        std::string v = value;
+        if (part == "host") {
+          // Accept host[:port].
+          if (!v.empty() && v[0] == '[') {
+            const size_t close = v.find(']');
+            if (close != std::string::npos) {
+              u.host = v.substr(1, close - 1);
+              u.ipv6 = true;
+              if (close + 1 < v.size() && v[close + 1] == ':') {
+                const std::string ps = v.substr(close + 2);
+                if (!ps.empty()) {
+                  if (parse_port(ps, u.port)) u.has_port = true;
+                  else u.has_port = false;
+                } else {
+                  u.has_port = false;
+                }
+              } else {
+                u.has_port = false;
+              }
+            }
+          } else {
+            const size_t colon = v.rfind(':');
+            if (colon != std::string::npos && v.find(':') == colon) {
+              const std::string ps = v.substr(colon + 1);
+              if (!ps.empty()) {
+                if (parse_port(ps, u.port)) u.has_port = true;
+                else u.has_port = false;
+              } else {
+                u.has_port = false;
+              }
+              v = v.substr(0, colon);
+            } else {
+              u.has_port = false;
+            }
+            u.host = lower_ascii(v);
+            u.ipv6 = false;
+          }
+        } else {
+          if (!v.empty() && v[0] == '[' && v.back() == ']') {
+            u.host = v.substr(1, v.size() - 2);
+            u.ipv6 = true;
+          } else {
+            u.host = lower_ascii(v);
+            u.ipv6 = false;
+          }
+        }
+      } else if (part == "port") {
+        if (value.empty()) {
+          u.has_port = false;
+        } else {
+          if (parse_port(value, u.port)) u.has_port = true;
+          else u.has_port = false;
+        }
+      } else if (part == "pathname") {
+        std::string p = value;
+        if (p.empty()) p = "/";
+        if (p[0] != '/') p = "/" + p;
+        u.path = p;
+      } else if (part == "search") {
+        std::string q = value;
+        if (!q.empty() && q[0] == '?') q.erase(0, 1);
+        if (q.empty()) {
+          u.has_query = false;
+          u.query.clear();
+        } else {
+          u.has_query = true;
+          u.query = q;
+        }
+      } else if (part == "hash") {
+        std::string h = value;
+        if (!h.empty() && h[0] == '#') h.erase(0, 1);
+        if (h.empty()) {
+          u.has_fragment = false;
+          u.fragment.clear();
+        } else {
+          u.has_fragment = true;
+          u.fragment = h;
+        }
+      }
+      const std::string new_url = u.serialize();
+      Navigation nav;
+      nav.kind = part == "hash" ? NavKind::PushState : NavKind::Navigate;
+      nav.url = new_url;
+      navs_.push_back(std::move(nav));
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "navigate") {
+      std::string target;
+      if (!arg_string(a, 1, target, err)) return false;
+      const bool replace = arg_bool(a, 2, false);
+      auto pu = net::parse_url(target, base_ok_ ? &base_ : nullptr);
+      if (!pu) {
+        result = js::Value::undefined();
+        return true;
+      }
+      Navigation nav;
+      nav.kind = NavKind::Navigate;
+      nav.url = pu->serialize();
+      nav.replace = replace;
+      navs_.push_back(std::move(nav));
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "reload") {
+      Navigation nav;
+      nav.kind = NavKind::Reload;
+      nav.url = url_;
+      navs_.push_back(std::move(nav));
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "history_go") {
+      double d = 0.0;
+      if (!arg_number(a, 1, d, err)) return false;
+      Navigation nav;
+      const int delta = static_cast<int>(d);
+      if (delta == 0) {
+        nav.kind = NavKind::Reload;
+        nav.url = url_;
+      } else {
+        nav.kind = delta < 0 ? NavKind::Back : NavKind::Forward;
+        nav.delta = delta;
+      }
+      navs_.push_back(std::move(nav));
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "push_state") {
+      std::string target;
+      if (!arg_string(a, 1, target, err)) return false;
+      const bool replace = arg_bool(a, 2, false);
+      auto pu = net::parse_url(target, base_ok_ ? &base_ : nullptr);
+      if (!pu) {
+        result = js::Value::undefined();
+        return true;
+      }
+      url_ = pu->serialize();
+      base_ = *pu;
+      base_ok_ = true;
+      Navigation nav;
+      nav.kind = replace ? NavKind::ReplaceState : NavKind::PushState;
+      nav.url = url_;
+      navs_.push_back(std::move(nav));
+      result = js::Value::undefined();
+      return true;
+    }
+
+    // ---- inline styles
+    if (op == "style_text") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      const std::string* v = n->attr("style");
+      result = js::Value::string_utf8(v ? *v : "");
+      return true;
+    }
+    if (op == "set_style_text") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string text;
+      if (!arg_string(a, 2, text, err)) return false;
+      html::set_attr(*n, "style", trim_ws(text));
+      ++revision_;
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "style_get" || op == "style_priority") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string prop;
+      if (!arg_string(a, 2, prop, err)) return false;
+      const std::string lo = lower_ascii(trim_ws(prop));
+      std::string value;
+      std::string priority;
+      if (const std::string* st = n->attr("style")) {
+        for (const html::Declaration& d : html::detail::parse_declaration_list(*st)) {
+          if (lower_ascii(d.name) == lo) {
+            value = d.value;
+            priority = d.important ? "important" : "";
+          }
+        }
+      }
+      result = js::Value::string_utf8(op == "style_priority" ? priority : value);
+      return true;
+    }
+    if (op == "style_set") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string prop, value, priority;
+      if (!arg_string(a, 2, prop, err) || !arg_string(a, 3, value, err) ||
+          !arg_string(a, 4, priority, err)) {
+        return false;
+      }
+      const std::string lo = lower_ascii(trim_ws(prop));
+      const std::string val = trim_ws(value);
+      std::vector<html::Declaration> decls;
+      if (const std::string* st = n->attr("style")) decls = html::detail::parse_declaration_list(*st);
+      bool found = false;
+      std::vector<html::Declaration> next;
+      for (html::Declaration& d : decls) {
+        if (lower_ascii(d.name) == lo) {
+          found = true;
+          if (!val.empty()) {
+            d.value = val;
+            d.important = lower_ascii(priority) == "important";
+            next.push_back(std::move(d));
+          }
+        } else {
+          next.push_back(std::move(d));
+        }
+      }
+      if (!val.empty() && !found) {
+        html::Declaration d;
+        d.name = lo;
+        d.value = val;
+        d.important = lower_ascii(priority) == "important";
+        next.push_back(std::move(d));
+      }
+      std::string out;
+      for (size_t i = 0; i < next.size(); ++i) {
+        if (i) out += " ";
+        out += next[i].name;
+        out += ": ";
+        out += next[i].value;
+        if (next[i].important) out += " !important";
+        out += ";";
+      }
+      if (out.empty()) html::remove_attr(*n, "style");
+      else html::set_attr(*n, "style", out);
+      ++revision_;
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "style_names") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::vector<std::string> names;
+      if (const std::string* st = n->attr("style")) {
+        for (const html::Declaration& d : html::detail::parse_declaration_list(*st)) names.push_back(d.name);
+      }
+      result = strings_value(names);
+      return true;
+    }
+
+    // ---- events
+    if (op == "inline_handler") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string type;
+      if (!arg_string(a, 2, type, err)) return false;
+      result = inline_handler(n, lower_ascii(type));
+      return true;
+    }
+    if (op == "default_click") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      if (n->is_html("a") || n->is_html("area")) {
+        if (const std::string* href = n->attr("href")) {
+          const std::string lo = lower_ascii(trim_ws(*href));
+          if (lo.rfind("javascript:", 0) == 0) {
+            const std::string code = href->substr(href->find(':') + 1);
+            execute_script(code, "<javascript url>");
+          } else if (const auto pu = net::parse_url(*href, base_ok_ ? &base_ : nullptr)) {
+            Navigation nav;
+            nav.kind = NavKind::Navigate;
+            nav.url = pu->serialize();
+            navs_.push_back(std::move(nav));
+          }
+        }
+      } else if (n->is_html("input")) {
+        std::string ty = "text";
+        if (const std::string* t = n->attr("type")) ty = lower_ascii(trim_ws(*t));
+        if (ty == "checkbox") {
+          if (n->has_attr("checked")) html::remove_attr(*n, "checked");
+          else html::set_attr(*n, "checked", "");
+          ++revision_;
+        } else if (ty == "radio") {
+          if (!n->has_attr("checked")) {
+            html::set_attr(*n, "checked", "");
+            ++revision_;
+          }
+        } else if (ty == "submit" || ty == "image") {
+          html::Node* form = n->parent;
+          while (form && !form->is_html("form")) form = form->parent;
+          if (form) fire_event_id(id_of(form), "submit", true, true);
+        }
+      } else if (n->is_html("button")) {
+        std::string ty = "submit";
+        if (const std::string* t = n->attr("type")) ty = lower_ascii(trim_ws(*t));
+        if (ty == "submit") {
+          html::Node* form = n->parent;
+          while (form && !form->is_html("form")) form = form->parent;
+          if (form) fire_event_id(id_of(form), "submit", true, true);
+        }
+      }
+      result = js::Value::undefined();
+      return true;
+    }
+
+    // ---- timers
+    if (op == "set_timer") {
+      auto t = std::make_shared<Timer>();
+      t->id = next_timer_id_++;
+      double delay = 0.0;
+      if (!arg_number(a, 2, delay, err)) return false;
+      if (delay < 0.0) delay = 0.0;
+      if (delay > 2147483647.0) delay = 2147483647.0;
+      t->interval_ms = static_cast<int>(delay);
+      t->repeating = arg_bool(a, 3, false);
+      t->due = std::chrono::steady_clock::now() + std::chrono::milliseconds(t->interval_ms);
+      if (a.size() > 1 && rt_.is_callable_value(a[1])) {
+        t->has_func = true;
+        t->func = a[1];
+      } else if (a.size() > 1 && a[1].is_string()) {
+        t->code = a[1].to_utf8();
+      } else {
+        t->has_func = true;
+        t->func = js::Value::undefined();
+      }
+      if (a.size() > 4 && a[4].is_object()) {
+        js::Value lenv;
+        double len = 0.0;
+        if (rt_.get_property(a[4], "length", lenv) && rt_.to_number(lenv, len, err)) {
+          for (int i = 0; i < static_cast<int>(len); ++i) {
+            js::Value ev;
+            if (rt_.get_element(a[4], static_cast<uint32_t>(i), ev)) t->args.push_back(ev);
+          }
+        }
+      }
+      timers_[t->id] = t;
+      result = js::Value::number(static_cast<double>(t->id));
+      return true;
+    }
+    if (op == "clear_timer") {
+      double idn = 0.0;
+      if (!arg_number(a, 1, idn, err)) return false;
+      auto it = timers_.find(static_cast<int>(idn));
+      if (it != timers_.end()) {
+        it->second->cancelled = true;
+        timers_.erase(it);
+      }
+      result = js::Value::undefined();
+      return true;
+    }
+    if (op == "now_ms") {
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - start_time_)
+                          .count();
+      result = js::Value::number(static_cast<double>(ms));
+      return true;
+    }
+
+    // ---- fetch / XHR
+    if (op == "fetch_start") {
+      RequestParts parts = parse_fetch_args(a, 1);
+      if (!parts.ok) {
+        err = parts.error;
+        return false;
+      }
+      result = js::Value::number(static_cast<double>(start_fetch_job(parts.req)));
+      return true;
+    }
+    if (op == "fetch_sync") {
+      RequestParts parts = parse_fetch_args(a, 1);
+      if (!parts.ok) {
+        err = parts.error;
+        return false;
+      }
+      net::Url doc_url = base_ok_ ? base_ : parts.req.url;
+      net::FetchResponse resp = net::perform_fetch(parts.req, doc_url);
+      result = build_result(resp);
+      return true;
+    }
+
+    err = "Unknown host operation: " + op;
+    return false;
+  }
+
+  // --------------------------------------------------------------- ticking
+  void tick() {
+    if (!started_) return;
+    const bool scripts_done = advance_scripts();
+    deliver_requests();
+    if (scripts_done && !events_fired_) {
+      events_fired_ = true;
+      ready_state_ = "interactive";
+      fire_event_id(id_of(doc_->root.get()), "DOMContentLoaded", true, false);
+      ready_state_ = "complete";
+      fire_event_id(0, "load", false, false);
+      if (const html::Node* body = html::find_first(doc_->root.get(), "body")) {
+        if (body->has_attr("onload")) fire_event_id(id_of(body), "load", false, false);
+      }
+    }
+    tick_timers();
+    js::Value ignored;
+    std::string merr;
+    if (!rt_.drain_microtasks(merr)) errors_.push_back(merr);
+    (void)ignored;
+  }
+
+  bool has_async_requests() const {
+    for (const PendingRequest& p : requests_) {
+      if (p.delivered || !p.job) continue;
+      std::lock_guard<std::mutex> lk(p.job->mu);
+      if (!p.job->done) return true;
+    }
+    for (const auto& kv : script_jobs_) {
+      if (!kv.second) continue;
+      std::lock_guard<std::mutex> lk(kv.second->mu);
+      if (!kv.second->done) return true;
+    }
+    return false;
+  }
+
+};
+
+ScriptSession::ScriptSession(const html::Document& source_doc, std::string document_url)
+    : impl_(std::make_unique<Impl>(source_doc, std::move(document_url))) {}
+
+ScriptSession::~ScriptSession() = default;
+
+void ScriptSession::start() {
+  if (impl_->started_) return;
+  impl_->started_ = true;
+  impl_->tick();
+}
+
+void ScriptSession::tick() { impl_->tick(); }
+
+bool ScriptSession::has_pending_work() const {
+  if (!impl_->started_) return false;
+  if (!impl_->events_fired_) return true;
+  if (!impl_->timers_.empty()) return true;
+  return impl_->has_async_requests();
+}
+
+int ScriptSession::next_timeout_ms() const {
+  if (!impl_->started_) return -1;
+  if (!impl_->events_fired_) return 0;
+  if (impl_->has_async_requests()) return 25;
+  if (impl_->timers_.empty()) return -1;
+  const auto now = std::chrono::steady_clock::now();
+  int64_t best = -1;
+  for (const auto& kv : impl_->timers_) {
+    if (!kv.second || kv.second->cancelled) continue;
+    int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(kv.second->due - now).count();
+    if (ms < 0) ms = 0;
+    if (best < 0 || ms < best) best = ms;
+  }
+  if (best < 0) return -1;
+  if (best > 60000) best = 60000;
+  return static_cast<int>(best);
+}
+
+html::Document* ScriptSession::document() const { return impl_->doc_.get(); }
+const std::string& ScriptSession::url() const { return impl_->url_; }
+uint64_t ScriptSession::revision() const { return impl_->revision_; }
+
+std::string ScriptSession::title() const { return html::find_title(*impl_->doc_); }
+
+const std::vector<std::string>& ScriptSession::errors() const { return impl_->errors_; }
+
+std::vector<Navigation> ScriptSession::take_navigations() {
+  std::vector<Navigation> out;
+  out.swap(impl_->navs_);
+  return out;
+}
+
+bool ScriptSession::dispatch_event(const html::Node* target, const std::string& type,
+                                   bool bubbles, bool cancelable) {
+  if (!impl_->started_) return true;
+  const int id = target != nullptr ? impl_->id_of(target) : 0;
+  const bool not_canceled = impl_->fire_event_id(id, type, bubbles, cancelable);
+  js::Value ignored;
+  std::string merr;
+  if (!impl_->rt_.drain_microtasks(merr)) impl_->errors_.push_back(merr);
+  (void)ignored;
+  return not_canceled;
+}
+
+bool ScriptSession::click_node(const html::Node* target) {
+  if (!impl_->started_ || target == nullptr) return true;
+  const int id = impl_->id_of(target);
+  if (!impl_->fire_event_id(id, "click", true, true)) return false;
+  std::vector<js::Value> args;
+  args.push_back(js::Value::string_utf8("default_click"));
+  args.push_back(js::Value::number(static_cast<double>(id)));
+  js::Value result;
+  std::string err;
+  if (!impl_->host_call(args, result, err)) {
+    impl_->errors_.push_back(err.empty() ? "Default click action failed" : err);
+  }
+  js::Value ignored;
+  std::string merr;
+  if (!impl_->rt_.drain_microtasks(merr)) impl_->errors_.push_back(merr);
+  (void)ignored;
+  return true;
+}
+
+void ScriptSession::set_document_url(const std::string& url) {
+  if (impl_->url_ == url) return;
+  impl_->url_ = url;
+  if (auto pu = net::parse_url(url)) {
+    impl_->base_ = *pu;
+    impl_->base_ok_ = true;
+  }
+  ++impl_->revision_;
+}
+
+}  // namespace btui::dom

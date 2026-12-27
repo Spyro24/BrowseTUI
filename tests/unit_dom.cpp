@@ -1,0 +1,208 @@
+// Unit tests for btui's DOM scripting session (no network).
+#include <chrono>
+#include <cstdio>
+#include <string>
+#include <thread>
+
+#include "dom/scripting.hpp"
+#include "html/parser.hpp"
+
+using namespace btui;
+
+namespace {
+int g_checks = 0;
+int g_failures = 0;
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    ++g_checks;                                                              \
+    if (!(cond)) {                                                           \
+      ++g_failures;                                                          \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+    }                                                                        \
+  } while (0)
+
+std::string text_of(const html::Node* n) {
+  if (!n) return "";
+  if (n->type == html::NodeType::Text) return n->text;
+  std::string out;
+  for (const auto& c : n->children) out += text_of(c.get());
+  return out;
+}
+
+html::Node* find_tag(html::Node* n, const std::string& tag) {
+  if (!n) return nullptr;
+  if (n->type == html::NodeType::Element && n->name == tag) return n;
+  for (auto& c : n->children) {
+    if (auto* f = find_tag(c.get(), tag)) return f;
+  }
+  return nullptr;
+}
+
+html::Node* by_id(html::Node* n, const std::string& id) {
+  if (!n) return nullptr;
+  if (n->type == html::NodeType::Element) {
+    const std::string* v = n->attr("id");
+    if (v && *v == id) return n;
+  }
+  for (auto& c : n->children) {
+    if (auto* f = by_id(c.get(), id)) return f;
+  }
+  return nullptr;
+}
+
+void pump(dom::ScriptSession& s, int ms) {
+  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  for (;;) {
+    s.tick();
+    if (std::chrono::steady_clock::now() >= end) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  s.tick();
+}
+
+std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const std::string& url) {
+  auto parsed = html::parse_html(html, {.scripting = true});
+  auto s = std::make_unique<dom::ScriptSession>(parsed.doc, url);
+  s->start();
+  return s;
+}
+}  // namespace
+
+int main() {
+  {
+    // Basic DOM manipulation, title, attributes, querySelector, innerHTML.
+    auto sp = make_session(
+        "<!doctype html><html><head><title>Old</title></head><body>"
+        "<div id='a'>first</div>"
+        "<script>"
+        "document.title='New';"
+        "var d=document.getElementById('a');"
+        "d.textContent='changed';"
+        "d.setAttribute('data-x','1');"
+        "var p=document.createElement('p'); p.id='p2'; p.textContent='para';"
+        "document.body.appendChild(p);"
+        "var b=document.createElement('b'); b.textContent='bold';"
+        "document.querySelector('p').appendChild(b);"
+        "document.getElementById('p2').innerHTML += '<i>it</i>';"
+        "if(document.documentElement.tagName!=='HTML') throw new Error('tag');"
+        "if(!d.classList.contains('x')) d.classList.add('x');"
+        "if(document.querySelectorAll('body *').length!==5) throw new Error('count ' + document.querySelectorAll('body *').length);"
+        "</script></body></html>",
+        "https://example.test/page");
+    auto& s = *sp;
+    pump(s, 10);
+    auto* d = by_id(s.document()->root.get(), "a");
+    CHECK(s.title() == "New");
+    CHECK(d != nullptr);
+    CHECK(d && text_of(d) == "changed");
+    CHECK(d && d->has_attr("data-x"));
+    auto* p2 = by_id(s.document()->root.get(), "p2");
+    CHECK(p2 != nullptr);
+    CHECK(p2 && text_of(p2) == "paraboldit");
+    CHECK(d && d->has_attr("class"));
+    CHECK(s.take_navigations().empty());
+  }
+  {
+    // Event dispatch, bubbling, preventDefault, inline handlers.
+    auto sp = make_session(
+        "<!doctype html><html><body>"
+        "<div id='outer'><button id='btn'>Go</button></div>"
+        "<a id='lnk' href='https://example.test/next'>Next</a>"
+        "<script>"
+        "window.log=[];"
+        "var o=document.getElementById('outer');"
+        "var b=document.getElementById('btn');"
+        "o.addEventListener('click', function(e){ log.push('outer'); });"
+        "b.addEventListener('click', function(e){ log.push('btn'); e.preventDefault(); });"
+        "var a2=document.createElement('a'); a2.setAttribute('href','/auto'); document.body.appendChild(a2); a2.click();"
+        "</script></body></html>",
+        "https://example.test/");
+    auto& s = *sp;
+    pump(s, 10);
+    auto* btn = by_id(s.document()->root.get(), "btn");
+    CHECK(btn != nullptr);
+    CHECK(!s.dispatch_event(btn, "click", true, true));
+    // Link default action not triggered by dispatch_event itself; listener cancel works.
+    auto* lnk = by_id(s.document()->root.get(), "lnk");
+    CHECK(s.dispatch_event(lnk, "click", true, true));
+    auto navs = s.take_navigations();
+    CHECK(navs.size() == 1);
+    if (navs.size() == 1) {
+      CHECK(navs[0].kind == dom::NavKind::Navigate);
+      CHECK(navs[0].url == "https://example.test/auto");
+    }
+  }
+  {
+    // Timers, clearTimeout, microtasks / promises.
+    auto sp = make_session(
+        "<!doctype html><html><body><div id='o'></div><script>"
+        "window.n=0;"
+        "setTimeout(function(){ document.getElementById('o').textContent += 'A'; }, 0);"
+        "var id=setTimeout(function(){ document.getElementById('o').textContent += 'X'; }, 5);"
+        "clearTimeout(id);"
+        "var count=0; var iv=setInterval(function(){ count++; if(count===2){ clearInterval(iv); } }, 2);"
+        "Promise.resolve().then(function(){ document.getElementById('o').textContent += 'P'; });"
+        "document.addEventListener('DOMContentLoaded', function(){ document.getElementById('o').textContent += 'D'; });"
+        "</script></body></html>",
+        "https://example.test/");
+    auto& s = *sp;
+    pump(s, 80);
+    auto* o = by_id(s.document()->root.get(), "o");
+    CHECK(o != nullptr);
+    CHECK(o && text_of(o) == "PDA");
+    CHECK(!s.has_pending_work());
+  }
+  {
+    // history / location navigations.
+    auto sp = make_session(
+        "<!doctype html><html><body><script>"
+        "history.pushState({}, '', '/two?x=1');"
+        "location.href='/three';"
+        "</script></body></html>",
+        "https://example.test/one");
+    auto& s = *sp;
+    pump(s, 10);
+    auto navs = s.take_navigations();
+    CHECK(navs.size() == 2);
+    if (navs.size() == 2) {
+      CHECK(navs[0].kind == dom::NavKind::PushState);
+      CHECK(navs[0].url == "https://example.test/two?x=1");
+      CHECK(navs[1].kind == dom::NavKind::Navigate);
+      CHECK(navs[1].url == "https://example.test/three");
+    }
+    CHECK(s.url() == "https://example.test/two?x=1");
+  }
+  {
+    // Style API and cookie.
+    auto sp = make_session(
+        "<!doctype html><html><body><div id='s'></div><script>"
+        "var el=document.getElementById('s');"
+        "el.style.backgroundColor='red';"
+        "el.style.setProperty('color','blue','important');"
+        "document.cookie='a=1';"
+        "</script></body></html>",
+        "https://example.test/");
+    auto& s = *sp;
+    pump(s, 10);
+    auto* el = by_id(s.document()->root.get(), "s");
+    CHECK(el != nullptr);
+    const std::string* st = el ? el->attr("style") : nullptr;
+    CHECK(st != nullptr && st->find("background-color: red") != std::string::npos);
+    CHECK(st != nullptr && st->find("color: blue !important") != std::string::npos);
+  }
+  {
+    // Syntax/runtime errors in scripts do not abort the session.
+    auto sp = make_session(
+        "<!doctype html><html><body><div id='x'></div><script>"
+        "throw new Error('boom');"
+        "</script><script>document.getElementById('x').textContent='ok';</script>"
+        "</body></html>",
+        "https://example.test/");
+    auto& s = *sp;
+    pump(s, 10);
+    auto* x = by_id(s.document()->root.get(), "x");
+    CHECK(x && text_of(x) == "ok");
+  }
+  std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

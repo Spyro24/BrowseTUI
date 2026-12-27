@@ -671,6 +671,70 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             for part in (b'chunk one ', b'chunk two ', b'chunk three'):
                 self.wfile.write(b'%x\r\n' % len(part) + part + b'\r\n')
             self.wfile.write(b'0\r\n\r\n')
+        elif path == '/js':
+            body = ("<!doctype html><html><head><title>Before JS</title></head><body>"
+                    "<p id='a'>initial</p><p id='b'>no timer</p>"
+                    "<script>document.title='After JS';"
+                    "document.getElementById('a').textContent='inline ran';"
+                    "var d=document.createElement('div'); d.textContent='appended';"
+                    "document.body.appendChild(d);"
+                    "setTimeout(function(){ document.getElementById('b').textContent='timer ran'; }, 120);"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/ext.js':
+            self.reply(200, "document.title='External JS'; document.body.appendChild(document.createTextNode('ext ran'));",
+                       'application/javascript')
+        elif path == '/jsext':
+            body = ("<!doctype html><html><head><title>Ext</title></head><body>"
+                    "<script src='/ext.js'></script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/api/text':
+            self.reply(200, b'api-data')
+        elif path == '/jsfetch':
+            body = ("<!doctype html><html><head><title>Fetch</title></head><body>"
+                    "<p id='f'>fetch pending</p><p id='x'>xhr pending</p>"
+                    "<script>"
+                    "fetch('/api/text').then(function(r){return r.text();})"
+                    ".then(function(t){document.getElementById('f').textContent='got:'+t;})"
+                    ".catch(function(e){document.getElementById('f').textContent='fetch-err';});"
+                    "var x=new XMLHttpRequest(); x.open('GET','/api/text');"
+                    "x.onload=function(){document.getElementById('x').textContent='xhr:'+x.responseText;};"
+                    "x.onerror=function(){document.getElementById('x').textContent='xhr-err';}; x.send();"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/jscors':
+            body = ("<!doctype html><html><head><title>CORS</title></head><body>"
+                    "<p id='c1'>c1 pending</p><p id='c2'>c2 pending</p><p id='c3'>c3 pending</p>"
+                    "<script>"
+                    "function put(id,s){document.getElementById(id).textContent=s;}"
+                    "fetch('" + BASE2 + "/cors').then(function(r){return r.text();})"
+                    ".then(function(t){put('c1','simple:'+t);}).catch(function(e){put('c1','err');});"
+                    "fetch('" + BASE2 + "/preflight',{method:'POST',headers:{'X-Custom':'yes'},body:'hi'})"
+                    ".then(function(r){return r.text();})"
+                    ".then(function(t){put('c2','pre:'+t);}).catch(function(e){put('c2','err');});"
+                    "fetch('" + BASE2 + "/nocors').then(function(r){return r.text();})"
+                    ".then(function(t){put('c3','leak:'+t);}).catch(function(e){put('c3','blocked');});"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/jsevents':
+            body = ("<!doctype html><html><head><title>Events</title></head><body>"
+                    "<p id='e'>start</p>"
+                    "<p><a id='lk' href='/page'>prevent link</a></p>"
+                    "<form id='fm' action='/echo'><input name='x' value='1'> <button id='sb'>Sub</button></form>"
+                    "<script>"
+                    "document.getElementById('lk').addEventListener('click',function(ev){ev.preventDefault();document.getElementById('e').textContent='link prevented';});"
+                    "document.getElementById('fm').addEventListener('submit',function(ev){ev.preventDefault();document.getElementById('e').textContent='submit prevented';});"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/jshist':
+            body = ("<!doctype html><html><head><title>Hist</title></head><body>"
+                    "<p id='h'>start</p>"
+                    "<p><button id='go'>Go</button></p>"
+                    "<script>"
+                    "document.getElementById('go').addEventListener('click',function(){"
+                    "history.pushState({},'','/state-path'); document.getElementById('h').textContent='pushed';});"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
         else:
             self.reply(404, b'no such route')
 
@@ -680,6 +744,56 @@ srv.block_on_close = False
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 PORT = srv.server_address[1]
 BASE = 'http://127.0.0.1:%d' % PORT
+
+class OriginHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a):
+        pass
+    def reply(self, status, body, extra=()):
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+    def origin(self):
+        return self.headers.get('Origin', '')
+    def do_OPTIONS(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == '/preflight':
+            extra = [('Access-Control-Allow-Origin', self.origin()),
+                     ('Access-Control-Allow-Methods', 'POST, GET'),
+                     ('Access-Control-Allow-Headers', self.headers.get('Access-Control-Request-Headers', 'X-Custom'))]
+            self.reply(204, b'', extra)
+        else:
+            self.reply(404, b'no route')
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        n = int(self.headers.get('Content-Length', '0'))
+        data = self.rfile.read(n).decode('utf-8', 'replace')
+        if path == '/preflight':
+            self.reply(200, 'preflight-ok:' + data, [('Access-Control-Allow-Origin', self.origin())])
+        else:
+            self.reply(404, b'no route')
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == '/cors':
+            self.reply(200, b'cors-ok', [('Access-Control-Allow-Origin', self.origin())])
+        elif path == '/nocors':
+            self.reply(200, b'secret')
+        else:
+            self.reply(404, b'no route')
+
+srv2 = http.server.ThreadingHTTPServer(('127.0.0.1', 0), OriginHandler)
+srv2.daemon_threads = True
+srv2.block_on_close = False
+threading.Thread(target=srv2.serve_forever, daemon=True).start()
+PORT2 = srv2.server_address[1]
+BASE2 = 'http://127.0.0.1:%d' % PORT2
 
 def wait_for(s, pred, timeout=6.0):
     end = time.time() + timeout
@@ -1118,6 +1232,48 @@ check(wait_for(s, lambda: 'remote missing fallback' in page_text(s)), 'missing r
 check(not any(is_art(y, x) for y in range(5, 23) for x in range(80)), 'missing remote image draws no image cells')
 os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 
+
+# ---------------------------------------------------------------- JavaScript and CORS
+s = Session(); s.read(0.6)
+goto(s, '%s/js' % BASE)
+check(wait_for(s, lambda: 'inline ran' in page_text(s)), 'inline script runs and updates the DOM')
+check(wait_for(s, lambda: 'timer ran' in page_text(s), 3.0), 'setTimeout callback runs')
+check('After JS' in s.g.text(0), 'document.title updates the tab title')
+check('appended' in page_text(s), 'script-created nodes are rendered')
+check('initial' not in page_text(s) and 'no timer' not in page_text(s), 'DOM text replacements are reflected')
+
+goto(s, '%s/jsext' % BASE)
+check(wait_for(s, lambda: 'ext ran' in page_text(s), 4.0), 'external script is fetched and executed')
+check('External JS' in s.g.text(0), 'external script updates the title')
+
+goto(s, '%s/jsfetch' % BASE)
+check(wait_for(s, lambda: 'got:api-data' in page_text(s), 4.0), 'fetch() resolves a same-origin response')
+check(wait_for(s, lambda: 'xhr:api-data' in page_text(s), 4.0), 'XMLHttpRequest loads a same-origin response')
+
+goto(s, '%s/jscors' % BASE)
+check(wait_for(s, lambda: 'simple:cors-ok' in page_text(s), 4.0), 'cross-origin simple fetch succeeds with ACAO')
+check(wait_for(s, lambda: 'pre:preflight-ok:hi' in page_text(s), 4.0), 'cross-origin preflighted POST succeeds')
+check(wait_for(s, lambda: 'blocked' in page_text(s) and 'c3 pending' not in page_text(s), 4.0), 'cross-origin fetch without ACAO is blocked')
+check('leak:secret' not in page_text(s), 'blocked cross-origin response body is not exposed')
+
+goto(s, '%s/jsevents' % BASE)
+check(wait_for(s, lambda: 'prevent link' in page_text(s)), 'event page renders')
+pos = find_text(s, 'prevent link')
+click(s, pos[0] + 2, pos[1])
+check(wait_for(s, lambda: 'link prevented' in page_text(s)), 'click listener runs and preventDefault cancels link navigation')
+check('%s/jsevents' % BASE in s.g.text(1), 'cancelled link stays on the page')
+pos = find_text(s, '[ Sub ]')
+click(s, pos[0] + 1, pos[1])
+check(wait_for(s, lambda: 'submit prevented' in page_text(s)), 'submit listener runs and preventDefault cancels form submission')
+check('%s/jsevents' % BASE in s.g.text(1), 'cancelled submit stays on the page')
+
+goto(s, '%s/jshist' % BASE)
+check(wait_for(s, lambda: '[ Go ]' in page_text(s)), 'history page renders')
+pos = find_text(s, '[ Go ]')
+click(s, pos[0] + 1, pos[1])
+check(wait_for(s, lambda: 'pushed' in page_text(s)), 'pushState click handler runs')
+check(wait_for(s, lambda: '/state-path' in s.g.text(1)), 'pushState updates the address bar')
+os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
 
 # h) URL given on the command line loads at startup
 s = Session(args=['--no-such-flag'])

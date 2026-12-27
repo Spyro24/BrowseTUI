@@ -106,6 +106,13 @@ struct HostFunction {
   Callback call;
 };
 
+// Host-provided native method that also receives the JS `this` value.
+struct HostMethod {
+  using Callback = std::function<bool(const Value& this_arg,
+                                      const std::vector<Value>& args, Value& result,
+                                      std::string& err)>;
+};
+
 struct Stats {
   uint64_t steps = 0;
   uint64_t objects_allocated = 0;
@@ -124,7 +131,46 @@ class Runtime {
   // script unless bound here (besides the built-in ECMAScript intrinsics).
   bool define_global_function(const std::string& name, uint32_t arity,
                               HostFunction::Callback call, std::string* err = nullptr);
+  // Like define_global_function, but the callback also receives the JS this.
+  bool define_global_method(const std::string& name, uint32_t arity,
+                            HostMethod::Callback call, std::string* err = nullptr);
   bool define_global_value(const std::string& name, Value value, std::string* err = nullptr);
+
+  // Native host bindings. All values must belong to this Runtime.
+  Value make_object();
+  Value make_array(std::vector<Value> elements = {});
+  // Returns a callable (non-constructor) native function object.
+  Value make_function(const std::string& name, uint32_t arity, HostMethod::Callback call);
+  // Builds an Error object of the given type (e.g. "TypeError").
+  Value make_error(const std::string& type, const std::string& message);
+
+  bool get_property(const Value& object, const std::string& name, Value& out) const;
+  bool set_property(const Value& object, const std::string& name, Value value);
+  bool has_property(const Value& object, const std::string& name) const;
+  bool delete_property(const Value& object, const std::string& name);
+  bool define_property(const Value& object, const std::string& name, Value value,
+                       bool writable = true, bool enumerable = true,
+                       bool configurable = true);
+  // Defines an accessor property; getter/setter may be undefined().
+  bool define_accessor(const Value& object, const std::string& name, Value getter,
+                       Value setter, bool enumerable = true, bool configurable = true);
+  // Array element helpers (index access on any object with indexed storage).
+  bool get_element(const Value& object, uint32_t index, Value& out) const;
+  bool set_element(const Value& object, uint32_t index, Value value);
+  bool define_element(const Value& object, uint32_t index, Value value);
+  bool is_callable_value(const Value& value) const;
+
+  // String/number/boolean conversions using the runtime's JS semantics.
+  bool to_string(const Value& value, std::string& out, std::string& err);
+  bool to_number(const Value& value, double& out, std::string& err);
+  bool to_boolean(const Value& value, bool& out) const;
+
+  // Calls a JS function value with the given this/arguments, catching JS
+  // exceptions and sandbox aborts into err, then drains the microtask queue.
+  bool invoke(const Value& fn, const Value& this_arg, const std::vector<Value>& args,
+              Value& result, std::string& err);
+  // Drains queued promise microtasks; catches exceptions into err.
+  bool drain_microtasks(std::string& err);
 
   // Evaluates a script in the global scope. On syntax errors, uncaught
   // exceptions or sandbox violations returns false and fills err.

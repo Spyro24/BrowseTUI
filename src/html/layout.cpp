@@ -1045,6 +1045,7 @@ class Engine {
     if (href == nullptr || href->empty()) return -1;
     if (page_.links.size() >= kMaxLinks) return -1;
     LinkInfo li;
+    li.node = &el;
     li.href = *href;
     const std::string lo = to_lower(trim_view(*href));
     if (lo.empty() || lo.rfind("javascript:", 0) == 0) {
@@ -1061,6 +1062,7 @@ class Engine {
 
   int add_form(const Node& el) {
     FormInfo fi;
+    fi.node = &el;
     const std::string* action = el.attr("action");
     fi.action = action != nullptr ? *action : std::string();
     const std::string target = fi.action.empty() ? base_url_ : fi.action;
@@ -1080,6 +1082,7 @@ class Engine {
     node_to_control_[el] = idx;
     if (static_cast<int>(control_nodes_.size()) <= idx) control_nodes_.resize(static_cast<size_t>(idx) + 1, nullptr);
     control_nodes_[static_cast<size_t>(idx)] = el;
+    if (static_cast<int>(page_.controls.size()) > idx) page_.controls[static_cast<size_t>(idx)].node = el;
   }
 
   // Adds a control; def is the initial value used when state has no entry yet.

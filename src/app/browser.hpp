@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "app/loader.hpp"
+#include "dom/scripting.hpp"
 #include "html/layout.hpp"
 #include "term/screen.hpp"
 #include "term/term.hpp"
@@ -92,6 +93,9 @@ struct HistoryEntry {
   mutable int rendered_w = -1;
   mutable int rendered_h = -1;
   mutable bool rendered_dirty = true;
+  // Live scripting session for HTML documents (cloned DOM, timers, fetch).
+  mutable std::shared_ptr<dom::ScriptSession> session;
+  mutable uint64_t session_rev = 0;
   // Index of the first laid-out HTML line in the browser's page lines (the
   // response header lines come before it).
   mutable int rendered_line0 = 0;
@@ -186,6 +190,12 @@ class Browser {
   // Navigation
   void navigate_input(const std::string& text);
   void navigate_to(const std::string& url, bool use_post, const std::string& post_body);
+  void navigate_tab(size_t ti, const std::string& url, bool use_post, const std::string& post_body, bool replace);
+  void reload_tab(size_t ti);
+  void push_state_tab(size_t ti, const std::string& url, bool replace);
+  void process_session_navigations(size_t ti, const std::vector<dom::Navigation>& navs);
+  std::shared_ptr<dom::ScriptSession> ensure_session(const HistoryEntry& e) const;
+  void sync_session_revision(HistoryEntry& e) const;
   void start_entry_load(HistoryEntry& e);
   // Lays out the entry's HTML document for tw cells (cached per entry).
   void ensure_rendered(const HistoryEntry& e, int tw, int rows) const;

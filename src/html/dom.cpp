@@ -63,6 +63,69 @@ std::unique_ptr<Node> make_text(std::string text) {
   return n;
 }
 
+void set_attr(Node& node, std::string_view n, std::string value) {
+  for (auto& a : node.attrs) {
+    if (a.name == n) {
+      a.value = std::move(value);
+      return;
+    }
+  }
+  node.attrs.push_back(Attr{std::string(n), std::move(value), std::string()});
+}
+
+void remove_attr(Node& node, std::string_view n) {
+  for (auto it = node.attrs.begin(); it != node.attrs.end(); ++it) {
+    if (it->name == n) {
+      node.attrs.erase(it);
+      return;
+    }
+  }
+}
+
+namespace {
+
+std::unique_ptr<Node> clone_shallow(const Node& src) {
+  auto dst = std::make_unique<Node>(src.type);
+  dst->name = src.name;
+  dst->text = src.text;
+  dst->public_id = src.public_id;
+  dst->system_id = src.system_id;
+  dst->ns = src.ns;
+  dst->attrs = src.attrs;
+  return dst;
+}
+
+}  // namespace
+
+std::unique_ptr<Node> clone_node(const Node& src, bool deep) {
+  std::unique_ptr<Node> root = clone_shallow(src);
+  if (!deep) return root;
+  std::vector<std::pair<const Node*, Node*>> stack;
+  stack.emplace_back(&src, root.get());
+  while (!stack.empty()) {
+    const Node* s = stack.back().first;
+    Node* d = stack.back().second;
+    stack.pop_back();
+    d->children.reserve(s->children.size());
+    for (const auto& c : s->children) {
+      if (!c) continue;
+      std::unique_ptr<Node> cc = clone_shallow(*c);
+      Node* raw = d->append(std::move(cc));
+      stack.emplace_back(c.get(), raw);
+    }
+  }
+  return root;
+}
+
+std::unique_ptr<Document> clone_document(const Document& src) {
+  auto doc = std::make_unique<Document>();
+  doc->charset = src.charset;
+  doc->quirks_mode = src.quirks_mode;
+  doc->quirks = src.quirks;
+  if (src.root) doc->root = clone_node(*src.root, true);
+  return doc;
+}
+
 const Node* find_first(const Node* n, std::string_view tag) {
   if (n == nullptr) return nullptr;
   std::vector<const Node*> stack;

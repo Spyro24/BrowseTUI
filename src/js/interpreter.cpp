@@ -1622,7 +1622,7 @@ void Runtime::Impl::hoist_declarations(ast::Node& block, const std::shared_ptr<E
   for (const ast::Node* pat : vars) {
     std::vector<std::u16string> names;
     collect_pattern_names(*pat, names);
-    for (const auto& n : names) declare_binding(target, n, "var", false, Value::undefined());
+    for (const auto& n : names) declare_binding(target, n, "var", true, Value::undefined());
   }
   std::vector<const ast::Node*> funcs;
   collect_func_decls(block, funcs);
@@ -2321,7 +2321,7 @@ Runtime::Impl::Completion Runtime::Impl::eval_statement(ast::Node& node, std::sh
           bind_pattern(*pat, v, env, kind, strict);
         } else if (pat->kind == ast::NodeKind::Identifier) {
           if (kind == "var") {
-            declare_binding(var_env(env), pat->text, "var", false, Value::undefined());
+            declare_binding(var_env(env), pat->text, "var", true, Value::undefined());
           } else {
             declare_binding(env, pat->text, kind, true, Value::undefined());
           }
@@ -2971,16 +2971,19 @@ Value Runtime::Impl::eval_program(const std::shared_ptr<ast::Program>& program) 
     last_error = "SyntaxError: empty program";
     return Value::undefined();
   }
-  stats.steps = 0;
-  depth = 0;
-  last_regex_steps = 0;
-  if (config.time_limit_ms != 0) {
-    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::steady_clock::now().time_since_epoch())
-                         .count();
-    deadline_ms = static_cast<uint64_t>(now) + config.time_limit_ms;
-  } else {
-    deadline_ms = 0;
+  // Nested evaluation (a host function calling eval/invoke while script is
+  // running) shares the outer call depth and execution budget.
+  if (depth == 0) {
+    stats.steps = 0;
+    last_regex_steps = 0;
+    if (config.time_limit_ms != 0) {
+      const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+      deadline_ms = static_cast<uint64_t>(now) + config.time_limit_ms;
+    } else {
+      deadline_ms = 0;
+    }
   }
   auto saved_program = active_program;
   active_program = program;
@@ -3067,6 +3070,303 @@ bool Runtime::define_global_value(const std::string& name, Value value, std::str
   }
   impl_->define_data(impl_->global, PropertyKey(utf8_to_u16(name)), std::move(value), true, true, true);
   return true;
+}
+
+bool Runtime::define_global_method(const std::string& name, uint32_t arity,
+                                   HostMethod::Callback cb, std::string* err) {
+  if (name.empty()) {
+    if (err) *err = "function name is empty";
+    return false;
+  }
+  if (!cb) {
+    if (err) *err = "function callback is empty";
+    return false;
+  }
+  auto native = impl_->new_native(
+      name, arity,
+      [cb](Impl& rt, const Value& this_arg, const std::vector<Value>& args, bool) -> Value {
+        Value result = Value::undefined();
+        std::string herr;
+        bool ok = false;
+        try {
+          ok = cb(this_arg, args, result, herr);
+        } catch (const ThrowException&) {
+          throw;
+        } catch (const std::exception& e) {
+          rt.throw_error("Error", e.what());
+        } catch (...) {
+          rt.throw_error("Error", "host function failed");
+        }
+        if (!ok) rt.throw_error("Error", herr.empty() ? "host function failed" : herr);
+        return result;
+      },
+      false);
+  impl_->define_data(impl_->global, PropertyKey(utf8_to_u16(name)), Value::object(native), true, true, true);
+  return true;
+}
+
+Value Runtime::make_object() {
+  return Value::object(impl_->new_object(ObjectKind::Ordinary, impl_->object_proto));
+}
+
+Value Runtime::make_array(std::vector<Value> elements) {
+  return Value::object(impl_->new_array(std::move(elements)));
+}
+
+Value Runtime::make_function(const std::string& name, uint32_t arity, HostMethod::Callback cb) {
+  if (!cb) {
+    return make_function(name, arity, [](const Value&, const std::vector<Value>&, Value&,
+                                         std::string& err) {
+      err = "function callback is empty";
+      return false;
+    });
+  }
+  auto native = impl_->new_native(
+      name, arity,
+      [cb](Impl& rt, const Value& this_arg, const std::vector<Value>& args, bool) -> Value {
+        Value result = Value::undefined();
+        std::string herr;
+        bool ok = false;
+        try {
+          ok = cb(this_arg, args, result, herr);
+        } catch (const ThrowException&) {
+          throw;
+        } catch (const std::exception& e) {
+          rt.throw_error("Error", e.what());
+        } catch (...) {
+          rt.throw_error("Error", "host function failed");
+        }
+        if (!ok) rt.throw_error("Error", herr.empty() ? "host function failed" : herr);
+        return result;
+      },
+      false);
+  return Value::object(native);
+}
+
+Value Runtime::make_error(const std::string& type, const std::string& message) {
+  return impl_->make_error(type.c_str(), message);
+}
+
+bool Runtime::get_property(const Value& object, const std::string& name, Value& out) const {
+  out = Value::undefined();
+  try {
+    out = impl_->get_property(object, PropertyKey(utf8_to_u16(name)));
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool Runtime::set_property(const Value& object, const std::string& name, Value value) {
+  if (!object.is_object()) return false;
+  try {
+    impl_->set_property(object, PropertyKey(utf8_to_u16(name)), value, false);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool Runtime::has_property(const Value& object, const std::string& name) const {
+  try {
+    return impl_->has_property(object, PropertyKey(utf8_to_u16(name)));
+  } catch (...) {
+    return false;
+  }
+}
+
+bool Runtime::delete_property(const Value& object, const std::string& name) {
+  if (!object.is_object()) return false;
+  try {
+    return impl_->delete_property(object, PropertyKey(utf8_to_u16(name)), false);
+  } catch (...) {
+    return false;
+  }
+}
+
+bool Runtime::define_property(const Value& object, const std::string& name, Value value,
+                              bool writable, bool enumerable, bool configurable) {
+  if (!object.is_object() || !object.obj()) return false;
+  try {
+    impl_->define_data(object.obj(), PropertyKey(utf8_to_u16(name)), std::move(value),
+                       writable, enumerable, configurable);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool Runtime::define_accessor(const Value& object, const std::string& name, Value getter,
+                              Value setter, bool enumerable, bool configurable) {
+  if (!object.is_object() || !object.obj()) return false;
+  Property p;
+  p.accessor = true;
+  p.getter = getter.is_nullish() ? Value::undefined() : std::move(getter);
+  p.setter = setter.is_nullish() ? Value::undefined() : std::move(setter);
+  p.enumerable = enumerable;
+  p.configurable = configurable;
+  try {
+    impl_->define_property(object.obj(), PropertyKey(utf8_to_u16(name)), std::move(p));
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool Runtime::get_element(const Value& object, uint32_t index, Value& out) const {
+  return get_property(object, std::to_string(index), out);
+}
+
+bool Runtime::set_element(const Value& object, uint32_t index, Value value) {
+  if (!object.is_object()) return false;
+  try {
+    impl_->set_property(object, PropertyKey(utf8_to_u16(std::to_string(index))), value, false);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool Runtime::define_element(const Value& object, uint32_t index, Value value) {
+  if (!object.is_object() || !object.obj()) return false;
+  try {
+    impl_->define_data(object.obj(), PropertyKey(utf8_to_u16(std::to_string(index))),
+                       std::move(value), true, true, true);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool Runtime::is_callable_value(const Value& value) const { return impl_->is_callable(value); }
+
+bool Runtime::to_string(const Value& value, std::string& out, std::string& err) {
+  out.clear();
+  err.clear();
+  try {
+    out = u16_to_utf8(impl_->to_string(value));
+    return true;
+  } catch (const ThrowException& e) {
+    err = "Uncaught " + safe_describe(e.value);
+    return false;
+  } catch (const SandboxAbort& e) {
+    err = e.message;
+    return false;
+  } catch (const std::exception& e) {
+    err = std::string("InternalError: ") + e.what();
+    return false;
+  } catch (...) {
+    err = "InternalError: unknown failure";
+    return false;
+  }
+}
+
+bool Runtime::to_number(const Value& value, double& out, std::string& err) {
+  out = 0.0;
+  err.clear();
+  try {
+    out = impl_->to_number(value);
+    return true;
+  } catch (const ThrowException& e) {
+    err = "Uncaught " + safe_describe(e.value);
+    return false;
+  } catch (const SandboxAbort& e) {
+    err = e.message;
+    return false;
+  } catch (const std::exception& e) {
+    err = std::string("InternalError: ") + e.what();
+    return false;
+  } catch (...) {
+    err = "InternalError: unknown failure";
+    return false;
+  }
+}
+
+bool Runtime::to_boolean(const Value& value, bool& out) const {
+  try {
+    out = impl_->to_boolean(value);
+    return true;
+  } catch (...) {
+    out = false;
+    return false;
+  }
+}
+
+bool Runtime::invoke(const Value& fn, const Value& this_arg, const std::vector<Value>& args,
+                     Value& result, std::string& err) {
+  result = Value::undefined();
+  err.clear();
+  if (!impl_->is_callable(fn)) {
+    err = "TypeError: value is not a function";
+    return false;
+  }
+  if (impl_->depth == 0) {
+    impl_->stats.steps = 0;
+    impl_->last_regex_steps = 0;
+    if (impl_->config.time_limit_ms != 0) {
+      const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+      impl_->deadline_ms = static_cast<uint64_t>(now) + impl_->config.time_limit_ms;
+    } else {
+      impl_->deadline_ms = 0;
+    }
+  }
+  try {
+    result = clean(impl_->call(fn, this_arg, args));
+    while (!impl_->microtasks.empty()) {
+      std::vector<std::function<void()>> batch;
+      batch.swap(impl_->microtasks);
+      for (auto& task : batch) {
+        impl_->tick(1);
+        task();
+      }
+    }
+    return true;
+  } catch (const SandboxAbort& e) {
+    err = e.message;
+    result = Value::undefined();
+    return false;
+  } catch (const ThrowException& e) {
+    err = "Uncaught " + safe_describe(e.value);
+    result = Value::undefined();
+    return false;
+  } catch (const std::exception& e) {
+    err = std::string("InternalError: ") + e.what();
+    result = Value::undefined();
+    return false;
+  } catch (...) {
+    err = "InternalError: unknown failure";
+    result = Value::undefined();
+    return false;
+  }
+}
+
+bool Runtime::drain_microtasks(std::string& err) {
+  err.clear();
+  try {
+    while (!impl_->microtasks.empty()) {
+      std::vector<std::function<void()>> batch;
+      batch.swap(impl_->microtasks);
+      for (auto& task : batch) {
+        impl_->tick(1);
+        task();
+      }
+    }
+    return true;
+  } catch (const SandboxAbort& e) {
+    err = e.message;
+    return false;
+  } catch (const ThrowException& e) {
+    err = "Uncaught " + safe_describe(e.value);
+    return false;
+  } catch (const std::exception& e) {
+    err = std::string("InternalError: ") + e.what();
+    return false;
+  } catch (...) {
+    err = "InternalError: unknown failure";
+    return false;
+  }
 }
 
 bool Runtime::eval(std::string_view source, const std::string& filename, Value& result,

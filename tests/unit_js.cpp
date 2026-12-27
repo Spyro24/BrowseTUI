@@ -394,6 +394,89 @@ void test_console_host_and_eval_gate() {
   expect_num(rt2, "const ev = eval; ev('40 + 2')", 42);
 }
 
+void test_host_bindings() {
+  Runtime rt;
+  // Host method receives this and arguments.
+  CHECK(rt.define_global_method("who", 0, [](const Value& self, const std::vector<Value>& args,
+                                            Value& result, std::string&) {
+    (void)self;
+    (void)args;
+    result = Value::string_utf8("method");
+    return true;
+  }));
+  expect_str(rt, "who()", "method");
+  CHECK(rt.define_global_method("selfX", 0, [](const Value& self, const std::vector<Value>&,
+                                              Value& result, std::string&) {
+    result = self.is_object() ? Value::number(1) : Value::number(0);
+    return true;
+  }));
+  CHECK(rt.define_global_value("selfObj", rt.make_object()));
+  expect_num(rt, "selfObj.m = selfX; selfObj.m()", 1);
+
+  // Objects, properties, accessors, arrays.
+  Value obj = rt.make_object();
+  CHECK(rt.define_property(obj, "a", Value::number(2)));
+  CHECK(rt.set_property(obj, "b", Value::string_utf8("x")));
+  CHECK(rt.define_global_value("hostObj", obj));
+  expect_num(rt, "hostObj.a + 1", 3);
+  expect_str(rt, "hostObj.b", "x");
+  expect_num(rt, "hostObj.a = 9; hostObj.a", 9);
+  CHECK(rt.define_accessor(obj, "seven", rt.make_function("get", 0, [](const Value&,
+                            const std::vector<Value>&, Value& result, std::string&) {
+    result = Value::number(7);
+    return true;
+  }), Value::undefined()));
+  expect_num(rt, "hostObj.seven", 7);
+
+  Value arr = rt.make_array({Value::number(1), Value::number(2)});
+  CHECK(rt.define_element(arr, 2, Value::number(3)));
+  CHECK(rt.set_element(arr, 1, Value::number(20)));
+  CHECK(rt.define_global_value("hostArr", arr));
+  expect_num(rt, "hostArr[0] + hostArr[1] + hostArr[2]", 24);
+  expect_num(rt, "hostArr.length", 3);
+  Value el;
+  CHECK(rt.get_element(arr, 2, el));
+  CHECK(el.is_number() && el.number() == 3);
+  Value got;
+  CHECK(rt.get_property(obj, "a", got));
+  CHECK(got.is_number() && got.number() == 9);
+  CHECK(rt.has_property(obj, "a"));
+  CHECK(rt.delete_property(obj, "b"));
+  expect_num(rt, "'b' in hostObj ? 0 : 1", 1);
+
+  // Calling a JS function with a custom this and draining microtasks.
+  Value unused;
+  std::string err;
+  CHECK(rt.eval("var side = 0; function f(x) { side = x + this.base; Promise.resolve().then(function(){ side += 10; }); return side; }", unused, err));
+  Value fn;
+  CHECK(rt.get_property(rt.global_object(), "f", fn));
+  CHECK(rt.is_callable_value(fn));
+  Value self = rt.make_object();
+  CHECK(rt.set_property(self, "base", Value::number(5)));
+  Value res;
+  CHECK(rt.invoke(fn, self, {Value::number(1)}, res, err));
+  CHECK(res.is_number() && res.number() == 6);
+  expect_num(rt, "side", 16);
+  // Errors from invoked JS are caught.
+  CHECK(rt.eval("function bad() { throw new Error('nope'); }", unused, err));
+  Value bad;
+  CHECK(rt.get_property(rt.global_object(), "bad", bad));
+  CHECK(!rt.invoke(bad, self, {}, res, err));
+  CHECK(err.find("nope") != std::string::npos);
+
+  // Conversion helpers and Error factory.
+  Value sval = Value::number(12.5);
+  std::string sout;
+  CHECK(rt.to_string(sval, sout, err) && sout == "12.5");
+  double dval = 0;
+  CHECK(rt.to_number(Value::string_utf8("42"), dval, err) && dval == 42);
+  bool bval = false;
+  CHECK(rt.to_boolean(Value::string_utf8(""), bval) && !bval);
+  Value terr = rt.make_error("TypeError", "bad thing");
+  CHECK(rt.define_global_value("hostTypeError", terr));
+  expect_num(rt, "hostTypeError instanceof TypeError && hostTypeError.message === 'bad thing' ? 1 : 0", 1);
+}
+
 void test_sandbox_limits() {
   {
     Config cfg;
@@ -475,6 +558,7 @@ int main() {
   test_collections_symbols_iter();
   test_promises();
   test_console_host_and_eval_gate();
+  test_host_bindings();
   test_sandbox_limits();
   test_syntax_errors_and_stats();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

@@ -703,6 +703,8 @@ void Browser::start_entry_load(HistoryEntry& e) {
   e.doc.reset();
   e.job.reset();
   e.loading = false;
+  e.session.reset();
+  e.session_rev = 0;
   // A load starts with a fresh document state and layout; the old rendered
   // page must not be used with the new document.
   e.state.reset();
@@ -723,32 +725,68 @@ void Browser::start_entry_load(HistoryEntry& e) {
 void Browser::navigate_input(const std::string& text) { navigate_to(normalize_input(text), false, std::string()); }
 
 void Browser::navigate_to(const std::string& url, bool use_post, const std::string& post_body) {
-  Tab& t = tabs_[cur_];
+  navigate_tab(cur_, url, use_post, post_body, false);
+}
+
+void Browser::navigate_tab(size_t ti, const std::string& url, bool use_post,
+                           const std::string& post_body, bool replace) {
+  if (ti >= tabs_.size()) return;
+  Tab& t = tabs_[ti];
   if (t.entries.empty()) {
     t.entries.push_back(HistoryEntry{});
     t.entries.back().url = home_;
     t.hist = 0;
   }
-  if (!use_post && t.url() == url) return;
-  if (t.hist + 1 < t.entries.size()) t.entries.resize(t.hist + 1);
-  HistoryEntry e;
-  e.url = url;
-  e.post = use_post;
-  if (use_post) e.post_body = post_body;
-  t.entries.push_back(std::move(e));
-  t.hist = t.entries.size() - 1;
-  // A new document starts with no scroll, cursor or selection, and any input
-  // the previous page had locked is released.
-  t.lock_keys = false;
-  t.lock_mouse = false;
-  dragging_ = false;
-  start_entry_load(t.entry());
+  if (!replace && !use_post && t.url() == url) return;
+  if (replace) {
+    HistoryEntry& e = t.entry();
+    e.url = url;
+    e.post = use_post;
+    e.post_body = use_post ? post_body : std::string();
+    e.view = PageView{};
+    start_entry_load(e);
+  } else {
+    if (t.hist + 1 < t.entries.size()) t.entries.resize(t.hist + 1);
+    HistoryEntry e;
+    e.url = url;
+    e.post = use_post;
+    if (use_post) e.post_body = post_body;
+    t.entries.push_back(std::move(e));
+    t.hist = t.entries.size() - 1;
+    // A new document starts with no scroll, cursor or selection, and any input
+    // the previous page had locked is released.
+    t.lock_keys = false;
+    t.lock_mouse = false;
+    if (ti == cur_) dragging_ = false;
+    start_entry_load(t.entry());
+  }
   if (url == "btui://capture") {
     t.lock_keys = true;
     t.lock_mouse = true;
-    notice_ = "Page locked input — Shift+Esc releases";
+    if (ti == cur_) notice_ = "Page locked input — Shift+Esc releases";
   }
 }
+
+void Browser::reload_tab(size_t ti) {
+  if (ti >= tabs_.size()) return;
+  Tab& t = tabs_[ti];
+  if (ti == cur_) dragging_ = false;
+  if (t.url() == "btui://capture") {
+    if (ti == cur_) {
+      t.lock_keys = true;
+      t.lock_mouse = true;
+      t.view() = PageView{};
+      notice_ = "Page locked input — Shift+Esc releases";
+    }
+    return;
+  }
+  if (t.entries.empty() || !is_network_url(t.url())) return;
+  HistoryEntry& e = t.entry();
+  e.view = PageView{};
+  start_entry_load(e);
+  if (ti == cur_) notice_ = "Reloading " + e.url;
+}
+
 
 namespace {
 
@@ -811,7 +849,9 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) return;
   if (e.state == nullptr) e.state = std::make_shared<html::PageState>();
   if (e.rendered != nullptr && e.rendered_w == tw && e.rendered_h == rows && !e.rendered_dirty) return;
-  const std::string final_url = e.doc->response.url.serialize();
+  auto sess = ensure_session(e);
+  const html::Document& source_doc = sess ? *sess->document() : e.doc->page.doc;
+  const std::string final_url = sess ? sess->url() : e.doc->response.url.serialize();
   const std::map<std::string, html::ImageResource>* images = &e.doc->page.images;
   const std::map<std::string, std::string>* sheets = &e.doc->page.stylesheets;
   if (e.resources != nullptr) {
@@ -830,7 +870,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   }
   auto run_layout = [&]() {
     e.rendered = std::make_shared<html::RenderedPage>(html::layout_document(
-        e.doc->page.doc, *e.state, final_url, std::max(8, tw), images,
+        source_doc, *e.state, final_url, std::max(8, tw), images,
         html::ImageCellPixels{cell_w_px_, cell_h_px_}, sheets, std::max(1, rows)));
     e.rendered_at = std::chrono::steady_clock::now();
   };
@@ -904,6 +944,90 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
 
 html::PageState* Browser::entry_state(const HistoryEntry& e) const { return e.state.get(); }
 
+std::shared_ptr<dom::ScriptSession> Browser::ensure_session(const HistoryEntry& e) const {
+  if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) return nullptr;
+  if (e.session != nullptr) return e.session;
+  const std::string url = e.doc->response.url.serialize();
+  auto sess = std::make_shared<dom::ScriptSession>(e.doc->page.doc, url);
+  e.session = sess;
+  e.session_rev = 0;
+  sess->start();
+  e.session_rev = sess->revision();
+  e.rendered_dirty = true;
+  return sess;
+}
+
+void Browser::sync_session_revision(HistoryEntry& e) const {
+  if (e.session == nullptr) return;
+  const uint64_t rev = e.session->revision();
+  if (rev != e.session_rev) {
+    e.session_rev = rev;
+    e.rendered_dirty = true;
+  }
+}
+
+void Browser::push_state_tab(size_t ti, const std::string& url, bool replace) {
+  if (ti >= tabs_.size()) return;
+  Tab& t = tabs_[ti];
+  if (t.entries.empty()) return;
+  const size_t hi = t.hist;
+  if (replace) {
+    t.entries[hi].url = url;
+    t.entries[hi].rendered_dirty = true;
+    return;
+  }
+  HistoryEntry ne = t.entries[hi];
+  ne.url = url;
+  ne.rendered_dirty = true;
+  if (hi + 1 < t.entries.size()) t.entries.resize(hi + 1);
+  t.entries.push_back(std::move(ne));
+  t.hist = t.entries.size() - 1;
+  if (ti == cur_) {
+    t.lock_keys = false;
+    t.lock_mouse = false;
+    dragging_ = false;
+  }
+}
+
+void Browser::process_session_navigations(size_t ti, const std::vector<dom::Navigation>& navs) {
+  for (const dom::Navigation& nav : navs) {
+    if (ti >= tabs_.size()) return;
+    switch (nav.kind) {
+      case dom::NavKind::Navigate:
+        navigate_tab(ti, nav.url, false, std::string(), nav.replace);
+        break;
+      case dom::NavKind::Reload:
+        reload_tab(ti);
+        break;
+      case dom::NavKind::PushState:
+        push_state_tab(ti, nav.url, false);
+        break;
+      case dom::NavKind::ReplaceState:
+        push_state_tab(ti, nav.url, true);
+        break;
+      case dom::NavKind::Back:
+      case dom::NavKind::Forward: {
+        Tab& t = tabs_[ti];
+        if (t.entries.empty()) break;
+        const long long target = static_cast<long long>(t.hist) + nav.delta;
+        if (target < 0 || target >= static_cast<long long>(t.entries.size())) break;
+        t.hist = static_cast<size_t>(target);
+        if (ti == cur_) {
+          t.lock_keys = false;
+          t.lock_mouse = false;
+          dragging_ = false;
+        }
+        HistoryEntry& e = t.entry();
+        if (e.session != nullptr && e.session->url() != e.url) {
+          e.session->set_document_url(e.url);
+          e.rendered_dirty = true;
+        }
+        break;
+      }
+    }
+  }
+}
+
 void Browser::mark_rendered_dirty() { tabs_[cur_].entry().rendered_dirty = true; }
 
 void Browser::mark_all_rendered_dirty() {
@@ -934,8 +1058,11 @@ std::string Browser::page_title_from_url(const std::string& url) {
 
 std::string Browser::tab_title(size_t idx) const {
   const HistoryEntry& e = tabs_[idx].entry();
-  if (e.doc != nullptr && e.doc->ok && (e.doc->page.is_html || e.doc->page.is_svg) &&
-      !e.doc->page.title.empty()) {
+  if (e.session != nullptr) {
+    const std::string live = e.session->title();
+    if (!live.empty()) return sanitize_page_line(live);
+  } else if (e.doc != nullptr && e.doc->ok && (e.doc->page.is_html || e.doc->page.is_svg) &&
+             !e.doc->page.title.empty()) {
     return sanitize_page_line(e.doc->page.title);
   }
   return page_title_from_url(tabs_[idx].url());
@@ -971,24 +1098,14 @@ void Browser::go_history(int delta) {
   t.lock_keys = false;
   t.lock_mouse = false;
   dragging_ = false;
+  HistoryEntry& e = t.entry();
+  if (e.session != nullptr && e.session->url() != e.url) {
+    e.session->set_document_url(e.url);
+    e.rendered_dirty = true;
+  }
 }
 
-void Browser::reload() {
-  Tab& t = tabs_[cur_];
-  dragging_ = false;
-  if (t.url() == "btui://capture") {
-    t.lock_keys = true;
-    t.lock_mouse = true;
-    t.view() = PageView{};
-    notice_ = "Page locked input — Shift+Esc releases";
-    return;
-  }
-  if (!is_network_url(t.url())) return;
-  HistoryEntry& e = t.entry();
-  e.view = PageView{};
-  start_entry_load(e);
-  notice_ = "Reloading " + e.url;
-}
+void Browser::reload() { reload_tab(cur_); }
 
 void Browser::tick() {
   for (size_t ti = 0; ti < tabs_.size(); ++ti) {
@@ -1041,15 +1158,43 @@ void Browser::tick() {
       }
     }
   }
+  // Run scripting for each tab's active document. Hidden history entries keep
+  // their state but their timers and network callbacks stay paused.
+  for (size_t ti = 0; ti < tabs_.size(); ++ti) {
+    Tab& tab = tabs_[ti];
+    if (tab.entries.empty() || tab.hist >= tab.entries.size()) continue;
+    HistoryEntry& e = tab.entries[tab.hist];
+    if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) continue;
+    auto sess = ensure_session(e);
+    if (sess == nullptr) continue;
+    sess->tick();
+    sync_session_revision(e);
+    std::vector<dom::Navigation> navs = sess->take_navigations();
+    if (!navs.empty()) process_session_navigations(ti, navs);
+  }
 }
 
 int Browser::poll_timeout_ms() const {
+  int best = -1;
+  auto consider = [&](int ms) {
+    if (ms < 0) return;
+    if (ms == 0) ms = 1;
+    if (best < 0 || ms < best) best = ms;
+  };
   for (const Tab& tab : tabs_) {
     for (const HistoryEntry& e : tab.entries) {
-      if (e.loading && e.job != nullptr) return 25;
+      if (e.loading && e.job != nullptr) consider(25);
+    }
+    if (!tab.entries.empty()) {
+      const HistoryEntry& e = tab.entry();
+      if (e.session != nullptr && e.session->has_pending_work()) {
+        consider(e.session->next_timeout_ms());
+      } else if (e.session == nullptr && e.doc != nullptr && e.doc->ok && e.doc->page.is_html) {
+        consider(1);
+      }
     }
   }
-  return -1;
+  return best;
 }
 
 void Browser::new_tab() {
@@ -1287,6 +1432,27 @@ void Browser::follow_link(int link) {
   HistoryEntry& e = tabs_[cur_].entry();
   if (e.rendered == nullptr || link < 0 || link >= static_cast<int>(e.rendered->links.size())) return;
   const html::LinkInfo li = e.rendered->links[static_cast<size_t>(link)];
+  if (e.session != nullptr && li.node != nullptr) {
+    // Click event listeners run first; click_node also runs the default
+    // action (href navigation or javascript: URL) unless it was cancelled.
+    if (!e.session->click_node(li.node)) return;
+    sync_session_revision(e);
+    std::vector<dom::Navigation> navs = e.session->take_navigations();
+    if (!navs.empty()) {
+      process_session_navigations(cur_, navs);
+      return;
+    }
+    if (li.resolved.empty()) {
+      notice_ = "This link has no web address";
+      return;
+    }
+    if (is_network_url(li.resolved) || li.resolved.rfind("btui://", 0) == 0) {
+      navigate_to(li.resolved, false, std::string());
+    } else {
+      notice_ = "Can't open link: " + (li.href.empty() ? li.resolved : li.href);
+    }
+    return;
+  }
   if (li.resolved.empty()) {
     notice_ = "This link has no web address";
     return;
@@ -1308,6 +1474,15 @@ void Browser::activate_control(int ctl) {
     notice_ = "This control is disabled";
     return;
   }
+  if (e.session != nullptr && c.node != nullptr) {
+    if (!e.session->dispatch_event(c.node, "click", true, true)) return;
+    sync_session_revision(e);
+    std::vector<dom::Navigation> navs = e.session->take_navigations();
+    if (!navs.empty()) {
+      process_session_navigations(cur_, navs);
+      return;
+    }
+  }
   html::PageState::Value& v = e.state->values[static_cast<size_t>(ctl)];
   const int old_focus = e.state->focus;
   e.state->focus = ctl;
@@ -1315,6 +1490,11 @@ void Browser::activate_control(int ctl) {
   switch (c.kind) {
     case html::ControlInfo::Kind::Checkbox:
       v.checked = !v.checked;
+      if (e.session != nullptr && c.node != nullptr) {
+        e.session->dispatch_event(c.node, "input", true, false);
+        e.session->dispatch_event(c.node, "change", true, false);
+        sync_session_revision(e);
+      }
       e.rendered_dirty = true;
       break;
     case html::ControlInfo::Kind::Radio: {
@@ -1325,6 +1505,11 @@ void Browser::activate_control(int ctl) {
         }
       }
       v.checked = true;
+      if (e.session != nullptr && c.node != nullptr) {
+        e.session->dispatch_event(c.node, "input", true, false);
+        e.session->dispatch_event(c.node, "change", true, false);
+        sync_session_revision(e);
+      }
       e.rendered_dirty = true;
       break;
     }
@@ -1332,6 +1517,11 @@ void Browser::activate_control(int ctl) {
       if (!c.options.empty()) {
         const int cur = std::clamp(v.selected, 0, static_cast<int>(c.options.size()) - 1);
         v.selected = (cur + 1) % static_cast<int>(c.options.size());
+      }
+      if (e.session != nullptr && c.node != nullptr) {
+        e.session->dispatch_event(c.node, "input", true, false);
+        e.session->dispatch_event(c.node, "change", true, false);
+        sync_session_revision(e);
       }
       e.rendered_dirty = true;
       break;
@@ -1359,6 +1549,15 @@ void Browser::submit_form(int form, int submitter) {
     return;
   }
   const html::FormInfo f = e.rendered->forms[static_cast<size_t>(form)];
+  if (e.session != nullptr && f.node != nullptr) {
+    if (!e.session->dispatch_event(f.node, "submit", true, true)) return;
+    sync_session_revision(e);
+    std::vector<dom::Navigation> navs = e.session->take_navigations();
+    if (!navs.empty()) {
+      process_session_navigations(cur_, navs);
+      return;
+    }
+  }
   if (f.raw_query) {
     // <isindex>: the field's text becomes the query string, with no name.
     std::string val;
@@ -1427,7 +1626,11 @@ void Browser::submit_form(int form, int submitter) {
 
 void Browser::reset_form(int form) {
   HistoryEntry& e = tabs_[cur_].entry();
-  if (form < 0 || e.state == nullptr || e.rendered == nullptr) return;
+  if (form < 0 || e.state == nullptr || e.rendered == nullptr || form >= static_cast<int>(e.rendered->forms.size())) return;
+  const html::FormInfo f = e.rendered->forms[static_cast<size_t>(form)];
+  if (e.session != nullptr && f.node != nullptr) {
+    if (!e.session->dispatch_event(f.node, "reset", true, true)) return;
+  }
   for (size_t i = 0; i < e.rendered->controls.size() && i < e.state->values.size(); ++i) {
     const html::ControlInfo& c = e.rendered->controls[i];
     if (c.form != form) continue;
@@ -1692,7 +1895,19 @@ bool Browser::page_control_key(const term::KeyEvent& k) {
   }
 
   v.caret = std::min(v.caret, v.text.size());
-  auto changed = [&]() {
+  auto sync_text = [&]() -> bool {
+    if (e.session == nullptr || c.node == nullptr) return false;
+    e.session->dispatch_event(c.node, "input", true, false);
+    sync_session_revision(e);
+    std::vector<dom::Navigation> navs = e.session->take_navigations();
+    if (!navs.empty()) {
+      process_session_navigations(cur_, navs);
+      return true;
+    }
+    return false;
+  };
+  auto changed = [&](bool text_changed) {
+    if (text_changed && sync_text()) return true;
     if (e.rendered->live_text_styles || !refresh_control_runs(e, ctl)) e.rendered_dirty = true;
     return true;
   };
@@ -1703,25 +1918,25 @@ bool Browser::page_control_key(const term::KeyEvent& k) {
       term::append_utf8(tmp, k.ch);
       v.text.insert(v.caret, tmp);
       v.caret += tmp.size();
-      return changed();
+      return changed(true);
     }
     case KeyKind::Back: {
       if (v.caret == 0) return true;
       const size_t p = prev_boundary(v.text, v.caret);
       v.text.erase(p, v.caret - p);
       v.caret = p;
-      return changed();
+      return changed(true);
     }
     case KeyKind::Del:
       if (v.caret >= v.text.size()) return true;
       v.text.erase(v.caret, next_boundary(v.text, v.caret) - v.caret);
-      return changed();
+      return changed(true);
     case KeyKind::Left:
       v.caret = prev_boundary(v.text, v.caret);
-      return changed();
+      return changed(false);
     case KeyKind::Right:
       v.caret = next_boundary(v.text, v.caret);
-      return changed();
+      return changed(false);
     case KeyKind::Home:
       if (c.kind == html::ControlInfo::Kind::Textarea) {
         const size_t nl = v.caret == 0 ? std::string::npos : v.text.rfind('\n', v.caret - 1);
@@ -1729,7 +1944,7 @@ bool Browser::page_control_key(const term::KeyEvent& k) {
       } else {
         v.caret = 0;
       }
-      return changed();
+      return changed(false);
     case KeyKind::End:
       if (c.kind == html::ControlInfo::Kind::Textarea) {
         const size_t nl = v.text.find('\n', v.caret);
@@ -1737,7 +1952,7 @@ bool Browser::page_control_key(const term::KeyEvent& k) {
       } else {
         v.caret = v.text.size();
       }
-      return changed();
+      return changed(false);
     case KeyKind::Up:
     case KeyKind::Down: {
       if (c.kind != html::ControlInfo::Kind::Textarea) return false;
@@ -1764,13 +1979,13 @@ bool Browser::page_control_key(const term::KeyEvent& k) {
         line_bounds(b + 1, na, nb);
         v.caret = std::min(na + col, nb);
       }
-      return changed();
+      return changed(false);
     }
     case KeyKind::Enter: {
       if (c.kind == html::ControlInfo::Kind::Textarea) {
         v.text.insert(v.caret, 1, '\n');
         ++v.caret;
-        return changed();
+        return changed(true);
       }
       const int form = c.form;
       submit_form(form, -1);

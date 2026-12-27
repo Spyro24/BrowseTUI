@@ -30,6 +30,7 @@ struct PageLine {
 struct LinkInfo {
   std::string href;      // as written in the document
   std::string resolved;  // absolute URL, or the raw href when it cannot be resolved
+  const Node* node = nullptr;  // source element (for script events)
 };
 
 struct ControlInfo {
@@ -51,6 +52,7 @@ struct ControlInfo {
   int field_size = 20;  // single-line min width in cells
   int field_cols = 20;  // textarea inner width in cells
   int field_rows = 2;   // textarea visible rows
+  const Node* node = nullptr;  // source element (for script events)
 };
 
 struct FormInfo {
@@ -58,6 +60,7 @@ struct FormInfo {
   std::string resolved_action;   // absolute URL (falls back to the page URL)
   std::string method;            // lowercase "get" or "post"
   bool raw_query = false;        // <isindex>: GET ?<text>, no name and no '='
+  const Node* node = nullptr;    // source <form> element, if any
 };
 
 // Mutable per-document form state: control values plus the keyboard focus.

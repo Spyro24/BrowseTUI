@@ -1024,10 +1024,20 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
     }
     return true;
   };
-  const bool is_post = eq_ci(opts.method, "POST");
-  bool send_body = is_post;
-  const std::string post_body = opts.body;
-  const std::string post_type = opts.content_type.empty() ? std::string("application/x-www-form-urlencoded") : opts.content_type;
+  const auto carries_body = [](std::string_view m) {
+    return m != "GET" && m != "HEAD" && m != "OPTIONS" && m != "DELETE";
+  };
+  std::string method = opts.method.empty() ? std::string("GET") : opts.method;
+  bool send_body = carries_body(method);
+  std::string post_body = opts.body;
+  std::string post_type = opts.content_type.empty() ? std::string("application/x-www-form-urlencoded") : opts.content_type;
+  std::vector<std::pair<std::string, std::string>> custom_headers;
+  for (const auto& kv : opts.headers) {
+    if (kv.first.empty()) continue;
+    if (kv.first.find('\r') != std::string::npos || kv.first.find('\n') != std::string::npos) continue;
+    if (kv.second.find('\r') != std::string::npos || kv.second.find('\n') != std::string::npos) continue;
+    custom_headers.push_back(kv);
+  }
 
   for (int hop = 0;; ++hop) {
     if (cur.scheme != "http" && cur.scheme != "https") {
@@ -1043,17 +1053,36 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
     if (!e.ok()) return e;
 
     // Request.
+    const auto find_header = [&custom_headers, &eq_ci](std::string_view name) -> const std::string* {
+      for (const auto& kv : custom_headers) {
+        if (eq_ci(kv.first, name)) return &kv.second;
+      }
+      return nullptr;
+    };
     std::string req;
     req.reserve(256 + cur.path_query().size() + (send_body ? post_body.size() : 0));
-    req += send_body ? "POST " : "GET ";
+    req += method;
+    req += " ";
     req += cur.path_query();
     req += " HTTP/1.1\r\n";
     req += "Host: " + cur.host_header() + "\r\n";
-    req += "User-Agent: " + opts.user_agent + "\r\n";
-    req += "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n";
+    const std::string* custom_ua = find_header("user-agent");
+    req += "User-Agent: " + (custom_ua != nullptr ? *custom_ua : opts.user_agent) + "\r\n";
+    const std::string* custom_accept = find_header("accept");
+    req += "Accept: " + (custom_accept != nullptr ? *custom_accept
+                                                 : std::string("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")) + "\r\n";
     req += "Accept-Encoding: gzip, deflate\r\n";
+    for (const auto& kv : custom_headers) {
+      if (eq_ci(kv.first, "host") || eq_ci(kv.first, "content-length") || eq_ci(kv.first, "connection") ||
+          eq_ci(kv.first, "transfer-encoding") || eq_ci(kv.first, "content-type") || eq_ci(kv.first, "accept") ||
+          eq_ci(kv.first, "user-agent") || eq_ci(kv.first, "accept-encoding")) {
+        continue;
+      }
+      req += kv.first + ": " + kv.second + "\r\n";
+    }
     if (send_body) {
-      req += "Content-Type: " + post_type + "\r\n";
+      const std::string* custom_type = find_header("content-type");
+      req += "Content-Type: " + (custom_type != nullptr && !custom_type->empty() ? *custom_type : post_type) + "\r\n";
       req += "Content-Length: " + std::to_string(post_body.size()) + "\r\n";
     }
     req += "Connection: close\r\n";
@@ -1089,12 +1118,26 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
         const auto target = parse_url(*loc, &cur, &lerr);
         if (!target) return make_err(ErrorCode::BadUrl, "invalid redirect location '" + *loc + "': " + lerr);
         redirects.emplace_back(head.status, target->serialize());
+        const bool cross_host = !eq_ci(cur.scheme, target->scheme) || !eq_ci(cur.host, target->host) ||
+                                cur.effective_port() != target->effective_port();
         cur = *target;
         cur.fragment.clear();
         cur.has_fragment = false;
         // 303 switches to GET; 301/302 do the same for POST; 307/308 keep
         // the method and resend the body.
-        if (send_body && (head.status == 303 || head.status == 301 || head.status == 302)) send_body = false;
+        if (method != "GET" && method != "HEAD" &&
+            (head.status == 303 || ((head.status == 301 || head.status == 302) && eq_ci(method, "POST")))) {
+          method = "GET";
+          post_body.clear();
+          send_body = false;
+        }
+        if (cross_host) {
+          custom_headers.erase(std::remove_if(custom_headers.begin(), custom_headers.end(),
+                                               [&eq_ci](const std::pair<std::string, std::string>& kv) {
+                                                 return eq_ci(kv.first, "authorization") || eq_ci(kv.first, "cookie");
+                                               }),
+                               custom_headers.end());
+        }
         continue;
       }
     }

@@ -20,12 +20,18 @@ struct RequestOptions {
   int max_redirects = 10;
   bool follow_redirects = true;
   std::string user_agent = "btui/0.0.1";
-  // Request method ("GET" or "POST"), request body and its Content-Type.
-  // POST redirects: 303 always becomes a bodyless GET; 301/302 become GET for
+  // Request method (default "GET"), request body and its Content-Type.
+  // Any method token is sent as given; GET/HEAD/OPTIONS/DELETE requests carry
+  // no body (the body is sent for the other methods, even when empty).
+  // Redirects: 303 always becomes a bodyless GET; 301/302 become GET for
   // POST as browsers do; 307/308 resend the method and body.
   std::string method = "GET";
   std::string body;
   std::string content_type = "application/x-www-form-urlencoded";
+  // Extra request headers in addition to the defaults. Names that would
+  // conflict with framing or the Host header are ignored; Content-Type,
+  // Accept and User-Agent override the defaults of the same name.
+  std::vector<std::pair<std::string, std::string>> headers;
 };
 
 struct Response {
