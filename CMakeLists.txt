@@ -90,6 +90,24 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
   endif()
   add_test(NAME unit_wasm COMMAND btui_wasm_test)
 
+  add_executable(btui_js_test tests/unit_js.cpp
+    src/js/parser.cpp
+    src/js/interpreter.cpp
+    src/js/builtins.cpp
+    src/js/value.cpp
+    src/js/regexp.cpp
+    src/js/json.cpp
+  )
+  target_include_directories(btui_js_test PRIVATE src)
+  target_compile_options(btui_js_test PRIVATE
+    -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+  )
+  if(BTUI_SANITIZE)
+    target_compile_options(btui_js_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(btui_js_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME unit_js COMMAND btui_js_test)
+
   add_executable(btui_wasm_spec tests/wasm/spec_runner.cpp
     src/wasm/decode.cpp
     src/wasm/validate.cpp
