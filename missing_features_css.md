@@ -92,7 +92,7 @@ Missing or not honoured:
 - `direction: rtl` only performs compact UAX#9 reordering (strong RTL/LTR runs, digits, neutrals, two embedding levels); full Unicode bidi algorithm, isolates/overrides, and bidi in all layout modes are missing.
 - `position: absolute` uses the nearest positioned ancestor (relative/absolute/fixed/sticky) padding box, or the initial containing block; bottom resolution uses explicit ancestor height when known and falls back to viewport height for auto-height ancestors. `position: sticky` acts as a positioned containing block/stacking layer but its offsets are ignored (no scroll-aware sticking because scrolling is a whole-page line offset); `position: fixed` is pinned to the viewport during layout but scrolls with the page because scrolling is a whole-page line offset.
 - `contain`, `content-visibility`, `will-change`, `zoom`, `scroll-behavior`, `scroll-margin`/`scroll-padding`, `scroll-snap-*`, `overscroll-behavior` ignored.
-- `line-clamp` ignored.
+- `line-clamp` (and `-webkit-line-clamp` alias) supports integer max-lines with `…` truncation (no custom ellipsis strings).
 - `hyphens` ignored (no hyphenation dictionaries).
 - `text-wrap: balance/pretty` use a compact single-pass width search (no Knuth-Plass / full-paragraph scoring; `balance` caps at 10 lines).
 - `text-decoration-color`, `text-decoration-style`, `text-decoration-thickness`, `text-underline-offset`, `text-decoration-skip-ink` ignored (decorations are drawn with one simple style).

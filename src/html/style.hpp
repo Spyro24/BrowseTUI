@@ -221,6 +221,7 @@ struct ComputedStyle {
   std::string bg_size = "auto";
   bool bg_repeat = true;
   bool text_ellipsis = false;
+  int line_clamp = 0;      // 0 = none; 1..1000 = max visible lines with ellipsis
 
   // flex containers and items
   FlexDirection flex_direction = FlexDirection::Row;

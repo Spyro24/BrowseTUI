@@ -126,6 +126,7 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
     dst.mask_url = src.mask_url;
   }
   else if (n == "text-overflow") dst.text_ellipsis = src.text_ellipsis;
+  else if (n == "line-clamp") dst.line_clamp = src.line_clamp;
   else if (n == "text-align") dst.align = src.align;
   else if (n == "text-align-last") dst.align_last = src.align_last;
   else if (n == "text-justify") dst.text_justify = src.text_justify;
@@ -449,7 +450,7 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "border-bottom-width", "border-bottom-style", "border-bottom-color", "border-left-width", "border-left-style",
       "border-left-color", "outline-width", "outline-style", "outline-color", "outline-offset", "border-collapse",
       "border-spacing", "caption-side", "table-layout", "empty-cells", "vertical-align", "overflow-x", "overflow-y",
-      "text-overflow", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "letter-spacing",
+      "text-overflow", "line-clamp", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "letter-spacing",
       "word-spacing", "line-height", "white-space", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens", "font-size",
       "font-weight", "font-style", "font-variant-caps", "font-family", "tab-size", "direction", "list-style-type",
       "list-style-position", "list-style-image", "flex-direction", "flex-wrap", "justify-content", "align-items",

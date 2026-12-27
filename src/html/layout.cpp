@@ -647,6 +647,45 @@ void clip_line_cells(PageLine& line, int max_cells, bool ellipsis) {
   line = std::move(out);
 }
 
+// Truncates line so visible text plus U+2026 fits within max_cells, always
+// appending the ellipsis when called (used by line-clamp when lines overflow).
+void clamp_line_ellipsis(PageLine& line, int max_cells, const term::Style& fallback_style) {
+  if (max_cells <= 0) return;
+  const int keep = std::max(0, max_cells - 1);
+  PageLine out;
+  int w = 0;
+  for (const PageRun& r : line.runs) {
+    std::string text;
+    size_t i = 0;
+    while (i < r.text.size()) {
+      const size_t s0 = i;
+      const char32_t cp = term::next_cp(r.text, i);
+      const int cw = std::max(1, term::char_width(cp));
+      if (w + cw > keep) break;
+      text.append(r.text.substr(s0, i - s0));
+      w += cw;
+    }
+    if (!text.empty()) {
+      PageRun nr = r;
+      nr.text = std::move(text);
+      add_run_pl(out, nr);
+    }
+    if (w >= keep) break;
+  }
+  while (!out.runs.empty()) {
+    PageRun& last = out.runs.back();
+    if (last.style.bg.v >= 0) break;
+    while (!last.text.empty() && last.text.back() == ' ') last.text.pop_back();
+    if (last.text.empty()) out.runs.pop_back();
+    else break;
+  }
+  PageRun el;
+  el.text = "\xE2\x80\xA6";  // U+2026 horizontal ellipsis
+  el.style = !out.runs.empty() ? out.runs.back().style : fallback_style;
+  add_run_pl(out, el);
+  line = std::move(out);
+}
+
 // Truncates or pads s to exactly want display cells.
 std::string fit_cells(std::string_view s, int want) {
   std::string out;
@@ -828,6 +867,7 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(static_cast<uint64_t>(s.clear_mode));
   add(static_cast<uint64_t>(s.overflow_x));
   add(static_cast<uint64_t>(s.overflow_y));
+  add_i(s.line_clamp);
   add(s.clip_hidden ? 1u : 0u);
   add(s.has_mask ? 1u : 0u);
   for (char ch : s.mask_url) add(static_cast<unsigned char>(ch));
@@ -2405,6 +2445,11 @@ class Engine {
   std::vector<PageLine> frame_box(const ComputedStyle& st, std::vector<PageLine> content, int content_w,
                                   int forced_outer_h) {
     content_w = std::max(1, content_w);
+    if (st.line_clamp > 0 && st.column_count <= 1 && st.column_width <= 0 &&
+        static_cast<int>(content.size()) > st.line_clamp) {
+      content.resize(static_cast<size_t>(st.line_clamp));
+      clamp_line_ellipsis(content.back(), content_w, run_style(st));
+    }
     const int pad_l = std::max(0, st.padding_left);
     const int pad_r = std::max(0, st.padding_right);
     const int pad_t = std::max(0, st.padding_top);

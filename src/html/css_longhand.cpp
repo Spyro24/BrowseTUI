@@ -943,6 +943,21 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else return false;
     return true;
   }
+  if (n == "line-clamp") {
+    if (lo == "none") {
+      st.line_clamp = 0;
+      return true;
+    }
+    if (lo.empty()) return false;
+    int val = 0;
+    for (char c : lo) {
+      if (c < '0' || c > '9') return false;
+      if (val < 1001) val = val * 10 + (c - '0');
+    }
+    if (val <= 0) return false;
+    st.line_clamp = std::clamp(val, 1, 1000);
+    return true;
+  }
   if (n == "tab-size") {
     double num = 0;
     if (!parse_plain_number(v, num)) return false;
@@ -1517,7 +1532,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       "object-fit", "object-position",
       "break-before", "break-after", "break-inside", "contain", "content-visibility", "will-change", "isolation",
       "mix-blend-mode", "mask", "perspective", "backface-visibility", "writing-mode", "unicode-bidi",
-      "zoom", "line-clamp", "box-orient", "box-flex", "box-align", "box-pack", "user-drag", "tap-highlight-color",
+      "zoom", "box-orient", "box-flex", "box-align", "box-pack", "user-drag", "tap-highlight-color",
       "text-size-adjust", "touch-action", "overscroll-behavior", "scroll-margin", "scroll-padding", "image-rendering",
       "overflow-anchor", "forced-color-adjust", "color-scheme", "print-color-adjust", "text-rendering",
       "font-synthesis", "font-feature-settings", "font-kerning",

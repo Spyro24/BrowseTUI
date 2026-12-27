@@ -4905,6 +4905,78 @@ void test_dom_layout_fixes() {
     CHECK(saw_red && saw_blue);
   }
   {
+    // line-clamp and -webkit-line-clamp truncate excess lines with U+2026 ellipsis.
+    PageState ps;
+    const RenderedPage clamped = layout_css(
+        "<!doctype html><body><div style='width:12ch;line-clamp:2'>"
+        "alpha beta gamma delta epsilon zeta theta</div></body>",
+        ps, 12);
+    CHECK(clamped.lines.size() == 2);
+    const std::string l1 = line_at(clamped, 1);
+    const std::string ell = "\xE2\x80\xA6";
+    CHECK(l1.size() >= ell.size() && l1.compare(l1.size() - ell.size(), ell.size(), ell) == 0);
+    CHECK(line_with(clamped, "epsilon") < 0 && line_with(clamped, "zeta") < 0 && line_with(clamped, "theta") < 0);
+
+    // Content fitting within N lines is unchanged without ellipsis.
+    const RenderedPage fits = layout_css(
+        "<!doctype html><body><div style='width:12ch;line-clamp:2'>alpha beta<br>gamma</div></body>", ps, 12);
+    CHECK(fits.lines.size() == 2);
+    EXPECT_STR(line_at(fits, 0), "alpha beta");
+    EXPECT_STR(line_at(fits, 1), "gamma");
+    CHECK(line_at(fits, 1).find(ell) == std::string::npos);
+
+    // Forced <br> lines count toward line-clamp; full-width last line truncates to fit.
+    const RenderedPage br_clamp = layout_css(
+        "<!doctype html><body><div style='width:12ch;line-clamp:2'>"
+        "first line<br>abcdefghijkl<br>third line</div></body>",
+        ps, 12);
+    CHECK(br_clamp.lines.size() == 2);
+    EXPECT_STR(line_at(br_clamp, 1), "abcdefghijk\xE2\x80\xA6");
+    CHECK(line_with(br_clamp, "third") < 0);
+
+    // -webkit-line-clamp alias works.
+    const RenderedPage wk = layout_css(
+        "<!doctype html><body><div style='width:12ch;-webkit-line-clamp:1'>"
+        "first line<br>second line</div></body>",
+        ps, 12);
+    CHECK(wk.lines.size() == 1);
+    EXPECT_STR(line_at(wk, 0), "first line\xE2\x80\xA6");
+
+    // line-clamp: none disables clamping; invalid/negative values are ignored.
+    const RenderedPage none = layout_css(
+        "<!doctype html><body><div style='width:12ch;line-clamp:1;line-clamp:none'>"
+        "first line<br>second line</div></body>",
+        ps, 12);
+    CHECK(none.lines.size() == 2);
+    EXPECT_STR(line_at(none, 1), "second line");
+    const RenderedPage invalid = layout_css(
+        "<!doctype html><body><div style='width:12ch;line-clamp:1;line-clamp:-2;line-clamp:0;line-clamp:abc'>"
+        "first line<br>second line</div></body>",
+        ps, 12);
+    CHECK(invalid.lines.size() == 1);
+    EXPECT_STR(line_at(invalid, 0), "first line\xE2\x80\xA6");
+
+    // Ellipsis preserves fg color of the last kept styled run.
+    const RenderedPage styled_clamp = layout_css(
+        "<!doctype html><body><div style='width:12ch;line-clamp:2'>"
+        "first line<br><span style='color:#ff0000'>second</span><br>third line</div></body>",
+        ps, 12);
+    CHECK(styled_clamp.lines.size() == 2);
+    bool red_ell = false;
+    for (const PageRun& r : styled_clamp.lines[1].runs) {
+      if (r.text.find(ell) != std::string::npos && r.style.fg.v == xterm_rgb(255, 0, 0)) red_ell = true;
+    }
+    CHECK(red_ell);
+
+    // Works alongside overflow: hidden without double ellipsis.
+    const RenderedPage ov = layout_css(
+        "<!doctype html><body><div style='width:12ch;overflow:hidden;text-overflow:ellipsis;line-clamp:1'>"
+        "abcdefghijkl<br>second line</div></body>",
+        ps, 12);
+    CHECK(ov.lines.size() == 1);
+    EXPECT_STR(line_at(ov, 0), "abcdefghijk\xE2\x80\xA6");
+  }
+  {
     PageState ps;
     const RenderedPage rp = layout_css(
         "<!doctype html><body><div style=\"width:20ch\">"
