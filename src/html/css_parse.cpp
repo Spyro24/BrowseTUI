@@ -1,6 +1,7 @@
 #include "html/style_internal.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -1523,6 +1524,308 @@ struct CssParser {
     sub.parse_stylesheet(it->second);
   }
 
+  bool parse_counter_integer(std::string_view tok, int& out) {
+    tok = trim_sv(tok);
+    if (tok.empty()) return false;
+    size_t i = 0;
+    bool neg = false;
+    if (tok[i] == '+' || tok[i] == '-') {
+      neg = tok[i] == '-';
+      ++i;
+    }
+    if (i >= tok.size()) return false;
+    long long v = 0;
+    for (; i < tok.size(); ++i) {
+      if (!is_digit(tok[i])) return false;
+      v = v * 10 + (tok[i] - '0');
+      if (v > 2147483647LL) return false;
+    }
+    out = static_cast<int>(neg ? -v : v);
+    return true;
+  }
+
+  bool parse_counter_string_token(std::string_view tok, std::string& out) {
+    tok = trim_sv(tok);
+    out.clear();
+    if (tok.empty()) return false;
+    if (tok.front() == '"' || tok.front() == '\'') {
+      const char q = tok.front();
+      size_t i = 1;
+      bool closed = false;
+      while (i < tok.size()) {
+        const char c = tok[i++];
+        if (c == q) {
+          closed = true;
+          break;
+        }
+        if (c == '\\') {
+          if (i >= tok.size()) return false;
+          const char e = tok[i];
+          if (e == '\n' || e == '\f' || e == '\r') {
+            if (e == '\r' && i + 1 < tok.size() && tok[i + 1] == '\n') ++i;
+            ++i;
+            continue;
+          }
+          auto hexval = [](char h) -> int {
+            if (h >= '0' && h <= '9') return h - '0';
+            if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+            if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+            return -1;
+          };
+          if (hexval(e) >= 0) {
+            char32_t cp = 0;
+            int digits = 0;
+            while (i < tok.size() && digits < 6 && hexval(tok[i]) >= 0) {
+              cp = cp * 16 + static_cast<char32_t>(hexval(tok[i]));
+              ++i;
+              ++digits;
+            }
+            if (i < tok.size() && is_ws(tok[i])) {
+              const char ws = tok[i++];
+              if (ws == '\r' && i < tok.size() && tok[i] == '\n') ++i;
+            }
+            if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+            append_utf8_cp(out, cp);
+          } else {
+            append_utf8_cp(out, static_cast<unsigned char>(e));
+            ++i;
+          }
+          continue;
+        }
+        out.push_back(c);
+      }
+      if (!closed) return false;
+      while (i < tok.size() && is_ws(tok[i])) ++i;
+      return i == tok.size();
+    }
+    size_t i = 0;
+    if (!read_css_ident(tok, i, out)) return false;
+    return i == tok.size();
+  }
+
+  bool parse_counter_symbols_value(std::string_view value, std::vector<std::string>& out) {
+    out.clear();
+    const auto toks = split_top_level_ws(value);
+    if (toks.empty()) return false;
+    for (const std::string_view tok : toks) {
+      std::string sym;
+      if (!parse_counter_string_token(tok, sym)) return false;
+      out.push_back(std::move(sym));
+    }
+    return true;
+  }
+
+  bool parse_counter_additive(std::string_view value, std::vector<std::pair<int, std::string>>& out) {
+    out.clear();
+    int previous_weight = 0;
+    bool first = true;
+    for (const std::string_view part : split_top_level(value, ',')) {
+      const auto toks = split_top_level_ws(part);
+      if (toks.size() != 2) return false;
+      int weight = 0;
+      std::string sym;
+      if (parse_counter_integer(toks[0], weight)) {
+        if (!parse_counter_string_token(toks[1], sym)) return false;
+      } else if (parse_counter_integer(toks[1], weight)) {
+        if (!parse_counter_string_token(toks[0], sym)) return false;
+      } else {
+        return false;
+      }
+      if (weight < 0) return false;
+      if (!first && weight >= previous_weight) return false;
+      first = false;
+      previous_weight = weight;
+      out.emplace_back(weight, std::move(sym));
+    }
+    return !out.empty();
+  }
+
+  bool parse_counter_bound(std::string_view tok, bool lower, int& out) {
+    tok = trim_sv(tok);
+    if (ieq(tok, "infinite")) {
+      out = lower ? INT_MIN : INT_MAX;
+      return true;
+    }
+    return parse_counter_integer(tok, out);
+  }
+
+  bool parse_counter_range(std::string_view value, bool& auto_range, std::vector<std::pair<int, int>>& ranges) {
+    const std::string_view t = trim_sv(value);
+    if (ieq(t, "auto")) {
+      auto_range = true;
+      ranges.clear();
+      return true;
+    }
+    std::vector<std::pair<int, int>> parsed;
+    for (const std::string_view part : split_top_level(t, ',')) {
+      const auto toks = split_top_level_ws(part);
+      if (toks.size() != 2) return false;
+      int lo = 0, hi = 0;
+      if (!parse_counter_bound(toks[0], true, lo) || !parse_counter_bound(toks[1], false, hi)) return false;
+      if (lo > hi) return false;
+      parsed.emplace_back(lo, hi);
+    }
+    if (parsed.empty()) return false;
+    auto_range = false;
+    ranges = std::move(parsed);
+    return true;
+  }
+
+  bool parse_counter_system(std::string_view value, CounterSystem& system, int& fixed_first,
+                            std::string& extends_name) {
+    const auto toks = split_top_level_ws(value);
+    if (toks.empty()) return false;
+    const std::string kw = lower_str(toks[0]);
+    if ((kw == "cyclic" || kw == "numeric" || kw == "alphabetic" || kw == "symbolic" ||
+         kw == "additive") && toks.size() == 1) {
+      if (kw == "cyclic") system = CounterSystem::Cyclic;
+      else if (kw == "numeric") system = CounterSystem::Numeric;
+      else if (kw == "alphabetic") system = CounterSystem::Alphabetic;
+      else if (kw == "symbolic") system = CounterSystem::Symbolic;
+      else system = CounterSystem::Additive;
+      fixed_first = 1;
+      return true;
+    }
+    if (kw == "fixed" && (toks.size() == 1 || toks.size() == 2)) {
+      int first = 1;
+      if (toks.size() == 2 && !parse_counter_integer(toks[1], first)) return false;
+      system = CounterSystem::Fixed;
+      fixed_first = first;
+      return true;
+    }
+    if (kw == "extends" && toks.size() == 2) {
+      size_t i = 0;
+      if (!read_css_ident(toks[1], i, extends_name) || i != toks[1].size()) return false;
+      system = CounterSystem::Extends;
+      return true;
+    }
+    return false;
+  }
+
+  bool valid_counter_style_name(std::string_view raw, std::string& out) {
+    raw = trim_sv(raw);
+    size_t i = 0;
+    if (!read_css_ident(raw, i, out) || i != raw.size()) return false;
+    const std::string lo = lower_str(out);
+    if (lo == "none" || lo == "decimal" || lo == "default" || lo == "disc" || lo == "circle" ||
+        lo == "square" || lo == "disclosure-open" || lo == "disclosure-closed" ||
+        lo == "initial" || lo == "inherit" || lo == "unset" || lo == "revert" || lo == "revert-layer") {
+      return false;
+    }
+    return true;
+  }
+
+  void parse_counter_style_rule(std::string_view prelude, std::string_view block) {
+    CounterStyle cs;
+    if (!valid_counter_style_name(prelude, cs.name)) return;
+    for (const Declaration& d : parse_declaration_list(block)) {
+      const std::string prop = lower_str(d.name);
+      const std::string_view value = trim_sv(d.value);
+      if (prop == "system") {
+        CounterSystem sys = cs.system;
+        int first = 1;
+        std::string ext;
+        if (parse_counter_system(value, sys, first, ext)) {
+          cs.system = sys;
+          cs.fixed_first = first;
+          cs.extends_name = std::move(ext);
+          cs.system_set = true;
+        }
+      } else if (prop == "symbols") {
+        std::vector<std::string> syms;
+        if (parse_counter_symbols_value(value, syms)) {
+          cs.symbols = std::move(syms);
+          cs.symbols_set = true;
+        }
+      } else if (prop == "additive-symbols") {
+        std::vector<std::pair<int, std::string>> tuples;
+        if (parse_counter_additive(value, tuples)) {
+          cs.additive_symbols = std::move(tuples);
+          cs.additive_set = true;
+        }
+      } else if (prop == "negative") {
+        std::vector<std::string> syms;
+        if ((value.empty() || parse_counter_symbols_value(value, syms)) && syms.size() >= 1 &&
+            syms.size() <= 2) {
+          cs.negative_prefix = syms[0];
+          cs.negative_suffix = syms.size() == 2 ? syms[1] : std::string();
+          cs.negative_set = true;
+        }
+      } else if (prop == "prefix" || prop == "suffix") {
+        std::string sym;
+        if (parse_counter_string_token(value, sym)) {
+          if (prop == "prefix") {
+            cs.prefix = std::move(sym);
+            cs.prefix_set = true;
+          } else {
+            cs.suffix = std::move(sym);
+            cs.suffix_set = true;
+          }
+        }
+      } else if (prop == "pad") {
+        const auto toks = split_top_level_ws(value);
+        int len = 0;
+        std::string sym;
+        if (toks.size() == 2) {
+          if (parse_counter_integer(toks[0], len) && len >= 0 &&
+              parse_counter_string_token(toks[1], sym)) {
+            cs.pad_length = len;
+            cs.pad_symbol = std::move(sym);
+            cs.pad_set = true;
+          } else if (parse_counter_integer(toks[1], len) && len >= 0 &&
+                     parse_counter_string_token(toks[0], sym)) {
+            cs.pad_length = len;
+            cs.pad_symbol = std::move(sym);
+            cs.pad_set = true;
+          }
+        }
+      } else if (prop == "range") {
+        bool auto_range = true;
+        std::vector<std::pair<int, int>> ranges;
+        if (parse_counter_range(value, auto_range, ranges)) {
+          cs.range_auto = auto_range;
+          cs.ranges = std::move(ranges);
+          cs.range_set = true;
+        }
+      } else if (prop == "fallback") {
+        const auto toks = split_top_level_ws(value);
+        if (toks.size() == 1) {
+          std::string name;
+          size_t i = 0;
+          if (read_css_ident(toks[0], i, name) && i == toks[0].size()) {
+            cs.fallback = std::move(name);
+            cs.fallback_set = true;
+          }
+        }
+      }
+      // speak-as and unknown descriptors are accepted and ignored.
+    }
+    if (cs.system == CounterSystem::Extends) {
+      if (cs.extends_name.empty()) return;
+    } else {
+      bool defines = false;
+      switch (cs.system) {
+        case CounterSystem::Cyclic:
+        case CounterSystem::Symbolic:
+        case CounterSystem::Fixed:
+          defines = !cs.symbols.empty();
+          break;
+        case CounterSystem::Numeric:
+        case CounterSystem::Alphabetic:
+          defines = cs.symbols.size() >= 2;
+          break;
+        case CounterSystem::Additive:
+          defines = !cs.additive_symbols.empty();
+          break;
+        case CounterSystem::Extends:
+          defines = true;
+          break;
+      }
+      if (!defines) return;
+    }
+    sheet.register_counter_style(std::move(cs));
+  }
+
   void handle_rule(std::string_view prelude, std::string_view block, LayerCtx& ctx,
                    const std::vector<ComplexSelector>& parent_selectors, PseudoElement parent_pseudo,
                    int& order_counter, int depth) {
@@ -1533,6 +1836,10 @@ struct CssParser {
       if (!read_css_ident(prelude, i, name)) return;
       const std::string lo = lower_str(name);
       const std::string_view rest = trim_sv(prelude.substr(i));
+      if (lo == "counter-style") {
+        parse_counter_style_rule(rest, block);
+        return;
+      }
       if (lo == "property") {
         PropertyRegistration reg;
         reg.name = std::string(rest);

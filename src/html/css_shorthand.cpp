@@ -646,7 +646,7 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
       if (lo == "inside" || lo == "outside") { pos = lo; continue; }
       if (lo.rfind("url(", 0) == 0) continue;
       if (lo == "none") {
-        if (toks.size() == 1) { type = "none"; any_type = true; }
+        if (!any_type) { type = "none"; any_type = true; }
         continue;
       }
       if (lo == "disc" || lo == "circle" || lo == "square" || lo == "decimal" || lo == "decimal-leading-zero" ||
@@ -654,6 +654,15 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
           lo == "lower-roman" || lo == "upper-roman" || lo == "lower-greek") {
         type = lo;
         any_type = true;
+        continue;
+      }
+      if (!any_type) {
+        size_t ident_end = 0;
+        std::string ident;
+        if (read_css_ident(tok, ident_end, ident) && ident_end == tok.size()) {
+          type = std::move(ident);
+          any_type = true;
+        }
       }
     }
     (void)any_type;

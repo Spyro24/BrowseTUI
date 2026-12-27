@@ -68,6 +68,7 @@ enum class ListStyleType {
   LowerRoman,
   UpperRoman,
   LowerGreek,
+  Custom,  // a @counter-style name or other custom-ident
   None,
 };
 enum class BorderStyle { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset };
@@ -220,6 +221,7 @@ struct ComputedStyle {
   bool link = false;
   bool list_none = false;
   ListStyleType list_type = ListStyleType::Disc;
+  std::string list_style_name;  // custom ident when list_type is Custom
   bool list_style_explicit = false;
   bool list_position_inside = false;
 
@@ -662,6 +664,52 @@ struct CascadeContext {
   int root_font_size_px = 16;
 };
 
+// A custom counter style defined by @counter-style. Descriptor flags record
+// which fields were explicitly set so system: extends can inherit the rest.
+enum class CounterSystem : uint8_t { Symbolic, Cyclic, Numeric, Alphabetic, Additive, Fixed, Extends };
+
+struct CounterStyle {
+  std::string name;
+  CounterSystem system = CounterSystem::Symbolic;
+  bool system_set = false;
+  int fixed_first = 1;
+  std::vector<std::string> symbols;
+  bool symbols_set = false;
+  std::vector<std::pair<int, std::string>> additive_symbols;  // strictly descending weights
+  bool additive_set = false;
+  std::string negative_prefix = "-";
+  std::string negative_suffix;
+  bool negative_set = false;
+  std::string prefix;
+  std::string suffix = ". ";
+  bool prefix_set = false;
+  bool suffix_set = false;
+  int pad_length = 0;
+  std::string pad_symbol;
+  bool pad_set = false;
+  bool range_auto = true;
+  std::vector<std::pair<int, int>> ranges;  // inclusive; INT_MIN/INT_MAX mean infinity
+  bool range_set = false;
+  std::string fallback = "decimal";
+  bool fallback_set = false;
+  std::string extends_name;
+};
+
+// Built-in counter style definitions (decimal, lower-alpha, lower-roman, ...)
+// or empty optional when the name is not a predefined style.
+std::optional<CounterStyle> builtin_counter_style(std::string_view name);
+// Resolves a counter style name (custom style or built-in) including
+// system: extends inheritance. Returns false when no valid style is defined.
+bool resolve_counter_style(std::string_view name, const std::map<std::string, CounterStyle>& custom,
+                           CounterStyle& out);
+// Generates a counter representation (without marker prefix/suffix) for value,
+// following range/representation fallback chains. Unknown names use decimal.
+std::string format_counter_name(std::string_view name, int value,
+                                const std::map<std::string, CounterStyle>& custom);
+// Marker text for a list marker: custom style prefix + representation + suffix.
+std::string format_list_marker(ListStyleType type, std::string_view custom_name, int value,
+                               const std::map<std::string, CounterStyle>& custom);
+
 struct PropertyRegistration {
   std::string name;
   std::string syntax = "*";
@@ -720,6 +768,11 @@ class StyleSheet {
     const auto it = keyframes_.find(std::string(name));
     return it != keyframes_.end() ? &it->second : nullptr;
   }
+  const std::map<std::string, CounterStyle>& counter_styles() const { return counter_styles_; }
+  void register_counter_style(CounterStyle style) {
+    std::string key = style.name;
+    counter_styles_[std::move(key)] = std::move(style);
+  }
 
  private:
   friend struct CssParser;
@@ -767,6 +820,7 @@ class StyleSheet {
   std::map<int, int> layer_order_;
   std::map<std::string, KeyframeRuleSet> keyframes_;
   std::map<std::string, PropertyRegistration> property_registrations_;
+  std::map<std::string, CounterStyle> counter_styles_;
   uint32_t next_order_ = 0;
   int anonymous_layers_ = 0;
 };

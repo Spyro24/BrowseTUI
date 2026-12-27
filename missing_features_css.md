@@ -13,7 +13,7 @@ spec behaviour.
 | `@font-face` | ignored (no web fonts; `font-family` is ignored) |
 | `@page` | ignored (no paged media) |
 | `@property` | implemented for common typed syntaxes, inheritance control and initial values; validation is approximate |
-| `@counter-style` | ignored; only the built-in `list-style-type` set works |
+| `@counter-style` | implemented for custom counter styles (cyclic, fixed, symbolic, numeric, alphabetic, additive and extends systems; symbols/additive-symbols/negative/prefix/suffix/pad/range/fallback descriptors, last valid descriptor wins, invalid descriptors ignored, loop detection, case-sensitive names, list markers and `counter()`/`counters()`); image symbols, `speak-as` behaviour, predefined CJK/ethiopic/armenian/georgian styles and anonymous `symbols()` styles remain missing |
 | `@font-feature-values`, `@font-palette-values` | ignored |
 | `@namespace` | not parsed (namespace prefixes in selectors are not resolved) |
 | `@container` | implemented for size queries (`min-`/`max-`/`width`/`height`/`inline-size`/`block-size`, range syntax, `orientation`, `aspect-ratio`, `not`/`and`/`or`, nested parens, comma lists, named containers, `container` shorthand, `container-type: inline-size/size`), `style(--prop: value)` / `style(--prop)` queries, and container query units (`cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` with viewport fallback); `scroll-state()` queries and writing-mode-relative `cqi`/`cqb` axes remain missing |
@@ -98,8 +98,8 @@ Missing or not honoured:
 - `text-decoration-color`, `text-decoration-style`, `text-decoration-thickness`, `text-underline-offset`, `text-decoration-skip-ink` ignored (decorations are drawn with one simple style).
 - `text-emphasis`, `text-stroke`, `text-shadow`, `hanging-punctuation`, `initial-letter` missing/ignored.
 - `font-family`, `font-stretch`, `font-size-adjust`, `font-kerning`, `font-feature-settings`, `font-variant` beyond `small-caps`, `font-synthesis`, `font-optical-sizing` ignored; only a rough size->cell map with bold/italic/small-caps and underline exists.
-- `list-style-image` ignored; `list-style-type` supports only the built-in set (disc, circle, square, decimal, decimal-leading-zero, alpha/latin, roman, lower-greek, none); no CJK/ethiopic/armenian/georgian/counter styles, no `@counter-style`, no `symbols()`.
-- `content`: supports strings, `attr()` (plain string), `counter()`/`counters()` with built-in style, quotes; missing `url()`, `attr()` typed values, `target-counter()`, `leader()`, `string()`, `content: / "alt"` alternates; `counter-set` works.
+- `list-style-image` ignored; `list-style-type` supports the built-in set (disc, circle, square, decimal, decimal-leading-zero, alpha/latin, roman, lower-greek, none) and custom `@counter-style` names; no predefined CJK/ethiopic/armenian/georgian styles and no `symbols()`.
+- `content`: supports strings, `attr()` (plain string), `counter()`/`counters()` with built-in and custom `@counter-style` styles, quotes; missing `url()`, `attr()` typed values, `target-counter()`, `leader()`, `string()`, `content: / "alt"` alternates; `counter-set` works (including on pseudo-elements).
 - Transforms: only `translate`, `translateX`, `translateY`, `translate3d` (x/y) map to cell offsets; missing `rotate`, `scale`, `skew`, `matrix`, `matrix3d`, `perspective`, `transform-origin`, 3D transforms, percentage resolution edge cases; `rotate`/`scale` properties ignored.
 - `will-change`, `backface-visibility`, `perspective` ignored.
 

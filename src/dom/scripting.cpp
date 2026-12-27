@@ -1192,6 +1192,24 @@ struct ScriptSession::Impl {
       };
       put("object-position", axis_text(st.object_position.x, "left", "right") + " " +
                                  axis_text(st.object_position.y, "top", "bottom"));
+      {
+        const char* lt = "disc";
+        switch (st.list_type) {
+          case html::ListStyleType::Disc: lt = "disc"; break;
+          case html::ListStyleType::Circle: lt = "circle"; break;
+          case html::ListStyleType::Square: lt = "square"; break;
+          case html::ListStyleType::Decimal: lt = "decimal"; break;
+          case html::ListStyleType::DecimalLeadingZero: lt = "decimal-leading-zero"; break;
+          case html::ListStyleType::LowerAlpha: lt = "lower-alpha"; break;
+          case html::ListStyleType::UpperAlpha: lt = "upper-alpha"; break;
+          case html::ListStyleType::LowerRoman: lt = "lower-roman"; break;
+          case html::ListStyleType::UpperRoman: lt = "upper-roman"; break;
+          case html::ListStyleType::LowerGreek: lt = "lower-greek"; break;
+          case html::ListStyleType::Custom: lt = st.list_style_name.c_str(); break;
+          case html::ListStyleType::None: lt = "none"; break;
+        }
+        put("list-style-type", lt);
+      }
       if (st.custom_props) for (const auto& kv : *st.custom_props) put(kv.first.c_str(), kv.second);
       result = obj; return true;
     }

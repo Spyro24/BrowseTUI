@@ -199,72 +199,6 @@ BidiCat bidi_cat(char32_t cp) {
   return BidiCat::ON;
 }
 
-std::string roman_num(int n, bool upper) {
-  if (n <= 0 || n > 3999) return std::to_string(n);
-  static const int vals[] = {1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1};
-  static const char* syms[] = {"M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"};
-  std::string out;
-  for (int k = 0; k < 13; ++k) {
-    while (n >= vals[k]) {
-      out += syms[k];
-      n -= vals[k];
-    }
-  }
-  if (!upper) {
-    for (char& c : out) c = static_cast<char>(c - 'A' + 'a');
-  }
-  return out;
-}
-
-std::string alpha_num(int n, bool upper) {
-  if (n <= 0) return std::to_string(n);
-  std::string out;
-  while (n > 0) {
-    --n;
-    out.push_back(static_cast<char>('a' + (n % 26)));
-    n /= 26;
-  }
-  std::reverse(out.begin(), out.end());
-  if (upper) {
-    for (char& c : out) c = static_cast<char>(c - 'a' + 'A');
-  }
-  return out;
-}
-
-std::string greek_num(int n) {
-  static const char* const kLetters[24] = {"\xCE\xB1", "\xCE\xB2", "\xCE\xB3", "\xCE\xB4", "\xCE\xB5", "\xCE\xB6",
-                                           "\xCE\xB7", "\xCE\xB8", "\xCE\xB9", "\xCE\xBA", "\xCE\xBB", "\xCE\xBC",
-                                           "\xCE\xBD", "\xCE\xBE", "\xCE\xBF", "\xCF\x80", "\xCF\x81", "\xCF\x83",
-                                           "\xCF\x84", "\xCF\x85", "\xCF\x86", "\xCF\x87", "\xCF\x88", "\xCF\x89"};
-  if (n <= 0) return std::to_string(n);
-  std::string out;
-  while (n > 0) {
-    --n;
-    out.insert(0, kLetters[n % 24]);
-    n /= 24;
-  }
-  return out;
-}
-
-std::string format_counter(ListStyleType type, int value) {
-  switch (type) {
-    case ListStyleType::None: return std::string();
-    case ListStyleType::Decimal: return std::to_string(value);
-    case ListStyleType::DecimalLeadingZero: {
-      std::string s = std::to_string(value < 0 ? -value : value);
-      if (s.size() < 2) s.insert(0, 1, '0');
-      if (value < 0) s.insert(0, 1, '-');
-      return s;
-    }
-    case ListStyleType::LowerAlpha: return alpha_num(value, false);
-    case ListStyleType::UpperAlpha: return alpha_num(value, true);
-    case ListStyleType::LowerRoman: return roman_num(value, false);
-    case ListStyleType::UpperRoman: return roman_num(value, true);
-    case ListStyleType::LowerGreek: return greek_num(value);
-    default: return std::to_string(value);
-  }
-}
-
 ListStyleType list_type_from_name(std::string_view lo) {
   if (lo == "none") return ListStyleType::None;
   if (lo == "disc") return ListStyleType::Disc;
@@ -278,24 +212,6 @@ ListStyleType list_type_from_name(std::string_view lo) {
   if (lo == "upper-roman") return ListStyleType::UpperRoman;
   if (lo == "lower-greek") return ListStyleType::LowerGreek;
   return ListStyleType::Decimal;
-}
-
-std::string marker_for_type(ListStyleType type, int ordinal) {
-  switch (type) {
-    case ListStyleType::None: return std::string();
-    case ListStyleType::Disc: return "\xE2\x80\xA2 ";
-    case ListStyleType::Circle: return "\xE2\x97\xA6 ";
-    case ListStyleType::Square: return "\xE2\x96\xAA ";
-    case ListStyleType::Decimal:
-    case ListStyleType::DecimalLeadingZero:
-    case ListStyleType::LowerAlpha:
-    case ListStyleType::UpperAlpha:
-    case ListStyleType::LowerRoman:
-    case ListStyleType::UpperRoman:
-    case ListStyleType::LowerGreek:
-      return format_counter(type, ordinal) + ". ";
-  }
-  return std::string();
 }
 
 int line_cells_used(const PageLine& line) {
@@ -832,6 +748,7 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(s.link ? 1u : 0u);
   add(s.list_none ? 1u : 0u);
   add(static_cast<uint64_t>(s.list_type));
+  for (char ch : s.list_style_name) add(static_cast<unsigned char>(ch));
   add(s.list_style_explicit ? 1u : 0u);
   add(s.list_position_inside ? 1u : 0u);
   add_i(s.width);
@@ -2070,6 +1987,11 @@ class Engine {
     const MatchedRules& matched = prematched != nullptr ? *prematched : matched_rules(el, pe);
     ComputedStyle gst = elst;
     if (matched.empty()) return gst;
+    // counter-reset/increment/set are not inherited properties, but the
+    // pseudo-element style starts as a copy of the originating element.
+    gst.counter_reset.clear();
+    gst.counter_set.clear();
+    gst.counter_increment.clear();
     CascadeContext ctx;
     ctx.parent = &elst;
     ctx.state = &match_state_;
@@ -2185,17 +2107,15 @@ class Engine {
       } else if (lo == "counter" && has_arg) {
         const auto parts = detail::split_top_level(arg, ',');
         const std::string cname(parts.empty() ? std::string() : std::string(detail::trim_sv(parts[0])));
-        ListStyleType lt = ListStyleType::Decimal;
-        if (parts.size() > 1) lt = list_type_from_name(detail::lower_str(detail::trim_sv(parts[1])));
+        const std::string style_name = parts.size() > 1 ? std::string(detail::trim_sv(parts[1])) : "decimal";
         const auto it = counters_.find(cname);
-        out += format_counter(lt, it != counters_.end() ? it->second : 0);
+        out += format_counter_name(style_name, it != counters_.end() ? it->second : 0, sheet_.counter_styles());
       } else if (lo == "counters" && has_arg) {
         const auto parts = detail::split_top_level(arg, ',');
         const std::string cname(parts.empty() ? std::string() : std::string(detail::trim_sv(parts[0])));
-        ListStyleType lt = ListStyleType::Decimal;
-        if (parts.size() > 2) lt = list_type_from_name(detail::lower_str(detail::trim_sv(parts[2])));
+        const std::string style_name = parts.size() > 2 ? std::string(detail::trim_sv(parts[2])) : "decimal";
         const auto it = counters_.find(cname);
-        out += format_counter(lt, it != counters_.end() ? it->second : 0);
+        out += format_counter_name(style_name, it != counters_.end() ? it->second : 0, sheet_.counter_styles());
       } else if (lo == "open-quote") {
         out += quote_mark(true);
         ++quote_depth_;
@@ -2222,8 +2142,12 @@ class Engine {
     if (!sheet_.has_pseudo_rules(pe)) return false;
     const MatchedRules& matched = matched_rules(el, pe);
     if (matched.empty() && !elst.has_content) return false;
-    if (matched.empty()) gst = elst;
-    else gst = pseudo_style(el, elst, pe, &matched);
+    if (matched.empty()) {
+      gst = elst;
+    } else {
+      gst = pseudo_style(el, elst, pe, &matched);
+      apply_counters(gst);
+    }
     if (!gst.has_content || gst.display == Display::None) return false;
     text = resolve_content(el, gst);
     return !text.empty();
@@ -5735,19 +5659,21 @@ class Engine {
                                                                : (list_depth_ <= 1 ? ListStyleType::Disc
                                                                                    : list_depth_ == 2 ? ListStyleType::Circle
                                                                                                       : ListStyleType::Square));
+        std::string mcustom = (!has_attr_type && cs.list_style_explicit) ? cs.list_style_name : std::string();
         if (const std::string* lt = child->attr("type"); lt != nullptr) {
           const std::string raw(detail::trim_sv(*lt));
           const std::string low = to_lower(trim_view(*lt));
-          if (raw == "A") mt = ListStyleType::UpperAlpha;
-          else if (raw == "I") mt = ListStyleType::UpperRoman;
-          else if (raw == "a") mt = ListStyleType::LowerAlpha;
-          else if (raw == "i") mt = ListStyleType::LowerRoman;
-          else if (low == "1") mt = ListStyleType::Decimal;
-          else if (low == "disc" || low == "circle" || low == "square") mt = list_type_from_name(low);
+          if (raw == "A") { mt = ListStyleType::UpperAlpha; mcustom.clear(); }
+          else if (raw == "I") { mt = ListStyleType::UpperRoman; mcustom.clear(); }
+          else if (raw == "a") { mt = ListStyleType::LowerAlpha; mcustom.clear(); }
+          else if (raw == "i") { mt = ListStyleType::LowerRoman; mcustom.clear(); }
+          else if (low == "1") { mt = ListStyleType::Decimal; mcustom.clear(); }
+          else if (low == "disc" || low == "circle" || low == "square") { mt = list_type_from_name(low); mcustom.clear(); }
         }
         const int ordinal = index;
         const bool no_marker = cs.list_none || mt == ListStyleType::None;
-        std::string marker = no_marker ? std::string() : marker_for_type(mt, ordinal);
+        std::string marker = no_marker ? std::string()
+                                       : format_list_marker(mt, mcustom, ordinal, sheet_.counter_styles());
         if (ordered && !no_marker) index += step;
         ComputedStyle mst = pseudo_style(*child, cs, PseudoElement::Marker);
         if (mst.has_content) {
@@ -5755,7 +5681,7 @@ class Engine {
         } else if (mst.list_none || mst.list_type == ListStyleType::None) {
           marker.clear();
         } else if (mst.list_style_explicit) {
-          marker = marker_for_type(mst.list_type, ordinal);
+          marker = format_list_marker(mst.list_type, mst.list_style_name, ordinal, sheet_.counter_styles());
         }
         if (cs.float_mode != FloatMode::None && cs.position != Position::Absolute &&
             cs.position != Position::Fixed) {

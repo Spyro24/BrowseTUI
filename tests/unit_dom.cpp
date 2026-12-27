@@ -453,6 +453,31 @@ int main() {
     const std::string* v2 = el2 ? el2->attr("data-plain") : nullptr;
     CHECK(v2 && *v2 == "1|none");
   }
+  {
+    // getComputedStyle exposes list-style-type including custom @counter-style names and inheritance.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "@counter-style Thumbs { system: cyclic; symbols: \"x\"; }"
+        "ul { list-style-type: Thumbs; }"
+        "ol { list-style-type: upper-roman; }"
+        "</style></head><body><ul id='u'><li id='li'>a</li></ul><ol id='o'><li>b</li></ol><script>"
+        "var u=getComputedStyle(document.getElementById('u'));"
+        "document.getElementById('u').setAttribute('data-u', u.listStyleType+'|'+u.getPropertyValue('list-style-type'));"
+        "var li=getComputedStyle(document.getElementById('li'));"
+        "document.getElementById('li').setAttribute('data-li', li.listStyleType);"
+        "var o=getComputedStyle(document.getElementById('o'));"
+        "document.getElementById('o').setAttribute('data-o', o.listStyleType);"
+        "</script></body></html>", "https://example.test/");
+    auto* u = by_id(sp->document()->root.get(), "u");
+    const std::string* uv = u ? u->attr("data-u") : nullptr;
+    CHECK(uv && *uv == "Thumbs|Thumbs");
+    auto* li = by_id(sp->document()->root.get(), "li");
+    const std::string* lv = li ? li->attr("data-li") : nullptr;
+    CHECK(lv && *lv == "Thumbs");
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* ov = o ? o->attr("data-o") : nullptr;
+    CHECK(ov && *ov == "upper-roman");
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

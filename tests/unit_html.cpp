@@ -3893,6 +3893,134 @@ int line_with(const RenderedPage& rp, std::string_view needle) {
   return -1;
 }
 
+void test_css_counter_style() {
+  {
+    StyleSheet sheet;
+    sheet.add_css(R"CSS(
+      @counter-style thumbs { system: cyclic; symbols: "x"; suffix: " "; }
+      @counter-style cyc { system: cyclic; symbols: "a" "b" "c"; }
+      @counter-style bin { system: numeric; symbols: "0" "1"; }
+      @counter-style alpha2 { system: alphabetic; symbols: "a" "b"; }
+      @counter-style sym2 { system: symbolic; symbols: "a" "b"; }
+      @counter-style fixed3 { system: fixed 3; symbols: "a" "b"; }
+      @counter-style add { system: additive; additive-symbols: 10 "X", 5 "V", 1 "I"; }
+      @counter-style addzero { system: additive; additive-symbols: 10 "X", 0 "Z"; }
+      @counter-style badadd { system: additive; additive-symbols: 1 "a", 2 "b"; }
+      @counter-style parens { system: numeric; symbols: "0" "1"; negative: "(" ")"; }
+      @counter-style padded { system: numeric; symbols: "0" "1"; pad: 4 "0"; prefix: "["; suffix: "]"; }
+      @counter-style padrev { system: numeric; symbols: "0" "1"; pad: "0" 4; suffix: " "; }
+      @counter-style badprefix { system: cyclic; symbols: "x"; prefix: a b; suffix: " "; }
+      @counter-style nosym { }
+      @counter-style ranged { system: cyclic; symbols: "a" "b"; range: 1 2; fallback: upper-alpha; }
+      @counter-style badrange { system: cyclic; symbols: "a" "b"; range: 5 1; }
+      @counter-style base { system: numeric; symbols: "0" "1"; suffix: ") "; }
+      @counter-style derived { system: extends base; prefix: "("; }
+      @counter-style loopa { system: cyclic; symbols: "a"; range: 1 1; fallback: loopb; }
+      @counter-style loopb { system: cyclic; symbols: "b"; range: 1 1; fallback: loopa; }
+      @counter-style decimal { system: cyclic; symbols: "no"; }
+      @counter-style repeated { system: cyclic; symbols: "a"; symbols: 123; suffix: " "; suffix: 123; }
+    )CSS");
+    const auto& cs = sheet.counter_styles();
+    auto fmt = [&](std::string_view name, int v) { return format_counter_name(name, v, cs); };
+    auto marker = [&](ListStyleType t, std::string_view name, int v) { return format_list_marker(t, name, v, cs); };
+    CHECK(fmt("thumbs", 1) == "x");
+    CHECK(fmt("thumbs", 99) == "x");
+    CHECK(fmt("cyc", 1) == "a" && fmt("cyc", 2) == "b" && fmt("cyc", 3) == "c");
+    CHECK(fmt("cyc", 4) == "a");
+    CHECK(fmt("cyc", 0) == "c");
+    CHECK(fmt("cyc", -1) == "b");
+    CHECK(fmt("bin", 5) == "101");
+    CHECK(fmt("bin", 0) == "0");
+    CHECK(fmt("bin", -2) == "-10");
+    CHECK(fmt("alpha2", 1) == "a" && fmt("alpha2", 2) == "b");
+    CHECK(fmt("alpha2", 3) == "aa" && fmt("alpha2", 4) == "ab" && fmt("alpha2", 5) == "ba");
+    CHECK(fmt("sym2", 1) == "a" && fmt("sym2", 2) == "b");
+    CHECK(fmt("sym2", 3) == "aa" && fmt("sym2", 4) == "bb" && fmt("sym2", 5) == "aaa");
+    CHECK(fmt("fixed3", 3) == "a" && fmt("fixed3", 4) == "b");
+    CHECK(fmt("fixed3", 2) == "2" && fmt("fixed3", 5) == "5");
+    CHECK(fmt("add", 10) == "X" && fmt("add", 6) == "VI" && fmt("add", 15) == "XV" && fmt("add", 3) == "III");
+    CHECK(fmt("addzero", 0) == "Z");
+    CHECK(fmt("addzero", 1) == "1");
+    CHECK(fmt("badadd", 1) == "1");
+    CHECK(fmt("parens", -2) == "(10)");
+    CHECK(fmt("padded", 1) == "0001");
+    CHECK(fmt("padded", 5) == "0101");
+    CHECK(fmt("padded", -1) == "-001");
+    CHECK(fmt("padrev", 1) == "0001");
+    CHECK(fmt("badprefix", 1) == "x");
+    CHECK(marker(ListStyleType::Custom, "badprefix", 1) == "x ");
+    CHECK(fmt("nosym", 2) == "2");
+    CHECK(fmt("ranged", 1) == "a" && fmt("ranged", 2) == "b" && fmt("ranged", 3) == "C");
+    CHECK(fmt("ranged", 28) == "AB");
+    CHECK(fmt("badrange", 1) == "a" && fmt("badrange", 3) == "a");
+    CHECK(fmt("derived", 2) == "10");
+    CHECK(fmt("loopa", 2) == "2" && fmt("loopb", 2) == "2");
+    CHECK(fmt("decimal", 3) == "3");
+    CHECK(fmt("missing-style", 4) == "4");
+    CHECK(fmt("repeated", 1) == "a");
+    CHECK(marker(ListStyleType::Custom, "padded", 1) == "[0001]");
+    CHECK(marker(ListStyleType::Custom, "derived", 2) == "(10) ");
+    CHECK(marker(ListStyleType::Custom, "ranged", 3) == "C. ");
+    CHECK(marker(ListStyleType::Decimal, "", 5) == "5. ");
+    CHECK(marker(ListStyleType::LowerRoman, "", 4) == "iv. ");
+    CHECK(marker(ListStyleType::DecimalLeadingZero, "", 3) == "03. ");
+    CHECK(marker(ListStyleType::DecimalLeadingZero, "", -1) == "-1. ");
+    CHECK(marker(ListStyleType::Disc, "", 1) == "\xE2\x80\xA2 ");
+    CHECK(marker(ListStyleType::Custom, "missing-style", 4) == "4. ");
+    CHECK(marker(ListStyleType::None, "", 1).empty());
+  }
+  {
+    // @counter-style rules integrate with list markers, the list-style shorthand and counter().
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "@counter-style thumbs { system: cyclic; symbols: \"+\"; suffix: \" \"; }"
+        "@counter-style bin { system: numeric; symbols: \"0\" \"1\"; prefix: \"(\"; suffix: \") \"; }"
+        "ul.x { list-style-type: thumbs; }"
+        "ol.y { list-style: bin inside; }"
+        "body { counter-reset: c 1; }"
+        "p::before { counter-increment: c; content: counter(c, bin) \":\"; }"
+        "</style></head><body>"
+        "<ul class='x'><li>one</li><li>two</li></ul>"
+        "<ol class='y'><li>alpha</li></ol>"
+        "<p>item</p></body>", ps, 40);
+    auto has_line = [&](std::string_view needle) {
+      for (const PageLine& l : rp.lines) {
+        if (line_text(l).find(needle) != std::string::npos) return true;
+      }
+      return false;
+    };
+    CHECK(has_line("+ one"));
+    CHECK(has_line("+ two"));
+    CHECK(has_line("(1) alpha"));
+    // counter() returns the representation only (no prefix/suffix) and uses the custom style.
+    CHECK(has_line("10:item"));
+  }
+  {
+    // Custom names are case-sensitive; declaration order selects the last style.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "@counter-style Case { system: cyclic; symbols: \"A\"; suffix: \" \"; }"
+        "@counter-style Case { system: cyclic; symbols: \"B\"; suffix: \" \"; }"
+        "ul.one { list-style-type: Case; }"
+        "ul.two { list-style-type: case; }"
+        "</style></head><body>"
+        "<ul class='one'><li>upper</li></ul>"
+        "<ul class='two'><li>lower</li></ul>"
+        "</body>", ps, 40);
+    auto has_line = [&](std::string_view needle) {
+      for (const PageLine& l : rp.lines) {
+        if (line_text(l).find(needle) != std::string::npos) return true;
+      }
+      return false;
+    };
+    CHECK(has_line("B upper"));
+    CHECK(!has_line("A upper"));
+    CHECK(has_line("1. lower"));
+  }
+}
+
 void test_css_filter_opacity() {
   // Parsing of filter and opacity.
   {
@@ -6614,6 +6742,7 @@ int main() {
   test_css_object_fit_position();
   test_fuzz();
   test_css_selectors_advanced();
+  test_css_counter_style();
   test_css_filter_opacity();
   test_css_layout_flex_grid();
   test_css_boxes_text_visual();

@@ -169,7 +169,12 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "font-family") {}
   else if (n == "tab-size") dst.tab_size = src.tab_size;
   else if (n == "direction") dst.rtl = src.rtl;
-  else if (n == "list-style-type") { dst.list_type = src.list_type; dst.list_none = src.list_none; dst.list_style_explicit = src.list_style_explicit; }
+  else if (n == "list-style-type") {
+    dst.list_type = src.list_type;
+    dst.list_style_name = src.list_style_name;
+    dst.list_none = src.list_none;
+    dst.list_style_explicit = src.list_style_explicit;
+  }
   else if (n == "list-style-position") dst.list_position_inside = src.list_position_inside;
   else if (n == "list-style-image") {}
   else if (n == "flex-direction") dst.flex_direction = src.flex_direction;

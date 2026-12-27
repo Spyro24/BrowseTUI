@@ -1789,6 +1789,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   }
   if (n == "list-style-type") {
     ListStyleType lt = ListStyleType::Disc;
+    std::string custom_name;
     if (lo == "disc") lt = ListStyleType::Disc;
     else if (lo == "circle") lt = ListStyleType::Circle;
     else if (lo == "square") lt = ListStyleType::Square;
@@ -1801,8 +1802,15 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else if (lo == "lower-greek") lt = ListStyleType::LowerGreek;
     else if (lo == "none") lt = ListStyleType::None;
     else if (lo == "disclosure-open" || lo == "disclosure-closed") lt = ListStyleType::Square;
-    else return false;
+    else {
+      size_t i = 0;
+      std::string ident;
+      if (wide_keyword(v) != 0 || lo == "default" || !read_css_ident(v, i, ident) || i != v.size()) return false;
+      lt = ListStyleType::Custom;
+      custom_name = std::move(ident);
+    }
     st.list_type = lt;
+    st.list_style_name = std::move(custom_name);
     st.list_none = lt == ListStyleType::None;
     st.list_style_explicit = true;
     return true;

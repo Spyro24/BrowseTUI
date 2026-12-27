@@ -201,6 +201,398 @@ std::string filter_functions_string(const std::vector<FilterFunction>& filters) 
   return out;
 }
 
+
+namespace {
+
+int grapheme_count(std::string_view s) {
+  size_t i = 0;
+  int count = 0;
+  while (i < s.size()) {
+    term::next_cp(s, i);
+    ++count;
+  }
+  return count;
+}
+
+bool style_uses_negative_sign(const CounterStyle& style) {
+  switch (style.system) {
+    case CounterSystem::Symbolic:
+    case CounterSystem::Alphabetic:
+    case CounterSystem::Numeric:
+    case CounterSystem::Additive:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool range_contains(const CounterStyle& style, int value) {
+  if (style.range_set && !style.range_auto) {
+    for (const auto& r : style.ranges) {
+      if (value >= r.first && value <= r.second) return true;
+    }
+    return false;
+  }
+  switch (style.system) {
+    case CounterSystem::Alphabetic:
+    case CounterSystem::Symbolic:
+      return value >= 1;
+    case CounterSystem::Additive:
+      return value >= 0;
+    default:
+      return true;
+  }
+}
+
+bool style_defines_representation(const CounterStyle& style) {
+  switch (style.system) {
+    case CounterSystem::Cyclic:
+    case CounterSystem::Symbolic:
+    case CounterSystem::Fixed:
+      return !style.symbols.empty();
+    case CounterSystem::Numeric:
+    case CounterSystem::Alphabetic:
+      return style.symbols.size() >= 2;
+    case CounterSystem::Additive:
+      return !style.additive_symbols.empty();
+    case CounterSystem::Extends:
+      return false;
+  }
+  return false;
+}
+
+bool collect_repeated(std::string& out, const std::string& symbol, long long reps) {
+  if (reps < 0 || reps > 256) return false;
+  if (symbol.size() * static_cast<size_t>(reps) > 4096) return false;
+  for (long long i = 0; i < reps; ++i) out += symbol;
+  return true;
+}
+
+bool generate_counter_representation(const CounterStyle& style, int value, std::string& out) {
+  out.clear();
+  const bool signed_system = style_uses_negative_sign(style);
+  const bool prepend_failed = false;
+  (void)prepend_failed;
+  long long v = signed_system && value < 0 ? -static_cast<long long>(value) : static_cast<long long>(value);
+  switch (style.system) {
+    case CounterSystem::Cyclic: {
+      const long long n = static_cast<long long>(style.symbols.size());
+      long long idx = ((v - 1) % n + n) % n;
+      out = style.symbols[static_cast<size_t>(idx)];
+      return true;
+    }
+    case CounterSystem::Fixed: {
+      const long long idx = v - style.fixed_first;
+      if (idx < 0 || idx >= static_cast<long long>(style.symbols.size())) return false;
+      out = style.symbols[static_cast<size_t>(idx)];
+      return true;
+    }
+    case CounterSystem::Symbolic: {
+      if (v <= 0) return false;
+      const long long n = static_cast<long long>(style.symbols.size());
+      const long long idx = (v - 1) % n;
+      const long long reps = (v - 1) / n + 1;
+      return collect_repeated(out, style.symbols[static_cast<size_t>(idx)], reps);
+    }
+    case CounterSystem::Alphabetic: {
+      if (v <= 0) return false;
+      const long long n = static_cast<long long>(style.symbols.size());
+      while (v > 0) {
+        --v;
+        const std::string& sym = style.symbols[static_cast<size_t>(v % n)];
+        out.insert(0, sym);
+        if (grapheme_count(out) > 256) return false;
+        v /= n;
+      }
+      return true;
+    }
+    case CounterSystem::Numeric: {
+      if (v == 0) {
+        out = style.symbols[0];
+        return true;
+      }
+      const long long n = static_cast<long long>(style.symbols.size());
+      while (v > 0) {
+        const std::string& sym = style.symbols[static_cast<size_t>(v % n)];
+        out.insert(0, sym);
+        if (grapheme_count(out) > 256) return false;
+        v /= n;
+      }
+      return true;
+    }
+    case CounterSystem::Additive: {
+      if (v == 0) {
+        for (const auto& tuple : style.additive_symbols) {
+          if (tuple.first == 0) {
+            out = tuple.second;
+            return true;
+          }
+        }
+        return false;
+      }
+      long long remaining = v;
+      for (const auto& tuple : style.additive_symbols) {
+        const long long weight = tuple.first;
+        if (weight <= 0 || weight > remaining) continue;
+        const long long reps = remaining / weight;
+        if (!collect_repeated(out, tuple.second, reps)) return false;
+        remaining -= weight * reps;
+        if (remaining == 0) return true;
+      }
+      return false;
+    }
+    case CounterSystem::Extends:
+      return false;
+  }
+  return false;
+}
+
+bool lookup_raw_counter_style(std::string_view name, const std::map<std::string, CounterStyle>& custom,
+                              CounterStyle& out) {
+  const auto it = custom.find(std::string(name));
+  if (it != custom.end()) {
+    out = it->second;
+    return true;
+  }
+  if (std::optional<CounterStyle> builtin = builtin_counter_style(name)) {
+    out = std::move(*builtin);
+    return true;
+  }
+  return false;
+}
+
+bool resolve_counter_style_depth(std::string_view name, const std::map<std::string, CounterStyle>& custom,
+                                 CounterStyle& out, int depth) {
+  if (depth > 16) return false;
+  CounterStyle raw;
+  if (!lookup_raw_counter_style(name, custom, raw)) return false;
+  if (raw.system != CounterSystem::Extends) {
+    if (!style_defines_representation(raw)) return false;
+    out = std::move(raw);
+    return true;
+  }
+  CounterStyle base;
+  if (raw.extends_name.empty() || raw.extends_name == name) return false;
+  if (!resolve_counter_style_depth(raw.extends_name, custom, base, depth + 1)) return false;
+  const std::string keep_name = raw.name;
+  if (raw.symbols_set) {
+    base.symbols = raw.symbols;
+    base.symbols_set = true;
+  }
+  if (raw.additive_set) {
+    base.additive_symbols = raw.additive_symbols;
+    base.additive_set = true;
+  }
+  if (raw.negative_set) {
+    base.negative_prefix = raw.negative_prefix;
+    base.negative_suffix = raw.negative_suffix;
+    base.negative_set = true;
+  }
+  if (raw.prefix_set) {
+    base.prefix = raw.prefix;
+    base.prefix_set = true;
+  }
+  if (raw.suffix_set) {
+    base.suffix = raw.suffix;
+    base.suffix_set = true;
+  }
+  if (raw.pad_set) {
+    base.pad_length = raw.pad_length;
+    base.pad_symbol = raw.pad_symbol;
+    base.pad_set = true;
+  }
+  if (raw.range_set) {
+    base.range_auto = raw.range_auto;
+    base.ranges = raw.ranges;
+    base.range_set = true;
+  }
+  if (raw.fallback_set) {
+    base.fallback = raw.fallback;
+    base.fallback_set = true;
+  }
+  base.name = keep_name;
+  if (!style_defines_representation(base)) return false;
+  out = std::move(base);
+  return true;
+}
+
+std::string decimal_representation(int value) {
+  std::optional<CounterStyle> dec = builtin_counter_style("decimal");
+  std::string out;
+  if (dec && generate_counter_representation(*dec, value, out)) return out;
+  return std::to_string(value);
+}
+
+std::string format_counter_name_depth(std::string_view name, const std::map<std::string, CounterStyle>& custom,
+                                      int value, int depth, std::vector<std::string>& seen) {
+  if (depth > 16) return decimal_representation(value);
+  CounterStyle style;
+  if (!resolve_counter_style_depth(name, custom, style, 0)) return decimal_representation(value);
+  const std::string key(name);
+  for (const std::string& s : seen) {
+    if (s == key) return decimal_representation(value);
+  }
+  if (!range_contains(style, value)) {
+    seen.push_back(key);
+    const std::string fb = style.fallback.empty() ? "decimal" : style.fallback;
+    return format_counter_name_depth(fb, custom, value, depth + 1, seen);
+  }
+  std::string initial;
+  if (!generate_counter_representation(style, value, initial)) {
+    seen.push_back(key);
+    const std::string fb = style.fallback.empty() ? "decimal" : style.fallback;
+    return format_counter_name_depth(fb, custom, value, depth + 1, seen);
+  }
+  const bool negative = value < 0 && style_uses_negative_sign(style);
+  if (style.pad_set && style.pad_length > 0) {
+    int difference = style.pad_length - grapheme_count(initial);
+    if (negative) difference -= grapheme_count(style.negative_prefix) + grapheme_count(style.negative_suffix);
+    if (difference > 0) {
+      std::string padded;
+      if (!collect_repeated(padded, style.pad_symbol, difference)) return decimal_representation(value);
+      initial = padded + initial;
+    }
+  }
+  if (negative) {
+    if (style.negative_suffix.empty()) {
+      initial = style.negative_prefix + initial;
+    } else {
+      initial = style.negative_prefix + initial + style.negative_suffix;
+    }
+  }
+  return initial;
+}
+
+}  // namespace
+
+std::optional<CounterStyle> builtin_counter_style(std::string_view name) {
+  const std::string lo = lower_str(trim_sv(name));
+  CounterStyle s;
+  s.name = lo;
+  auto digits = [](const char* first) {
+    std::vector<std::string> out;
+    for (int i = 0; i < 10; ++i) {
+      std::string sym;
+      sym.push_back(static_cast<char>(first[0] + i));
+      out.push_back(std::move(sym));
+    }
+    return out;
+  };
+  auto letters = [](char first, bool upper) {
+    std::vector<std::string> out;
+    for (int i = 0; i < 26; ++i) {
+      char c = static_cast<char>(first + i);
+      if (upper) c = static_cast<char>(c - 'a' + 'A');
+      out.emplace_back(1, c);
+    }
+    return out;
+  };
+  if (lo == "disc") {
+    s.system = CounterSystem::Cyclic;
+    s.symbols = {"\xE2\x80\xA2"};
+    s.suffix = " ";
+    return s;
+  }
+  if (lo == "circle") {
+    s.system = CounterSystem::Cyclic;
+    s.symbols = {"\xE2\x97\xA6"};
+    s.suffix = " ";
+    return s;
+  }
+  if (lo == "square") {
+    s.system = CounterSystem::Cyclic;
+    s.symbols = {"\xE2\x96\xAA"};
+    s.suffix = " ";
+    return s;
+  }
+  if (lo == "decimal") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = digits("0");
+    return s;
+  }
+  if (lo == "decimal-leading-zero") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = digits("0");
+    s.pad_length = 2;
+    s.pad_symbol = "0";
+    s.pad_set = true;
+    return s;
+  }
+  if (lo == "lower-alpha" || lo == "lower-latin") {
+    s.system = CounterSystem::Alphabetic;
+    s.symbols = letters('a', false);
+    return s;
+  }
+  if (lo == "upper-alpha" || lo == "upper-latin") {
+    s.system = CounterSystem::Alphabetic;
+    s.symbols = letters('a', true);
+    return s;
+  }
+  if (lo == "lower-roman" || lo == "upper-roman") {
+    const bool upper = lo == "upper-roman";
+    auto sym = [&](const char* t) { return std::string(t); };
+    s.system = CounterSystem::Additive;
+    s.additive_symbols = {{1000, sym(upper ? "M" : "m")}, {900, sym(upper ? "CM" : "cm")},
+                          {500, sym(upper ? "D" : "d")},  {400, sym(upper ? "CD" : "cd")},
+                          {100, sym(upper ? "C" : "c")},  {90, sym(upper ? "XC" : "xc")},
+                          {50, sym(upper ? "L" : "l")},   {40, sym(upper ? "XL" : "xl")},
+                          {10, sym(upper ? "X" : "x")},   {9, sym(upper ? "IX" : "ix")},
+                          {5, sym(upper ? "V" : "v")},    {4, sym(upper ? "IV" : "iv")},
+                          {1, sym(upper ? "I" : "i")}};
+    s.range_auto = false;
+    s.ranges = {{1, 3999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "lower-greek") {
+    static const char* const kLetters[24] = {
+        "\xCE\xB1", "\xCE\xB2", "\xCE\xB3", "\xCE\xB4", "\xCE\xB5", "\xCE\xB6",
+        "\xCE\xB7", "\xCE\xB8", "\xCE\xB9", "\xCE\xBA", "\xCE\xBB", "\xCE\xBC",
+        "\xCE\xBD", "\xCE\xBE", "\xCE\xBF", "\xCF\x80", "\xCF\x81", "\xCF\x83",
+        "\xCF\x84", "\xCF\x85", "\xCF\x86", "\xCF\x87", "\xCF\x88", "\xCF\x89"};
+    s.system = CounterSystem::Alphabetic;
+    for (const char* l : kLetters) s.symbols.emplace_back(l);
+    return s;
+  }
+  return std::nullopt;
+}
+
+bool resolve_counter_style(std::string_view name, const std::map<std::string, CounterStyle>& custom,
+                           CounterStyle& out) {
+  return resolve_counter_style_depth(name, custom, out, 0);
+}
+
+std::string format_counter_name(std::string_view name, int value,
+                                const std::map<std::string, CounterStyle>& custom) {
+  std::vector<std::string> seen;
+  return format_counter_name_depth(name, custom, value, 0, seen);
+}
+
+std::string format_list_marker(ListStyleType type, std::string_view custom_name, int value,
+                               const std::map<std::string, CounterStyle>& custom) {
+  std::string name;
+  switch (type) {
+    case ListStyleType::None: return std::string();
+    case ListStyleType::Custom: name = std::string(custom_name); break;
+    case ListStyleType::Disc: name = "disc"; break;
+    case ListStyleType::Circle: name = "circle"; break;
+    case ListStyleType::Square: name = "square"; break;
+    case ListStyleType::Decimal: name = "decimal"; break;
+    case ListStyleType::DecimalLeadingZero: name = "decimal-leading-zero"; break;
+    case ListStyleType::LowerAlpha: name = "lower-alpha"; break;
+    case ListStyleType::UpperAlpha: name = "upper-alpha"; break;
+    case ListStyleType::LowerRoman: name = "lower-roman"; break;
+    case ListStyleType::UpperRoman: name = "upper-roman"; break;
+    case ListStyleType::LowerGreek: name = "lower-greek"; break;
+  }
+  CounterStyle style;
+  if (!resolve_counter_style(name, custom, style)) {
+    std::optional<CounterStyle> dec = builtin_counter_style("decimal");
+    if (dec) style = std::move(*dec);
+  }
+  return style.prefix + format_counter_name(name, value, custom) + style.suffix;
+}
+
 bool parse_css_color(std::string_view text, term::Color& out) {
   const std::string_view t = trim_sv(text);
   if (t.empty()) return false;
@@ -504,6 +896,7 @@ void StylePatch::apply_to(ComputedStyle& st) const {
   if (list_none) {
     st.list_none = *list_none;
     st.list_type = *list_none ? ListStyleType::None : ListStyleType::Disc;
+    st.list_style_name.clear();
   }
   if (any_set && st.indent != st.margin_left + st.padding_left + (st.border_left.visible() ? 1 : 0)) {
     // legacy patches adjust indent incrementally; leave it as computed
@@ -1308,6 +1701,7 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   st.link = parent.link;
   st.list_none = parent.list_none;
   st.list_type = parent.list_type;
+  st.list_style_name = parent.list_style_name;
   st.list_style_explicit = parent.list_style_explicit;
   st.list_position_inside = parent.list_position_inside;
   st.quotes = parent.quotes;
