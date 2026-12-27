@@ -196,6 +196,9 @@ class Browser {
   void process_session_navigations(size_t ti, const std::vector<dom::Navigation>& navs);
   std::shared_ptr<dom::ScriptSession> ensure_session(const HistoryEntry& e) const;
   void sync_session_revision(HistoryEntry& e) const;
+  // Syncs DOM changes and processes any navigations queued by scripts for
+  // the active tab. Returns true when a navigation was processed.
+  bool flush_session(HistoryEntry& e);
   void start_entry_load(HistoryEntry& e);
   // Lays out the entry's HTML document for tw cells (cached per entry).
   void ensure_rendered(const HistoryEntry& e, int tw, int rows) const;

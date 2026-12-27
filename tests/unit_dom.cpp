@@ -203,6 +203,46 @@ int main() {
     auto* x = by_id(s.document()->root.get(), "x");
     CHECK(x && text_of(x) == "ok");
   }
+  {
+    // location.hash updates the document URL same-document; selectors.
+    auto sp = make_session(
+        "<!doctype html><html><body>"
+        "<div id='a' class='x y'>a</div><div class='x'>b</div>"
+        "<script>"
+        "location.hash='sec';"
+        "window.gotUrl=document.URL;"
+        "window.nClass=document.getElementsByClassName('x y').length;"
+        "window.nTag=document.getElementsByTagName('DIV').length;"
+        "</script></body></html>",
+        "https://example.test/page");
+    auto& s = *sp;
+    pump(s, 10);
+    CHECK(s.url() == "https://example.test/page#sec");
+    auto navs = s.take_navigations();
+    CHECK(navs.size() == 1);
+    if (navs.size() == 1) {
+      CHECK(navs[0].kind == dom::NavKind::PushState);
+      CHECK(navs[0].url == "https://example.test/page#sec");
+    }
+  }
+  {
+    // getElementsByClassName requires every requested class token.
+    auto sp = make_session(
+        "<!doctype html><html><body>"
+        "<div id='a' class='x y'>a</div><div id='b' class='x'>b</div>"
+        "<div id='c' class='  y	x  z '>c</div>"
+        "<script>"
+        "if(document.getElementsByClassName('x y').length!==2) throw new Error('class');"
+        "if(document.getElementsByClassName('y').length!==2) throw new Error('y');"
+        "if(document.getElementsByTagName('DIV').length!==3) throw new Error('tag');"
+        "document.getElementById('a').textContent='ok';"
+        "</script></body></html>",
+        "https://example.test/");
+    auto& s = *sp;
+    pump(s, 10);
+    auto* a = by_id(s.document()->root.get(), "a");
+    CHECK(a != nullptr && text_of(a) == "ok");
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

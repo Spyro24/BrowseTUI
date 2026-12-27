@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include "net/text.hpp"
+
 namespace btui::net {
 namespace {
 
@@ -556,21 +558,6 @@ class Reader {
   char tmp_[16384];
 };
 
-std::string trim_ows(std::string_view v) {
-  size_t b = 0;
-  size_t e = v.size();
-  while (b < e && (v[b] == ' ' || v[b] == '\t')) ++b;
-  while (e > b && (v[e - 1] == ' ' || v[e - 1] == '\t')) --e;
-  return std::string(v.substr(b, e - b));
-}
-
-std::string lower_ascii_str(std::string s) {
-  for (char& c : s) {
-    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
-  }
-  return s;
-}
-
 bool is_tchar(unsigned char c) {
   if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return true;
   switch (c) {
@@ -694,7 +681,7 @@ bool read_head(Reader& r, const RequestOptions& o, Head& h, Error& e) {
         return false;
       }
     }
-    h.headers.emplace_back(lower_ascii_str(std::move(name)), std::move(value));
+    h.headers.emplace_back(lower_ascii(std::move(name)), std::move(value));
     if (h.headers.size() > 512) {
       e = make_err(ErrorCode::TooLarge, "too many response headers");
       return false;
@@ -756,7 +743,7 @@ bool parse_transfer_encoding(const HeaderList& headers, TransferEncoding& te, Er
     size_t start = 0;
     for (;;) {
       const size_t comma = kv.second.find(',', start);
-      const std::string part = lower_ascii_str(trim_ows(std::string_view(kv.second).substr(start, comma == std::string::npos ? std::string::npos : comma - start)));
+      const std::string part = lower_ascii(trim_ows(std::string_view(kv.second).substr(start, comma == std::string::npos ? std::string::npos : comma - start)));
       if (!part.empty()) codings.push_back(part);
       if (comma == std::string::npos) break;
       start = comma + 1;
@@ -943,7 +930,7 @@ bool decode_content(std::string_view encoded, const Head& h, size_t cap, std::st
     size_t start = 0;
     for (;;) {
       const size_t comma = kv.second.find(',', start);
-      const std::string part = lower_ascii_str(trim_ows(std::string_view(kv.second).substr(start, comma == std::string::npos ? std::string::npos : comma - start)));
+      const std::string part = lower_ascii(trim_ows(std::string_view(kv.second).substr(start, comma == std::string::npos ? std::string::npos : comma - start)));
       if (!part.empty()) codings.push_back(part);
       if (comma == std::string::npos) break;
       start = comma + 1;
@@ -975,7 +962,7 @@ bool decode_content(std::string_view encoded, const Head& h, size_t cap, std::st
 // ---------------------------------------------------------------- Response
 
 const std::string* Response::header(std::string_view name) const {
-  const std::string key = lower_ascii_str(std::string(name));
+  const std::string key = lower_ascii(std::string(name));
   for (const auto& kv : headers) {
     if (kv.first == key) return &kv.second;
   }

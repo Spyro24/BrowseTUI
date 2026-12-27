@@ -17,6 +17,8 @@ struct FetchHeader {
   std::string value;
 };
 
+enum class RedirectMode { Follow, Manual, Error };
+
 struct FetchRequest {
   Url url;
   std::string method = "GET";
@@ -25,6 +27,7 @@ struct FetchRequest {
   bool has_body = false;
   CorsMode mode = CorsMode::Cors;
   CredentialsMode credentials = CredentialsMode::SameOrigin;
+  RedirectMode redirect = RedirectMode::Follow;
   int connect_timeout_ms = 10000;
   int idle_timeout_ms = 15000;
   int total_timeout_ms = 15000;
@@ -34,6 +37,8 @@ struct FetchRequest {
 struct FetchResponse {
   bool ok = false;       // the fetch completed (even for HTTP error statuses)
   bool opaque = false;   // no-cors opaque response (status 0, no body/headers)
+  bool opaque_redirect = false;  // redirect:'manual' opaque-redirect response
+  bool redirected = false;       // at least one redirect was followed
   int status = 0;
   std::string status_text;
   Url url;

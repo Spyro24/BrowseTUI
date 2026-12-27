@@ -966,6 +966,15 @@ void Browser::sync_session_revision(HistoryEntry& e) const {
   }
 }
 
+bool Browser::flush_session(HistoryEntry& e) {
+  if (e.session == nullptr) return false;
+  sync_session_revision(e);
+  std::vector<dom::Navigation> navs = e.session->take_navigations();
+  if (navs.empty()) return false;
+  process_session_navigations(cur_, navs);
+  return true;
+}
+
 void Browser::push_state_tab(size_t ti, const std::string& url, bool replace) {
   if (ti >= tabs_.size()) return;
   Tab& t = tabs_[ti];
@@ -1436,12 +1445,7 @@ void Browser::follow_link(int link) {
     // Click event listeners run first; click_node also runs the default
     // action (href navigation or javascript: URL) unless it was cancelled.
     if (!e.session->click_node(li.node)) return;
-    sync_session_revision(e);
-    std::vector<dom::Navigation> navs = e.session->take_navigations();
-    if (!navs.empty()) {
-      process_session_navigations(cur_, navs);
-      return;
-    }
+    if (flush_session(e)) return;
     if (li.resolved.empty()) {
       notice_ = "This link has no web address";
       return;
@@ -1476,12 +1480,7 @@ void Browser::activate_control(int ctl) {
   }
   if (e.session != nullptr && c.node != nullptr) {
     if (!e.session->dispatch_event(c.node, "click", true, true)) return;
-    sync_session_revision(e);
-    std::vector<dom::Navigation> navs = e.session->take_navigations();
-    if (!navs.empty()) {
-      process_session_navigations(cur_, navs);
-      return;
-    }
+    if (flush_session(e)) return;
   }
   html::PageState::Value& v = e.state->values[static_cast<size_t>(ctl)];
   const int old_focus = e.state->focus;
@@ -1493,7 +1492,7 @@ void Browser::activate_control(int ctl) {
       if (e.session != nullptr && c.node != nullptr) {
         e.session->dispatch_event(c.node, "input", true, false);
         e.session->dispatch_event(c.node, "change", true, false);
-        sync_session_revision(e);
+        flush_session(e);
       }
       e.rendered_dirty = true;
       break;
@@ -1508,7 +1507,7 @@ void Browser::activate_control(int ctl) {
       if (e.session != nullptr && c.node != nullptr) {
         e.session->dispatch_event(c.node, "input", true, false);
         e.session->dispatch_event(c.node, "change", true, false);
-        sync_session_revision(e);
+        flush_session(e);
       }
       e.rendered_dirty = true;
       break;
@@ -1521,7 +1520,7 @@ void Browser::activate_control(int ctl) {
       if (e.session != nullptr && c.node != nullptr) {
         e.session->dispatch_event(c.node, "input", true, false);
         e.session->dispatch_event(c.node, "change", true, false);
-        sync_session_revision(e);
+        flush_session(e);
       }
       e.rendered_dirty = true;
       break;
@@ -1551,12 +1550,7 @@ void Browser::submit_form(int form, int submitter) {
   const html::FormInfo f = e.rendered->forms[static_cast<size_t>(form)];
   if (e.session != nullptr && f.node != nullptr) {
     if (!e.session->dispatch_event(f.node, "submit", true, true)) return;
-    sync_session_revision(e);
-    std::vector<dom::Navigation> navs = e.session->take_navigations();
-    if (!navs.empty()) {
-      process_session_navigations(cur_, navs);
-      return;
-    }
+    if (flush_session(e)) return;
   }
   if (f.raw_query) {
     // <isindex>: the field's text becomes the query string, with no name.
@@ -1898,13 +1892,7 @@ bool Browser::page_control_key(const term::KeyEvent& k) {
   auto sync_text = [&]() -> bool {
     if (e.session == nullptr || c.node == nullptr) return false;
     e.session->dispatch_event(c.node, "input", true, false);
-    sync_session_revision(e);
-    std::vector<dom::Navigation> navs = e.session->take_navigations();
-    if (!navs.empty()) {
-      process_session_navigations(cur_, navs);
-      return true;
-    }
-    return false;
+    return flush_session(e);
   };
   auto changed = [&](bool text_changed) {
     if (text_changed && sync_text()) return true;

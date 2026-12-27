@@ -8,32 +8,14 @@
 #include <vector>
 
 #include "net/http1.hpp"
+#include "net/text.hpp"
 
 namespace btui::net {
 namespace {
 
-bool ieq(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    char x = a[i];
-    char y = b[i];
-    if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
-    if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
-    if (x != y) return false;
-  }
-  return true;
-}
-
-std::string upper(std::string s) {
-  for (char& c : s) {
-    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-  }
-  return s;
-}
-
 std::string normalize_method(const std::string& raw) {
   if (raw.empty()) return "GET";
-  const std::string up = upper(raw);
+  const std::string up = upper_ascii(raw);
   if (up == "DELETE" || up == "GET" || up == "HEAD" || up == "OPTIONS" || up == "POST" ||
       up == "PUT") {
     return up;
@@ -128,6 +110,7 @@ FetchResponse perform_fetch(const FetchRequest& req, const Url& document_url) {
   std::string cur_method = method;
   std::string cur_body = req.has_body ? req.body : std::string();
   int redirect_count = 0;
+  bool redirected = false;
 
   for (;;) {
     const bool hop_same = doc_is_http && same_origin(document_url, current);
@@ -215,6 +198,21 @@ FetchResponse perform_fetch(const FetchRequest& req, const Url& document_url) {
           return out;
         }
       }
+      if (req.redirect == RedirectMode::Error) {
+        out.error = "Redirect failed";
+        return out;
+      }
+      if (req.redirect == RedirectMode::Manual) {
+        out.ok = true;
+        out.opaque = true;
+        out.opaque_redirect = true;
+        out.status = 0;
+        out.status_text.clear();
+        out.url = Url{};
+        out.headers.clear();
+        out.body.clear();
+        return out;
+      }
       if (redirect_count >= 20) {
         out.error = "Too many redirects";
         return out;
@@ -226,6 +224,7 @@ FetchResponse perform_fetch(const FetchRequest& req, const Url& document_url) {
         return out;
       }
       ++redirect_count;
+      redirected = true;
       const bool host_changed = !ieq(current.scheme, target->scheme) ||
                                 !ieq(current.host, target->host) ||
                                 current.effective_port() != target->effective_port();
@@ -264,6 +263,7 @@ FetchResponse perform_fetch(const FetchRequest& req, const Url& document_url) {
       out.status = 0;
       out.status_text.clear();
       out.url = current;
+      out.redirected = redirected;
       out.headers.clear();
       out.body.clear();
       return out;
@@ -290,6 +290,7 @@ FetchResponse perform_fetch(const FetchRequest& req, const Url& document_url) {
     out.status = res->status;
     out.status_text = res->reason;
     out.url = current;
+    out.redirected = redirected;
     out.body = res->body;
     return out;
   }

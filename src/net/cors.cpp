@@ -7,39 +7,10 @@
 #include <utility>
 #include <vector>
 
+#include "net/text.hpp"
+
 namespace btui::net {
 namespace {
-
-char ascii_lower(char c) {
-  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-bool ieq(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
-  }
-  return true;
-}
-
-std::string lower(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (char c : s) out.push_back(ascii_lower(c));
-  return out;
-}
-
-std::string_view trim(std::string_view s) {
-  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
-                        s.front() == '\n')) {
-    s.remove_prefix(1);
-  }
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
-                        s.back() == '\n')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
 
 std::vector<std::string> split_list(std::string_view value) {
   std::vector<std::string> out;
@@ -49,7 +20,7 @@ std::vector<std::string> split_list(std::string_view value) {
     std::string_view item = comma == std::string_view::npos
                                 ? value.substr(start)
                                 : value.substr(start, comma - start);
-    item = trim(item);
+    item = trim_http_ws(item);
     if (!item.empty()) out.emplace_back(item);
     if (comma == std::string_view::npos) break;
     start = comma + 1;
@@ -70,7 +41,7 @@ std::vector<std::string> header_values(
 bool has_header_value(const std::vector<std::pair<std::string, std::string>>& headers,
                       std::string_view name, std::string_view value) {
   for (const auto& v : header_values(headers, name)) {
-    if (ieq(trim(v), value)) return true;
+    if (ieq(trim_http_ws(v), value)) return true;
   }
   return false;
 }
@@ -100,7 +71,7 @@ bool language_value_ok(std::string_view value) {
 bool content_type_safelisted(std::string_view value) {
   if (has_unsafe_header_byte(value)) return false;
   const size_t semi = value.find(';');
-  const std::string_view essence = trim(semi == std::string_view::npos ? value
+  const std::string_view essence = trim_http_ws(semi == std::string_view::npos ? value
                                                                        : value.substr(0, semi));
   return ieq(essence, "application/x-www-form-urlencoded") ||
          ieq(essence, "multipart/form-data") || ieq(essence, "text/plain");
@@ -126,7 +97,7 @@ bool origin_allowed(const std::vector<std::pair<std::string, std::string>>& head
                     const std::string& origin, bool credentials_include) {
   const auto values = header_values(headers, "access-control-allow-origin");
   for (const std::string& raw : values) {
-    const std::string_view v = trim(raw);
+    const std::string_view v = trim_http_ws(raw);
     if (v == origin && !origin.empty()) return true;
     if (!credentials_include && v == "*") return true;
   }
@@ -151,7 +122,7 @@ bool is_cors_safelisted_method(std::string_view method) {
 }
 
 bool is_forbidden_request_header(std::string_view name) {
-  const std::string n = lower(trim(name));
+  const std::string n = lower_ascii(trim_http_ws(name));
   static constexpr std::string_view kExact[] = {
       "accept-charset", "accept-encoding", "access-control-request-headers",
       "access-control-request-method", "connection", "content-length", "cookie",
@@ -164,7 +135,7 @@ bool is_forbidden_request_header(std::string_view name) {
 }
 
 bool is_cors_safelisted_request_header(std::string_view name, std::string_view value) {
-  const std::string n = lower(trim(name));
+  const std::string n = lower_ascii(trim_http_ws(name));
   if (n == "accept") {
     if (has_unsafe_header_byte(value)) return false;
     // Accept also forbids tab.
@@ -177,7 +148,7 @@ bool is_cors_safelisted_request_header(std::string_view name, std::string_view v
 }
 
 bool is_cors_safelisted_response_header(std::string_view name) {
-  const std::string n = lower(trim(name));
+  const std::string n = lower_ascii(trim_http_ws(name));
   return n == "cache-control" || n == "content-language" || n == "content-length" ||
          n == "content-type" || n == "expires" || n == "last-modified" || n == "pragma";
 }
@@ -198,7 +169,7 @@ std::vector<std::string> non_safelisted_header_names(
   for (const auto& kv : headers) {
     if (is_forbidden_request_header(kv.first)) continue;
     if (is_cors_safelisted_request_header(kv.first, kv.second)) continue;
-    const std::string n = lower(trim(kv.first));
+    const std::string n = lower_ascii(trim_http_ws(kv.first));
     if (std::find(out.begin(), out.end(), n) == out.end()) out.push_back(n);
   }
   std::sort(out.begin(), out.end());
@@ -240,13 +211,13 @@ std::string check_cors_preflight(
   if (!header_names.empty()) {
     std::vector<std::string> allowed;
     for (const std::string& raw : header_values(response_headers, "access-control-allow-headers")) {
-      for (const std::string& h : split_list(raw)) allowed.push_back(lower(h));
+      for (const std::string& h : split_list(raw)) allowed.push_back(lower_ascii(h));
     }
     const bool wildcard = !credentials_include &&
                           std::find(allowed.begin(), allowed.end(), "*") != allowed.end();
     if (!wildcard) {
       for (const std::string& want : header_names) {
-        const std::string w = lower(want);
+        const std::string w = lower_ascii(want);
         if (std::find(allowed.begin(), allowed.end(), w) == allowed.end()) {
           return "Request header " + want + " is not allowed by Access-Control-Allow-Headers";
         }
@@ -267,13 +238,13 @@ std::vector<std::pair<std::string, std::string>> cors_exposed_headers(
       if (h == "*") {
         if (!credentials_include) wildcard = true;
       } else {
-        extra.push_back(lower(h));
+        extra.push_back(lower_ascii(h));
       }
     }
   }
   std::vector<std::pair<std::string, std::string>> out;
   for (const auto& kv : response_headers) {
-    const std::string n = lower(trim(kv.first));
+    const std::string n = lower_ascii(trim_http_ws(kv.first));
     if (n == "access-control-allow-origin" || n == "access-control-allow-credentials" ||
         n == "access-control-allow-methods" || n == "access-control-allow-headers" ||
         n == "access-control-expose-headers" || n == "access-control-max-age") {

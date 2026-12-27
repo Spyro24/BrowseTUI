@@ -21,49 +21,26 @@
 #include "net/cors.hpp"
 #include "net/fetch.hpp"
 #include "net/http1.hpp"
+#include "net/text.hpp"
 #include "net/url.hpp"
 
 namespace btui::dom {
 namespace {
 
-std::string lower_ascii(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) {
-    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-  }
-  return out;
-}
+using net::lower_ascii;
+using net::split_ws;
+using net::trim_ws;
+using net::upper_ascii;
 
-std::string upper_ascii(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) {
-    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-  }
-  return out;
-}
-
-std::string trim_ws(std::string_view s) {
-  size_t a = 0;
-  size_t b = s.size();
-  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r' || s[a] == '\f')) ++a;
-  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r' || s[b - 1] == '\f')) --b;
-  return std::string(s.substr(a, b - a));
-}
-
-bool is_space_char(char c) {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
-}
-
-std::vector<std::string> split_ws(std::string_view s) {
-  std::vector<std::string> out;
+bool contains_ascii_token(std::string_view list, std::string_view token) {
   size_t i = 0;
-  while (i < s.size()) {
-    while (i < s.size() && is_space_char(s[i])) ++i;
+  while (i < list.size()) {
+    while (i < list.size() && net::is_ascii_space(list[i])) ++i;
     const size_t start = i;
-    while (i < s.size() && !is_space_char(s[i])) ++i;
-    if (i > start) out.emplace_back(s.substr(start, i - start));
+    while (i < list.size() && !net::is_ascii_space(list[i])) ++i;
+    if (i - start == token.size() && list.substr(start, token.size()) == token) return true;
   }
-  return out;
+  return false;
 }
 
 std::string escape_text(std::string_view s) {
@@ -204,7 +181,6 @@ struct ScriptSession::Impl {
   struct PendingRequest {
     int id = 0;
     std::shared_ptr<AsyncJob> job;
-    bool delivered = false;
   };
   struct Timer {
     int id = 0;
@@ -245,6 +221,7 @@ struct ScriptSession::Impl {
   std::string ready_state_ = "loading";
   bool started_ = false;
   bool events_fired_ = false;
+  bool scripts_dirty_ = true;
   std::chrono::steady_clock::time_point start_time_;
   std::string cookie_;
 
@@ -290,6 +267,7 @@ struct ScriptSession::Impl {
   // ---------------------------------------------------------- ownership
   std::unique_ptr<html::Node> take_node(html::Node* n) {
     if (n == nullptr) return nullptr;
+    scripts_dirty_ = true;
     if (n->parent != nullptr) {
       html::Node* p = n->parent;
       for (auto it = p->children.begin(); it != p->children.end(); ++it) {
@@ -354,6 +332,7 @@ struct ScriptSession::Impl {
   // Inserts an owned node at index; DocumentFragments insert their children.
   void insert_owned_at(html::Node* parent, std::unique_ptr<html::Node> up, size_t index) {
     if (!up || !parent) return;
+    scripts_dirty_ = true;
     if (index > parent->children.size()) index = parent->children.size();
     if (up->type == html::NodeType::Fragment) {
       html::Node* frag_raw = up.get();
@@ -400,6 +379,7 @@ struct ScriptSession::Impl {
 
   void detach_children_into_pool(html::Node* parent) {
     if (parent == nullptr) return;
+    scripts_dirty_ = true;
     std::vector<std::unique_ptr<html::Node>> kids = std::move(parent->children);
     parent->children.clear();
     for (auto& k : kids) {
@@ -440,6 +420,7 @@ struct ScriptSession::Impl {
   }
 
   void replace_children_with(html::Node* target, std::vector<std::unique_ptr<html::Node>> nodes) {
+    scripts_dirty_ = true;
     detach_children_into_pool(target);
     for (auto& up : nodes) {
       if (!up) continue;
@@ -549,13 +530,11 @@ struct ScriptSession::Impl {
     }
   }
 
-  std::shared_ptr<AsyncJob> start_script_job(const std::string& resolved, bool cors_mode,
-                                             const std::string& url_for_fetch) {
+  std::shared_ptr<AsyncJob> start_script_job(const std::string& resolved, bool cors_mode) {
     auto job = std::make_shared<AsyncJob>();
     net::Url base_copy = base_;
     const bool base_ok = base_ok_;
-    std::thread([this, job, resolved, cors_mode, base_copy, base_ok]() {
-      (void)this;
+    std::thread([job, resolved, cors_mode, base_copy, base_ok]() {
       if (cors_mode) {
         net::FetchRequest req;
         auto pu = net::parse_url(resolved);
@@ -603,7 +582,6 @@ struct ScriptSession::Impl {
       }
       job->done = true;
     }).detach();
-    (void)url_for_fetch;
     return job;
   }
 
@@ -635,6 +613,8 @@ struct ScriptSession::Impl {
 
   // Returns false when an external script fetch is still pending.
   bool advance_scripts() {
+    if (!scripts_dirty_ && script_jobs_.empty()) return true;
+    scripts_dirty_ = false;
     std::vector<html::Node*> scripts = collect_scripts();
     for (html::Node* s : scripts) {
       if (executed_scripts_.count(s)) continue;
@@ -659,7 +639,7 @@ struct ScriptSession::Impl {
         auto jt = script_jobs_.find(s);
         if (jt == script_jobs_.end()) {
           const bool cors = s->has_attr("crossorigin");
-          auto job = start_script_job(resolved, cors, resolved);
+          auto job = start_script_job(resolved, cors);
           script_jobs_[s] = job;
           return false;
         }
@@ -694,9 +674,7 @@ struct ScriptSession::Impl {
   std::string text_content(const html::Node* n) const {
     if (n == nullptr) return {};
     if (n->type == html::NodeType::Text || n->type == html::NodeType::Comment) return n->text;
-    if (n->type == html::NodeType::Doctype || n->type == html::NodeType::Document) {
-      if (n->type == html::NodeType::Doctype) return {};
-    }
+    if (n->type == html::NodeType::Doctype) return {};
     std::string out;
     std::vector<const html::Node*> stack;
     for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) {
@@ -720,6 +698,7 @@ struct ScriptSession::Impl {
     if (n == nullptr) return;
     if (n->type == html::NodeType::Text || n->type == html::NodeType::Comment) {
       n->text = text;
+      scripts_dirty_ = true;
       ++revision_;
       return;
     }
@@ -731,6 +710,7 @@ struct ScriptSession::Impl {
         t->parent = target;
         target->children.push_back(std::move(t));
       }
+      scripts_dirty_ = true;
       ++revision_;
     }
   }
@@ -867,7 +847,6 @@ struct ScriptSession::Impl {
       parts.error = err.empty() ? std::string("Failed to fetch") : err;
       return parts;
     }
-    (void)redirect;
     if (method.empty()) method = "GET";
     auto pu = net::parse_url(url_s);
     if (!pu || !pu->is_http()) {
@@ -883,6 +862,9 @@ struct ScriptSession::Impl {
     if (creds == "include") parts.req.credentials = net::CredentialsMode::Include;
     else if (creds == "omit") parts.req.credentials = net::CredentialsMode::Omit;
     else parts.req.credentials = net::CredentialsMode::SameOrigin;
+    if (redirect == "manual") parts.req.redirect = net::RedirectMode::Manual;
+    else if (redirect == "error") parts.req.redirect = net::RedirectMode::Error;
+    else parts.req.redirect = net::RedirectMode::Follow;
 
     // Headers array of [name, value] pairs.
     if (start + 2 < a.size() && a[start + 2].is_object()) {
@@ -935,6 +917,8 @@ struct ScriptSession::Impl {
     }
     rt_.define_property(obj, "error", js::Value::null());
     rt_.define_property(obj, "opaque", js::Value::boolean(r.opaque));
+    rt_.define_property(obj, "opaqueRedirect", js::Value::boolean(r.opaque_redirect));
+    rt_.define_property(obj, "redirected", js::Value::boolean(r.redirected));
     rt_.define_property(obj, "status", js::Value::number(static_cast<double>(r.status)));
     rt_.define_property(obj, "statusText", js::Value::string_utf8(r.status_text));
     rt_.define_property(obj, "url", js::Value::string_utf8(r.url.serialize()));
@@ -951,8 +935,15 @@ struct ScriptSession::Impl {
   }
 
   void deliver_requests() {
+    struct Ready {
+      int id = 0;
+      net::FetchResponse resp;
+    };
+    std::vector<Ready> ready;
+    std::vector<PendingRequest> remaining;
+    remaining.reserve(requests_.size());
     for (PendingRequest& pr : requests_) {
-      if (pr.delivered) continue;
+      if (!pr.job) continue;
       net::FetchResponse resp;
       bool done = false;
       {
@@ -960,23 +951,30 @@ struct ScriptSession::Impl {
         done = pr.job->done;
         if (done) resp = std::move(pr.job->response);
       }
-      if (!done) continue;
-      pr.delivered = true;
-      js::Value result = build_result(resp);
-      js::Value fn;
-      if (rt_.get_property(rt_.global_object(), "__btui_request_done", fn) &&
-          rt_.is_callable_value(fn)) {
-        js::Value out;
-        std::string derr;
-        if (!rt_.invoke(fn, rt_.global_object(),
-                        {js::Value::number(static_cast<double>(pr.id)), result}, out, derr)) {
-          errors_.push_back(derr);
-        }
+      if (!done) {
+        remaining.push_back(std::move(pr));
+      } else {
+        ready.push_back(Ready{pr.id, std::move(resp)});
       }
     }
-    requests_.erase(std::remove_if(requests_.begin(), requests_.end(),
-                                   [](const PendingRequest& p) { return p.delivered; }),
-                    requests_.end());
+    requests_.swap(remaining);
+    if (ready.empty()) return;
+    js::Value fn;
+    if (!rt_.get_property(rt_.global_object(), "__btui_request_done", fn) ||
+        !rt_.is_callable_value(fn)) {
+      return;
+    }
+    // Callbacks may call fetch()/XHR and mutate requests_; the completed
+    // entries are removed above so iteration cannot be invalidated.
+    for (Ready& r : ready) {
+      js::Value result = build_result(r.resp);
+      js::Value out;
+      std::string derr;
+      if (!rt_.invoke(fn, rt_.global_object(),
+                      {js::Value::number(static_cast<double>(r.id)), result}, out, derr)) {
+        errors_.push_back(derr);
+      }
+    }
   }
 
   // --------------------------------------------------------------- events
@@ -1135,6 +1133,7 @@ struct ScriptSession::Impl {
       if (!arg_string(a, 2, v, err)) return false;
       if (n->type == html::NodeType::Text || n->type == html::NodeType::Comment) {
         n->text = v;
+        scripts_dirty_ = true;
         ++revision_;
       }
       result = js::Value::undefined();
@@ -1202,6 +1201,7 @@ struct ScriptSession::Impl {
       }
       html::set_attr(*n, lower_ascii(name), value);
       inline_cache_.erase(n);
+      if (n->is_html("script")) scripts_dirty_ = true;
       ++revision_;
       result = js::Value::undefined();
       return true;
@@ -1213,6 +1213,7 @@ struct ScriptSession::Impl {
       if (!arg_string(a, 2, name, err)) return false;
       html::remove_attr(*n, lower_ascii(name));
       inline_cache_.erase(n);
+      if (n->is_html("script")) scripts_dirty_ = true;
       ++revision_;
       result = js::Value::undefined();
       return true;
@@ -1331,6 +1332,17 @@ struct ScriptSession::Impl {
       }
       if (newc == parent || contains_node(newc, parent)) {
         err = "HierarchyRequestError: the new child is an ancestor of the parent";
+        return false;
+      }
+      const bool new_owned = newc->parent != nullptr
+                                 ? std::find_if(newc->parent->children.begin(),
+                                                newc->parent->children.end(),
+                                                [&](const std::unique_ptr<html::Node>& c) {
+                                                  return c.get() == newc;
+                                                }) != newc->parent->children.end()
+                                 : detached_.find(newc) != detached_.end();
+      if (!new_owned) {
+        err = "HierarchyRequestError: node is not owned by the document";
         return false;
       }
       const size_t old_idx = index_in_parent(parent, oldc);
@@ -1515,7 +1527,7 @@ struct ScriptSession::Impl {
       const bool any = tag == "*";
       std::vector<int> found;
       walk_descendants(root, [&](html::Node* el) {
-        if (any || (el->ns == html::Namespace::Html ? lower_ascii(el->name) == lo : el->name == tag)) {
+        if (any || (el->ns == html::Namespace::Html ? el->name == lo : el->name == tag)) {
           found.push_back(id_of(el));
         }
         return false;
@@ -1537,10 +1549,9 @@ struct ScriptSession::Impl {
       walk_descendants(root, [&](html::Node* el) {
         const std::string* c = el->attr("class");
         if (c == nullptr) return false;
-        const std::vector<std::string> have = split_ws(*c);
         bool all_found = true;
         for (const std::string& w : want) {
-          if (std::find(have.begin(), have.end(), w) == have.end()) {
+          if (!contains_ascii_token(*c, w)) {
             all_found = false;
             break;
           }
@@ -1604,7 +1615,6 @@ struct ScriptSession::Impl {
       }
       if (title_el == nullptr) title_el = head->append(html::make_element("title"));
       set_text_content(title_el, title);
-      ++revision_;
       result = js::Value::undefined();
       return true;
     }
@@ -1641,8 +1651,6 @@ struct ScriptSession::Impl {
       if (eq != std::string::npos && eq > 0) {
         const std::string name = trim_ws(pair.substr(0, eq));
         const std::string value = trim_ws(pair.substr(eq + 1));
-        std::vector<std::string> parts;
-        for (const std::string& p : split_ws(cookie_)) parts.push_back(p);
         // cookie_ stored as "a=b; c=d"
         std::vector<std::string> entries;
         size_t pos = 0;
@@ -1782,6 +1790,11 @@ struct ScriptSession::Impl {
         }
       }
       const std::string new_url = u.serialize();
+      if (part == "hash") {
+        url_ = new_url;
+        base_ = u;
+        base_ok_ = true;
+      }
       Navigation nav;
       nav.kind = part == "hash" ? NavKind::PushState : NavKind::Navigate;
       nav.url = new_url;
@@ -2104,7 +2117,7 @@ struct ScriptSession::Impl {
 
   bool has_async_requests() const {
     for (const PendingRequest& p : requests_) {
-      if (p.delivered || !p.job) continue;
+      if (!p.job) continue;
       std::lock_guard<std::mutex> lk(p.job->mu);
       if (!p.job->done) return true;
     }

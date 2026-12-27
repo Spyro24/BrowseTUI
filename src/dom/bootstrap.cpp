@@ -1176,8 +1176,8 @@ const char* bootstrap_js() {
       var resp = new Response(result.body === null || result.body === undefined ? '' : result.body,
         { status: Number(result.status) || 0, statusText: result.statusText || '', headers: headers });
       resp.url = result.url || '';
-      resp.type = result.opaque ? 'opaque' : 'cors';
-      resp.redirected = false;
+      resp.type = result.opaqueRedirect ? 'opaqueredirect' : (result.opaque ? 'opaque' : 'cors');
+      resp.redirected = !!result.redirected;
       p.resolve(resp);
     } else if (p.kind === 'xhr') {
       finishXhr(p.xhr, result);

@@ -690,13 +690,24 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/api/text':
             self.reply(200, b'api-data')
+        elif path == '/redir':
+            self.reply(302, b'', 'text/plain', [('Location', '/api/text')])
         elif path == '/jsfetch':
             body = ("<!doctype html><html><head><title>Fetch</title></head><body>"
                     "<p id='f'>fetch pending</p><p id='x'>xhr pending</p>"
+                    "<p id='r'>redir pending</p><p id='m'>manual pending</p><p id='e2'>error pending</p>"
                     "<script>"
                     "fetch('/api/text').then(function(r){return r.text();})"
                     ".then(function(t){document.getElementById('f').textContent='got:'+t;})"
                     ".catch(function(e){document.getElementById('f').textContent='fetch-err';});"
+                    "var rd=0;"
+                    "fetch('/redir').then(function(r){rd=r.redirected;return r.text();})"
+                    ".then(function(t){document.getElementById('r').textContent='redir:'+(rd?'1':'0')+':'+t;})"
+                    ".catch(function(e){document.getElementById('r').textContent='redir-err';});"
+                    "fetch('/redir',{redirect:'manual'}).then(function(r){document.getElementById('m').textContent='manual:'+r.type+':'+r.status;})"
+                    ".catch(function(e){document.getElementById('m').textContent='manual-err';});"
+                    "fetch('/redir',{redirect:'error'}).then(function(){document.getElementById('e2').textContent='error:resolved';})"
+                    ".catch(function(){document.getElementById('e2').textContent='error:rejected';});"
                     "var x=new XMLHttpRequest(); x.open('GET','/api/text');"
                     "x.onload=function(){document.getElementById('x').textContent='xhr:'+x.responseText;};"
                     "x.onerror=function(){document.getElementById('x').textContent='xhr-err';}; x.send();"
@@ -1249,6 +1260,9 @@ check('External JS' in s.g.text(0), 'external script updates the title')
 goto(s, '%s/jsfetch' % BASE)
 check(wait_for(s, lambda: 'got:api-data' in page_text(s), 4.0), 'fetch() resolves a same-origin response')
 check(wait_for(s, lambda: 'xhr:api-data' in page_text(s), 4.0), 'XMLHttpRequest loads a same-origin response')
+check(wait_for(s, lambda: 'redir:1:api-data' in page_text(s), 4.0), 'fetch() follows redirects and sets redirected')
+check(wait_for(s, lambda: 'manual:opaqueredirect:0' in page_text(s), 4.0), "fetch() redirect:'manual' returns an opaque redirect")
+check(wait_for(s, lambda: 'error:rejected' in page_text(s), 4.0), "fetch() redirect:'error' rejects on redirect")
 
 goto(s, '%s/jscors' % BASE)
 check(wait_for(s, lambda: 'simple:cors-ok' in page_text(s), 4.0), 'cross-origin simple fetch succeeds with ACAO')
