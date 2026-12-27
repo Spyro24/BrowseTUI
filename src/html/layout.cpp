@@ -2549,6 +2549,123 @@ class Engine {
     return sc;
   }
 
+  std::vector<PageLine> layout_block_children_subset(const Node* n, const ComputedStyle& st, int content_w, int depth,
+                                                    const std::vector<const Node*>& kids, bool gen_before,
+                                                    bool gen_after) {
+    std::vector<PageLine> sink;
+    std::vector<PageLine>* saved_out = out_;
+    const Flow saved_flow = cur_flow_;
+    out_ = &sink;
+    Flow cf;
+    cf.base = 0;
+    cf.avail = std::max(1, content_w);
+    cf.align = (st.rtl && st.align == TextAlign::Left) ? TextAlign::Right : st.align;
+    cf.first_indent = st.text_indent;
+    cf.line_height = st.line_height;
+    cf.nowrap = st.nowrap;
+    cf.break_anywhere = st.break_anywhere;
+    cf.word_spacing = st.word_spacing;
+    cf.rtl = st.rtl;
+    cf.bg = st.bg;
+    cur_flow_ = cf;
+    pend_.clear();
+    std::string gtext;
+    ComputedStyle gst;
+    if (gen_before && generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
+    std::vector<std::pair<const Node*, ComputedStyle>> deferred_abs;
+    for (const Node* child : kids) {
+      if (child != nullptr && child->type == NodeType::Element && child->ns == Namespace::Html &&
+          hidden_nodes_.count(child) == 0) {
+        ComputedStyle cst = compute_style(*child, st, std::max(1, content_w), -1);
+        if (cst.display != Display::None && !cst.clip_hidden &&
+            (cst.position == Position::Absolute || cst.position == Position::Fixed) &&
+            cst.has_bottom && !cst.has_top) {
+          deferred_abs.emplace_back(child, cst);
+          continue;
+        }
+      }
+      walk_node(child, st, depth + 1);
+    }
+    if (gen_after && generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+    flush();
+    if (!deferred_abs.empty()) {
+      const int target_h = explicit_content_height(st, content_w);
+      const int final_h = target_h >= 0 ? target_h : static_cast<int>(sink.size());
+      for (const auto& da : deferred_abs) {
+        const ComputedStyle& cst = da.second;
+        const int local_h = cst.position == Position::Absolute ? final_h + std::max(0, st.padding_bottom) : 0;
+        render_abs_with_geometry(da.first, cst, st, content_w, local_h, depth + 1);
+      }
+    }
+    out_ = saved_out;
+    cur_flow_ = saved_flow;
+    return sink;
+  }
+
+  std::vector<PageLine> layout_multicol_span(const Node* child, const ComputedStyle& parent_st, int content_w,
+                                             int depth) {
+    std::vector<PageLine> sink;
+    std::vector<PageLine>* saved_out = out_;
+    const Flow saved_flow = cur_flow_;
+    std::vector<InlineItem> saved_pend = std::move(pend_);
+    out_ = &sink;
+    Flow cf;
+    cf.base = 0;
+    cf.avail = std::max(1, content_w);
+    cf.align = (parent_st.rtl && parent_st.align == TextAlign::Left) ? TextAlign::Right : parent_st.align;
+    cf.first_indent = 0;
+    cf.line_height = parent_st.line_height;
+    cf.nowrap = parent_st.nowrap;
+    cf.break_anywhere = parent_st.break_anywhere;
+    cf.word_spacing = parent_st.word_spacing;
+    cf.rtl = parent_st.rtl;
+    cf.bg = parent_st.bg;
+    cur_flow_ = cf;
+    pend_.clear();
+    walk_node(child, parent_st, depth + 1);
+    flush();
+    out_ = saved_out;
+    cur_flow_ = saved_flow;
+    pend_ = std::move(saved_pend);
+    return sink;
+  }
+
+  std::vector<PageLine> balance_multicol_lines(std::vector<PageLine> raw, int content_w, int ncols, int cw, int gap,
+                                               const ComputedStyle& st) {
+    trim_blank_edges(raw);
+    if (raw.empty()) return {};
+    const int total = static_cast<int>(raw.size());
+    const int col_h = std::max(1, (total + ncols - 1) / ncols);
+    std::vector<PageLine> flow_lines(static_cast<size_t>(col_h));
+    for (int c = 0; c < ncols; ++c) {
+      const int start = c * col_h;
+      const int end = std::min(total, start + col_h);
+      const int x = c * (cw + gap);
+      for (int li = start; li < end; ++li) {
+        const int dst_y = li - start;
+        if (dst_y < 0 || dst_y >= static_cast<int>(flow_lines.size())) break;
+        int cursor = 0;
+        for (const PageRun& r : raw[static_cast<size_t>(li)].runs) {
+          place_run_at(flow_lines[static_cast<size_t>(dst_y)], x + cursor, r);
+          cursor += cells_of(r.text);
+        }
+      }
+    }
+    if (st.column_rule.visible()) {
+      term::Style rs;
+      rs.fg = st.column_rule.current_color ? st.fg : st.column_rule.color;
+      for (int c = 0; c + 1 < ncols; ++c) {
+        const int rx = c * (cw + gap) + cw + gap / 2;
+        if (rx >= content_w) continue;
+        PageRun rr;
+        rr.text = "\xE2\x94\x82";
+        rr.style = rs;
+        for (PageLine& ln : flow_lines) place_run_at(ln, rx, rr);
+      }
+    }
+    return flow_lines;
+  }
+
   void render_multicol_box(const Node* n, const ComputedStyle& st, const Flow& parent_flow, int depth) {
     flush();
     const BoxGeom g = block_geom(st, parent_flow);
@@ -2575,44 +2692,71 @@ class Engine {
     scopes_.push_back(make_layout_scope(scopes_.empty() ? nullptr : scopes_.back().bfc,
                                         origin_y + frame_top, origin_x + frame_left, st, origin_x, origin_y,
                                         g.content_w, explicit_content_height(st, g.content_w)));
-    std::vector<PageLine> raw = box_content(n, st, cw, depth, BlockContent::Normal);
-    scopes_.pop_back();
-    apply_block_pseudos(n, st, raw);
-    if (ncols > 1) trim_blank_edges(raw);
-    std::vector<PageLine> flow_lines;
-    if (ncols <= 1) {
-      flow_lines = std::move(raw);
-    } else {
-      const int total = static_cast<int>(raw.size());
-      const int col_h = std::max(1, (total + ncols - 1) / ncols);
-      flow_lines.resize(static_cast<size_t>(col_h));
-      for (int c = 0; c < ncols; ++c) {
-        const int start = c * col_h;
-        const int end = std::min(total, start + col_h);
-        const int x = c * (cw + gap);
-        for (int li = start; li < end; ++li) {
-          const int dst_y = li - start;
-          if (dst_y < 0 || dst_y >= static_cast<int>(flow_lines.size())) break;
-          int cursor = 0;
-          for (const PageRun& r : raw[static_cast<size_t>(li)].runs) {
-            place_run_at(flow_lines[static_cast<size_t>(dst_y)], x + cursor, r);
-            cursor += cells_of(r.text);
-          }
-        }
-      }
-      if (st.column_rule.visible()) {
-        term::Style rs;
-        rs.fg = st.column_rule.current_color ? st.fg : st.column_rule.color;
-        for (int c = 0; c + 1 < ncols; ++c) {
-          const int rx = c * (cw + gap) + cw + gap / 2;
-          if (rx >= content_w) continue;
-          PageRun rr;
-          rr.text = "\xE2\x94\x82";
-          rr.style = rs;
-          for (PageLine& ln : flow_lines) place_run_at(ln, rx, rr);
+    bool has_span = false;
+    if (ncols > 1 && n != nullptr) {
+      for (const auto& ch : n->children) {
+        const Node* child = ch.get();
+        if (child == nullptr || child->type != NodeType::Element || child->ns != Namespace::Html) continue;
+        if (hidden_nodes_.count(child) != 0) continue;
+        ComputedStyle cst = compute_style(*child, st, std::max(1, cw), -1);
+        if (cst.column_span_all && cst.display != Display::None && !cst.clip_hidden &&
+            cst.position != Position::Absolute && cst.position != Position::Fixed) {
+          has_span = true;
+          break;
         }
       }
     }
+    std::vector<PageLine> flow_lines;
+    if (ncols <= 1 || !has_span) {
+      std::vector<PageLine> raw = box_content(n, st, cw, depth, BlockContent::Normal);
+      apply_block_pseudos(n, st, raw);
+      if (ncols <= 1) flow_lines = std::move(raw);
+      else flow_lines = balance_multicol_lines(std::move(raw), content_w, ncols, cw, gap, st);
+    } else {
+      std::vector<PageLine> combined;
+      std::vector<const Node*> group;
+      bool first_group = true;
+      bool applied_pseudos = false;
+      auto flush_group = [&](bool last) {
+        const bool gen_before = first_group;
+        first_group = false;
+        std::vector<PageLine> raw_group =
+            layout_block_children_subset(n, st, cw, depth, group, gen_before, last);
+        group.clear();
+        if (raw_group.empty()) return;
+        if (!applied_pseudos) {
+          apply_block_pseudos(n, st, raw_group);
+          applied_pseudos = true;
+        }
+        std::vector<PageLine> cols = balance_multicol_lines(std::move(raw_group), content_w, ncols, cw, gap, st);
+        for (PageLine& ln : cols) combined.push_back(std::move(ln));
+      };
+      for (const auto& ch : n->children) {
+        const Node* child = ch.get();
+        bool is_span = false;
+        if (child != nullptr && child->type == NodeType::Element && child->ns == Namespace::Html &&
+            hidden_nodes_.count(child) == 0) {
+          ComputedStyle cst = compute_style(*child, st, std::max(1, cw), -1);
+          is_span = cst.column_span_all && cst.display != Display::None && !cst.clip_hidden &&
+                    cst.position != Position::Absolute && cst.position != Position::Fixed;
+        }
+        if (!is_span) {
+          group.push_back(child);
+          continue;
+        }
+        flush_group(false);
+        std::vector<PageLine> span_lines = layout_multicol_span(child, st, content_w, depth);
+        trim_blank_edges(span_lines);
+        for (PageLine& ln : span_lines) combined.push_back(std::move(ln));
+      }
+      flush_group(true);
+      if (!applied_pseudos) {
+        std::vector<PageLine> none;
+        apply_block_pseudos(n, st, none);
+      }
+      flow_lines = std::move(combined);
+    }
+    scopes_.pop_back();
     std::vector<PageLine> lines = frame_box(st, std::move(flow_lines), content_w, -1);
     flush();
     space_before(st.margin_before);

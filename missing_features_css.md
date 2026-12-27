@@ -84,7 +84,7 @@ Missing or not honoured:
 - Tables: no subgrid; `border-collapse` conflict resolution is simplified; `caption-side: block-start/block-end` unsupported (only top/bottom); no table cell fragmentation; no `border-spacing` per-axis edge cases.
 - Grid: no subgrid, no named grid lines (`[name]` tokens skipped), no implicit named lines, no `fit-content()` argument sizing (treated as `auto`), no `masonry`; `grid-template`/`grid` shorthands support only a limited subset; `grid-auto-flow: dense` works.
 - Flex: `flex-basis: content`, intrinsic sizing edge cases, and baseline alignment are approximate.
-- Multicol: `column-span: all` stored but not honoured in layout; no fragmentation/balancing across pages beyond the current simple column split; `column-fill` missing.
+- Multicol: `column-span: all` breaks balanced column groups around full-width spans; no fragmentation/balancing across pages beyond the current simple column split; `column-fill` missing.
 - Fragmentation: `break-before`/`break-after`/`break-inside`, `orphans`, `widows`, `box-decoration-break` ignored.
 - Multicol/table/grid layout is cell-grid based, not full CSS box-sizing/fragmentation.
 - Logical properties are aliased assuming horizontal-tb: `float: inline-start/end` and `clear` work, but logical properties do not follow `writing-mode`; logical border radii and `inset` variants are incomplete.

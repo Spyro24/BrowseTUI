@@ -4824,6 +4824,53 @@ void test_dom_layout_fixes() {
     EXPECT_STR(line_at(rp, 1), "two     five sixnine ten");
   }
 
+  // column-span: all splits balanced column groups around full-width spans.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"column-count:2; column-gap:2ch; width:24ch\">"
+        "<div>L1<br>L2<br>L3<br>L4</div>"
+        "<div style=\"column-span:all\">HEAD</div>"
+        "<div>R1<br>R2</div></div></body>", ps, 24);
+    CHECK(line_with(rp, "HEAD") == 2);
+    CHECK(line_with(rp, "L1") == 0);
+    CHECK(line_with(rp, "L3") == 0);
+    CHECK(line_with(rp, "L2") == 1);
+    CHECK(line_with(rp, "L4") == 1);
+    CHECK(line_with(rp, "R1") == 3);
+    CHECK(line_with(rp, "R2") == 3);
+    CHECK(col_of(rp, 0, "L3") == 13);
+    CHECK(col_of(rp, 3, "R2") == 13);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"column-count:2; column-gap:2ch; column-rule:1px solid #ff0000; width:24ch\">"
+        "<div>L1<br>L2</div>"
+        "<div style=\"column-span:all\">HEAD</div>"
+        "<div>R1<br>R2</div></div></body>", ps, 24);
+    CHECK(line_at(rp, 0).find("\xE2\x94\x82") != std::string::npos);
+    CHECK(line_at(rp, 1).find("HEAD") != std::string::npos);
+    CHECK(line_at(rp, 1).find("\xE2\x94\x82") == std::string::npos);
+    CHECK(line_at(rp, 2).find("\xE2\x94\x82") != std::string::npos);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"column-count:2; column-gap:2ch; width:24ch\">"
+        "<div style=\"column-span:all\">FULL</div></div></body>", ps, 24);
+    CHECK(line_with(rp, "FULL") == 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"column-count:2; column-gap:2ch; width:24ch\">"
+        "before text<div style=\"column-span:all\">SPAN</div>after text</div></body>", ps, 24);
+    CHECK(line_with(rp, "before text") == 0);
+    CHECK(line_with(rp, "SPAN") == 1);
+    CHECK(line_with(rp, "after text") == 2);
+  }
+
   // grid-auto-columns for implicit columns; grid-auto-rows sets row height.
   {
     PageState ps;
