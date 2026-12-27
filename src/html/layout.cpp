@@ -702,6 +702,7 @@ struct Flow {
   bool rtl = false;
   term::Color bg{-1};
   TextAlignLast align_last = TextAlignLast::Auto;
+  TextJustify text_justify = TextJustify::Auto;
 };
 
 struct Row {
@@ -761,6 +762,7 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add_i(s.bg.v);
   add(static_cast<uint64_t>(s.align));
   add(static_cast<uint64_t>(s.align_last));
+  add(static_cast<uint64_t>(s.text_justify));
   add(s.pre_space ? 1u : 0u);
   add(s.pre_line ? 1u : 0u);
   add(s.pre_wrap ? 1u : 0u);
@@ -1479,26 +1481,39 @@ class Engine {
     const int word_gap = 1 + std::max(0, flow.word_spacing);
 
     auto emit_flush_line = [&](bool last) {
-      if (flow.align == TextAlign::Justify && !last && lb.width > 0) {
+      if (flow.align == TextAlign::Justify && !last && flow.text_justify != TextJustify::None && lb.width > 0) {
         const int room = line_avail - lb.width;
         if (room > 0) {
-          int spaces = 0;
-          for (const PageRun& r : lb.runs) {
-            for (char c : r.text) {
-              if (c == ' ') ++spaces;
+          int slots = 0;
+          if (flow.text_justify == TextJustify::InterCharacter) {
+            int chars = 0;
+            for (const PageRun& r : lb.runs) {
+              size_t pos = 0;
+              while (pos < r.text.size()) { (void)term::next_cp(r.text, pos); ++chars; }
             }
+            slots = std::max(0, chars - 1);
+          } else {
+            for (const PageRun& r : lb.runs) for (char c : r.text) if (c == ' ') ++slots;
           }
-          if (spaces > 0) {
-            const int base = room / spaces;
-            const int rem = room % spaces;
+          if (slots > 0) {
+            const int base = room / slots;
+            const int rem = room % slots;
             int si = 0;
             for (PageRun& r : lb.runs) {
               std::string nt;
               nt.reserve(r.text.size() + static_cast<size_t>(room));
-              for (char c : r.text) {
-                nt.push_back(c);
-                if (c == ' ') {
-                  nt.append(static_cast<size_t>(base + (si < rem ? 1 : 0)), ' ');
+              size_t pos = 0;
+              while (pos < r.text.size()) {
+                const size_t before = pos;
+                (void)term::next_cp(r.text, pos);
+                nt.append(r.text, before, pos - before);
+                const bool slot = flow.text_justify == TextJustify::InterCharacter
+                                      ? true
+                                      : r.text[before] == ' ';
+                if (slot) {
+                  const bool final_char = flow.text_justify == TextJustify::InterCharacter &&
+                                          &r == &lb.runs.back() && pos == r.text.size();
+                  if (!final_char) nt.append(static_cast<size_t>(base + (si < rem ? 1 : 0)), ' ');
                   ++si;
                 }
               }
@@ -1510,6 +1525,8 @@ class Engine {
       }
       bidi_reorder_runs(lb.runs, flow.rtl);
       Flow line_flow = flow;
+      if (flow.text_justify == TextJustify::None && line_flow.align == TextAlign::Justify)
+        line_flow.align = line_flow.rtl ? TextAlign::Right : TextAlign::Left;
       if (last && flow.align_last == TextAlignLast::MatchParent) {
         line_flow.align_last = flow.align == TextAlign::Center ? TextAlignLast::Center
                                : flow.align == TextAlign::Right ? TextAlignLast::Right
@@ -1739,6 +1756,7 @@ class Engine {
     f.avail = std::max(1, parent.avail - st.indent);
     f.align = st.align;
     f.align_last = st.align_last;
+    f.text_justify = st.text_justify;
     f.rtl = st.rtl;
     f.first_indent = st.text_indent;
     f.line_height = st.line_height;
@@ -2135,6 +2153,7 @@ class Engine {
     cf.avail = std::max(1, content_w);
     cf.align = (st.rtl && st.align == TextAlign::Left) ? TextAlign::Right : st.align;
     cf.align_last = st.align_last;
+    cf.text_justify = st.text_justify;
     cf.rtl = st.rtl;
     cf.first_indent = st.text_indent;
     cf.line_height = st.line_height;
@@ -2198,6 +2217,7 @@ class Engine {
     cf.avail = std::max(1, content_w);
     cf.align = (cs.rtl && cs.align == TextAlign::Left) ? TextAlign::Right : cs.align;
     cf.align_last = cs.align_last;
+    cf.text_justify = cs.text_justify;
     cf.rtl = cs.rtl;
     cf.first_indent = 0;
     cf.line_height = cs.line_height;
@@ -2589,6 +2609,7 @@ class Engine {
     cf.avail = std::max(1, content_w);
     cf.align = (st.rtl && st.align == TextAlign::Left) ? TextAlign::Right : st.align;
     cf.align_last = st.align_last;
+    cf.text_justify = st.text_justify;
     cf.rtl = st.rtl;
     cf.first_indent = st.text_indent;
     cf.line_height = st.line_height;
@@ -3018,6 +3039,7 @@ class Engine {
     cf.rtl = cs.rtl;
     cf.align = (cs.rtl && cs.align == TextAlign::Left) ? TextAlign::Right : cs.align;
     cf.align_last = cs.align_last;
+    cf.text_justify = cs.text_justify;
     cf.rtl = cs.rtl;
     cf.bg = cs.bg;
     cur_flow_ = cf;
@@ -3341,6 +3363,7 @@ class Engine {
     cf.avail = std::max(1, content_w);
     cf.align = (cs.rtl && cs.align == TextAlign::Left) ? TextAlign::Right : cs.align;
     cf.align_last = cs.align_last;
+    cf.text_justify = cs.text_justify;
     cf.rtl = cs.rtl;
     cf.line_height = cs.line_height;
     cf.nowrap = cs.nowrap;
@@ -5145,6 +5168,7 @@ class Engine {
     cf.avail = std::max(1, parent_flow.avail - (marker_col - parent_flow.base) - mw);
     cf.align = (st.rtl && st.align == TextAlign::Left) ? TextAlign::Right : st.align;
     cf.align_last = st.align_last;
+    cf.text_justify = st.text_justify;
     cf.rtl = st.rtl;
     cf.first_indent = st.text_indent;
     cf.rtl = st.rtl;
@@ -6544,6 +6568,7 @@ class Engine {
     cf.avail = std::max(1, cf_avail);
     cf.align = (st.rtl && st.align == TextAlign::Left) ? TextAlign::Right : st.align;
     cf.align_last = st.align_last;
+    cf.text_justify = st.text_justify;
     cf.rtl = st.rtl;
     cf.first_indent = st.text_indent;
     cf.line_height = st.line_height;

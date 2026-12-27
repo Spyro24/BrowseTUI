@@ -733,6 +733,14 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else return false;
     return true;
   }
+  if (n == "text-justify") {
+    if (lo == "auto") st.text_justify = TextJustify::Auto;
+    else if (lo == "inter-word") st.text_justify = TextJustify::InterWord;
+    else if (lo == "inter-character") st.text_justify = TextJustify::InterCharacter;
+    else if (lo == "none") st.text_justify = TextJustify::None;
+    else return false;
+    return true;
+  }
   if (n == "text-transform") {
     if (lo == "none") st.transform = TextTransform::None;
     else if (lo == "uppercase") st.transform = TextTransform::Uppercase;

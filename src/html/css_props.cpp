@@ -55,7 +55,7 @@ bool is_inherited(std::string_view prop) {
   const std::string_view n = normalize_property_sv(prop, nbuf);
   static const std::set<std::string> kInherited = {
       "color", "visibility", "cursor", "direction", "font-family", "font-size", "font-style", "font-weight",
-      "font-variant-caps", "line-height", "letter-spacing", "word-spacing", "text-align", "text-align-last", "text-indent",
+      "font-variant-caps", "line-height", "letter-spacing", "word-spacing", "text-align", "text-align-last", "text-justify", "text-indent",
       "text-transform", "white-space", "white-space-collapse", "text-wrap", "word-break", "overflow-wrap", "hyphens",
       "tab-size", "list-style-type", "list-style-position", "quotes", "border-collapse", "border-spacing",
       "caption-side", "empty-cells",
@@ -128,6 +128,7 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "text-overflow") dst.text_ellipsis = src.text_ellipsis;
   else if (n == "text-align") dst.align = src.align;
   else if (n == "text-align-last") dst.align_last = src.align_last;
+  else if (n == "text-justify") dst.text_justify = src.text_justify;
   else if (n == "text-indent") dst.text_indent = src.text_indent;
   else if (n == "text-transform") dst.transform = src.transform;
   else if (n == "text-decoration-line") { dst.underline = src.underline; dst.strike = src.strike; dst.overline = src.overline; }
@@ -446,7 +447,7 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "border-bottom-width", "border-bottom-style", "border-bottom-color", "border-left-width", "border-left-style",
       "border-left-color", "outline-width", "outline-style", "outline-color", "outline-offset", "border-collapse",
       "border-spacing", "caption-side", "table-layout", "empty-cells", "vertical-align", "overflow-x", "overflow-y",
-      "text-overflow", "text-align", "text-align-last", "text-indent", "text-transform", "text-decoration-line", "letter-spacing",
+      "text-overflow", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "letter-spacing",
       "word-spacing", "line-height", "white-space", "word-break", "overflow-wrap", "hyphens", "font-size",
       "font-weight", "font-style", "font-variant-caps", "font-family", "tab-size", "direction", "list-style-type",
       "list-style-position", "list-style-image", "flex-direction", "flex-wrap", "justify-content", "align-items",

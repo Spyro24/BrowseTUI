@@ -4753,6 +4753,21 @@ void test_dom_layout_fixes() {
   // flow insets unless relative.
   {
     PageState ps;
+    const RenderedPage chars = layout_css(
+        "<!doctype html><body><div style='width:12ch;text-align:justify;text-justify:inter-character'>"
+        "a b c d e f g h i j k l</div></body>", ps, 12);
+    CHECK(col_of(chars, 0, "b") >= 3);
+    const RenderedPage none = layout_css(
+        "<!doctype html><body><div style='width:12ch;text-align:justify;text-justify:none'>"
+        "one two three four five six</div></body>", ps, 12);
+    CHECK(line_at(none, 0).find("one two") == 0);
+    const RenderedPage word = layout_css(
+        "<!doctype html><body><div style='width:12ch;text-align:justify;text-justify:inter-word'>"
+        "one two three four five six</div></body>", ps, 12);
+    CHECK(line_at(word, 0).find("one") == 0 && line_at(word, 0).find("two") > 0);
+  }
+  {
+    PageState ps;
     const RenderedPage rp = layout_css(
         "<!doctype html><body><div style='width:20ch;text-align:left;text-align-last:center'>"
         "ab<br>cd</div></body>", ps, 20);

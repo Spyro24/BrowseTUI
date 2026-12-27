@@ -42,6 +42,7 @@ enum class Display {
 
 enum class TextAlign { Left, Center, Right, Justify };
 enum class TextAlignLast { Auto, Start, End, Left, Right, Center, Justify, MatchParent };
+enum class TextJustify { Auto, InterWord, InterCharacter, None };
 enum class Position { Static, Relative, Absolute, Fixed, Sticky };
 enum class FloatMode { None, Left, Right };
 enum class ClearMode { None, Left, Right, Both };
@@ -134,6 +135,7 @@ struct ComputedStyle {
   term::Color bg{-1};
   TextAlign align = TextAlign::Left;
   TextAlignLast align_last = TextAlignLast::Auto;
+  TextJustify text_justify = TextJustify::Auto;
   bool pre_space = false;  // white-space: pre / pre-wrap / break-spaces
   bool pre_line = false;   // white-space: pre-line
   bool pre_wrap = false;   // pre-wrap / break-spaces (preserved spaces still wrap)
