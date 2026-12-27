@@ -66,6 +66,19 @@ SniffResult sniff_encoding(std::string_view bytes, std::string_view content_type
 // Extracts the charset= parameter from a Content-Type value ("" if absent).
 std::string_view content_type_charset(std::string_view content_type);
 
+// Result of CSS style sheet byte-stream decoding per CSS Syntax: BOM first,
+// then a fallback encoding from the transport charset, an initial
+// `@charset "...";` rule (searched in the first 1024 bytes), the referring
+// document/stylesheet environment encoding, or UTF-8. text is UTF-8.
+struct CssDecodeResult {
+  std::string text;
+  Encoding encoding = Encoding::Utf8;  // encoding actually used to decode
+  size_t bom_len = 0;                  // bytes of BOM dropped
+};
+
+CssDecodeResult decode_stylesheet(std::string_view bytes, std::string_view content_type,
+                                  std::optional<Encoding> environment = std::nullopt);
+
 // Prescans raw markup (first limit bytes) for <meta charset>,
 // <meta http-equiv="content-type" content="...charset=..."> or
 // <?xml ... encoding="...">. Returns nullopt when none decodes to an encoding.

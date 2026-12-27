@@ -407,6 +407,109 @@ void test_charset_sniff() {
   EXPECT_STR(content_type_charset(""), "");
 }
 
+void test_css_stylesheet_decoding() {
+  // Default fallback is UTF-8.
+  {
+    const CssDecodeResult r = decode_stylesheet("p{color:red}", "text/css");
+    EXPECT_STR(r.text, "p{color:red}");
+    CHECK(r.encoding == Encoding::Utf8);
+    CHECK(r.bom_len == 0);
+  }
+  // HTTP Content-Type charset wins over @charset and environment, and
+  // unsupported transport labels fall through.
+  {
+    std::string raw = "p{content:\"";
+    raw.push_back(static_cast<char>(0xE9));
+    raw += "\"}";
+    const CssDecodeResult r = decode_stylesheet(raw, "text/css; charset=windows-1252", Encoding::Cp1251);
+    CHECK(r.encoding == Encoding::Cp1252);
+    EXPECT_STR(r.text, "p{content:\"" + bytes({0xC3, 0xA9}) + "\"}");
+  }
+  {
+    const CssDecodeResult r = decode_stylesheet("@charset \"windows-1252\";x",
+                                                "text/css; charset=bogus", Encoding::Utf8);
+    CHECK(r.encoding == Encoding::Cp1252);
+    EXPECT_STR(r.text, "@charset \"windows-1252\";x");
+  }
+  {
+    const CssDecodeResult r = decode_stylesheet("@charset \"windows-1252\";x",
+                                                "text/css; charset=utf-8", std::nullopt);
+    CHECK(r.encoding == Encoding::Utf8);
+  }
+
+  // A strict @charset "label"; prefix selects the encoding; UTF-16 labels are
+  // treated as UTF-8. The declaration is not a real at-rule and is strict.
+  {
+    std::string raw = "@charset \"windows-1252\";\n";
+    raw.push_back(static_cast<char>(0xE9));
+    const CssDecodeResult r = decode_stylesheet(raw, "text/css", std::nullopt);
+    CHECK(r.encoding == Encoding::Cp1252);
+    EXPECT_STR(r.text, "@charset \"windows-1252\";\n" + bytes({0xC3, 0xA9}));
+  }
+  {
+    const CssDecodeResult r = decode_stylesheet("@charset \"UTF-16BE\";x", "text/css", std::nullopt);
+    CHECK(r.encoding == Encoding::Utf8);
+  }
+  {
+    // Two spaces after @charset, or single quotes, do not match.
+    std::string raw1 = "@charset  \"windows-1252\";";
+    raw1.push_back(static_cast<char>(0xE9));
+    const CssDecodeResult r1 = decode_stylesheet(raw1, "text/css", Encoding::Cp1251);
+    CHECK(r1.encoding == Encoding::Cp1251);
+    EXPECT_STR(r1.text.substr(raw1.size() - 1), bytes({0xD0, 0xB9}));
+    std::string raw2 = "@charset 'windows-1252';";
+    raw2.push_back(static_cast<char>(0xE9));
+    const CssDecodeResult r2 = decode_stylesheet(raw2, "text/css", std::nullopt);
+    CHECK(r2.encoding == Encoding::Utf8);
+  }
+  {
+    // The closing quote/semicolon must land within the first 1024 bytes.
+    std::string raw = "@charset \"";
+    raw.append(1010, ' ');
+    raw += "windows-1252\";";
+    raw.push_back(static_cast<char>(0xE9));
+    const CssDecodeResult r = decode_stylesheet(raw, "text/css", std::nullopt);
+    CHECK(r.encoding == Encoding::Utf8);
+  }
+  {
+    // Unknown labels in @charset fall through to environment / UTF-8.
+    const CssDecodeResult r = decode_stylesheet("@charset \"shift_jis\";x", "text/css", Encoding::Cp1250);
+    CHECK(r.encoding == Encoding::Cp1250);
+  }
+
+  // Environment encoding is used when neither transport nor @charset exists.
+  {
+    std::string raw;
+    raw.push_back(static_cast<char>(0xE9));
+    const CssDecodeResult r = decode_stylesheet(raw, "text/css", Encoding::Cp1252);
+    CHECK(r.encoding == Encoding::Cp1252);
+    EXPECT_STR(r.text, bytes({0xC3, 0xA9}));
+  }
+
+  // BOMs take precedence over every fallback.
+  {
+    std::string raw = bytes({0xEF, 0xBB, 0xBF, 'a', 0xE9});
+    const CssDecodeResult r = decode_stylesheet(raw, "text/css; charset=windows-1252", Encoding::Cp1252);
+    CHECK(r.encoding == Encoding::Utf8);
+    CHECK(r.bom_len == 3);
+    EXPECT_STR(r.text, std::string("a") + bytes({0xEF, 0xBF, 0xBD}));
+  }
+  {
+    std::string raw = bytes({0xFF, 0xFE, 'p', 0, '{', 0, '}', 0});
+    const CssDecodeResult r = decode_stylesheet(raw, "text/css; charset=utf-8", Encoding::Cp1252);
+    CHECK(r.encoding == Encoding::Utf16Le);
+    CHECK(r.bom_len == 2);
+    EXPECT_STR(r.text, "p{}");
+  }
+  {
+    std::string raw = bytes({0xFE, 0xFF, 0, 'p', 0, '{', 0, '}'});
+    const CssDecodeResult r = decode_stylesheet(raw, "text/css", std::nullopt);
+    CHECK(r.encoding == Encoding::Utf16Be);
+    CHECK(r.bom_len == 2);
+    EXPECT_STR(r.text, "p{}");
+  }
+}
+
 // ---------------------------------------------------------------- tokenizer
 
 void test_tokenizer_tags() {
@@ -6985,6 +7088,7 @@ int main() {
   test_charset_labels();
   test_charset_decode();
   test_charset_sniff();
+  test_css_stylesheet_decoding();
   test_tokenizer_tags();
   test_tokenizer_comments_doctype();
   test_tokenizer_text_modes();

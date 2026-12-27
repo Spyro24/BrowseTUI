@@ -113,12 +113,14 @@ void fetch_page_images(const std::vector<std::string>& urls, LoadJob& job) {
 // Fetches linked stylesheets and their top-level @imports on a small worker
 // pool, in parallel with image loading.
 void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& job,
-                            std::vector<std::string>& mask_urls, const html::Document* doc) {
+                            std::vector<std::string>& mask_urls, const html::Document* doc,
+                            html::Encoding environment) {
   if (initial.empty()) return;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kCssBudgetMs);
   struct Pending {
     std::string url;
     int depth = 0;
+    html::Encoding environment = html::Encoding::Utf8;
   };
   std::mutex mu;
   std::condition_variable cv;
@@ -128,7 +130,7 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
   size_t started = 0;
   for (const std::string& u : initial) {
     if (queue.size() >= kMaxStylesheets) break;
-    if (seen.insert(u).second) queue.push_back(Pending{u, 0});
+    if (seen.insert(u).second) queue.push_back(Pending{u, 0, environment});
   }
   if (queue.empty()) return;
 
@@ -147,6 +149,7 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
       const auto now = std::chrono::steady_clock::now();
       bool fetched = false;
       std::string body;
+      html::Encoding used_environment = cur.environment;
       if (now < deadline) {
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
         const int ms = static_cast<int>(std::max<long long>(250, std::min<long long>(left, kCssTimeoutMs)));
@@ -158,7 +161,10 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
         net::HttpClient client;
         const auto got = client.get(cur.url, ro);
         if (got && got->status >= 200 && got->status < 300) {
-          body = got->body;
+          const std::string ctype = got->header_or("content-type", "");
+          html::CssDecodeResult decoded = html::decode_stylesheet(got->body, ctype, cur.environment);
+          body = std::move(decoded.text);
+          used_environment = decoded.encoding;
           fetched = true;
         }
       }
@@ -185,7 +191,7 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
         if (fetched && cur.depth < kMaxCssImportDepth) {
           for (const std::string& imp : imports) {
             if (started + queue.size() + active >= kMaxStylesheets) break;
-            if (seen.insert(imp).second) queue.push_back(Pending{imp, cur.depth + 1});
+            if (seen.insert(imp).second) queue.push_back(Pending{imp, cur.depth + 1, used_environment});
           }
         }
         cv.notify_all();
@@ -232,7 +238,13 @@ void finish_job(const std::shared_ptr<LoadJob>& job, net::Result<net::Response> 
   }
   const bool has_resources = html && (!image_urls.empty() || !initial_css.empty());
   std::unique_ptr<html::Document> filter_doc;
-  if (!initial_css.empty()) filter_doc = html::clone_document(fr.page.doc);
+  html::Encoding css_environment = html::Encoding::Utf8;
+  if (!initial_css.empty()) {
+    filter_doc = html::clone_document(fr.page.doc);
+    if (!fr.page.charset.empty()) {
+      if (const auto enc = html::encoding_from_label(fr.page.charset)) css_environment = *enc;
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(job->mu);
     job->result = std::move(fr);
@@ -246,8 +258,8 @@ void finish_job(const std::shared_ptr<LoadJob>& job, net::Result<net::Response> 
   std::thread css_thread;
   if (!initial_css.empty()) {
     css_thread = std::thread([job, css = std::move(initial_css), &mask_urls,
-                              doc = std::move(filter_doc)]() {
-      fetch_page_stylesheets(css, *job, mask_urls, doc.get());
+                              doc = std::move(filter_doc), css_environment]() {
+      fetch_page_stylesheets(css, *job, mask_urls, doc.get(), css_environment);
     });
   }
   if (!image_urls.empty()) fetch_page_images(image_urls, *job);

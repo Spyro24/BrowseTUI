@@ -517,6 +517,75 @@ std::string decode_bytes(std::string_view bytes, Encoding enc, size_t skip_bom) 
   return out;
 }
 
+CssDecodeResult decode_stylesheet(std::string_view bytes, std::string_view content_type,
+                                  std::optional<Encoding> environment) {
+  CssDecodeResult out;
+  // The Encoding Standard's decode algorithm gives a BOM precedence over the
+  // fallback encoding.
+  if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF &&
+      static_cast<unsigned char>(bytes[1]) == 0xBB && static_cast<unsigned char>(bytes[2]) == 0xBF) {
+    out.encoding = Encoding::Utf8;
+    out.bom_len = 3;
+  } else if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFE &&
+             static_cast<unsigned char>(bytes[1]) == 0xFF) {
+    out.encoding = Encoding::Utf16Be;
+    out.bom_len = 2;
+  } else if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF &&
+             static_cast<unsigned char>(bytes[1]) == 0xFE) {
+    out.encoding = Encoding::Utf16Le;
+    out.bom_len = 2;
+  } else {
+    // Determine the fallback encoding: transport charset, then a strict
+    // @charset "label"; prefix in the first 1024 bytes, then environment.
+    Encoding fallback = Encoding::Utf8;
+    bool have_fallback = false;
+    const std::string_view transport = content_type_charset(content_type);
+    if (!transport.empty()) {
+      if (const auto enc = encoding_from_label(transport)) {
+        fallback = *enc;
+        have_fallback = true;
+      }
+    }
+    if (!have_fallback) {
+      constexpr std::string_view kPrefix = "@charset \"";
+      const size_t limit = std::min<size_t>(bytes.size(), 1024);
+      if (limit > kPrefix.size() + 1 &&
+          bytes.substr(0, kPrefix.size()) == kPrefix) {
+        std::string label;
+        bool closed = false;
+        size_t i = kPrefix.size();
+        while (i < limit) {
+          const unsigned char b = static_cast<unsigned char>(bytes[i]);
+          if (b == '"') {
+            closed = i + 1 < limit && bytes[i + 1] == ';';
+            break;
+          }
+          // Spec: each label byte is 00-21 or 23-7F; bytes above 7F (and the
+          // double quote already handled) invalidate the declaration.
+          if (b > 0x7F) break;
+          label.push_back(static_cast<char>(b));
+          ++i;
+        }
+        if (closed) {
+          if (const auto enc = encoding_from_label(label)) {
+            // An ASCII-compatible declaration cannot actually be UTF-16.
+            fallback = (*enc == Encoding::Utf16Be || *enc == Encoding::Utf16Le) ? Encoding::Utf8 : *enc;
+            have_fallback = true;
+          }
+        }
+      }
+    }
+    if (!have_fallback && environment.has_value()) {
+      fallback = *environment;
+      have_fallback = true;
+    }
+    if (!have_fallback) fallback = Encoding::Utf8;
+    out.encoding = fallback;
+  }
+  out.text = decode_bytes(bytes, out.encoding, out.bom_len);
+  return out;
+}
+
 std::string_view content_type_charset(std::string_view content_type) {
   size_t i = 0;
   while (i < content_type.size()) {

@@ -20,7 +20,7 @@ spec behaviour.
 | `@scope` | start selectors, optional end limits, nested grouped blocks, and scoped `:scope` matching are enforced; cascade scope proximity and nested-root-relative starts are partial |
 | `@starting-style` | parsed by unwrapping; treated as normal style rules instead of pre-transition state |
 | `@view-transition`, `@position-try` | not parsed |
-| `@charset` / stylesheet encoding | not handled; stylesheets are assumed UTF-8 with no `@charset` decoding |
+| `@charset` / stylesheet encoding | implemented for fetched stylesheets per CSS Syntax: BOM precedence (UTF-8/UTF-16LE/BE), HTTP Content-Type charset, strict initial `@charset "label";` in the first 1024 bytes (UTF-16 labels map to UTF-8, invalid/strictness failures fall through), referring document/stylesheet environment encoding across `@import`, then UTF-8; inline `<style>` uses the document encoding. Labels remain limited to the encodings btui can decode |
 | `@keyframes` | keyframe blocks are parsed and stored (from/to/percentage selectors, comma lists, !important ignored, last definition wins, grouped inside matching at-rules); keyframes are not yet evaluated at runtime |
 | `@document` / `-moz-document` | implemented: `url()` (exact match), `url-prefix()`, `domain()` (host and subdomains), `regexp()` (ECMAScript regex over the document URL, invalid patterns ignored) and `media-document()` (all/video/audio/image or media query); comma-separated predicate lists are OR-ed and matching rules are parsed in place |
 | `@supports` | supports `not`/`and`/`or`, declaration tests, `selector()`, and rejects `font-tech()`/`font-format()`; no general function/value grammar support |
