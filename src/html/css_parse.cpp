@@ -865,6 +865,8 @@ struct CssParser {
   int initial_layer_order = 0;
   std::shared_ptr<SelectorList> current_scope_start;
   std::shared_ptr<SelectorList> current_scope_end;
+  std::string current_container_name;
+  std::string current_container_condition;
 
   struct LayerCtx {
     int id = -1;  // -1 unlayered, >= 0 layer id
@@ -1085,6 +1087,16 @@ struct CssParser {
         current_scope_start=std::move(prior_start); current_scope_end=std::move(prior_end);
         return;
       }
+      if (lo == "container") {
+        std::string_view cond = rest; std::string qname;
+        const size_t par = rest.find('(');
+        if (par != std::string_view::npos) { qname = std::string(trim_sv(rest.substr(0,par))); cond = trim_sv(rest.substr(par)); }
+        auto old_name=current_container_name; auto old_cond=current_container_condition;
+        current_container_name=std::move(qname); current_container_condition=std::string(cond);
+        parse_block(block,ctx,parent_selectors,parent_pseudo,order_counter,depth+1);
+        current_container_name=std::move(old_name); current_container_condition=std::move(old_cond);
+        return;
+      }
       if (lo == "layer") {
         if (rest.empty()) {
           const int lid = sheet.anonymous_layer();
@@ -1132,9 +1144,6 @@ struct CssParser {
       if (lo == "starting-style" || lo == "document" || lo == "-moz-document") {
         parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);
         return;
-      }
-      if (lo == "container") {
-        return;  // no container query evaluation: skip to avoid over-applying
       }
       // @font-face, @page, @property, @counter-style, @font-feature-values, ... ignored.
       return;
@@ -1253,6 +1262,8 @@ struct CssParser {
       rule.pseudo = static_cast<PseudoElement>(g.first);
       rule.scope_start = current_scope_start;
       rule.scope_end = current_scope_end;
+      rule.container_name_query = current_container_name;
+      rule.container_condition = current_container_condition;
       rule.declarations = decls;
       rule.order = rule_order;
       rule.layer = ctx.id >= 0 ? ctx.id : -1;

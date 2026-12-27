@@ -131,6 +131,7 @@ void parse_grid_template(std::string_view value, bool horizontal, const PropEnv&
   out = GridTemplate{};
   const std::string_view v = trim_sv(value);
   const std::string lo = lower_str(v);
+
   if (v.empty() || lo == "none") return;
   out.none = false;
   std::vector<GridTrack> pattern;
@@ -379,6 +380,30 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   const std::string_view v = trim_sv(value);
   if (v.empty()) return false;
   const std::string lo = lower_str(v);
+  if (n == "container-name") {
+    st.container_names.clear();
+    if (lo != "none") for (auto part : split_top_level_ws(v)) st.container_names.emplace_back(part);
+    return true;
+  }
+  if (n == "container-type") {
+    if (lo == "size") st.container_type = ComputedStyle::ContainerType::Size;
+    else if (lo == "inline-size") st.container_type = ComputedStyle::ContainerType::InlineSize;
+    else if (lo == "normal") st.container_type = ComputedStyle::ContainerType::None;
+    else return false;
+    return true;
+  }
+  if (n == "container") {
+    const size_t slash = v.find('/');
+    const auto names = split_top_level_ws(trim_sv(v.substr(0, slash)));
+    st.container_names.clear();
+    for (auto part : names) if (!ieq(part,"none")) st.container_names.emplace_back(part);
+    const std::string t = slash == std::string_view::npos ? "normal" : lower_str(trim_sv(v.substr(slash+1)));
+    if (t == "size") st.container_type = ComputedStyle::ContainerType::Size;
+    else if (t == "inline-size") st.container_type = ComputedStyle::ContainerType::InlineSize;
+    else if (t == "normal") st.container_type = ComputedStyle::ContainerType::None;
+    else return false;
+    return true;
+  }
 
   auto color_of = [&](term::Color current) -> std::optional<term::Color> { return resolve_color(v, env, current); };
   auto set_border_side = [&](BorderSide& side, std::string_view which) -> bool {

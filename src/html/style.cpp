@@ -832,6 +832,40 @@ void StyleSheet::matching_rules(const Node& element, const MatchState& state, Ps
       if (entry.rule >= rules_.size()) continue;
       const StyleRule& rule = rules_[entry.rule];
       if (rule.pseudo != target || entry.sel >= rule.selectors.size()) continue;
+      if (!rule.container_condition.empty()) {
+        bool passed = false;
+        for (const Node* anc = element.parent; anc != nullptr && !passed; anc = anc->parent) {
+          const std::string* st = anc->attr("style");
+          if (st == nullptr) continue;
+          const auto ds = detail::parse_declaration_list(*st);
+          std::string ctype = "normal", cname, width;
+          for (const auto& d : ds) {
+            if (d.name == "container-type") ctype = d.value;
+            else if (d.name == "container-name") cname = d.value;
+            else if (d.name == "container") { ctype = d.value.substr(d.value.find('/') == std::string::npos ? d.value.size() : d.value.find('/')+1); cname = d.value.substr(0,d.value.find('/')); }
+            else if (d.name == "width") width = d.value;
+          }
+          if (ctype.find("size") == std::string::npos && ctype.find("inline-size") == std::string::npos) continue;
+          if (!rule.container_name_query.empty() && cname.find(rule.container_name_query) == std::string::npos) continue;
+          const auto px = detail::eval_length_px(width,16,0,640,384);
+          if (!px) continue;
+          const std::string cond = detail::lower_str(rule.container_condition);
+          double threshold = 0;
+          const size_t colon=cond.find(':');
+          if (colon != std::string::npos) {
+            const size_t u=cond.find("px",colon);
+            if (u != std::string::npos) { const std::string num=cond.substr(colon+1,u-colon-1); threshold=std::strtod(num.c_str(),nullptr); }
+            if (cond.find("min-width") != std::string::npos) passed=*px >= threshold;
+            else if (cond.find("max-width") != std::string::npos) passed=*px <= threshold;
+            else if (cond.find("width") != std::string::npos) passed=std::fabs(*px-threshold)<0.5;
+          } else {
+            const size_t ge=cond.find(">="); const size_t le=cond.find("<=");
+            const size_t op=ge!=std::string::npos?ge:le;
+            if (op!=std::string::npos) { const std::string num=cond.substr(op+2); threshold=std::strtod(num.c_str(),nullptr); passed=ge!=std::string::npos?*px>=threshold:*px<=threshold; }
+          }
+        }
+        if (!passed) continue;
+      }
       const Node* scope_root = nullptr;
       if (rule.scope_start) {
         for (const Node* n = &element; n != nullptr; n = n->parent) {

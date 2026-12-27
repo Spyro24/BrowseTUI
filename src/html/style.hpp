@@ -119,6 +119,9 @@ struct CounterOp {
 
 // The computed style of one element for the parts of CSS btui renders.
 struct ComputedStyle {
+  enum class ContainerType : uint8_t { None, InlineSize, Size };
+  ContainerType container_type = ContainerType::None;
+  std::vector<std::string> container_names;
   // display and visibility
   Display display = Display::Inline;
   bool visible = true;
@@ -472,6 +475,8 @@ struct StyleRule {
   PseudoElement pseudo = PseudoElement::None;
   std::shared_ptr<SelectorList> scope_start;
   std::shared_ptr<SelectorList> scope_end;
+  std::string container_name_query;
+  std::string container_condition;
   std::shared_ptr<SelectorList> outer_scope_start;
   std::shared_ptr<SelectorList> outer_scope_end;
 };

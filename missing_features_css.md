@@ -16,7 +16,7 @@ spec behaviour.
 | `@counter-style` | ignored; only the built-in `list-style-type` set works |
 | `@font-feature-values`, `@font-palette-values` | ignored |
 | `@namespace` | not parsed (namespace prefixes in selectors are not resolved) |
-| `@container` | skipped entirely (no container queries, no container query units or `style()`) |
+| `@container` | size query syntax is stored and a basic explicit-inline-style width query path is implemented; named/type support is partial, and style()/full feature grammar/container-unit context remain incomplete |
 | `@scope` | start selectors, optional end limits, nested grouped blocks, and scoped `:scope` matching are enforced; cascade scope proximity and nested-root-relative starts are partial |
 | `@starting-style` | parsed by unwrapping; treated as normal style rules instead of pre-transition state |
 | `@view-transition`, `@position-try` | not parsed |
