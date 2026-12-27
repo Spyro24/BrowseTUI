@@ -70,6 +70,21 @@ std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const 
 
 int main() {
   {
+    auto sp = make_session("<!doctype html><html><head><style>.x { color: red; }</style></head><body><div class='x' id='css'></div><script>"
+        "var sh=document.styleSheets[0]; var n=sh.cssRules.length; sh.insertRule('#css { color: blue; }', n);"
+        "document.getElementById('css').setAttribute('data-cssom', String(document.styleSheets.length)+':'+sh.cssRules.length+':'+sh.cssRules.item(1).selectorText);"
+        "var m=window.matchMedia('screen'); document.getElementById('css').setAttribute('data-mq', String(m.matches));"
+        "document.getElementById('css').setAttribute('data-supports', String(CSS.supports('color','red'))+':'+CSS.escape('a b'));"
+        "</script></body></html>", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "css");
+    const std::string* value = el ? el->attr("data-cssom") : nullptr;
+    CHECK(value && *value == "1:2:#css");
+    value = el ? el->attr("data-mq") : nullptr;
+    CHECK(value && *value == "true");
+    value = el ? el->attr("data-supports") : nullptr;
+    CHECK(value && value->find("true:") == 0);
+  }
+  {
     // Basic DOM manipulation, title, attributes, querySelector, innerHTML.
     auto sp = make_session(
         "<!doctype html><html><head><title>Old</title></head><body>"

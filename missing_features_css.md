@@ -121,8 +121,8 @@ Missing or not honoured:
 
 ## CSSOM and CSS-in-JS APIs
 
-- No `document.styleSheets`, `CSSStyleSheet`, `CSSRule`/`CSSStyleRule`/`CSSMediaRule`, `insertRule()`, `deleteRule()`, `replace()`, `replaceSync()`, or `adoptedStyleSheets`.
-- No `getComputedStyle()`, `getMatchedCSSRules`, `window.matchMedia()`/`MediaQueryList` (and no change listeners), `CSS.supports()`, `CSS.registerProperty()`, `CSS.escape()`, or `CSS Typed OM` (`CSSUnitValue` etc.).
+- Initial `document.styleSheets`/`CSSStyleSheet` discovery for style and stylesheet link elements, basic rule insertion/deletion/replacement, and CSSRule constants are present. Rule objects are incomplete plain objects; edits to linked sheets, constructable/adopted sheets, and their connection to layout are incomplete. Full `CSSRule` subclasses and live declaration objects are missing.
+- `CSS.escape()`, basic `CSS.supports()`, and a limited `window.matchMedia()`/`MediaQueryList` surface exist. They do not use the full CSS parser/media matcher and do not deliver live viewport change events. `getComputedStyle()`, `CSS.registerProperty()`, and CSS Typed OM (`CSSUnitValue` etc.) remain missing.
 - `element.style` supports `cssText`, `getPropertyValue`, `setProperty` (including `!important` priority), `removeProperty`, `item`, `length`, and a fixed list of camelCase property accessors; missing the full generated CSS property surface, vendor-prefixed accessors, and `--custom` property accessors.
 - No `@import` dynamic loading via CSSOM, no stylesheet disabled toggling, no `<link>` load/error sheet APIs beyond the loader.
 - No `ResizeObserver`/`IntersectionObserver`-driven CSS, no `@media` listeners, no `CSS highlighting`/`CustomHighlight`.
