@@ -94,7 +94,7 @@ Missing or not honoured:
 - `contain`, `content-visibility`, `will-change`, `zoom`, `scroll-behavior`, `scroll-margin`/`scroll-padding`, `scroll-snap-*`, `overscroll-behavior` ignored.
 - `line-clamp` ignored.
 - `hyphens` ignored (no hyphenation dictionaries).
-- `text-wrap: balance/pretty/stable` treated as plain wrapping.
+- `text-wrap: balance/pretty` use a compact single-pass width search (no Knuth-Plass / full-paragraph scoring; `balance` caps at 10 lines).
 - `text-decoration-color`, `text-decoration-style`, `text-decoration-thickness`, `text-underline-offset`, `text-decoration-skip-ink` ignored (decorations are drawn with one simple style).
 - `text-emphasis`, `text-stroke`, `text-shadow`, `hanging-punctuation`, `initial-letter` missing/ignored.
 - `font-family`, `font-stretch`, `font-size-adjust`, `font-kerning`, `font-feature-settings`, `font-variant` beyond `small-caps`, `font-synthesis`, `font-optical-sizing` ignored; only a rough size->cell map with bold/italic/small-caps and underline exists.

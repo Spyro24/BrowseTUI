@@ -56,7 +56,7 @@ bool is_inherited(std::string_view prop) {
   static const std::set<std::string> kInherited = {
       "color", "visibility", "cursor", "direction", "font-family", "font-size", "font-style", "font-weight",
       "font-variant-caps", "line-height", "letter-spacing", "word-spacing", "text-align", "text-align-last", "text-justify", "text-indent",
-      "text-transform", "white-space", "white-space-collapse", "text-wrap", "word-break", "overflow-wrap", "hyphens",
+      "text-transform", "white-space", "white-space-collapse", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens",
       "tab-size", "list-style-type", "list-style-position", "quotes", "border-collapse", "border-spacing",
       "caption-side", "empty-cells",
   };
@@ -137,7 +137,7 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "line-height") dst.line_height = src.line_height;
   else if (n == "white-space") { dst.pre_space = src.pre_space; dst.pre_line = src.pre_line; dst.pre_wrap = src.pre_wrap; dst.nowrap = src.nowrap; }
   else if (n == "white-space-collapse") dst.pre_space = src.pre_space;
-  else if (n == "text-wrap") dst.nowrap = src.nowrap;
+  else if (n == "text-wrap" || n == "text-wrap-mode" || n == "text-wrap-style") { dst.nowrap = src.nowrap; dst.text_wrap = src.text_wrap; }
   else if (n == "word-break" || n == "overflow-wrap") dst.break_anywhere = src.break_anywhere;
   else if (n == "font-size") { dst.font_size_px = src.font_size_px; dst.font_level = src.font_level; }
   else if (n == "font-weight") dst.bold = src.bold;
@@ -448,7 +448,7 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "border-left-color", "outline-width", "outline-style", "outline-color", "outline-offset", "border-collapse",
       "border-spacing", "caption-side", "table-layout", "empty-cells", "vertical-align", "overflow-x", "overflow-y",
       "text-overflow", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "letter-spacing",
-      "word-spacing", "line-height", "white-space", "word-break", "overflow-wrap", "hyphens", "font-size",
+      "word-spacing", "line-height", "white-space", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens", "font-size",
       "font-weight", "font-style", "font-variant-caps", "font-family", "tab-size", "direction", "list-style-type",
       "list-style-position", "list-style-image", "flex-direction", "flex-wrap", "justify-content", "align-items",
       "align-content", "align-self", "justify-self", "justify-items", "flex-grow", "flex-shrink", "flex-basis",

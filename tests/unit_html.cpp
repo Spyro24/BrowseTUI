@@ -4787,6 +4787,124 @@ void test_dom_layout_fixes() {
     CHECK(col_of(rp, 0, "x") > 0);
   }
   {
+    // text-wrap: balance, pretty, stable, nowrap, and longhand modes/styles.
+    PageState ps;
+    const char* heading = "alpha beta gamma delta epsilon zeta";
+    const RenderedPage normal = layout_css(
+        std::string("<!doctype html><body><div style='width:24ch'>") + heading + "</div></body>", ps, 24);
+    const RenderedPage balanced = layout_css(
+        std::string("<!doctype html><body><div style='width:24ch;text-wrap:balance'>") + heading + "</div></body>",
+        ps, 24);
+    CHECK(normal.lines.size() == 2 && balanced.lines.size() == 2);
+    const int normal_diff = std::abs(static_cast<int>(line_at(normal, 0).size()) -
+                                     static_cast<int>(line_at(normal, 1).size()));
+    const int bal_diff = std::abs(static_cast<int>(line_at(balanced, 0).size()) -
+                                  static_cast<int>(line_at(balanced, 1).size()));
+    CHECK(bal_diff < normal_diff);
+    EXPECT_STR(line_at(balanced, 0), "alpha beta gamma");
+    EXPECT_STR(line_at(balanced, 1), "delta epsilon zeta");
+
+    // Single-line balance is unchanged; centered balanced lines still align
+    // within the full available width.
+    const RenderedPage single_bal = layout_css(
+        "<!doctype html><body><div style='width:24ch;text-wrap:balance'>short title</div></body>", ps, 24);
+    CHECK(single_bal.lines.size() == 1);
+    EXPECT_STR(line_at(single_bal, 0), "short title");
+    const RenderedPage centered_bal = layout_css(
+        std::string("<!doctype html><body><div style='width:24ch;text-align:center;text-wrap:balance'>") +
+            heading + "</div></body>",
+        ps, 24);
+    CHECK(centered_bal.lines.size() == 2);
+    CHECK(col_of(centered_bal, 0, "alpha") == 4);
+    CHECK(col_of(centered_bal, 1, "delta") == 3);
+
+    // Balance skips blocks with more than 10 wrapped lines.
+    std::string long_text;
+    for (int i = 0; i < 24; ++i) {
+      if (i > 0) long_text.push_back(' ');
+      long_text += "word" + std::to_string(i);
+    }
+    const RenderedPage long_norm = layout_css(
+        "<!doctype html><body><div style='width:12ch'>" + long_text + "</div></body>", ps, 12);
+    const RenderedPage long_bal = layout_css(
+        "<!doctype html><body><div style='width:12ch;text-wrap:balance'>" + long_text + "</div></body>",
+        ps, 12);
+    CHECK(long_norm.lines.size() > 10);
+    CHECK(long_bal.lines.size() == long_norm.lines.size());
+    for (int i = 0; i < static_cast<int>(long_norm.lines.size()); ++i) {
+      EXPECT_STR(line_at(long_bal, i), line_at(long_norm, i));
+    }
+
+    // Pretty avoids a single-word last line when feasible while keeping line count.
+    const char* orphan_text = "alpha beta gamma delta epsilon zeta eta theta iota";
+    const RenderedPage p_norm = layout_css(
+        std::string("<!doctype html><body><div style='width:24ch'>") + orphan_text + "</div></body>", ps, 24);
+    const RenderedPage p_pretty = layout_css(
+        std::string("<!doctype html><body><div style='width:24ch;text-wrap:pretty'>") + orphan_text + "</div></body>",
+        ps, 24);
+    CHECK(p_norm.lines.size() == 3 && p_pretty.lines.size() == 3);
+    CHECK(line_at(p_norm, 2) == "iota");
+    CHECK(line_at(p_pretty, 2).find(' ') != std::string::npos);
+
+    // text-wrap: stable matches normal wrapping.
+    const RenderedPage stable = layout_css(
+        std::string("<!doctype html><body><div style='width:24ch;text-wrap:stable'>") + heading + "</div></body>",
+        ps, 24);
+    CHECK(stable.lines.size() == normal.lines.size());
+    for (int i = 0; i < static_cast<int>(normal.lines.size()); ++i) {
+      EXPECT_STR(line_at(stable, i), line_at(normal, i));
+    }
+
+    // text-wrap: nowrap (and text-wrap-mode / nowrap + style / invalid fallback) stay on one line.
+    const RenderedPage nw = layout_css(
+        std::string("<!doctype html><body><div style='width:12ch;text-wrap:nowrap'>") + heading + "</div></body>",
+        ps, 12);
+    CHECK(nw.lines.size() == 1);
+    EXPECT_STR(line_at(nw, 0), heading);
+    const RenderedPage nw_mode = layout_css(
+        std::string("<!doctype html><body><div style='width:12ch;text-wrap-mode:nowrap;text-wrap-style:balance'>") +
+            heading + "</div></body>",
+        ps, 12);
+    CHECK(nw_mode.lines.size() == 1);
+    const RenderedPage nw_combo = layout_css(
+        std::string("<!doctype html><body><div style='width:12ch;text-wrap:nowrap balance'>") + heading +
+            "</div></body>",
+        ps, 12);
+    CHECK(nw_combo.lines.size() == 1);
+    const RenderedPage nw_invalid = layout_css(
+        std::string("<!doctype html><body><div style='width:12ch;text-wrap:nowrap;text-wrap:bogus'>") + heading +
+            "</div></body>",
+        ps, 12);
+    CHECK(nw_invalid.lines.size() == 1);
+
+    // Shorthand wrap + balance and longhand text-wrap-style: balance.
+    const RenderedPage wrap_bal = layout_css(
+        std::string("<!doctype html><body><div style='width:24ch;text-wrap:wrap balance'>") + heading +
+            "</div></body>",
+        ps, 24);
+    CHECK(wrap_bal.lines.size() == 2);
+    EXPECT_STR(line_at(wrap_bal, 0), "alpha beta gamma");
+
+    // Balanced lines preserve inline run styles (fg color).
+    const RenderedPage styled_bal = layout_css(
+        "<!doctype html><body><div style='width:24ch;text-wrap:balance'>"
+        "alpha beta <span style='color:#ff0000'>gamma</span> delta "
+        "<span style='color:#0000ff'>epsilon</span> zeta</div></body>",
+        ps, 24);
+    CHECK(styled_bal.lines.size() == 2);
+    EXPECT_STR(line_at(styled_bal, 0), "alpha beta gamma");
+    EXPECT_STR(line_at(styled_bal, 1), "delta epsilon zeta");
+    bool saw_red = false;
+    bool saw_blue = false;
+    for (const PageRun& r : styled_bal.lines[0].runs) {
+      if (r.text.find("gamma") != std::string::npos && r.style.fg.v == xterm_rgb(255, 0, 0)) saw_red = true;
+    }
+    for (const PageRun& r : styled_bal.lines[1].runs) {
+      if (r.text.find("epsilon") != std::string::npos && r.style.fg.v == xterm_rgb(0, 0, 255)) saw_blue = true;
+    }
+    CHECK(saw_red && saw_blue);
+  }
+  {
     PageState ps;
     const RenderedPage rp = layout_css(
         "<!doctype html><body><div style=\"width:20ch\">"

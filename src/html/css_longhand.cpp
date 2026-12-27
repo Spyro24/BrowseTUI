@@ -850,9 +850,49 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "text-wrap") {
-    if (lo == "nowrap") st.nowrap = true;
-    else if (lo == "wrap" || lo == "balance" || lo == "pretty" || lo == "stable") st.nowrap = false;
+    bool have_mode = false;
+    bool mode_nowrap = false;
+    bool have_style = false;
+    TextWrap wrap_style = TextWrap::Wrap;
+    size_t pos = 0;
+    while (pos < v.size()) {
+      while (pos < v.size() && (v[pos] == ' ' || v[pos] == '\t')) ++pos;
+      const size_t start = pos;
+      while (pos < v.size() && v[pos] != ' ' && v[pos] != '\t') ++pos;
+      if (start == pos) break;
+      std::string p(v.substr(start, pos - start));
+      std::transform(p.begin(), p.end(), p.begin(), ascii_lower);
+      if (p == "wrap" || p == "nowrap") {
+        if (have_mode) return false;
+        have_mode = true;
+        mode_nowrap = (p == "nowrap");
+      } else if (p == "balance" || p == "pretty" || p == "stable") {
+        if (have_style) return false;
+        have_style = true;
+        wrap_style = p == "balance" ? TextWrap::Balance
+                     : p == "pretty" ? TextWrap::Pretty
+                                     : TextWrap::Stable;
+      } else return false;
+    }
+    if (!have_mode && !have_style) return false;
+    st.nowrap = mode_nowrap;
+    st.text_wrap = mode_nowrap ? TextWrap::Nowrap : wrap_style;
+    return true;
+  }
+  if (n == "text-wrap-mode") {
+    if (lo == "nowrap") { st.nowrap = true; st.text_wrap = TextWrap::Nowrap; }
+    else if (lo == "wrap") { st.nowrap = false; st.text_wrap = TextWrap::Wrap; }
     else return false;
+    return true;
+  }
+  if (n == "text-wrap-style") {
+    TextWrap ws = TextWrap::Wrap;
+    if (lo == "auto") ws = TextWrap::Wrap;
+    else if (lo == "balance") ws = TextWrap::Balance;
+    else if (lo == "pretty") ws = TextWrap::Pretty;
+    else if (lo == "stable") ws = TextWrap::Stable;
+    else return false;
+    if (!st.nowrap) st.text_wrap = ws;
     return true;
   }
   if (n == "word-break") {

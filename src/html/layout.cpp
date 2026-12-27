@@ -697,12 +697,14 @@ struct Flow {
   int first_indent = 0;
   int line_height = 1;
   bool nowrap = false;
+  bool pre_space = false;
   bool break_anywhere = false;
   int word_spacing = 0;
   bool rtl = false;
   term::Color bg{-1};
   TextAlignLast align_last = TextAlignLast::Auto;
   TextJustify text_justify = TextJustify::Auto;
+  TextWrap text_wrap = TextWrap::Wrap;
 };
 
 struct Row {
@@ -763,6 +765,7 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(static_cast<uint64_t>(s.align));
   add(static_cast<uint64_t>(s.align_last));
   add(static_cast<uint64_t>(s.text_justify));
+  add(static_cast<uint64_t>(s.text_wrap));
   add(s.pre_space ? 1u : 0u);
   add(s.pre_line ? 1u : 0u);
   add(s.pre_wrap ? 1u : 0u);
@@ -1450,37 +1453,350 @@ class Engine {
   void flush() {
     if (pend_.empty()) return;
     const Flow flow = cur_flow_;
-    LineBuild lb;
-    PendingSpace space;
-    int left_extra = flow.first_indent != 0 ? flow.first_indent : 0;
-    bool first_line = true;
-    int line_left = flow.base;
-    int line_right = flow.base + flow.avail;
-    int line_avail = std::max(1, flow.avail);
-    auto refresh_line = [&]() {
-      for (int guard = 0; guard < 20000; ++guard) {
-        const int abs_y = scope_base_y() + static_cast<int>(out_->size());
-        int l = flow.base;
-        int r = flow.base + flow.avail;
-        line_room(flow, abs_y, l, r);
-        if (flow.nowrap || l < r) {
-          line_left = l + (first_line ? left_extra : 0);
-          line_right = r;
-          line_avail = flow.nowrap ? 1000000 : std::max(1, line_right - line_left);
+    const int word_gap = 1 + std::max(0, flow.word_spacing);
+    const int start_abs_y = scope_base_y() + static_cast<int>(out_->size());
+
+    struct WrappedLine {
+      LineBuild lb;
+      int line_left = 0;
+      int line_avail = 1;
+      int skipped_before = 0;
+      bool last = false;
+    };
+
+    auto count_words = [](const LineBuild& lb) -> int {
+      int words = 0;
+      bool in_word = false;
+      for (const PageRun& r : lb.runs) {
+        for (char c : r.text) {
+          if (c == ' ' || c == '\t') {
+            in_word = false;
+          } else if (!in_word) {
+            in_word = true;
+            ++words;
+          }
+        }
+      }
+      return words;
+    };
+
+    auto build_wrapped = [&](int target_avail, std::vector<WrappedLine>& result, int& trailing_skipped) {
+      result.clear();
+      trailing_skipped = 0;
+      LineBuild lb;
+      PendingSpace space;
+      int left_extra = flow.first_indent != 0 ? flow.first_indent : 0;
+      bool first_line = true;
+      int line_left = flow.base;
+      int line_right = flow.base + flow.avail;
+      int full_avail = std::max(1, flow.avail);
+      int line_avail = full_avail;
+      int sim_lines = 0;
+      int pending_skipped = 0;
+
+      auto refresh_line = [&]() {
+        pending_skipped = 0;
+        for (int guard = 0; guard < 20000; ++guard) {
+          const int abs_y = start_abs_y + sim_lines + pending_skipped;
+          int l = flow.base;
+          int r = flow.base + flow.avail;
+          line_room(flow, abs_y, l, r);
+          if (flow.nowrap || l < r) {
+            line_left = l + (first_line ? left_extra : 0);
+            line_right = r;
+            full_avail = flow.nowrap ? 1000000 : std::max(1, line_right - line_left);
+            line_avail = flow.nowrap ? 1000000
+                                     : (target_avail > 0 ? std::min(full_avail, target_avail) : full_avail);
+            return;
+          }
+          // The whole row is blocked by floats: skip it.
+          ++pending_skipped;
+          if (static_cast<int>(out_->size()) + sim_lines + pending_skipped >= static_cast<int>(kMaxLines)) break;
+        }
+        line_left = flow.base + (first_line ? left_extra : 0);
+        line_right = flow.base + flow.avail;
+        full_avail = flow.nowrap ? 1000000 : std::max(1, line_right - line_left);
+        line_avail = flow.nowrap ? 1000000
+                                 : (target_avail > 0 ? std::min(full_avail, target_avail) : full_avail);
+      };
+      refresh_line();
+
+      auto finish_line = [&](bool last) {
+        sim_lines += pending_skipped;
+        WrappedLine wl;
+        wl.lb = std::move(lb);
+        wl.line_left = line_left;
+        wl.line_avail = full_avail;
+        wl.skipped_before = pending_skipped;
+        wl.last = last;
+        result.push_back(std::move(wl));
+        lb = LineBuild{};
+        pending_skipped = 0;
+        ++sim_lines;
+        if (!last && flow.line_height >= 2) ++sim_lines;
+      };
+      auto new_line = [&]() {
+        finish_line(false);
+        left_extra = 0;
+        first_line = false;
+        refresh_line();
+      };
+
+      auto place_chunked = [&](std::string_view text, const InlineItem& it) {
+        // Unbreakable text wider than a whole line: split at cell boundaries.
+        size_t i = 0;
+        std::string chunk;
+        int cw = 0;
+        while (i < text.size()) {
+          const size_t start = i;
+          const char32_t cp = term::next_cp(text, i);
+          const int cwid = std::max(1, term::char_width(cp));
+          if (cw > 0 && cw + cwid > line_avail) {
+            PageRun r;
+            r.text = chunk;
+            r.style = it.st;
+            r.link = it.link;
+            r.control = it.control;
+            r.widget = it.widget;
+            r.field_text = it.field;
+            r.caret = it.caret;
+            append_run(lb, r);
+            chunk.clear();
+            cw = 0;
+            new_line();
+          }
+          chunk.append(text.substr(start, i - start));
+          cw += cwid;
+        }
+        if (!chunk.empty()) {
+          PageRun r;
+          r.text = chunk;
+          r.style = it.st;
+          r.link = it.link;
+          r.control = it.control;
+          r.widget = it.widget;
+          r.field_text = it.field;
+          r.caret = it.caret;
+          append_run(lb, r);
+        }
+      };
+
+      auto place_word = [&](std::string_view word, const InlineItem& it) {
+        const int w = cells_of(word);
+        if (w == 0) return;
+        const int sp = space.active ? space.width : 0;
+        if (flow.break_anywhere && !flow.nowrap && lb.width > 0 && lb.width + sp + w > line_avail) {
+          // Break the word greedily at cell boundaries, filling the current line.
+          if (space.active) {
+            if (lb.width + space.width <= line_avail) {
+              PageRun sr;
+              sr.text.assign(static_cast<size_t>(space.width), ' ');
+              sr.style = space.st;
+              sr.link = space.link;
+              sr.control = space.control;
+              sr.widget = space.widget;
+              sr.field_text = space.field;
+              append_run(lb, sr);
+            }
+            space.active = false;
+          }
+          size_t i = 0;
+          std::string chunk;
+          int cw = 0;
+          while (i < word.size()) {
+            const size_t s0 = i;
+            const char32_t cp = term::next_cp(word, i);
+            const int cwid = std::max(1, term::char_width(cp));
+            if (cw > 0 && lb.width + cw + cwid > line_avail) {
+              PageRun r;
+              r.text = chunk;
+              r.style = it.st;
+              r.link = it.link;
+              r.control = it.control;
+              r.widget = it.widget;
+              r.field_text = it.field;
+              r.caret = it.caret;
+              append_run(lb, r);
+              chunk.clear();
+              cw = 0;
+              new_line();
+            }
+            chunk.append(word.substr(s0, i - s0));
+            cw += cwid;
+          }
+          if (!chunk.empty()) {
+            PageRun r;
+            r.text = chunk;
+            r.style = it.st;
+            r.link = it.link;
+            r.control = it.control;
+            r.widget = it.widget;
+            r.field_text = it.field;
+            r.caret = it.caret;
+            append_run(lb, r);
+          }
           return;
         }
-        // The whole row is blocked by floats: skip it.
-        out_->push_back(PageLine{});
-        if (static_cast<int>(out_->size()) >= static_cast<int>(kMaxLines)) break;
-      }
-      line_left = flow.base + (first_line ? left_extra : 0);
-      line_right = flow.base + flow.avail;
-      line_avail = flow.nowrap ? 1000000 : std::max(1, line_right - line_left);
-    };
-    refresh_line();
-    const int word_gap = 1 + std::max(0, flow.word_spacing);
+        if (lb.width > 0 && lb.width + sp + w > line_avail) {
+          space.active = false;
+          new_line();
+        }
+        if (space.active && lb.width > 0) {
+          PageRun sr;
+          sr.text.assign(static_cast<size_t>(space.width), ' ');
+          sr.style = space.st;
+          sr.link = space.link;
+          sr.control = space.control;
+          sr.widget = space.widget;
+          sr.field_text = space.field;
+          append_run(lb, sr);
+        }
+        space.active = false;
+        if (w > line_avail && lb.width == 0) {
+          place_chunked(word, it);
+          return;
+        }
+        PageRun r;
+        r.text = std::string(word);
+        r.style = it.st;
+        r.link = it.link;
+        r.control = it.control;
+        r.widget = it.widget;
+        r.field_text = it.field;
+        r.caret = it.caret;
+        append_run(lb, r);
+      };
 
-    auto emit_flush_line = [&](bool last) {
+      for (const InlineItem& it : pend_) {
+        if (it.kind == InlineItem::Kind::Break) {
+          space.active = false;
+          new_line();
+          continue;
+        }
+        if (it.kind == InlineItem::Kind::Text) {
+          size_t i = 0;
+          const std::string& t = it.text;
+          while (i < t.size()) {
+            if (t[i] == ' ') {
+              if (lb.width > 0 || !lb.runs.empty()) {
+                space.active = true;
+                space.width = word_gap;
+                space.st = it.st;
+                space.link = it.link;
+                space.control = it.control;
+                space.widget = it.widget;
+                space.field = it.field;
+              }
+              ++i;
+              continue;
+            }
+            size_t j = i;
+            while (j < t.size() && t[j] != ' ') ++j;
+            place_word(std::string_view(t).substr(i, j - i), it);
+            i = j;
+          }
+          continue;
+        }
+        // Atom: unbreakable, but a pending collapsed space before it is kept
+        // when it fits on the current line.
+        const int w = cells_of(it.text);
+        if (w == 0) {
+          space.active = false;
+          continue;
+        }
+        if (space.active && lb.width > 0) {
+          if (lb.width + space.width + w > line_avail) {
+            new_line();
+          } else {
+            PageRun sr;
+            sr.text.assign(static_cast<size_t>(space.width), ' ');
+            sr.style = space.st;
+            sr.link = -1;
+            sr.control = -1;
+            append_run(lb, sr);
+          }
+        }
+        space.active = false;
+        if (lb.width > 0 && lb.width + w > line_avail) new_line();
+        if (w > line_avail && lb.width == 0) {
+          place_chunked(it.text, it);
+        } else {
+          PageRun r;
+          r.text = it.text;
+          r.style = it.st;
+          r.link = it.link;
+          r.control = it.control;
+          r.widget = it.widget;
+          r.field_text = it.field;
+          r.caret = it.caret;
+          append_run(lb, r);
+        }
+      }
+      if (!lb.runs.empty()) finish_line(true);
+      else trailing_skipped = pending_skipped;
+    };
+
+    std::vector<WrappedLine> wrapped;
+    int trailing_skipped = 0;
+    build_wrapped(0, wrapped, trailing_skipped);
+
+    const bool can_rewrap = !flow.nowrap && !flow.pre_space &&
+                            (flow.text_wrap == TextWrap::Balance || flow.text_wrap == TextWrap::Pretty);
+    const int normal_count = static_cast<int>(wrapped.size());
+    if (can_rewrap && normal_count > 1 &&
+        ((flow.text_wrap == TextWrap::Balance && normal_count <= 10) ||
+         (flow.text_wrap == TextWrap::Pretty && count_words(wrapped.back().lb) == 1))) {
+      int min_w = 1;
+      int cur_word_w = 0;
+      for (const InlineItem& it : pend_) {
+        if (it.kind == InlineItem::Kind::Break) {
+          cur_word_w = 0;
+        } else if (it.kind == InlineItem::Kind::Text) {
+          size_t i = 0;
+          const std::string& t = it.text;
+          while (i < t.size()) {
+            if (t[i] == ' ') {
+              cur_word_w = 0;
+              ++i;
+              continue;
+            }
+            size_t j = i;
+            while (j < t.size() && t[j] != ' ') ++j;
+            cur_word_w += cells_of(std::string_view(t).substr(i, j - i));
+            min_w = std::max(min_w, cur_word_w);
+            i = j;
+          }
+        } else {
+          cur_word_w += cells_of(it.text);
+          min_w = std::max(min_w, cur_word_w);
+        }
+      }
+      int max_lw = 0;
+      for (const WrappedLine& wl : wrapped) max_lw = std::max(max_lw, wl.lb.width);
+      const bool has_floats = !scopes_.empty() && scopes_.back().bfc != nullptr &&
+                              !scopes_.back().bfc->floats.empty();
+      const int max_w = std::min(std::max(1, flow.avail),
+                                 has_floats ? std::max(1, flow.avail) : std::max(min_w, max_lw));
+      min_w = std::clamp(min_w, 1, max_w);
+
+      std::vector<WrappedLine> cand;
+      int cand_skip = 0;
+      for (int w = min_w; w < max_w; ++w) {
+        build_wrapped(w, cand, cand_skip);
+        if (static_cast<int>(cand.size()) != normal_count) continue;
+        if (flow.text_wrap == TextWrap::Pretty && count_words(cand.back().lb) < 2) continue;
+        wrapped = std::move(cand);
+        trailing_skipped = cand_skip;
+        break;
+      }
+    }
+
+    for (WrappedLine& wl : wrapped) {
+      for (int k = 0; k < wl.skipped_before; ++k) out_->push_back(PageLine{});
+      LineBuild& lb = wl.lb;
+      const int line_left = wl.line_left;
+      const int line_avail = wl.line_avail;
+      const bool last = wl.last;
       if (flow.align == TextAlign::Justify && !last && flow.text_justify != TextJustify::None && lb.width > 0) {
         const int room = line_avail - lb.width;
         if (room > 0) {
@@ -1535,205 +1851,8 @@ class Engine {
       }
       emit_line(lb, line_flow, line_left, line_avail, true);
       if (!last && flow.line_height >= 2) out_->push_back(PageLine{});
-    };
-    auto new_line = [&]() {
-      emit_flush_line(false);
-      left_extra = 0;
-      first_line = false;
-      refresh_line();
-    };
-
-    auto place_chunked = [&](std::string_view text, const InlineItem& it) {
-      // Unbreakable text wider than a whole line: split at cell boundaries.
-      size_t i = 0;
-      std::string chunk;
-      int cw = 0;
-      while (i < text.size()) {
-        const size_t start = i;
-        const char32_t cp = term::next_cp(text, i);
-        const int cwid = std::max(1, term::char_width(cp));
-        if (cw > 0 && cw + cwid > line_avail) {
-          PageRun r;
-          r.text = chunk;
-          r.style = it.st;
-          r.link = it.link;
-          r.control = it.control;
-          r.widget = it.widget;
-          r.field_text = it.field;
-          r.caret = it.caret;
-          append_run(lb, r);
-          chunk.clear();
-          cw = 0;
-          new_line();
-        }
-        chunk.append(text.substr(start, i - start));
-        cw += cwid;
-      }
-      if (!chunk.empty()) {
-        PageRun r;
-        r.text = chunk;
-        r.style = it.st;
-        r.link = it.link;
-        r.control = it.control;
-        r.widget = it.widget;
-        r.field_text = it.field;
-        r.caret = it.caret;
-        append_run(lb, r);
-      }
-    };
-
-    auto place_word = [&](std::string_view word, const InlineItem& it) {
-      const int w = cells_of(word);
-      if (w == 0) return;
-      const int sp = space.active ? space.width : 0;
-      if (flow.break_anywhere && !flow.nowrap && lb.width > 0 && lb.width + sp + w > line_avail) {
-        // Break the word greedily at cell boundaries, filling the current line.
-        if (space.active) {
-          if (lb.width + space.width <= line_avail) {
-            PageRun sr;
-            sr.text.assign(static_cast<size_t>(space.width), ' ');
-            sr.style = space.st;
-            sr.link = space.link;
-            sr.control = space.control;
-            sr.widget = space.widget;
-            sr.field_text = space.field;
-            append_run(lb, sr);
-          }
-          space.active = false;
-        }
-        size_t i = 0;
-        std::string chunk;
-        int cw = 0;
-        while (i < word.size()) {
-          const size_t s0 = i;
-          const char32_t cp = term::next_cp(word, i);
-          const int cwid = std::max(1, term::char_width(cp));
-          if (cw > 0 && lb.width + cw + cwid > line_avail) {
-            PageRun r;
-            r.text = chunk;
-            r.style = it.st;
-            r.link = it.link;
-            r.control = it.control;
-            r.widget = it.widget;
-            r.field_text = it.field;
-            r.caret = it.caret;
-            append_run(lb, r);
-            chunk.clear();
-            cw = 0;
-            new_line();
-          }
-          chunk.append(word.substr(s0, i - s0));
-          cw += cwid;
-        }
-        if (!chunk.empty()) {
-          PageRun r;
-          r.text = chunk;
-          r.style = it.st;
-          r.link = it.link;
-          r.control = it.control;
-          r.widget = it.widget;
-          r.field_text = it.field;
-          r.caret = it.caret;
-          append_run(lb, r);
-        }
-        return;
-      }
-      if (lb.width > 0 && lb.width + sp + w > line_avail) {
-        space.active = false;
-        new_line();
-      }
-      if (space.active && lb.width > 0) {
-        PageRun sr;
-        sr.text.assign(static_cast<size_t>(space.width), ' ');
-        sr.style = space.st;
-        sr.link = space.link;
-        sr.control = space.control;
-        sr.widget = space.widget;
-        sr.field_text = space.field;
-        append_run(lb, sr);
-      }
-      space.active = false;
-      if (w > line_avail && lb.width == 0) {
-        place_chunked(word, it);
-        return;
-      }
-      PageRun r;
-      r.text = std::string(word);
-      r.style = it.st;
-      r.link = it.link;
-      r.control = it.control;
-      r.widget = it.widget;
-      r.field_text = it.field;
-      r.caret = it.caret;
-      append_run(lb, r);
-    };
-
-    for (const InlineItem& it : pend_) {
-      if (it.kind == InlineItem::Kind::Break) {
-        space.active = false;
-        new_line();
-        continue;
-      }
-      if (it.kind == InlineItem::Kind::Text) {
-        size_t i = 0;
-        const std::string& t = it.text;
-        while (i < t.size()) {
-          if (t[i] == ' ') {
-            if (lb.width > 0 || !lb.runs.empty()) {
-              space.active = true;
-              space.width = word_gap;
-              space.st = it.st;
-              space.link = it.link;
-              space.control = it.control;
-              space.widget = it.widget;
-              space.field = it.field;
-            }
-            ++i;
-            continue;
-          }
-          size_t j = i;
-          while (j < t.size() && t[j] != ' ') ++j;
-          place_word(std::string_view(t).substr(i, j - i), it);
-          i = j;
-        }
-        continue;
-      }
-      // Atom: unbreakable, but a pending collapsed space before it is kept
-      // when it fits on the current line.
-      const int w = cells_of(it.text);
-      if (w == 0) {
-        space.active = false;
-        continue;
-      }
-      if (space.active && lb.width > 0) {
-        if (lb.width + space.width + w > line_avail) {
-          new_line();
-        } else {
-          PageRun sr;
-          sr.text.assign(static_cast<size_t>(space.width), ' ');
-          sr.style = space.st;
-          sr.link = -1;
-          sr.control = -1;
-          append_run(lb, sr);
-        }
-      }
-      space.active = false;
-      if (lb.width > 0 && lb.width + w > line_avail) new_line();
-      if (w > line_avail && lb.width == 0) {
-        place_chunked(it.text, it);
-      } else {
-        PageRun r;
-        r.text = it.text;
-        r.style = it.st;
-        r.link = it.link;
-        r.control = it.control;
-        r.widget = it.widget;
-        r.field_text = it.field;
-        r.caret = it.caret;
-        append_run(lb, r);
-      }
     }
-    if (!lb.runs.empty()) emit_flush_line(true);
+    for (int k = 0; k < trailing_skipped; ++k) out_->push_back(PageLine{});
     pend_.clear();
   }
 
@@ -1761,6 +1880,8 @@ class Engine {
     f.first_indent = st.text_indent;
     f.line_height = st.line_height;
     f.nowrap = st.nowrap;
+    f.pre_space = st.pre_space;
+    f.text_wrap = st.text_wrap;
     f.break_anywhere = st.break_anywhere;
     f.word_spacing = st.word_spacing;
     f.rtl = st.rtl;
@@ -2120,6 +2241,9 @@ class Engine {
     flow.avail = std::max(1, content_w);
     flow.align = TextAlign::Left;
     flow.line_height = cst.line_height;
+    flow.nowrap = cst.nowrap;
+    flow.pre_space = cst.pre_space;
+    flow.text_wrap = cst.text_wrap;
     flow.bg = cst.bg;
     cur_flow_ = flow;
     render_absolute(child, cst, pst, flow, depth);
@@ -2158,6 +2282,8 @@ class Engine {
     cf.first_indent = st.text_indent;
     cf.line_height = st.line_height;
     cf.nowrap = st.nowrap;
+    cf.pre_space = st.pre_space;
+    cf.text_wrap = st.text_wrap;
     cf.break_anywhere = st.break_anywhere;
     cf.word_spacing = st.word_spacing;
     cf.rtl = st.rtl;
@@ -2222,6 +2348,8 @@ class Engine {
     cf.first_indent = 0;
     cf.line_height = cs.line_height;
     cf.nowrap = cs.nowrap;
+    cf.pre_space = cs.pre_space;
+    cf.text_wrap = cs.text_wrap;
     cf.break_anywhere = cs.break_anywhere;
     cf.word_spacing = cs.word_spacing;
     cf.rtl = cs.rtl;
@@ -2614,6 +2742,8 @@ class Engine {
     cf.first_indent = st.text_indent;
     cf.line_height = st.line_height;
     cf.nowrap = st.nowrap;
+    cf.pre_space = st.pre_space;
+    cf.text_wrap = st.text_wrap;
     cf.break_anywhere = st.break_anywhere;
     cf.word_spacing = st.word_spacing;
     cf.rtl = st.rtl;
@@ -2667,6 +2797,8 @@ class Engine {
     cf.first_indent = 0;
     cf.line_height = parent_st.line_height;
     cf.nowrap = parent_st.nowrap;
+    cf.pre_space = parent_st.pre_space;
+    cf.text_wrap = parent_st.text_wrap;
     cf.break_anywhere = parent_st.break_anywhere;
     cf.word_spacing = parent_st.word_spacing;
     cf.rtl = parent_st.rtl;
@@ -3034,6 +3166,8 @@ class Engine {
     cf.align = TextAlign::Left;
     cf.line_height = cs.line_height;
     cf.nowrap = cs.nowrap;
+    cf.pre_space = cs.pre_space;
+    cf.text_wrap = cs.text_wrap;
     cf.break_anywhere = cs.break_anywhere;
     cf.word_spacing = cs.word_spacing;
     cf.rtl = cs.rtl;
@@ -3367,6 +3501,8 @@ class Engine {
     cf.rtl = cs.rtl;
     cf.line_height = cs.line_height;
     cf.nowrap = cs.nowrap;
+    cf.pre_space = cs.pre_space;
+    cf.text_wrap = cs.text_wrap;
     cf.break_anywhere = cs.break_anywhere;
     cf.word_spacing = cs.word_spacing;
     cf.rtl = cs.rtl;
@@ -5171,6 +5307,9 @@ class Engine {
     cf.text_justify = st.text_justify;
     cf.rtl = st.rtl;
     cf.first_indent = st.text_indent;
+    cf.nowrap = st.nowrap;
+    cf.pre_space = st.pre_space;
+    cf.text_wrap = st.text_wrap;
     cf.rtl = st.rtl;
     cf.bg = st.bg;
     BfcCtx* bfc = scopes_.empty() ? nullptr : scopes_.back().bfc;
@@ -5295,6 +5434,9 @@ class Engine {
         const Flow saved = cur_flow_;
         cur_flow_ = Flow{marker_col + mw, std::max(1, item_avail - mw), st.rtl && st.align == TextAlign::Left ? TextAlign::Right : st.align, 0};
         cur_flow_.rtl = st.rtl;
+        cur_flow_.nowrap = li_st.nowrap;
+        cur_flow_.pre_space = li_st.pre_space;
+        cur_flow_.text_wrap = li_st.text_wrap;
         cur_flow_.bg = st.bg;
         push_text(trimmed, run_style(li_st), -1, -1, false, false);
         flush();
@@ -5791,6 +5933,9 @@ class Engine {
     cf.avail = std::max(1, col_width - pad_l - pad_r);
     cf.align = cst.rtl && cst.align == TextAlign::Left ? TextAlign::Right : cst.align;
     cf.first_indent = cst.text_indent;
+    cf.nowrap = cst.nowrap;
+    cf.pre_space = cst.pre_space;
+    cf.text_wrap = cst.text_wrap;
     cf.rtl = cst.rtl;
     cf.bg = cst.bg;
     BfcCtx cell_bfc;
@@ -5892,6 +6037,8 @@ class Engine {
     pf.avail = g.content_w;
     pf.align = st.rtl && st.align == TextAlign::Left ? TextAlign::Right : st.align;
     pf.nowrap = st.nowrap;
+    pf.pre_space = st.pre_space;
+    pf.text_wrap = st.text_wrap;
     pf.break_anywhere = st.break_anywhere;
     pf.word_spacing = st.word_spacing;
     pf.rtl = st.rtl;
@@ -6508,6 +6655,9 @@ class Engine {
       cf.base = tbase;
       cf.avail = tavail;
       cf.align = cst.align == TextAlign::Left ? TextAlign::Center : cst.align;
+      cf.nowrap = cst.nowrap;
+      cf.pre_space = cst.pre_space;
+      cf.text_wrap = cst.text_wrap;
       cf.rtl = cst.rtl;
       cf.bg = cst.bg;
       cur_flow_ = cf;
@@ -6573,6 +6723,8 @@ class Engine {
     cf.first_indent = st.text_indent;
     cf.line_height = st.line_height;
     cf.nowrap = st.nowrap;
+    cf.pre_space = st.pre_space;
+    cf.text_wrap = st.text_wrap;
     cf.break_anywhere = st.break_anywhere;
     cf.word_spacing = st.word_spacing;
     cf.rtl = st.rtl;
