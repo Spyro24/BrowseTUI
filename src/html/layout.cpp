@@ -719,6 +719,7 @@ struct FloatRect {
 struct FloatLayer {
   int y = 0;
   int x = 0;
+  int z = 0;
   std::vector<PageLine> lines;
 };
 
@@ -1371,8 +1372,18 @@ class Engine {
   }
 
   // Composites float layers onto a line sink; layers may extend the sink.
+  // Positioned layers are painted in ascending z-index order, keeping
+  // document order for equal z-index (stable sort).
   void composite_layers(std::vector<PageLine>& target, const std::vector<FloatLayer>& layers) const {
-    for (const FloatLayer& layer : layers) {
+    std::vector<const FloatLayer*> ordered;
+    ordered.reserve(layers.size());
+    for (const FloatLayer& layer : layers) ordered.push_back(&layer);
+    if (ordered.size() > 1) {
+      std::stable_sort(ordered.begin(), ordered.end(),
+                       [](const FloatLayer* a, const FloatLayer* b) { return a->z < b->z; });
+    }
+    for (const FloatLayer* lp : ordered) {
+      const FloatLayer& layer = *lp;
       if (layer.x < 0) continue;
       const int need = layer.y + static_cast<int>(layer.lines.size());
       if (need > static_cast<int>(target.size())) target.resize(static_cast<size_t>(std::max(0, need)));
@@ -1908,6 +1919,111 @@ class Engine {
     return !text.empty();
   }
 
+
+  // Applies only the declarations that differ between the element style and
+  // a pseudo-element style to an existing run style, so descendant/inline
+  // styling (e.g. link colours) survives ::first-line/::first-letter.
+  static term::Style pseudo_overlay(const ComputedStyle& base, const ComputedStyle& ps, const term::Style& cur) {
+    term::Style s = cur;
+    if (ps.fg.v != base.fg.v) s.fg = ps.fg;
+    if (ps.bg.v != base.bg.v) s.bg = ps.bg;
+    if (ps.bold != base.bold || ps.font_level != base.font_level) s.bold = ps.bold || ps.font_level >= 2;
+    if (ps.dim != base.dim) s.dim = ps.dim;
+    if (ps.underline != base.underline) s.underline = ps.underline;
+    if (ps.strike != base.strike) s.strike = ps.strike;
+    if (ps.overline != base.overline) s.overline = ps.overline;
+    return s;
+  }
+
+  static bool run_has_text(const PageRun& r) {
+    for (char c : r.text) {
+      if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return true;
+    }
+    return false;
+  }
+
+  // Styles the first formatted line and first letter of a block container.
+  void apply_block_pseudos(const Node* n, const ComputedStyle& st, std::vector<PageLine>& lines) {
+    if (n == nullptr || lines.empty()) return;
+    const MatchedRules& fl = matched_rules(*n, PseudoElement::FirstLine);
+    if (!fl.empty()) {
+      ComputedStyle ps = pseudo_style(*n, st, PseudoElement::FirstLine, &fl);
+      for (PageLine& ln : lines) {
+        bool any = false;
+        for (const PageRun& r : ln.runs) {
+          if (run_has_text(r)) { any = true; break; }
+        }
+        if (!any) continue;
+        for (PageRun& r : ln.runs) r.style = pseudo_overlay(st, ps, r.style);
+        break;
+      }
+    }
+    const MatchedRules& flc = matched_rules(*n, PseudoElement::FirstLetter);
+    if (!flc.empty()) {
+      ComputedStyle ps = pseudo_style(*n, st, PseudoElement::FirstLetter, &flc);
+      for (PageLine& ln : lines) {
+        bool done = false;
+        for (size_t ri = 0; ri < ln.runs.size() && !done; ++ri) {
+          const PageRun& probe = ln.runs[ri];
+          size_t i = 0;
+          size_t ls = std::string::npos;
+          size_t le = 0;
+          while (i < probe.text.size()) {
+            const size_t start = i;
+            const char32_t cp = term::next_cp(probe.text, i);
+            if (cp != U' ' && cp != U'\t' && cp != U'\n' && cp != U'\r') {
+              ls = start;
+              le = i;
+              break;
+            }
+          }
+          if (ls == std::string::npos) continue;
+          // Include combining marks and variation selectors after the letter.
+          while (le < probe.text.size()) {
+            size_t j = le;
+            const char32_t cp = term::next_cp(probe.text, j);
+            if (cp == 0xFE0E || cp == 0xFE0F || (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+                (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) || (cp >= 0xFE20 && cp <= 0xFE2F)) {
+              le = j;
+            } else {
+              break;
+            }
+          }
+          PageRun base_run = probe;
+          const term::Style ls_style = pseudo_overlay(st, ps, base_run.style);
+          if (ls == 0) {
+            PageRun letter = base_run;
+            letter.text = base_run.text.substr(0, le);
+            letter.style = ls_style;
+            const std::string rest_text = base_run.text.substr(le);
+            ln.runs[ri] = std::move(letter);
+            if (!rest_text.empty()) {
+              PageRun rest = base_run;
+              rest.text = rest_text;
+              ln.runs.insert(ln.runs.begin() + static_cast<std::ptrdiff_t>(ri + 1), std::move(rest));
+            }
+          } else {
+            PageRun prefix = base_run;
+            prefix.text = base_run.text.substr(0, ls);
+            PageRun letter = base_run;
+            letter.text = base_run.text.substr(ls, le - ls);
+            letter.style = ls_style;
+            PageRun rest = base_run;
+            rest.text = base_run.text.substr(le);
+            ln.runs[ri] = std::move(prefix);
+            size_t at = ri + 1;
+            ln.runs.insert(ln.runs.begin() + static_cast<std::ptrdiff_t>(at), std::move(letter));
+            if (!rest.text.empty()) {
+              ln.runs.insert(ln.runs.begin() + static_cast<std::ptrdiff_t>(at + 1), std::move(rest));
+            }
+          }
+          done = true;
+        }
+        if (done) break;
+      }
+    }
+  }
+
   // --------------------------------------------------------------- boxes
   int explicit_content_height(const ComputedStyle& st, int content_w) const {
     const int pad_t = std::max(0, st.padding_top);
@@ -2432,6 +2548,7 @@ class Engine {
         scope_x_off() + g.box_left + frame_left});
     std::vector<PageLine> raw = box_content(n, st, cw, depth, BlockContent::Normal);
     scopes_.pop_back();
+    apply_block_pseudos(n, st, raw);
     if (ncols > 1) trim_blank_edges(raw);
     std::vector<PageLine> flow_lines;
     if (ncols <= 1) {
@@ -2490,6 +2607,7 @@ class Engine {
         scope_x_off() + g.box_left + frame_left});
     std::vector<PageLine> raw_content = box_content(n, st, g.content_w, depth, kind);
     scopes_.pop_back();
+    if (kind == BlockContent::Normal) apply_block_pseudos(n, st, raw_content);
     std::vector<PageLine> lines = frame_box(st, std::move(raw_content), g.content_w, -1);
     flush();
     space_before(st.margin_before);
@@ -4496,7 +4614,9 @@ class Engine {
       const PageState::Value& v = state_.values[static_cast<size_t>(idx)];
       const term::Style rs = run_style(st);
       const bool focused = state_.focus == idx;
-      const std::string shown = v.text.empty() && !focused && !cc.placeholder.empty() ? cc.placeholder : v.text;
+      const bool showing_placeholder = v.text.empty() && !focused && !cc.placeholder.empty();
+      const std::string shown = showing_placeholder ? cc.placeholder : v.text;
+      const term::Style field_rs = showing_placeholder ? run_style(pseudo_style(*el, st, PseudoElement::Placeholder)) : rs;
       const size_t caret = std::min(v.caret, v.text.size());
       // HTML: cols/rows set the visible character box (defaults 20 x 2).
       const int cols = dim_attr(el, "cols", kFieldDefaultCells, 1, 200);
@@ -4557,7 +4677,7 @@ class Engine {
         } else {
           PageRun f;
           f.text = ftext.empty() ? std::string(static_cast<size_t>(inner), ' ') : ftext;
-          f.style = rs;
+          f.style = field_rs;
           f.control = idx;
           f.widget = true;
           f.field_text = true;
@@ -4748,19 +4868,24 @@ class Engine {
     const size_t caret = std::min(v.caret, v.text.size());
     std::string shown;
     size_t caret_cells = 0;
+    term::Style field_rs = rs;
     if (cc.kind == ControlInfo::Kind::Password) {
       shown = password_bullets(v.text);
       caret_cells = static_cast<size_t>(cells_of(password_bullets(std::string_view(v.text).substr(0, caret))));
     } else {
-      if (v.text.empty() && !focused && !cc.placeholder.empty()) shown = cc.placeholder;
-      else shown = v.text;
+      if (v.text.empty() && !focused && !cc.placeholder.empty()) {
+        shown = cc.placeholder;
+        field_rs = run_style(pseudo_style(*el, st, PseudoElement::Placeholder));
+      } else {
+        shown = v.text;
+      }
       caret_cells = static_cast<size_t>(prefix_cells(v.text, caret));
     }
     // The field is as wide as its size attribute says (default 20 cells),
     // and grows if its value does not fit.
     const int min_cells = cc.field_size;
     push_atom("[", rs, -1, idx, true, false);
-    emit_field_run(idx, shown, caret_cells, focused, rs, min_cells);
+    emit_field_run(idx, shown, caret_cells, focused, field_rs, min_cells);
     push_atom("]", rs, -1, idx, true, false);
   }
 
@@ -4800,6 +4925,7 @@ class Engine {
     scopes_.push_back(LayoutScope{bfc, scope_base_y() + static_cast<int>(out_->size()), scope_x_off() + marker_col + mw});
     std::vector<PageLine> sub = layout_subtree(li, st, cf, depth);
     scopes_.pop_back();
+    apply_block_pseudos(li, st, sub);
     trim_blank_edges(sub);
     const term::Style ms = run_style(marker_st);
     if (sub.empty()) {
@@ -6268,6 +6394,7 @@ class Engine {
       FloatLayer layer;
       layer.y = y;
       layer.x = x;
+      layer.z = st.z_index_auto ? 0 : st.z_index;
       layer.lines = std::move(sink);
       page_bfc_.layers.push_back(std::move(layer));
       return;
@@ -6288,6 +6415,7 @@ class Engine {
     FloatLayer layer;
     layer.y = y;
     layer.x = x;
+    layer.z = st.z_index_auto ? 0 : st.z_index;
     layer.lines = std::move(sink);
     sc.bfc->layers.push_back(std::move(layer));
   }

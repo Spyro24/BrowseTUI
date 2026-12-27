@@ -40,7 +40,7 @@ Missing or not honoured:
 
 - Column combinator (`||`) and shadow-piercing selectors.
 - `:host`, `:host()`, `:host-context()`, `::slotted()`, `::part()`, `:state()`, `:blank`, `:local-link`, `:target-within`, `:active-view-transition`, `:has-slotted`.
-- Pseudo-elements parsed but never rendered/styled: `::first-line`, `::first-letter`, `::placeholder`, `::selection`, `::backdrop`, `::file-selector-button` (only `::before`, `::after`, `::marker` are applied).
+- Pseudo-elements only partially rendered: `::first-line`, `::first-letter`, `::placeholder`, `::before`, `::after`, `::marker` are applied; `::selection`, `::backdrop`, `::file-selector-button` are parsed but not rendered.
 - `:nth-col()`, `:nth-last-col()`.
 - `@scope` proximity and `:scope` semantics beyond the root element.
 - Selector nesting inside `:is()`/`:where()` with relative selectors is limited to the supported subset.
@@ -76,7 +76,7 @@ Missing or not honoured:
 - `clip-path`: only `inset()` and legacy `rect()` hiding; missing `circle()`, `ellipse()`, `polygon()`, `path()`, `xywh()`, `shape()`, `url()`, margin-box keywords. `clip-rule` missing.
 - `outline`: drawn as a box; `outline-style` variants are not rendered differently and `outline-offset` has limited effect; `outline-color: auto`/invert not modelled.
 - `opacity`: boolean dim below 0.5 and invisible at 0; no per-cell alpha blending/compositing.
-- `z-index` is parsed and stored but never used to order painting: no stacking contexts, no paint-order layers, no `isolation` interaction.
+- `z-index` orders overlay layers (positioned/float boxes) within their BFC, but there are no full stacking contexts, nested-context paint order, or `isolation` interaction.
 - `object-fit`, `object-position` ignored for replaced elements.
 - `aspect-ratio` supported for basic boxes but not as a general replaced-element constraint.
 - `overflow: scroll`/`auto` behave like clipped boxes; no scrollable boxes, scrollbars, `overflow-clip-margin`, or overscroll behaviour.
