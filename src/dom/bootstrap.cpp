@@ -563,6 +563,70 @@ const char* bootstrap_js() {
   var ruleTypes = { style: 1, import: 3, media: 4, fontface: 5, page: 6, keyframes: 7,
     keyframe: 8, namespace: 10, supports: 12, counterstyle: 11, property: 12,
     layer: 0, container: 0, scope: 0 };
+  function sheetText(sheet) { return sheet.__owner ? sheet.__owner.textContent : sheet.__text; }
+  function writeSheet(sheet, text) {
+    if (sheet.__owner) sheet.__owner.textContent = text;
+    else sheet.__text = text;
+  }
+  function ruleText(rule) {
+    if (rule.type === 1) return rule.selectorText + ' {' + rule.style.cssText + '}';
+    if (rule.cssRules) return rule.__head + ' {' + rule.cssRules.map(function (r) { return ruleText(r); }).join('\n') + '}';
+    return rule.__head + (rule.__body ? ' {' + rule.__body + '}' : ';');
+  }
+  function persistRule(rule) {
+    var changed = rule;
+    while (changed.parentRule) {
+      var parent = changed.parentRule;
+      parent.__body = parent.cssRules.map(function (r) { return ruleText(r); }).join('\n');
+      changed = parent;
+    }
+    var sheet = changed.parentStyleSheet;
+    if (!sheet) return;
+    var source = sheetText(sheet), oldText = changed.__persistText || changed.__originalCssText;
+    var nextText = ruleText(changed), at = oldText ? source.indexOf(oldText) : -1, end = at >= 0 ? at + oldText.length : -1;
+    if (at < 0) {
+      var head = changed.__sourceHead || changed.__head;
+      at = source.indexOf(head);
+      var open = at < 0 ? -1 : source.indexOf('{', at), depth = 0, quote = '', esc = false;
+      if (open >= 0) for (var scan = open; scan < source.length; scan++) {
+        var ch = source.charAt(scan);
+        if (quote) { if (ch === quote && !esc) quote = ''; esc = ch === '\\' && !esc; continue; }
+        if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === '{') depth++;
+        else if (ch === '}' && --depth === 0) { end = scan + 1; break; }
+      }
+    }
+    if (at >= 0 && end > at) source = source.slice(0, at) + nextText + source.slice(end);
+    else source += (source ? '\n' : '') + nextText;
+    changed.__persistText = nextText;
+    writeSheet(sheet, source);
+  }
+  var ruleStyleProto = null;
+  function makeRuleStyle(rule, body) {
+    if (!ruleStyleProto) {
+      ruleStyleProto = Object.create(cssProto);
+      Object.defineProperty(ruleStyleProto, 'cssText', { enumerable: true, configurable: true,
+        get: function () { return this.__body; }, set: function (v) { this.__body = String(v); persistRule(this.__rule); } });
+      ruleStyleProto.getPropertyValue = function (name) { var target = String(name).toLowerCase(), value = ''; this.__body.split(';').forEach(function (part) { var ix = part.indexOf(':'); if (ix >= 0 && part.slice(0, ix).trim().toLowerCase() === target) value = part.slice(ix + 1).replace(/\s*!important\s*$/i, '').trim(); }); return value; };
+      ruleStyleProto.getPropertyPriority = function (name) { var target = String(name).toLowerCase(), priority = ''; this.__body.split(';').forEach(function (part) { var ix = part.indexOf(':'); if (ix >= 0 && part.slice(0, ix).trim().toLowerCase() === target && /!important\s*$/i.test(part)) priority = 'important'; }); return priority; };
+      ruleStyleProto.setProperty = function (name, value, priority) {
+        name = String(name).toLowerCase(); var keep = [];
+        this.__body.split(';').forEach(function (part) { var ix = part.indexOf(':'); if (ix < 0) return; if (part.slice(0, ix).trim().toLowerCase() !== name) keep.push(part.trim()); });
+        if (value !== null && value !== undefined && String(value) !== '') keep.push(name + ': ' + String(value) + (String(priority).toLowerCase() === 'important' ? ' !important' : ''));
+        this.__body = keep.join('; '); if (this.__body) this.__body += ';'; persistRule(this.__rule);
+      };
+      ruleStyleProto.removeProperty = function (name) { var old = this.getPropertyValue(name); this.setProperty(name, ''); return old; };
+      ruleStyleProto.item = function (i) { var a = this.__body.split(';'), names = []; for (var j = 0; j < a.length; j++) { var ix = a[j].indexOf(':'); if (ix >= 0) names.push(a[j].slice(0, ix).trim()); } return names[i] || ''; };
+      Object.defineProperty(ruleStyleProto, 'length', { get: function () { var n = 0; for (var i = 0; this.item(i); i++) n++; return n; } });
+      for (var ci = 0; ci < cssProps.length; ci++) (function (prop) { var cssName = camelToCss(prop); Object.defineProperty(ruleStyleProto, prop, { configurable: true, get: function () { return this.getPropertyValue(cssName); }, set: function (v) { this.setProperty(cssName, v); } }); })(cssProps[ci]);
+    }
+    var style = Object.create(ruleStyleProto);
+    style.__rule = rule;
+    style.__body = body || '';
+    /*
+    */
+    return style;
+  }
   function parseRuleList(text, parent, sheet) {
     var out = [], s = String(text || ''), i = 0;
     while (i < s.length) {
@@ -580,18 +644,27 @@ const char* bootstrap_js() {
       if (open < 0) break;
       var head = s.slice(start, open).trim(), body = close < 0 ? '' : s.slice(open + 1, close);
       var r = { parentRule: parent || null, parentStyleSheet: sheet, __head: head, __body: body };
+      Object.defineProperty(r, 'cssText', { configurable: true, enumerable: true, get: function () { return ruleText(this); }, set: function (v) {
+        var src = String(v), op = src.indexOf('{'), cl = src.lastIndexOf('}');
+        if (this.type === 1 && op >= 0 && cl > op) { this.__head = src.slice(0, op).trim(); this.__body = src.slice(op + 1, cl).trim(); this.style.__body = this.__body; }
+        else { this.__head = src.trim(); this.__body = cl > op ? src.slice(op + 1, cl) : ''; }
+        persistRule(this);
+      }});
       if (head.charAt(0) === '@') {
         var at = /^@([\w-]+)\s*(.*)$/.exec(head), key = at ? at[1].toLowerCase() : '';
-        r.type = ruleTypes[key] || 0; r.cssText = head + (close >= 0 ? ' {' + body + '}' : ';');
+        r.type = ruleTypes[key] || 0;
         if (key === 'media' || key === 'supports' || key === 'layer' || key === 'container' || key === 'scope') {
           r.conditionText = at[2]; r.media = at[2]; r.cssRules = parseRuleList(body, r, sheet);
-          r.insertRule = function (x, n) { n = n === undefined ? this.cssRules.length : n; this.cssRules.splice(n, 0, parseRuleList(x, this, sheet)[0]); return n; };
-          r.deleteRule = function (n) { this.cssRules.splice(n, 1); };
+          r.insertRule = function (x, n) { n = n === undefined ? this.cssRules.length : n; var added = parseRuleList(x, this, sheet)[0]; if (!added || n < 0 || n > this.cssRules.length) throw new Error('IndexSizeError'); this.cssRules.splice(n, 0, added); this.__body = this.cssRules.map(function (z) { return ruleText(z); }).join('\n'); persistRule(this); return n; };
+          r.deleteRule = function (n) { if (n < 0 || n >= this.cssRules.length) throw new Error('IndexSizeError'); this.cssRules.splice(n, 1); this.__body = this.cssRules.map(function (z) { return ruleText(z); }).join('\n'); persistRule(this); };
         }
       } else {
-        r.type = 1; r.selectorText = head; r.style = { cssText: body.trim() };
-        r.cssText = head + ' {' + body.trim() + '}';
+        r.type = 1;
+        r.__sourceHead = head;
+        Object.defineProperty(r, 'selectorText', { configurable: true, enumerable: true, get: function () { return this.__head; }, set: function (v) { this.__head = String(v); persistRule(this); } });
+        r.style = makeRuleStyle(r, body.trim());
       }
+      r.__originalCssText = ruleText(r);
       out.push(r);
     }
     out.item = function (n) { return this[n] || null; };

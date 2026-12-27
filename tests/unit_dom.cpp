@@ -70,6 +70,27 @@ std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const 
 
 int main() {
   {
+    auto sp = make_session("<!doctype html><html><head><style>.target { color: black; } @media (min-width: 700px) { .inside { color: black; } }</style></head><body><div class='target' id='live'></div><div class='inside' id='inside'></div><script>"
+        "var sh=document.styleSheets[0], r=sh.cssRules[0], s=r.style; s.backgroundColor='red'; s.setProperty('color','blue','important');"
+        "var a=String(s instanceof CSSStyleDeclaration)+':'+s.getPropertyPriority('color')+':'+s.length+':'+r.cssText;"
+        "s.removeProperty('color'); s.cssText='color: green;'; r.selectorText='.changed';"
+        "var m=sh.cssRules[1], child=m.cssRules[0]; child.style.color='blue'; m.insertRule('.added { color: red; }', 1); m.deleteRule(1);"
+        "var live=document.getElementById('live'); live.className='changed'; live.setAttribute('data-rule',a+'|'+r.cssText+'|'+sh.cssRules[1].cssText); live.setAttribute('data-computed',getComputedStyle(live).color);"
+        "</script></body></html>", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "live");
+    const std::string* v = el ? el->attr("data-rule") : nullptr;
+    CHECK(v && v->find("true:important:2:.target {background-color: red; color: blue !important;}") == 0);
+    CHECK(v && v->find(".changed {color: green;}") != std::string::npos);
+    CHECK(v && v->find("@media (min-width: 700px) {.inside {color: blue;}}") != std::string::npos);
+    CHECK(v && v->find(".added") == std::string::npos);
+    el = by_id(sp->document()->root.get(), "live");
+    const std::string* computed = el ? el->attr("data-computed") : nullptr;
+    CHECK(computed && *computed == "rgb(0,128,0)");
+    auto* inside = by_id(sp->document()->root.get(), "inside");
+    CHECK(inside != nullptr);
+    sp->set_viewport(100, 30);
+  }
+  {
     auto sp = make_session("<!doctype html><html><body><div id='sty'></div><script>"
         "var s=document.getElementById('sty').style; s.backgroundColor='red'; s.columnCount='2'; s.gridTemplateColumns='1fr 2fr';"
         "s.maskImage='url(x)'; s.outlineOffset='3px'; s.animationName='pulse'; s.transitionDuration='2s'; s.zIndex='7';"
