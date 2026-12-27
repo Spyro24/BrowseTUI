@@ -1079,7 +1079,7 @@ std::string Browser::tab_title(size_t idx) const {
 
 Browser::Browser(std::optional<std::string> start_url) {
   search_engines_ = {
-      {"DuckDuckGo", "https://duckduckgo.com/?q="},
+      {"DuckDuckGo", "https://html.duckduckgo.com/html/?q="},
       {"Google", "https://www.google.com/search?q="},
       {"Bing", "https://www.bing.com/search?q="},
       {"Startpage", "https://www.startpage.com/sp/search?query="},

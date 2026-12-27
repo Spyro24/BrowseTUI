@@ -279,7 +279,7 @@ check(s.g.text(0).count('×') == 2, 'T with no closed tab is a no-op')
 s.send('g', 0.2)
 s.send('terminal browser', 0.15)
 s.send('\r', 0.3)
-check('duckduckgo.com/?q=terminal+browser' in s.g.text(1), 'plain query searches with DuckDuckGo')
+check('html.duckduckgo.com/html/?q=terminal+browser' in s.g.text(1), 'plain query searches with DuckDuckGo')
 s.send('x', 0.3)                            # close tab 2 -> tab 1 active
 check(s.g.text(0).count('×') == 1 and is_example_tab(s.g.text(0)), 'x closes the active tab')
 s.send('T', 0.25)                           # reopen closed tab (search tab) after current
