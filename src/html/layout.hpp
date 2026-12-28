@@ -12,6 +12,17 @@
 
 namespace btui::html {
 
+// A text-shadow resolved to terminal cell offsets and a paint colour.
+struct TextShadowPaint {
+  int dx = 0;
+  int dy = 0;
+  int blur_x = 0;
+  int blur_y = 0;
+  term::Color color{-1};
+  double alpha = 1.0;
+  bool operator==(const TextShadowPaint&) const = default;
+};
+
 // One styled run of a laid-out page line.
 struct PageRun {
   std::string text;         // UTF-8, no newlines
@@ -22,6 +33,7 @@ struct PageRun {
   bool field_text = false;  // the editable text part of a text control
   bool caret = false;       // the one-cell caret inside a focused text control
   bool leader = false;      // content leader pattern, expanded to the line edge
+  std::vector<TextShadowPaint> text_shadows;  // shadows painted behind this run's glyphs
 };
 
 struct PageLine {

@@ -23,6 +23,7 @@
 #include "html/page.hpp"
 #include "html/parser.hpp"
 #include "html/style.hpp"
+#include "html/style_internal.hpp"
 #include "html/text.hpp"
 #include "html/tokenizer.hpp"
 #include "image/art.hpp"
@@ -8471,6 +8472,229 @@ void test_css_clip_path_basic_shapes() {
   }
 }
 
+void test_css_box_and_text_shadows() {
+  // Parsing, serialization, invalid values and CSS-wide keywords.
+  {
+    const PageContent pc = parse_page("<!doctype html><div>x</div>", "text/html");
+    const Node* el = find_first(pc.doc.root.get(), "div");
+    CHECK(el != nullptr);
+    auto styled = [&](const std::string& css) {
+      ComputedStyle st = root_style();
+      StyleSheet sheet;
+      sheet.add_css(css);
+      if (el != nullptr) sheet.apply(*el, st);
+      return st;
+    };
+    const ComputedStyle sh = styled(
+        "div { color: #0000ff; box-shadow: 1px 2px 3px 4px red, inset 5px 6px #00ff00;"
+        " text-shadow: 8px 16px 0, -8px -16px 4px rgba(255,0,0,0.5); }");
+    CHECK(sh.box_shadows.size() == 2);
+    if (sh.box_shadows.size() == 2) {
+      CHECK(!sh.box_shadows[0].inset);
+      CHECK(sh.box_shadows[0].x == 1.0 && sh.box_shadows[0].y == 2.0);
+      CHECK(sh.box_shadows[0].blur == 3.0 && sh.box_shadows[0].spread == 4.0);
+      CHECK(!sh.box_shadows[0].transparent && sh.box_shadows[0].alpha == 1.0);
+      CHECK(sh.box_shadows[0].color.v == xterm_rgb(255, 0, 0));
+      CHECK(sh.box_shadows[1].inset);
+      CHECK(sh.box_shadows[1].x == 5.0 && sh.box_shadows[1].y == 6.0);
+      CHECK(sh.box_shadows[1].blur == 0.0 && sh.box_shadows[1].spread == 0.0);
+      CHECK(sh.box_shadows[1].color.v == xterm_rgb(0, 255, 0));
+    }
+    CHECK(sh.text_shadows.size() == 2);
+    if (sh.text_shadows.size() == 2) {
+      CHECK(sh.text_shadows[0].current_color);
+      CHECK(sh.text_shadows[0].x == 8.0 && sh.text_shadows[0].y == 16.0);
+      CHECK(sh.text_shadows[0].blur == 0.0 && sh.text_shadows[0].spread == 0.0);
+      CHECK(sh.text_shadows[0].current_color && !sh.text_shadows[0].transparent);
+      CHECK(sh.text_shadows[1].x == -8.0 && sh.text_shadows[1].y == -16.0);
+      CHECK(sh.text_shadows[1].blur == 4.0);
+      CHECK(sh.text_shadows[1].alpha == 0.5);
+      CHECK(!sh.text_shadows[1].current_color);
+    }
+    EXPECT_STR(shadow_list_string(sh.box_shadows, false, btui::term::Color{-1}),
+               "1px 2px 3px 4px rgb(255,0,0), inset 5px 6px rgb(0,255,0)");
+    EXPECT_STR(shadow_list_string(sh.text_shadows, true, btui::term::Color{-1}),
+               "8px 16px currentcolor, -8px -16px 4px rgba(255,0,0,0.5)");
+    EXPECT_STR(shadow_list_string({}, false, btui::term::Color{-1}), "none");
+
+    // Default colour is currentColor; none clears; 3 lengths omit spread.
+    const ComputedStyle def = styled("div { color: #ff0000; box-shadow: 1px 2px 3px; text-shadow: 2px 3px; }");
+    CHECK(def.box_shadows.size() == 1 && def.box_shadows[0].current_color && !def.box_shadows[0].transparent);
+    CHECK(def.box_shadows[0].blur == 3.0 && def.box_shadows[0].spread == 0.0);
+    CHECK(def.text_shadows.size() == 1 && def.text_shadows[0].current_color && !def.text_shadows[0].transparent);
+    const ComputedStyle cleared = styled(
+        "div { box-shadow: 1px 1px red; text-shadow: 1px 1px red; box-shadow: none; text-shadow: none; }");
+    CHECK(cleared.box_shadows.empty() && cleared.text_shadows.empty());
+
+    // Malformed declarations preserve the previous value.
+    const ComputedStyle bad1 = styled("div { box-shadow: 1px 1px red; box-shadow: inset 1px 1px }");
+    CHECK(bad1.box_shadows.size() == 1);
+    const ComputedStyle bad2 = styled("div { text-shadow: 1px 1px red; text-shadow: inset 1px 1px blue; }");
+    CHECK(bad2.text_shadows.size() == 1 && !bad2.text_shadows[0].inset);
+    const ComputedStyle bad3 = styled("div { text-shadow: 1px 1px red; text-shadow: 1px 1px 2px 3px blue; }");
+    CHECK(bad3.text_shadows.size() == 1 && bad3.text_shadows[0].blur == 0.0);
+    const ComputedStyle bad4 = styled("div { box-shadow: 1px 1px red; box-shadow: 1px 1px -2px blue; }");
+    CHECK(bad4.box_shadows.size() == 1);
+    const ComputedStyle bad5 = styled("div { box-shadow: 1px 1px red; box-shadow: 10% 1px blue; }");
+    CHECK(bad5.box_shadows.size() == 1);
+    const ComputedStyle wide = styled("div { box-shadow: 1px 2px 3px 4px red; box-shadow: 1px 2px 3px 4px 5px blue; }");
+    CHECK(wide.box_shadows.size() == 1 && wide.box_shadows[0].spread == 4.0);
+    const ComputedStyle trans = styled("div { box-shadow: 1px 1px transparent; text-shadow: 1px 1px rgba(0,0,0,0); }");
+    CHECK(trans.box_shadows.size() == 1 && trans.box_shadows[0].transparent);
+    CHECK(trans.text_shadows.size() == 1 && trans.text_shadows[0].transparent);
+
+    // CSS-wide keywords and copy_all/copy_property support.
+    const ComputedStyle kw = styled("div { box-shadow: 1px 1px red; text-shadow: 2px 2px blue; box-shadow: initial; text-shadow: revert; }");
+    CHECK(kw.box_shadows.empty() && kw.text_shadows.empty());
+    const ComputedStyle cp = styled("div { box-shadow: 1px 1px red; text-shadow: 2px 2px blue; color: red; }");
+    ComputedStyle dst = root_style();
+    detail::copy_property(dst, cp, "box-shadow");
+    detail::copy_property(dst, cp, "text-shadow");
+    dst.own_bg = true;
+    dst.bg = btui::term::Color{-1};
+    ComputedStyle dst_all = root_style();
+    dst_all.own_bg = true;
+    dst_all.bg = btui::term::Color{-1};
+    detail::apply_all(dst_all, 2, cp, nullptr);
+    CHECK(dst.box_shadows.size() == 1 && dst.text_shadows.size() == 1);
+    CHECK(dst_all.box_shadows.empty() && dst_all.text_shadows.empty());
+  }
+  auto bg_at = [](const RenderedPage& rp, int row, int col) -> int {
+    if (row < 0 || row >= static_cast<int>(rp.lines.size()) || col < 0) return -999;
+    int c = 0;
+    for (const PageRun& r : rp.lines[static_cast<size_t>(row)].runs) {
+      size_t i = 0;
+      while (i < r.text.size()) {
+        const char32_t cp = btui::term::next_cp(r.text, i);
+        const int w = std::max(1, btui::term::char_width(cp));
+        if (col >= c && col < c + w) return r.style.bg.v;
+        c += w;
+      }
+    }
+    return -1;
+  };
+  auto find_cell = [](const RenderedPage& rp, const std::string& needle) -> std::pair<int, int> {
+    for (size_t li = 0; li < rp.lines.size(); ++li) {
+      int col = 0;
+      for (const PageRun& r : rp.lines[li].runs) {
+        const size_t pos = r.text.find(needle);
+        if (pos != std::string::npos) {
+          size_t i = 0;
+          int extra = 0;
+          while (i < pos) {
+            const char32_t cp = btui::term::next_cp(r.text, i);
+            extra += std::max(1, btui::term::char_width(cp));
+          }
+          return {static_cast<int>(li), col + extra};
+        }
+        size_t i = 0;
+        while (i < r.text.size()) {
+          const char32_t cp = btui::term::next_cp(r.text, i);
+          col += std::max(1, btui::term::char_width(cp));
+        }
+      }
+    }
+    return {-1, -1};
+  };
+
+  const int RED = xterm_rgb(255, 0, 0);
+  const int BLUE = xterm_rgb(0, 0, 255);
+  {
+    // Text shadow offset (8px = 1 col, 16px = 1 row) and glyph preservation.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        R"HTML(<!doctype html><body style="margin:0"><div style="color:#ff0000; text-shadow:8px 16px #0000ff">Z</div></body>)HTML", ps, 20);
+    const auto pos = find_cell(rp, "Z");
+    CHECK(pos.first >= 0);
+    if (pos.first >= 0) {
+      CHECK(bg_at(rp, pos.first + 1, pos.second + 1) == BLUE);
+      CHECK(bg_at(rp, pos.first, pos.second) != BLUE);
+      const PageRun* z = find_run(rp, "Z");
+      CHECK(z && z->style.fg.v == RED);
+    }
+  }
+  {
+    // Blurred text shadow produces a softer adjacent cell; multiple shadows
+    // paint with the first listed on top.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        R"HTML(<!doctype html><body style="margin:0"><div style="color:#ffffff; text-shadow:0 0 8px #0000ff">B</div>"
+        "<div style="color:#ffffff; text-shadow:8px 0 #ff0000, 8px 0 #0000ff">M</div></body>)HTML", ps, 20);
+    const auto bpos = find_cell(rp, "B");
+    CHECK(bpos.first >= 0);
+    if (bpos.first >= 0) {
+      const int center = bg_at(rp, bpos.first, bpos.second);
+      const int edge = bg_at(rp, bpos.first, bpos.second + 1);
+      CHECK(center == BLUE);
+      CHECK(edge != -1 && edge != BLUE && edge != -999);
+    }
+    const auto mpos = find_cell(rp, "M");
+    CHECK(mpos.first >= 0);
+    if (mpos.first >= 0) CHECK(bg_at(rp, mpos.first, mpos.second + 1) == RED);
+  }
+  {
+    // Box shadow offset outside the box, without obscuring box content or bg.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        R"HTML(<!doctype html><body style="margin:0"><div style="display:inline-block; background:#00ff00; box-shadow:8px 16px #0000ff">X</div></body>)HTML", ps, 20);
+    const auto pos = find_cell(rp, "X");
+    CHECK(pos.first >= 0);
+    if (pos.first >= 0) {
+      CHECK(bg_at(rp, pos.first + 1, pos.second + 1) == BLUE);
+      CHECK(bg_at(rp, pos.first, pos.second) == xterm_rgb(0, 255, 0));
+    }
+  }
+  {
+    // Spread expands the outer shadow; blur softens its falloff.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        R"HTML(<!doctype html><body style="margin:0"><div style="display:inline-block; box-shadow:0 0 0 16px #0000ff">S</div>"
+        "<div style="display:inline-block; box-shadow:0 0 16px #0000ff">R</div></body>)HTML", ps, 20);
+    const auto spos = find_cell(rp, "S");
+    CHECK(spos.first >= 0);
+    if (spos.first >= 0) {
+      CHECK(bg_at(rp, spos.first + 1, spos.second) == BLUE);
+      CHECK(bg_at(rp, spos.first, spos.second + 1) == BLUE);
+      CHECK(bg_at(rp, spos.first, spos.second) != BLUE);
+    }
+    const auto rpos = find_cell(rp, "R");
+    CHECK(rpos.first >= 0);
+    if (rpos.first >= 0) {
+      const int edge = bg_at(rp, rpos.first + 1, rpos.second);
+      CHECK(edge != -1 && edge != BLUE);
+    }
+  }
+  {
+    // Inset shadow tints the inside of the box behind glyphs; the first of
+    // multiple outer shadows is on top.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        R"HTML(<!doctype html><body style="margin:0">"
+        "<div style="box-shadow:inset 16px 0 0 0 #0000ff">AB<br>CD</div>"
+        "<div style="display:inline-block; box-shadow:8px 0 #ff0000, 8px 0 #0000ff">Q</div></body>)HTML", ps, 20);
+    const auto apos = find_cell(rp, "AB");
+    CHECK(apos.first >= 0);
+    if (apos.first >= 0) {
+      CHECK(bg_at(rp, apos.first, apos.second) == BLUE);
+      CHECK(bg_at(rp, apos.first, apos.second + 4) != BLUE);
+      CHECK(find_run(rp, "AB") && find_run(rp, "CD"));
+    }
+    const auto qpos = find_cell(rp, "Q");
+    CHECK(qpos.first >= 0);
+    if (qpos.first >= 0) CHECK(bg_at(rp, qpos.first, qpos.second + 1) == RED);
+  }
+  {
+    // Shadows are not inherited by descendants.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        R"HTML(<!doctype html><body style="margin:0"><div style="box-shadow:8px 0 #ff0000; text-shadow:8px 0 #ff0000"><span>kid</span></div></body>)HTML", ps, 20);
+    const PageRun* kid = find_run(rp, "kid");
+    CHECK(kid && kid->text_shadows.empty());
+    const auto kpos = find_cell(rp, "kid");
+    CHECK(kpos.first >= 0 && bg_at(rp, kpos.first, kpos.second + 1) == -1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -8539,6 +8763,7 @@ int main() {
   test_css_animations_and_transitions();
   test_css_content_target_leader_string();
   test_css_clip_path_basic_shapes();
+  test_css_box_and_text_shadows();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

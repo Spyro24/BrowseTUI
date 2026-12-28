@@ -126,6 +126,8 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "vertical-align") dst.vertical_align = src.vertical_align;
   else if (n == "overflow-x") dst.overflow_x = src.overflow_x;
   else if (n == "overflow-y") dst.overflow_y = src.overflow_y;
+  else if (n == "box-shadow") dst.box_shadows = src.box_shadows;
+  else if (n == "text-shadow") dst.text_shadows = src.text_shadows;
   else if (n == "clip-path" || n == "clip") { dst.clip_path = src.clip_path; dst.clip_hidden = src.clip_hidden; }
   else if (n == "clip-rule") dst.clip_rule = src.clip_rule;
   else if (n == "mask" || n == "mask-image") {
@@ -512,7 +514,7 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "column-rule-style", "column-rule-color", "grid-template-columns", "grid-template-rows", "grid-template-areas",
       "grid-auto-flow", "grid-auto-columns", "grid-auto-rows", "grid-column-start", "grid-column-end",
       "grid-row-start", "grid-row-end", "transform", "content", "string-set", "quotes", "counter-reset", "counter-increment",
-      "counter-set", "filter", "animation-name", "animation-duration", "animation-timing-function",
+      "counter-set", "filter", "box-shadow", "text-shadow", "animation-name", "animation-duration", "animation-timing-function",
       "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode",
       "animation-play-state", "animation-timeline", "animation-range-start", "animation-range-end",
       "transition-property", "transition-duration", "transition-timing-function", "transition-delay",

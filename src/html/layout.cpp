@@ -225,7 +225,8 @@ void add_run_pl(PageLine& line, const PageRun& run) {
   if (run.text.empty()) return;
   if (!line.runs.empty() && line.runs.back().style == run.style && line.runs.back().link == run.link &&
       line.runs.back().control == run.control && line.runs.back().widget == run.widget &&
-      line.runs.back().field_text == run.field_text && line.runs.back().caret == run.caret) {
+      line.runs.back().field_text == run.field_text && line.runs.back().caret == run.caret &&
+      line.runs.back().text_shadows == run.text_shadows) {
     line.runs.back().text += run.text;
     return;
   }
@@ -241,6 +242,7 @@ struct CellGlyph {
   bool widget = false;
   bool field_text = false;
   bool caret = false;
+  std::vector<TextShadowPaint> text_shadows;
 };
 
 void line_to_glyphs(const PageLine& line, std::vector<CellGlyph>& out) {
@@ -260,6 +262,7 @@ void line_to_glyphs(const PageLine& line, std::vector<CellGlyph>& out) {
       g.widget = r.widget;
       g.field_text = r.field_text;
       g.caret = r.caret;
+      g.text_shadows = r.text_shadows;
       out.push_back(std::move(g));
       col += cw;
     }
@@ -287,9 +290,40 @@ void glyphs_to_line(std::vector<CellGlyph> cells, PageLine& line) {
     r.widget = g.widget;
     r.field_text = g.field_text;
     r.caret = g.caret;
+    r.text_shadows = g.text_shadows;
     add_run_pl(line, r);
     col += std::max(1, cells_of(g.text));
   }
+}
+
+// Replaces the background colour of specific cells on a line, preserving all
+// glyphs and extending the line with empty cells when the changes reach past
+// its current end.
+void set_line_backgrounds(PageLine& line, const std::map<int, term::Color>& changes) {
+  if (changes.empty()) return;
+  std::vector<CellGlyph> glyphs;
+  line_to_glyphs(line, glyphs);
+  int end_col = 0;
+  for (const CellGlyph& g : glyphs) end_col = std::max(end_col, g.col + std::max(1, cells_of(g.text)));
+  for (const auto& kv : changes) end_col = std::max(end_col, kv.first + 1);
+  if (end_col > 20000) end_col = 20000;
+  std::vector<bool> covered(static_cast<size_t>(end_col), false);
+  for (CellGlyph& g : glyphs) {
+    const int gw = std::max(1, cells_of(g.text));
+    for (int c = g.col; c < g.col + gw && c < end_col; ++c) covered[static_cast<size_t>(c)] = true;
+    const auto it = changes.find(g.col);
+    if (it != changes.end()) g.style.bg = it->second;
+  }
+  for (int c = 0; c < end_col; ++c) {
+    if (covered[static_cast<size_t>(c)]) continue;
+    CellGlyph g;
+    g.col = c;
+    g.text = " ";
+    const auto it = changes.find(c);
+    if (it != changes.end()) g.style.bg = it->second;
+    glyphs.push_back(std::move(g));
+  }
+  glyphs_to_line(std::move(glyphs), line);
 }
 
 // Paints content over a base line at a horizontal cell offset, replacing any
@@ -862,12 +896,14 @@ struct InlineItem {
   bool widget = false;
   bool field = false;
   bool caret = false;
+  std::vector<TextShadowPaint> text_shadows;
 };
 
 struct PendingSpace {
   bool active = false;
   int width = 1;
   term::Style st;
+  std::vector<TextShadowPaint> text_shadows;
   int link = -1;
   int control = -1;
   bool widget = false;
@@ -1183,6 +1219,19 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
     add(static_cast<uint64_t>(f.kind));
     add_d(f.value);
   }
+  auto add_shadows = [&](const std::vector<Shadow>& shadows) {
+    add(shadows.size());
+    for (const Shadow& sh : shadows) {
+      add(sh.inset ? 1u : 0u);
+      add_d(sh.x); add_d(sh.y); add_d(sh.blur); add_d(sh.spread);
+      add(sh.current_color ? 1u : 0u);
+      add(sh.transparent ? 1u : 0u);
+      add_d(sh.alpha);
+      add_i(sh.color.v);
+    }
+  };
+  add_shadows(s.box_shadows);
+  add_shadows(s.text_shadows);
   add_i(s.paint_bg.v);
   add_i(s.paint_backdrop.v);
   add(s.visible ? 1u : 0u);
@@ -1225,6 +1274,7 @@ class Engine {
     if (doc_.root != nullptr) walk_node(doc_.root.get(), root_style(), 0);
     flush();
     composite_layers(top_, page_bfc_.layers);
+    apply_text_shadows(top_);
     page_.lines = std::move(top_);
     if (state_.values.size() > page_.controls.size()) state_.values.resize(page_.controls.size());
     while (state_.values.size() < page_.controls.size()) state_.values.emplace_back();
@@ -1546,7 +1596,8 @@ class Engine {
   }
 
   // ---------------------------------------------------- inline item helpers
-  void push_text(std::string text, const term::Style& st, int link, int control, bool widget, bool field) {
+  void push_text(std::string text, const term::Style& st, int link, int control, bool widget, bool field,
+                 std::vector<TextShadowPaint> shadows = {}) {
     if (text.empty()) return;
     if (link < 0 && control < 0) link = cur_link_;
     InlineItem it;
@@ -1557,10 +1608,12 @@ class Engine {
     it.control = control;
     it.widget = widget;
     it.field = field;
+    it.text_shadows = std::move(shadows);
     pend_.push_back(std::move(it));
   }
 
-  void push_atom(std::string text, const term::Style& st, int link, int control, bool widget, bool field, bool caret = false) {
+  void push_atom(std::string text, const term::Style& st, int link, int control, bool widget, bool field,
+                 bool caret = false, std::vector<TextShadowPaint> shadows = {}) {
     if (text.empty()) return;
     if (link < 0 && control < 0) link = cur_link_;
     InlineItem it;
@@ -1572,6 +1625,7 @@ class Engine {
     it.widget = widget;
     it.field = field;
     it.caret = caret;
+    it.text_shadows = std::move(shadows);
     pend_.push_back(std::move(it));
   }
 
@@ -1593,6 +1647,33 @@ class Engine {
     it.widget = widget;
     it.field = field;
     pend_.push_back(std::move(it));
+  }
+
+  std::vector<TextShadowPaint> resolve_text_shadows(const ComputedStyle& st) const {
+    std::vector<TextShadowPaint> out;
+    if (st.text_shadows.empty()) return out;
+    for (const Shadow& sh : st.text_shadows) {
+      if (sh.transparent || sh.alpha <= 0.0) continue;
+      term::Color raw = sh.current_color ? st.fg : sh.color;
+      if (sh.current_color && st.link && raw.v < 0) raw = term::Color{kLinkColor};
+      if (raw.v < 0) continue;
+      term::Color filtered = apply_color_filters(raw, st.eff_filters, term::Color{-1}, 1.0);
+      if (filtered.v < 0) continue;
+      double alpha = sh.alpha * st.eff_opacity;
+      for (const FilterFunction& f : st.eff_filters) {
+        if (f.kind == FilterKind::Opacity) alpha *= std::clamp(f.value, 0.0, 1.0);
+      }
+      if (alpha <= 0.0) continue;
+      TextShadowPaint p;
+      p.dx = static_cast<int>(std::lround(sh.x / 8.0));
+      p.dy = static_cast<int>(std::lround(sh.y / 16.0));
+      p.blur_x = static_cast<int>(std::lround(std::max(0.0, sh.blur) / 8.0));
+      p.blur_y = static_cast<int>(std::lround(std::max(0.0, sh.blur) / 16.0));
+      p.color = filtered;
+      p.alpha = std::clamp(alpha, 0.0, 1.0);
+      out.push_back(p);
+    }
+    return out;
   }
 
   // ------------------------------------------------------------ text nodes
@@ -1629,6 +1710,7 @@ class Engine {
       return;
     }
     const term::Style rs = run_style(st);
+    const std::vector<TextShadowPaint> shadows = resolve_text_shadows(st);
     std::string transformed;
     std::string_view src = raw;
     const TextTransform tt = st.transform;
@@ -1662,7 +1744,7 @@ class Engine {
       auto flush_seg = [&]() {
         if (!seg.empty()) {
           const std::string sp = spacing(seg);
-          push_atom(sp, rs, -1, -1, false, false);
+          push_atom(sp, rs, -1, -1, false, false, false, shadows);
         }
         seg.clear();
       };
@@ -1695,7 +1777,7 @@ class Engine {
       const char c = src[i];
       if (c == '\n' && st.pre_line) {
         if (!out.empty()) {
-          push_text(spacing(out), rs, -1, -1, false, false);
+          push_text(spacing(out), rs, -1, -1, false, false, shadows);
           out.clear();
         }
         push_break();
@@ -1705,7 +1787,7 @@ class Engine {
         out.push_back(c);
       }
     }
-    if (!out.empty()) push_text(spacing(out), rs, -1, -1, false, false);
+    if (!out.empty()) push_text(spacing(out), rs, -1, -1, false, false, shadows);
   }
 
   // --------------------------------------------------------------- wrapping
@@ -1719,7 +1801,7 @@ class Engine {
     if (!run.leader && !lb.runs.empty() && !lb.runs.back().leader && lb.runs.back().style == run.style &&
         lb.runs.back().link == run.link && lb.runs.back().control == run.control &&
         lb.runs.back().widget == run.widget && lb.runs.back().field_text == run.field_text &&
-        lb.runs.back().caret == run.caret) {
+        lb.runs.back().caret == run.caret && lb.runs.back().text_shadows == run.text_shadows) {
       lb.runs.back().text += run.text;
       lb.runs.back().field_text = lb.runs.back().field_text || run.field_text;
     } else {
@@ -2026,6 +2108,7 @@ class Engine {
             r.widget = it.widget;
             r.field_text = it.field;
             r.caret = it.caret;
+            r.text_shadows = it.text_shadows;
             append_run(lb, r);
             chunk.clear();
             cw = 0;
@@ -2043,6 +2126,7 @@ class Engine {
           r.widget = it.widget;
           r.field_text = it.field;
           r.caret = it.caret;
+          r.text_shadows = it.text_shadows;
           append_run(lb, r);
         }
       };
@@ -2062,6 +2146,7 @@ class Engine {
               sr.control = space.control;
               sr.widget = space.widget;
               sr.field_text = space.field;
+              sr.text_shadows = space.text_shadows;
               append_run(lb, sr);
             }
             space.active = false;
@@ -2082,6 +2167,7 @@ class Engine {
               r.widget = it.widget;
               r.field_text = it.field;
               r.caret = it.caret;
+              r.text_shadows = it.text_shadows;
               append_run(lb, r);
               chunk.clear();
               cw = 0;
@@ -2099,6 +2185,7 @@ class Engine {
             r.widget = it.widget;
             r.field_text = it.field;
             r.caret = it.caret;
+            r.text_shadows = it.text_shadows;
             append_run(lb, r);
           }
           return;
@@ -2115,6 +2202,7 @@ class Engine {
           sr.control = space.control;
           sr.widget = space.widget;
           sr.field_text = space.field;
+          sr.text_shadows = space.text_shadows;
           append_run(lb, sr);
         }
         space.active = false;
@@ -2130,6 +2218,7 @@ class Engine {
         r.widget = it.widget;
         r.field_text = it.field;
         r.caret = it.caret;
+        r.text_shadows = it.text_shadows;
         append_run(lb, r);
       };
 
@@ -2152,6 +2241,7 @@ class Engine {
                 space.control = it.control;
                 space.widget = it.widget;
                 space.field = it.field;
+                space.text_shadows = it.text_shadows;
               }
               ++i;
               continue;
@@ -2173,6 +2263,7 @@ class Engine {
           r.widget = it.widget;
           r.field_text = it.field;
           r.caret = it.caret;
+          r.text_shadows = it.text_shadows;
           r.leader = true;
           append_run(lb, r);
           continue;
@@ -2193,6 +2284,7 @@ class Engine {
             sr.style = space.st;
             sr.link = -1;
             sr.control = -1;
+            sr.text_shadows = space.text_shadows;
             append_run(lb, sr);
           }
         }
@@ -2209,6 +2301,7 @@ class Engine {
           r.widget = it.widget;
           r.field_text = it.field;
           r.caret = it.caret;
+          r.text_shadows = it.text_shadows;
           append_run(lb, r);
         }
       }
@@ -3374,6 +3467,245 @@ class Engine {
     return s;
   }
 
+  static term::Color blend_shadow_color(term::Color color, double alpha, term::Color backdrop) {
+    if (color.v < 0 || alpha <= 0.0) return term::Color{-1};
+    const term::Color bd = backdrop.v >= 0 ? backdrop : term::Color{0};
+    return apply_color_filters(color, {}, bd, std::clamp(alpha, 0.0, 1.0));
+  }
+
+  // Resolves one shadow's paint colour and effective alpha for the element,
+  // applying the element's filters and opacity just like foreground painting.
+  bool resolve_shadow_paint(const Shadow& sh, const ComputedStyle& st, term::Color& color, double& alpha) const {
+    if (sh.transparent || sh.alpha <= 0.0) return false;
+    term::Color raw = sh.current_color ? st.fg : sh.color;
+    if (sh.current_color && st.link && raw.v < 0) raw = term::Color{kLinkColor};
+    if (raw.v < 0) return false;
+    term::Color filtered = apply_color_filters(raw, st.eff_filters, term::Color{-1}, 1.0);
+    if (filtered.v < 0) return false;
+    double a = sh.alpha * st.eff_opacity;
+    for (const FilterFunction& f : st.eff_filters) {
+      if (f.kind == FilterKind::Opacity) a *= std::clamp(f.value, 0.0, 1.0);
+    }
+    if (a <= 0.0) return false;
+    color = filtered;
+    alpha = std::clamp(a, 0.0, 1.0);
+    return true;
+  }
+
+  // Paints text shadows behind laid-out glyphs by tinting cell backgrounds.
+  // Shadows are resolved per glyph, painted bottom-to-top (first listed on top),
+  // blurred with an alpha falloff, and blended over existing cell backgrounds.
+  void apply_text_shadows(std::vector<PageLine>& lines) const {
+    struct Source {
+      int row = 0;
+      int col = 0;
+      int width = 1;
+      std::vector<TextShadowPaint> shadows;
+    };
+    std::vector<Source> sources;
+    std::map<int, std::map<int, term::Color>> existing;
+    for (size_t y = 0; y < lines.size(); ++y) {
+      std::vector<CellGlyph> glyphs;
+      line_to_glyphs(lines[y], glyphs);
+      const int row = static_cast<int>(y);
+      for (const CellGlyph& g : glyphs) {
+        if (g.style.bg.v >= 0) existing[row][g.col] = g.style.bg;
+        if (g.text_shadows.empty()) continue;
+        if (g.text.empty() || g.text.find_first_not_of(' ') == std::string::npos) continue;
+        Source src;
+        src.row = row;
+        src.col = g.col;
+        src.width = std::max(1, cells_of(g.text));
+        src.shadows = g.text_shadows;
+        sources.push_back(std::move(src));
+      }
+    }
+    if (sources.empty()) return;
+    std::map<int, std::map<int, term::Color>> painted;
+    auto backdrop_at = [&](int r, int c) -> term::Color {
+      const auto pit = painted.find(r);
+      if (pit != painted.end()) {
+        const auto cit = pit->second.find(c);
+        if (cit != pit->second.end()) return cit->second;
+      }
+      const auto eit = existing.find(r);
+      if (eit != existing.end()) {
+        const auto cit = eit->second.find(c);
+        if (cit != eit->second.end()) return cit->second;
+      }
+      return term::Color{-1};
+    };
+    for (const Source& src : sources) {
+      for (auto it = src.shadows.rbegin(); it != src.shadows.rend(); ++it) {
+        const TextShadowPaint& sh = *it;
+        const int bx = std::clamp(sh.blur_x, 0, 32);
+        const int by = std::clamp(sh.blur_y, 0, 32);
+        const int ox_lo = -bx;
+        const int ox_hi = bx;
+        const int oy_lo = -by;
+        const int oy_hi = by;
+        for (int oy = oy_lo; oy <= oy_hi; ++oy) {
+          double fy = 1.0;
+          if (by > 0) {
+            fy = 1.0 - static_cast<double>(oy < 0 ? -oy : oy) / static_cast<double>(by + 1);
+            if (fy <= 0.0) continue;
+          } else if (oy != 0) {
+            continue;
+          }
+          for (int ox = ox_lo; ox <= ox_hi; ++ox) {
+            double fx = 1.0;
+            if (bx > 0) {
+              fx = 1.0 - static_cast<double>(ox < 0 ? -ox : ox) / static_cast<double>(bx + 1);
+              if (fx <= 0.0) continue;
+            } else if (ox != 0) {
+              continue;
+            }
+            const double alpha = sh.alpha * fx * fy;
+            if (alpha <= 0.02) continue;
+            const int ty = src.row + sh.dy + oy;
+            if (ty < 0 || ty >= static_cast<int>(kMaxLines)) continue;
+            for (int gw = 0; gw < src.width; ++gw) {
+              const int tx = src.col + gw + sh.dx + ox;
+              if (tx < 0 || tx >= 20000) continue;
+              const term::Color blended = blend_shadow_color(sh.color, alpha, backdrop_at(ty, tx));
+              if (blended.v < 0) continue;
+              painted[ty][tx] = blended;
+            }
+          }
+        }
+      }
+    }
+    for (const auto& row_kv : painted) {
+      const int row = row_kv.first;
+      if (row < 0 || row >= static_cast<int>(kMaxLines)) continue;
+      if (row >= static_cast<int>(lines.size())) lines.resize(static_cast<size_t>(row) + 1);
+      set_line_backgrounds(lines[static_cast<size_t>(row)], row_kv.second);
+    }
+  }
+
+  // Paints box shadows around and inside a framed box. Outer shadows skip the
+  // element's border box so content, background and borders stay untouched;
+  // inset shadows tint only the padding box interior, behind its glyphs.
+  void paint_box_shadows(const ComputedStyle& st, std::vector<PageLine>& out, int total_w, int box_h, bool bl,
+                         bool br, bool bt, bool bb) const {
+    if (!st.visible || st.box_shadows.empty() || total_w <= 0 || box_h <= 0) return;
+    std::map<int, std::map<int, term::Color>> existing;
+    for (size_t y = 0; y < out.size(); ++y) {
+      std::vector<CellGlyph> glyphs;
+      line_to_glyphs(out[y], glyphs);
+      const int row = static_cast<int>(y);
+      for (const CellGlyph& g : glyphs) {
+        if (g.style.bg.v >= 0) existing[row][g.col] = g.style.bg;
+      }
+    }
+    std::map<int, std::map<int, term::Color>> painted;
+    auto backdrop_at = [&](int r, int c) -> term::Color {
+      const auto pit = painted.find(r);
+      if (pit != painted.end()) {
+        const auto cit = pit->second.find(c);
+        if (cit != pit->second.end()) return cit->second;
+      }
+      const auto eit = existing.find(r);
+      if (eit != existing.end()) {
+        const auto cit = eit->second.find(c);
+        if (cit != eit->second.end()) return cit->second;
+      }
+      return term::Color{-1};
+    };
+    auto paint_cell = [&](int r, int c, term::Color color, double alpha) {
+      if (r < 0 || r >= static_cast<int>(kMaxLines) || c < 0 || c >= 20000) return;
+      if (alpha <= 0.02) return;
+      const term::Color blended = blend_shadow_color(color, alpha, backdrop_at(r, c));
+      if (blended.v < 0) return;
+      painted[r][c] = blended;
+    };
+    const int in_l = bl ? 1 : 0;
+    const int in_r = total_w - (br ? 1 : 0);
+    const int in_t = bt ? 1 : 0;
+    const int in_b = box_h - (bb ? 1 : 0);
+    for (auto it = st.box_shadows.rbegin(); it != st.box_shadows.rend(); ++it) {
+      const Shadow& sh = *it;
+      term::Color color;
+      double base_alpha = 1.0;
+      if (!resolve_shadow_paint(sh, st, color, base_alpha)) continue;
+      const int dx = static_cast<int>(std::lround(sh.x / 8.0));
+      const int dy = static_cast<int>(std::lround(sh.y / 16.0));
+      const int bx = std::clamp(static_cast<int>(std::lround(std::max(0.0, sh.blur) / 8.0)), 0, 32);
+      const int by = std::clamp(static_cast<int>(std::lround(std::max(0.0, sh.blur) / 16.0)), 0, 32);
+      const int sx = static_cast<int>(std::lround(sh.spread / 8.0));
+      const int sy = static_cast<int>(std::lround(sh.spread / 16.0));
+      if (!sh.inset) {
+        const int left = dx - sx;
+        const int right = total_w + sx + dx;
+        const int top = dy - sy;
+        const int bottom = box_h + sy + dy;
+        if (right <= left || bottom <= top) continue;
+        const int c_lo = std::max(0, left - bx);
+        const int c_hi = std::min(19999, right + bx);
+        const int r_lo = std::max(0, top - by);
+        const int r_hi = std::min(static_cast<int>(kMaxLines) - 1, bottom + by);
+        for (int r = r_lo; r <= r_hi; ++r) {
+          int out_y = 0;
+          if (r < top) out_y = top - r;
+          else if (r >= bottom) out_y = r - bottom + 1;
+          double fy = 1.0;
+          if (out_y > 0) {
+            if (by <= 0) continue;
+            fy = 1.0 - static_cast<double>(out_y) / static_cast<double>(by + 1);
+            if (fy <= 0.0) continue;
+          }
+          for (int c = c_lo; c <= c_hi; ++c) {
+            if (r < box_h && c < total_w) continue;
+            int out_x = 0;
+            if (c < left) out_x = left - c;
+            else if (c >= right) out_x = c - right + 1;
+            double fx = 1.0;
+            if (out_x > 0) {
+              if (bx <= 0) continue;
+              fx = 1.0 - static_cast<double>(out_x) / static_cast<double>(bx + 1);
+              if (fx <= 0.0) continue;
+            }
+            paint_cell(r, c, color, base_alpha * fx * fy);
+          }
+        }
+      } else {
+        if (in_r <= in_l || in_b <= in_t) continue;
+        const int hole_l = in_l + sx + dx;
+        const int hole_r = in_r - sx + dx;
+        const int hole_t = in_t + sy + dy;
+        const int hole_b = in_b - sy + dy;
+        const bool has_hole = hole_r > hole_l && hole_b > hole_t;
+        const int b = std::max(bx, by);
+        for (int r = in_t; r < in_b; ++r) {
+          for (int c = in_l; c < in_r; ++c) {
+            if (c < 0 || c >= 20000) continue;
+            double falloff = 1.0;
+            if (has_hole && c >= hole_l && c < hole_r && r >= hole_t && r < hole_b) {
+              if (b <= 0) continue;
+              const int dx_in = std::min(c - hole_l, hole_r - 1 - c);
+              const int dy_in = std::min(r - hole_t, hole_b - 1 - r);
+              const int din = std::min(dx_in, dy_in);
+              falloff = 1.0 - static_cast<double>(din + 1) / static_cast<double>(b + 1);
+              if (falloff <= 0.0) continue;
+            }
+            paint_cell(r, c, color, base_alpha * falloff);
+          }
+        }
+      }
+    }
+    if (painted.empty()) return;
+    const int need_rows = painted.rbegin()->first + 1;
+    if (need_rows > static_cast<int>(out.size())) {
+      const size_t capped = static_cast<size_t>(std::min(need_rows, static_cast<int>(kMaxLines)));
+      if (capped > out.size()) out.resize(capped);
+    }
+    for (const auto& row_kv : painted) {
+      const int row = row_kv.first;
+      if (row < 0 || row >= static_cast<int>(out.size())) continue;
+      set_line_backgrounds(out[static_cast<size_t>(row)], row_kv.second);
+    }
+  }
+
   // Wraps relative content lines in the element's padding, borders and
   // background, applying height, min/max and overflow clipping.
   std::vector<PageLine> frame_box(const ComputedStyle& st, std::vector<PageLine> content, int content_w,
@@ -3441,7 +3773,7 @@ class Engine {
     const bool clip_y = st.overflow_y != Overflow::Visible || st.overflow_x != Overflow::Visible;
     const bool simple_box = !bl && !br && !bt && !bb && pad_l == 0 && pad_r == 0 && pad_t == 0 && pad_b == 0 &&
                             !own_bg && !st.has_bg_image && !st.has_mask && target_h < 0 && !clip_y &&
-                            !st.outline.painted() &&
+                            !st.outline.painted() && (st.box_shadows.empty() || !st.visible) &&
                             (st.clip_path.kind == ClipPathKind::None || st.clip_path.kind == ClipPathKind::Path);
     if (simple_box) return content;
     if (st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible) {
@@ -3588,6 +3920,9 @@ class Engine {
         }
         out.push_back(std::move(over));
       }
+    }
+    if (st.visible && !st.box_shadows.empty()) {
+      paint_box_shadows(st, out, total_w, box_h, bl, br, bt, bb);
     }
     if (st.clip_path.kind != ClipPathKind::None && st.clip_path.kind != ClipPathKind::Path) {
       const ClipTester ct = make_clip_tester(st, total_w, box_h, content_w, content_rows);

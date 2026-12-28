@@ -90,6 +90,20 @@ struct BorderSide {
   bool painted() const { return visible() && (current_color || color.v >= 0); }
 };
 
+// One CSS box-shadow or text-shadow item. Lengths are stored in CSS pixels.
+struct Shadow {
+  bool inset = false;        // box-shadow only; always false for text-shadow
+  double x = 0.0;
+  double y = 0.0;
+  double blur = 0.0;
+  double spread = 0.0;       // box-shadow only
+  bool current_color = true;
+  bool transparent = false;
+  double alpha = 1.0;        // colour alpha, 0..1
+  term::Color color{-1};     // resolved palette colour
+  bool operator==(const Shadow&) const = default;
+};
+
 struct GridTrack {
   enum class Kind { Auto, MinContent, MaxContent, Fixed, Percent, Fraction, MinMax };
   Kind kind = Kind::Auto;
@@ -277,6 +291,8 @@ struct ComputedStyle {
   double eff_opacity = 1.0;   // own and ancestor opacities multiplied
   std::vector<FilterFunction> filters;      // own filter list
   std::vector<FilterFunction> eff_filters;  // own filters then ancestor filters
+  std::vector<Shadow> box_shadows;          // own box-shadow list
+  std::vector<Shadow> text_shadows;         // own text-shadow list
   term::Color paint_backdrop{-1};  // painted background behind this element
   term::Color paint_bg{-1};        // painted background of this element
 
@@ -609,6 +625,9 @@ term::Color apply_color_filters(term::Color color, const std::vector<FilterFunct
                                 term::Color backdrop, double opacity);
 // Canonical serialization of a filter function list (empty for none).
 std::string filter_functions_string(const std::vector<FilterFunction>& filters);
+// Serialization of a box-shadow/text-shadow list for computed style/CSSOM.
+std::string shadow_list_string(const std::vector<Shadow>& shadows, bool text_shadow,
+                               term::Color current_color = term::Color{-1});
 
 // ---------------------------------------------------------------- selectors
 

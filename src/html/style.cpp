@@ -202,6 +202,44 @@ std::string filter_functions_string(const std::vector<FilterFunction>& filters) 
   return out;
 }
 
+std::string shadow_list_string(const std::vector<Shadow>& shadows, bool text_shadow,
+                               term::Color current_color) {
+  if (shadows.empty()) return "none";
+  const auto& pal = xterm_palette();
+  std::string out;
+  for (const Shadow& s : shadows) {
+    if (!out.empty()) out += ", ";
+    if (!text_shadow && s.inset) out += "inset ";
+    char buf[160];
+    if (s.blur > 0.0 || (!text_shadow && s.spread != 0.0)) {
+      if (!text_shadow && s.spread != 0.0) {
+        std::snprintf(buf, sizeof(buf), "%gpx %gpx %gpx %gpx", s.x, s.y, s.blur, s.spread);
+      } else {
+        std::snprintf(buf, sizeof(buf), "%gpx %gpx %gpx", s.x, s.y, s.blur);
+      }
+    } else {
+      std::snprintf(buf, sizeof(buf), "%gpx %gpx", s.x, s.y);
+    }
+    out += buf;
+    term::Color c = s.color;
+    if (s.current_color && current_color.v >= 0) c = current_color;
+    if (s.transparent) {
+      out += " transparent";
+    } else if (c.v >= 0 && c.v < 256) {
+      const XtermRgb rgb = pal[static_cast<size_t>(c.v)];
+      if (s.alpha < 1.0) {
+        std::snprintf(buf, sizeof(buf), " rgba(%d,%d,%d,%g)", rgb.r, rgb.g, rgb.b, s.alpha);
+      } else {
+        std::snprintf(buf, sizeof(buf), " rgb(%d,%d,%d)", rgb.r, rgb.g, rgb.b);
+      }
+      out += buf;
+    } else if (s.current_color) {
+      out += " currentcolor";
+    }
+  }
+  return out;
+}
+
 
 namespace {
 

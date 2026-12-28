@@ -1,6 +1,7 @@
 #include "html/style_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -965,6 +966,77 @@ bool parse_clip_shape_function(std::string_view tok, const PropEnv& env, const C
     return true;
   }
   return false;
+}
+
+bool parse_shadow_list(std::string_view value, bool text_shadow, const PropEnv& env, const ComputedStyle& st,
+                       std::vector<Shadow>& out) {
+  out.clear();
+  const std::string_view v = trim_sv(value);
+  if (v.empty()) return false;
+  if (ieq(v, "none")) return true;
+  const double font_px = static_cast<double>(st.font_size_px > 0 ? st.font_size_px : 16);
+  const term::Color current = env.parent != nullptr ? env.parent->fg : st.fg;
+  for (const std::string_view raw_seg : split_top_level(v, ',')) {
+    const std::string_view seg = trim_sv(raw_seg);
+    if (seg.empty()) return false;
+    Shadow sh;
+    std::array<double, 4> lens{};
+    int nlen = 0;
+    bool have_color = false;
+    for (const std::string_view raw_tok : split_top_level_ws(seg)) {
+      const std::string_view tok = trim_sv(raw_tok);
+      if (tok.empty()) continue;
+      if (ieq(tok, "inset")) {
+        if (text_shadow || sh.inset) return false;
+        sh.inset = true;
+        continue;
+      }
+      // Try a length first. Percentages are not allowed in shadows.
+      if (tok.find('%') == std::string_view::npos && nlen < 4) {
+        const auto px = eval_length_px(tok, font_px, 0.0, env.viewport_w_px, env.viewport_h_px,
+                                       static_cast<double>(env.root_font_px), env.container_w_px,
+                                       env.container_h_px);
+        if (px) {
+          lens[static_cast<size_t>(nlen++)] = *px;
+          continue;
+        }
+      }
+      if (have_color) return false;
+      const bool is_current = ieq(tok, "currentcolor");
+      const auto c = resolve_color(tok, env, current);
+      if (!c) return false;
+      sh.current_color = is_current;
+      sh.color = *c;
+      double r = 0.0, g = 0.0, b = 0.0, a = 1.0;
+      bool have_alpha = false;
+      if (!is_current) {
+        have_alpha = parse_color_rgb(tok, r, g, b, a);
+        if (!have_alpha && tok.size() > 11 && ieq(tok.substr(0, 11), "light-dark(") && tok.back() == ')') {
+          const auto parts = split_top_level(tok.substr(11, tok.size() - 12), ',');
+          if (parts.size() == 2) {
+            const std::string_view pick = trim_sv(env.prefers_dark ? parts[1] : parts[0]);
+            have_alpha = parse_color_rgb(pick, r, g, b, a);
+          }
+        }
+      }
+      if (!have_alpha) a = 1.0;
+      if (a < 0.0) a = 0.0;
+      if (a > 1.0) a = 1.0;
+      sh.alpha = a;
+      sh.transparent = ieq(tok, "transparent") || (!is_current && c->v < 0) || a <= 0.0;
+      have_color = true;
+    }
+    const int max_len = text_shadow ? 3 : 4;
+    if (nlen < 2 || nlen > max_len) return false;
+    if (text_shadow && sh.inset) return false;
+    sh.x = lens[0];
+    sh.y = lens[1];
+    sh.blur = nlen >= 3 ? lens[2] : 0.0;
+    sh.spread = (!text_shadow && nlen >= 4) ? lens[3] : 0.0;
+    if (sh.blur < 0.0) return false;
+    out.push_back(sh);
+  }
+  return !out.empty();
 }
 
 }  // namespace
@@ -2207,6 +2279,19 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     }
     return true;
   }
+  if (n == "box-shadow" || n == "text-shadow") {
+    const bool is_text = n == "text-shadow";
+    if (lo == "none") {
+      if (is_text) st.text_shadows.clear();
+      else st.box_shadows.clear();
+      return true;
+    }
+    std::vector<Shadow> list;
+    if (!parse_shadow_list(v, is_text, env, st, list)) return false;
+    if (is_text) st.text_shadows = std::move(list);
+    else st.box_shadows = std::move(list);
+    return true;
+  }
   if (n == "clip-path") {
     if (ieq(v, "none")) {
       st.clip_path = ClipShape{};
@@ -2391,7 +2476,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   }
   // Recognised properties with no cell-grid effect (or a purely visual effect we ignore).
   static const std::set<std::string> kIgnored = {
-      "border-radius", "box-shadow", "text-shadow", "transition", "transition-property", "transition-duration",
+      "border-radius", "transition", "transition-property", "transition-duration",
       "transition-timing-function", "transition-delay", "animation", "animation-name", "animation-duration",
       "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction",
       "animation-fill-mode", "animation-play-state", "cursor", "user-select", "pointer-events", "resize",

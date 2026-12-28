@@ -553,6 +553,33 @@ int main() {
     const std::string* ev = e ? e->attr("data-s") : nullptr;
     CHECK(ev && *ev == "red|dotted|3px|2px|all");
   }
+  {
+    // getComputedStyle exposes box-shadow/text-shadow, accepts inline
+    // camelCase declarations, and rejects invalid shadow syntax.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "#d { color: #0000ff; box-shadow: 1px 2px 3px 4px red, inset 0 0 0 1px rgb(0,255,0); text-shadow: 8px 16px; }"
+        "#bad { box-shadow: 1px 1px red; box-shadow: 10% 1px blue; text-shadow: 8px 8px; text-shadow: 8px 8px 8px 8px red; }"
+        "</style></head><body><div id='d'>x</div><div id='bad'>y</div><div id='i'></div><script>"
+        "var d=getComputedStyle(document.getElementById('d'));"
+        "document.getElementById('d').setAttribute('data-d', d.boxShadow+'|'+d.getPropertyValue('box-shadow')+'|'+d.textShadow+'|'+d.getPropertyValue('text-shadow'));"
+        "var b=getComputedStyle(document.getElementById('bad'));"
+        "document.getElementById('bad').setAttribute('data-b', b.boxShadow+'|'+b.textShadow);"
+        "var s=document.getElementById('i').style;"
+        "s.boxShadow='2px 3px 4px red'; s.textShadow='8px 16px rgb(0,255,0)';"
+        "var c=getComputedStyle(document.getElementById('i'));"
+        "document.getElementById('i').setAttribute('data-i', s.getPropertyValue('box-shadow')+'|'+s.getPropertyValue('text-shadow')+'|'+c.boxShadow+'|'+c.textShadow);"
+        "</script></body></html>", "https://example.test/");
+    auto* d = by_id(sp->document()->root.get(), "d");
+    const std::string* dv = d ? d->attr("data-d") : nullptr;
+    CHECK(dv && *dv == "1px 2px 3px 4px rgb(255,0,0), inset 0px 0px 0px 1px rgb(0,255,0)|1px 2px 3px 4px rgb(255,0,0), inset 0px 0px 0px 1px rgb(0,255,0)|8px 16px rgb(0,0,255)|8px 16px rgb(0,0,255)");
+    auto* b = by_id(sp->document()->root.get(), "bad");
+    const std::string* bv = b ? b->attr("data-b") : nullptr;
+    CHECK(bv && *bv == "1px 1px rgb(255,0,0)|8px 8px currentcolor");
+    auto* i = by_id(sp->document()->root.get(), "i");
+    const std::string* iv = i ? i->attr("data-i") : nullptr;
+    CHECK(iv && *iv == "2px 3px 4px red|8px 16px rgb(0,255,0)|2px 3px 4px rgb(255,0,0)|8px 16px rgb(0,255,0)");
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

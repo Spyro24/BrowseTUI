@@ -1219,6 +1219,8 @@ struct ScriptSession::Impl {
         put("opacity", obuf);
       }
       put("filter", html::filter_functions_string(st.filters));
+      put("box-shadow", html::shadow_list_string(st.box_shadows, false, st.fg));
+      put("text-shadow", html::shadow_list_string(st.text_shadows, true, st.fg));
       put("text-align", st.align == html::TextAlign::Center ? "center" : st.align == html::TextAlign::Right ? "right" : st.align == html::TextAlign::Justify ? "justify" : "left");
       put("white-space", st.nowrap ? "nowrap" : st.pre_space ? "pre" : st.pre_line ? "pre-line" : "normal");
       put("overflow-x", "visible"); put("overflow-y", "visible");
