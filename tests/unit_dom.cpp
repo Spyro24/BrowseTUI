@@ -454,6 +454,18 @@ int main() {
     CHECK(v2 && *v2 == "1|none");
   }
   {
+    // getComputedStyle exposes content with URL and / alt serialization.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>#c::before { content: url('a.png') / 'alt'; }</style></head>"
+        "<body><div id='c'>x</div><script>"
+        "var e=document.getElementById('c'), p=getComputedStyle(e,'::before');"
+        "e.setAttribute('data-content', p.content+'|'+p.getPropertyValue('content')+'|'+getComputedStyle(e).content);"
+        "</script></body></html>", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "c");
+    const std::string* v = el ? el->attr("data-content") : nullptr;
+    CHECK(v && *v == "url(\"https://example.test/a.png\") / \"alt\"|url(\"https://example.test/a.png\") / \"alt\"|none");
+  }
+  {
     // getComputedStyle exposes list-style-type including custom @counter-style names and inheritance.
     auto sp = make_session(
         "<!doctype html><html><head><style>"

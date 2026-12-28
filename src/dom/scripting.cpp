@@ -1215,6 +1215,20 @@ struct ScriptSession::Impl {
         put("list-style-type", lt);
         put("list-style-image", st.has_list_image ? ("url(\"" + st.list_image_url + "\")") : "none");
       }
+      if (st.has_content) {
+        std::string c = st.content;
+        if (!st.content_alt.empty()) {
+          c += " / \"";
+          for (char ch : st.content_alt) {
+            if (ch == '"' || ch == '\\') c.push_back('\\');
+            c.push_back(ch);
+          }
+          c += "\"";
+        }
+        put("content", c);
+      } else {
+        put("content", "none");
+      }
       if (st.custom_props) for (const auto& kv : *st.custom_props) put(kv.first.c_str(), kv.second);
       result = obj; return true;
     }

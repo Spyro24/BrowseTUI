@@ -7481,6 +7481,175 @@ void test_css_animations_and_transitions() {
   }
 }
 
+void test_css_content_url_typed_attr_alt() {
+  const std::string png = base64_str(kPng4x2B64);
+  const auto layout_with = [&](const std::string& html_src, const std::string& base,
+                               const std::map<std::string, ImageResource>& images) {
+    PageState ps;
+    const PageContent pc = parse_page(html_src, "text/html; charset=utf-8");
+    return layout_document(pc.doc, ps, base, 40, &images, ImageCellPixels{1, 2});
+  };
+  auto art_count = [](const RenderedPage& rp) {
+    int n = 0;
+    for (const PageLine& l : rp.lines) {
+      for (const PageRun& r : l.runs) {
+        if (r.style.fg.v < 0 && r.style.bg.v < 0) continue;
+        size_t i = 0;
+        while (i < r.text.size()) {
+          const char32_t cp = btui::term::next_cp(r.text, i);
+          if (cp != ' ') ++n;
+        }
+      }
+    }
+    return n;
+  };
+  {
+    const std::map<std::string, ImageResource> none;
+    const RenderedPage rp = layout_with(
+        "<!doctype html><head><style>"
+        "p::before { content: '[' url(missing.png) attr(data-x) '] '; }"
+        "p::after { content: 'A' / 'ALT'; content: url(); }"
+        "</style></head><body><p data-x=hi>body</p></body>",
+        "http://example.com/dir/page.html", none);
+    CHECK(line_with(rp, "[hi] bodyA") >= 0);
+    CHECK(line_with(rp, "ALT") < 0);
+  }
+  {
+    const RenderedPage rp = layout_with(
+        "<!doctype html><head><style>"
+        "p::before { content: 'ok'; content: wat; content: url(); }"
+        "p::after { content: '!'; content: url(bad.png) url(); }"
+        "</style></head><body><p>x</p></body>",
+        "http://example.com/", {});
+    CHECK(line_with(rp, "okx!") >= 0);
+  }
+  {
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://example.com/dir/pic.png", make_resource(png));
+    const std::string html_src =
+        "<!doctype html><head><style>"
+        "p::before { content: url(  \"pic.png\"  ); }"
+        "p::after { content: url(  pic.png  ); }"
+        "</style></head><body><p>x</p></body>";
+    const RenderedPage rp = layout_with(html_src, "http://example.com/dir/page.html", images);
+    CHECK(art_count(rp) == 8);
+    CHECK(line_with(rp, "x") >= 0);
+  }
+  {
+    const std::string html_src =
+        "<!doctype html><head><style>p::before { content: url('data:image/gif;base64," +
+        std::string(kGifBasicB64) + "'); }</style></head><body><p>x</p></body>";
+    const RenderedPage rp = layout_with(html_src, "http://example.com/", {});
+    CHECK(art_count(rp) > 0);
+    CHECK(line_with(rp, "x") >= 0);
+  }
+  {
+    const RenderedPage missing = layout_with(
+        "<!doctype html><head><style>p::before { content: url(missing.png) / 'ALT '; }</style></head>"
+        "<body><p>x</p></body>",
+        "http://example.com/", {});
+    CHECK(line_with(missing, "ALT x") >= 0);
+    CHECK(art_count(missing) == 0);
+    const RenderedPage alt_only = layout_with(
+        "<!doctype html><head><style>p::before { content: / 'ALT '; }</style></head>"
+        "<body><p>x</p></body>",
+        "http://example.com/", {});
+    CHECK(line_with(alt_only, "x") >= 0);
+    CHECK(line_with(alt_only, "ALT") < 0);
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://example.com/pic.png", make_resource(png));
+    const RenderedPage avail = layout_with(
+        "<!doctype html><head><style>p::before { content: url(pic.png) / 'ALT '; }</style></head>"
+        "<body><p>x</p></body>",
+        "http://example.com/", images);
+    CHECK(art_count(avail) > 0);
+    CHECK(line_with(avail, "ALT") < 0);
+  }
+  {
+    const RenderedPage rp = layout_with(
+        "<!doctype html><head><style>"
+        "p::before { content: '[' attr(data-i type(<integer>), 'FB') '|' "
+        "attr(data-n type(<number>), 0) '|' attr(data-s type(<string>), 'fb') '|' "
+        "attr(data-m type(integer), 9) '|' attr(data-t type(<string>, 'inner')) '] '; }"
+        "</style></head><body><p DATA-I=' 42 ' data-n=' 1.50 ' data-s='' data-m='7'>body</p></body>",
+        "http://example.com/", {});
+    CHECK(line_with(rp, "[42|1.5||7|inner] body") >= 0);
+  }
+  {
+    const RenderedPage rp = layout_with(
+        "<!doctype html><head><style>"
+        "p::before { content: '[' attr(data-i type(<integer>), '0') '|' "
+        "attr(data-n type(<number>), '0') '|' attr(data-s type(<string>), 'fb') ']'; }"
+        "</style></head><body><p data-i='abc' data-n=''>x</p></body>",
+        "http://example.com/", {});
+    CHECK(line_with(rp, "[0|0|fb]x") >= 0);
+  }
+  {
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://example.com/dir/pic.png", make_resource(png));
+    const RenderedPage rp = layout_with(
+        "<!doctype html><head><style>"
+        "p::before { content: attr(data-icon type(<url>)); }"
+        "p::after { content: attr(missing type(<url>), 'pic.png'); }"
+        "</style></head><body><p data-icon='pic.png'>x</p></body>",
+        "http://example.com/dir/page.html", images);
+    CHECK(art_count(rp) == 8);
+    CHECK(line_with(rp, "x") >= 0);
+  }
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><head><style>p::before { content: url(a.png) / 'ALT'; content: bogus; }"
+        "</style></head><body><p>x</p></body>",
+        "text/html");
+    StyleSheet sheet;
+    collect_style_sheets(pc.doc, sheet);
+    const Node* p = find_any(pc.doc.root.get(), "p");
+    CHECK(p != nullptr);
+    if (p != nullptr) {
+      ComputedStyle parent = root_style();
+      parent.display = Display::Block;
+      MatchState state;
+      CascadeContext ctx;
+      ctx.parent = &parent;
+      ctx.state = &state;
+      ComputedStyle st = ua_style(*p, parent);
+      sheet.apply_cascade(*p, st, ctx);
+      ComputedStyle pst = st;
+      ctx.parent = &st;
+      sheet.apply_pseudo(*p, pst, PseudoElement::Before, ctx);
+      CHECK(pst.has_content);
+      CHECK(pst.content == "url(a.png)");
+      CHECK(pst.content_alt == "ALT");
+      StyleSheet init_sheet;
+      init_sheet.add_css("p::before { content: url(a.png) / 'ALT'; } p::before { content: initial; }");
+      ComputedStyle pist = st;
+      init_sheet.apply_pseudo(*p, pist, PseudoElement::Before, ctx);
+      CHECK(!pist.has_content);
+      CHECK(pist.content.empty());
+      CHECK(pist.content_alt.empty());
+    }
+  }
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><head><style>"
+        ".yes::before { content: url('a.png') 'x'; }"
+        ".no::before { content: url(b.png); }"
+        "p::after { content: url(c.png) / 'alt'; }"
+        "</style></head><body><p class=yes>x</p></body>",
+        "text/html");
+    StyleSheet sheet;
+    collect_style_sheets(pc.doc, sheet, MediaContext{}, "http://e/dir/page.html", nullptr);
+    const auto used = sheet.used_content_urls(pc.doc);
+    CHECK(std::find(used.begin(), used.end(), "http://e/dir/a.png") != used.end());
+    CHECK(std::find(used.begin(), used.end(), "http://e/dir/c.png") != used.end());
+    CHECK(std::find(used.begin(), used.end(), "http://e/dir/b.png") == used.end());
+    const std::string css = ".a::before { content: url('x.png') 'hi'; } p::after { content: url(y.png); }";
+    const auto all = collect_content_urls(css, "http://e/css/");
+    CHECK(std::find(all.begin(), all.end(), "http://e/css/x.png") != all.end());
+    CHECK(std::find(all.begin(), all.end(), "http://e/css/y.png") != all.end());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -7535,6 +7704,7 @@ int main() {
   test_css_layout_flex_grid();
   test_css_boxes_text_visual();
   test_css_pseudo_lists_forms();
+  test_css_content_url_typed_attr_alt();
   test_css_layout_extras();
   test_css_and_image_regressions();
   test_dom_layout_fixes();

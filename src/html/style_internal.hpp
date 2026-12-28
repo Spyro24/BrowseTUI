@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -139,6 +140,35 @@ bool parse_transition_behavior(std::string_view token, TransitionBehavior& out);
 bool is_valid_keyframe_name(std::string_view raw, std::string& out_name);
 bool parse_animation_timeline_token(std::string_view token, std::string& out);
 bool parse_animation_range_token(std::string_view token, std::string& out);
+
+// ------------------------------------------------------------ content/attr
+
+enum class ContentAttrKind : uint8_t { Plain, String, Url, Integer, Number };
+struct ContentAttrRef {
+  std::string name;
+  ContentAttrKind kind = ContentAttrKind::Plain;
+  bool has_fallback = false;
+  std::string fallback;
+};
+struct ContentToken {
+  enum class Kind : uint8_t { Text, Url, Attr, Counter, Counters, Quote };
+  Kind kind = Kind::Text;
+  std::string text;  // decoded string text, URL, or quote keyword
+  std::string arg;   // raw counter()/counters() argument
+  ContentAttrRef attr;
+};
+struct ContentDecl {
+  std::string main;
+  std::vector<ContentToken> tokens;
+  std::string alt;
+  bool has_alt = false;
+};
+// Parses the interior of attr(): <name> type(<type>, <fallback>?)?, <fallback>?
+bool parse_attr_ref(std::string_view spec, ContentAttrRef& out);
+// Parses a CSS content value list (strings, url(), attr(), counters, quotes).
+bool parse_content_tokens(std::string_view text, std::vector<ContentToken>& out);
+// Parses a content declaration including an optional top-level / <string> alt.
+bool parse_content_declaration(std::string_view text, ContentDecl& out);
 
 // ---------------------------------------------------------------- selectors
 

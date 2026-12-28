@@ -213,7 +213,7 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "grid-row-end") dst.grid_row_end = src.grid_row_end;
   else if (n == "grid-area-name") dst.grid_area_name = src.grid_area_name;
   else if (n == "transform" || n == "translate") { dst.translate_x = src.translate_x; dst.translate_y = src.translate_y; }
-  else if (n == "content") { dst.has_content = src.has_content; dst.content = src.content; }
+  else if (n == "content") { dst.has_content = src.has_content; dst.content = src.content; dst.content_alt = src.content_alt; }
   else if (n == "quotes") dst.quotes = src.quotes;
   else if (n == "counter-reset") dst.counter_reset = src.counter_reset;
   else if (n == "counter-increment") dst.counter_increment = src.counter_increment;

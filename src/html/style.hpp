@@ -322,6 +322,7 @@ struct ComputedStyle {
   bool own_bg = false;  // background declared on this element (box painting)
   bool has_content = false;
   std::string content;
+  std::string content_alt;
   std::vector<std::string> quotes;
   std::vector<CounterOp> counter_reset;
   std::vector<CounterOp> counter_increment;
@@ -781,6 +782,9 @@ class StyleSheet {
   // list-style-image URLs of rules whose selectors match at least one element
   // (including pseudo-element rules) in doc.
   std::vector<std::string> used_list_image_urls(const Document& doc) const;
+  // content url() URLs of rules whose selectors match at least one element
+  // (or its ::before/::after/::marker) in doc.
+  std::vector<std::string> used_content_urls(const Document& doc) const;
   // Apps indices of author rules whose selectors can match element to out as
   // (rule index, selector index) pairs with the best specificity for each
   // rule. Keeps the cascade proportional to matching rules, not all rules.
@@ -885,6 +889,8 @@ std::vector<std::string> collect_mask_urls(std::string_view css, std::string_vie
 std::vector<std::string> collect_background_urls(std::string_view css, std::string_view base_url);
 // Resolved absolute URLs referenced by list-style-image/list-style declarations.
 std::vector<std::string> collect_list_image_urls(std::string_view css, std::string_view base_url);
+// Resolved absolute URLs referenced by content url() tokens.
+std::vector<std::string> collect_content_urls(std::string_view css, std::string_view base_url);
 
 // Evaluates a media query list ("screen and (min-width: 600px), print").
 bool media_query_matches(std::string_view query, const MediaContext& media);

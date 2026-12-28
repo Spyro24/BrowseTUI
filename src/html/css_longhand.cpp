@@ -1813,10 +1813,14 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     if (lo == "none" || lo == "normal") {
       st.has_content = false;
       st.content.clear();
-    } else {
-      st.has_content = true;
-      st.content = std::string(v);
+      st.content_alt.clear();
+      return true;
     }
+    detail::ContentDecl decl;
+    if (!detail::parse_content_declaration(v, decl)) return false;
+    st.has_content = true;
+    st.content = std::move(decl.main);
+    st.content_alt = decl.has_alt ? std::move(decl.alt) : std::string();
     return true;
   }
   if (n == "quotes") {

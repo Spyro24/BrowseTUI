@@ -1452,6 +1452,253 @@ bool parse_animation_range_token(std::string_view token, std::string& out) {
   return false;
 }
 
+namespace {
+
+std::string decode_attr_fallback(std::string_view raw, bool& ok) {
+  raw = trim_sv(raw);
+  ok = true;
+  if (raw.empty()) return std::string();
+  if (raw.front() == '"' || raw.front() == '\'') {
+    std::string out;
+    if (!parse_css_symbol_token(raw, false, out)) {
+      ok = false;
+      return std::string();
+    }
+    return out;
+  }
+  return std::string(raw);
+}
+
+std::string_view split_first_top_comma(std::string_view s, std::string_view& rest, bool& has_comma) {
+  has_comma = false;
+  int depth = 0;
+  char q = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (q != 0) {
+      if (c == '\\') ++i;
+      else if (c == q) q = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') { q = c; continue; }
+    if (c == '(') ++depth;
+    else if (c == ')') { if (depth > 0) --depth; }
+    else if (c == ',' && depth == 0) {
+      has_comma = true;
+      rest = s.substr(i + 1);
+      return s.substr(0, i);
+    }
+  }
+  return s;
+}
+
+bool scan_balanced(std::string_view s, size_t open_paren, size_t& close_paren) {
+  int depth = 1;
+  char q = 0;
+  for (size_t j = open_paren + 1; j < s.size(); ++j) {
+    const char d = s[j];
+    if (q != 0) {
+      if (d == '\\') { ++j; continue; }
+      if (d == q) q = 0;
+      continue;
+    }
+    if (d == '"' || d == '\'') { q = d; continue; }
+    if (d == '(') ++depth;
+    else if (d == ')') {
+      --depth;
+      if (depth == 0) {
+        close_paren = j;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool parse_attr_ref(std::string_view spec, ContentAttrRef& out) {
+  out = ContentAttrRef{};
+  size_t i = 0;
+  const size_t n = spec.size();
+  while (i < n && is_ws(spec[i])) ++i;
+  if (!read_css_ident(spec, i, out.name) || out.name.empty()) return false;
+  while (i < n && is_ws(spec[i])) ++i;
+  if (i < n && spec[i] != ',') {
+    const size_t save = i;
+    std::string kw;
+    if (!read_css_ident(spec, i, kw) || !ieq(kw, "type") || i >= n || spec[i] != '(') {
+      i = save;
+    } else {
+      size_t close = 0;
+      if (!scan_balanced(spec, i, close)) return false;
+      const std::string_view inner = spec.substr(i + 1, close - i - 1);
+      std::string_view rest;
+      bool has_comma = false;
+      const std::string_view syn = split_first_top_comma(inner, rest, has_comma);
+      std::string norm;
+      for (char ch : trim_sv(syn)) {
+        if (!is_ws(ch)) norm.push_back(ascii_lower(ch));
+      }
+      if (norm.size() >= 2 && norm.front() == '<' && norm.back() == '>') norm = norm.substr(1, norm.size() - 2);
+      if (norm == "string") out.kind = ContentAttrKind::String;
+      else if (norm == "url") out.kind = ContentAttrKind::Url;
+      else if (norm == "integer") out.kind = ContentAttrKind::Integer;
+      else if (norm == "number") out.kind = ContentAttrKind::Number;
+      else return false;
+      if (has_comma) {
+        bool ok = false;
+        std::string fb = decode_attr_fallback(rest, ok);
+        if (!ok) return false;
+        out.has_fallback = true;
+        out.fallback = std::move(fb);
+      }
+      i = close + 1;
+      while (i < n && is_ws(spec[i])) ++i;
+    }
+  }
+  if (i < n) {
+    if (spec[i] != ',') return false;
+    ++i;
+    bool ok = false;
+    std::string fb = decode_attr_fallback(spec.substr(i), ok);
+    if (!ok) return false;
+    out.has_fallback = true;
+    out.fallback = std::move(fb);
+  }
+  return true;
+}
+
+bool parse_content_tokens(std::string_view text, std::vector<ContentToken>& out) {
+  out.clear();
+  size_t i = 0;
+  const size_t n = text.size();
+  while (true) {
+    while (i < n && is_ws(text[i])) ++i;
+    if (i >= n) break;
+    const char c = text[i];
+    if (c == '"' || c == '\'') {
+      const char q = c;
+      size_t j = i + 1;
+      bool closed = false;
+      while (j < n) {
+        const char d = text[j++];
+        if (d == '\\') {
+          if (j < n) ++j;
+          continue;
+        }
+        if (d == q) {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) return false;
+      std::string s;
+      if (!parse_css_symbol_token(text.substr(i, j - i), false, s)) return false;
+      ContentToken t;
+      t.kind = ContentToken::Kind::Text;
+      t.text = std::move(s);
+      out.push_back(std::move(t));
+      i = j;
+      continue;
+    }
+    if (c == '/') return false;
+    std::string ident;
+    if (!read_css_ident(text, i, ident)) return false;
+    const std::string lo = lower_str(ident);
+    if (i < n && text[i] == '(') {
+      size_t close = 0;
+      if (!scan_balanced(text, i, close)) return false;
+      const std::string_view inner = text.substr(i + 1, close - i - 1);
+      i = close + 1;
+      if (lo == "url") {
+        const std::string_view raw = trim_sv(inner);
+        if (raw.empty()) return false;
+        std::string url;
+        if (raw.front() == '"' || raw.front() == '\'') {
+          if (!parse_css_symbol_token(raw, false, url)) return false;
+        } else {
+          for (char ch : raw) {
+            if (is_ws(ch) || ch == '"' || ch == '\'' || ch == '(' || ch == ')' ||
+                static_cast<unsigned char>(ch) < 0x20)
+              return false;
+          }
+          url = std::string(raw);
+        }
+        if (url.empty()) return false;
+        ContentToken t;
+        t.kind = ContentToken::Kind::Url;
+        t.text = std::move(url);
+        out.push_back(std::move(t));
+      } else if (lo == "attr") {
+        ContentAttrRef ref;
+        if (!parse_attr_ref(inner, ref)) return false;
+        ContentToken t;
+        t.kind = ContentToken::Kind::Attr;
+        t.attr = std::move(ref);
+        out.push_back(std::move(t));
+      } else if (lo == "counter" || lo == "counters") {
+        const std::string_view arg = trim_sv(inner);
+        if (arg.empty()) return false;
+        ContentToken t;
+        t.kind = lo == "counter" ? ContentToken::Kind::Counter : ContentToken::Kind::Counters;
+        t.arg = std::string(arg);
+        out.push_back(std::move(t));
+      } else {
+        return false;
+      }
+      continue;
+    }
+    if (lo == "open-quote" || lo == "close-quote" || lo == "no-open-quote" || lo == "no-close-quote") {
+      ContentToken t;
+      t.kind = ContentToken::Kind::Quote;
+      t.text = lo;
+      out.push_back(std::move(t));
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool parse_content_declaration(std::string_view text, ContentDecl& out) {
+  out = ContentDecl{};
+  text = trim_sv(text);
+  if (text.empty()) return false;
+  size_t slash = std::string_view::npos;
+  int depth = 0;
+  char q = 0;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (q != 0) {
+      if (c == '\\') ++i;
+      else if (c == q) q = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') { q = c; continue; }
+    if (c == '(') ++depth;
+    else if (c == ')') { if (depth > 0) --depth; }
+    else if (c == '/' && depth == 0) {
+      if (slash != std::string_view::npos) return false;
+      slash = i;
+    }
+  }
+  std::string_view main = text;
+  if (slash != std::string_view::npos) {
+    main = trim_sv(text.substr(0, slash));
+    const std::string_view alt_raw = trim_sv(text.substr(slash + 1));
+    if (alt_raw.empty()) return false;
+    std::string decoded;
+    if (!parse_css_symbol_token(alt_raw, false, decoded)) return false;
+    out.alt = std::move(decoded);
+    out.has_alt = true;
+  }
+  out.main = std::string(main);
+  if (main.empty()) return out.has_alt;
+  if (!parse_content_tokens(main, out.tokens)) return false;
+  return !out.tokens.empty();
+}
+
 bool property_value_accepts_syntax(std::string_view syntax, std::string_view value) {
   syntax = trim_sv(syntax);
   if (syntax == "*") return true;

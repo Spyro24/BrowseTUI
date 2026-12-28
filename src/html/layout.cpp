@@ -5,6 +5,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <iterator>
@@ -816,6 +817,7 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(s.own_bg ? 1u : 0u);
   add(s.has_content ? 1u : 0u);
   for (char c : s.content) add(static_cast<unsigned char>(c));
+  for (char c : s.content_alt) add(static_cast<unsigned char>(c));
   add(s.quotes.size());
   for (const auto& q : s.quotes) {
     add(q.size());
@@ -2021,136 +2023,270 @@ class Engine {
     return format_counter_name(style_name, value, sheet_.counter_styles());
   }
 
-  std::string resolve_content(const Node& el, const ComputedStyle& gst) {
-    const std::string& c = gst.content;
-    std::string out;
+  std::string quote_mark_for(const ComputedStyle& gst, bool open) const {
+    if (gst.quotes.size() == 1 && gst.quotes[0].empty()) return std::string();
+    if (gst.quotes.size() < 2) return open ? "\"" : "\"";
+    const size_t pairs = gst.quotes.size() / 2;
+    size_t idx = open ? static_cast<size_t>(quote_depth_)
+                      : (quote_depth_ > 0 ? static_cast<size_t>(quote_depth_ - 1) : 0);
+    if (idx >= pairs) idx = pairs - 1;
+    return gst.quotes[idx * 2 + (open ? 0 : 1)];
+  }
+
+  static bool parse_strict_integer(std::string_view raw_in, std::string& out) {
+    const std::string_view raw = detail::trim_sv(raw_in);
+    if (raw.empty()) return false;
     size_t i = 0;
-    auto quote_mark = [&](bool open) -> std::string {
-      if (gst.quotes.size() == 1 && gst.quotes[0].empty()) return std::string();
-      if (gst.quotes.size() < 2) return open ? "\"" : "\"";
-      const size_t pairs = gst.quotes.size() / 2;
-      size_t idx = open ? static_cast<size_t>(quote_depth_) : (quote_depth_ > 0 ? static_cast<size_t>(quote_depth_ - 1) : 0);
-      if (idx >= pairs) idx = pairs - 1;
-      return gst.quotes[idx * 2 + (open ? 0 : 1)];
-    };
-    while (i < c.size()) {
-      while (i < c.size() && is_space(c[i])) ++i;
-      if (i >= c.size()) break;
-      const char ch = c[i];
-      if (ch == '"' || ch == '\'') {
-        const char q = ch;
-        ++i;
-        std::string s;
-        while (i < c.size() && c[i] != q) {
-          if (c[i] == '\\' && i + 1 < c.size()) {
-            ++i;
-            const char e = c[i];
-            if (e == '\n' || e == '\f' || e == '\r') {
-              // Escaped newline: line continuation inside a CSS string.
-              ++i;
-              if (e == '\r' && i < c.size() && c[i] == '\n') ++i;
-              continue;
-            }
-            auto hexval = [](char h) -> int {
-              if (h >= '0' && h <= '9') return h - '0';
-              if (h >= 'a' && h <= 'f') return h - 'a' + 10;
-              if (h >= 'A' && h <= 'F') return h - 'A' + 10;
-              return -1;
-            };
-            if (hexval(e) >= 0) {
-              // CSS escape: up to six hex digits, one following whitespace
-              // consumed. \a0 is U+00A0, \a is a line feed.
-              char32_t cp = 0;
-              int digits = 0;
-              while (i < c.size() && digits < 6 && hexval(c[i]) >= 0) {
-                cp = cp * 16 + static_cast<char32_t>(hexval(c[i]));
-                ++i;
-                ++digits;
-              }
-              if (i < c.size() && (c[i] == ' ' || c[i] == '\t' || c[i] == '\n' || c[i] == '\r' || c[i] == '\f')) {
-                const char ws = c[i++];
-                if (ws == '\r' && i < c.size() && c[i] == '\n') ++i;
-              }
-              if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
-              term::append_utf8(s, cp);
-              continue;
-            }
-            term::append_utf8(s, static_cast<unsigned char>(e));
-            ++i;
-            continue;
-          }
-          s.push_back(c[i++]);
+    bool neg = false;
+    if (raw[i] == '+' || raw[i] == '-') {
+      neg = raw[i] == '-';
+      ++i;
+    }
+    if (i >= raw.size()) return false;
+    long long v = 0;
+    for (; i < raw.size(); ++i) {
+      if (!detail::is_digit(raw[i])) return false;
+      const int d = raw[i] - '0';
+      if (v > (LLONG_MAX - d) / 10) v = LLONG_MAX;
+      else v = v * 10 + d;
+    }
+    if (neg) out = std::to_string(v == LLONG_MAX ? LLONG_MIN : -v);
+    else out = std::to_string(v);
+    return true;
+  }
+
+  static bool format_typed_number(std::string_view raw_in, std::string& out) {
+    double d = 0.0;
+    if (!detail::parse_css_number(detail::trim_sv(raw_in), d)) return false;
+    if (d == 0.0) d = 0.0;
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.6g", d);
+    out = buf;
+    return true;
+  }
+
+  static bool parse_typed_url_value(std::string_view raw_in, std::string& out_url) {
+    std::string_view raw = detail::trim_sv(raw_in);
+    if (raw.empty()) return false;
+    std::string decoded;
+    if (raw.size() >= 5 && detail::ieq(raw.substr(0, 4), "url(") && raw.back() == ')') {
+      std::string_view inner = detail::trim_sv(raw.substr(4, raw.size() - 5));
+      if (inner.empty()) return false;
+      if (inner.front() == '"' || inner.front() == '\'') {
+        if (!detail::parse_css_symbol_token(inner, false, decoded)) return false;
+        inner = decoded;
+      } else {
+        for (char ch : inner) {
+          if (detail::is_ws(ch) || ch == '"' || ch == '\'' || ch == '(' || ch == ')' ||
+              static_cast<unsigned char>(ch) < 0x20)
+            return false;
         }
-        if (i < c.size()) ++i;
-        out += s;
-        continue;
       }
-      std::string ident;
-      if (!detail::read_css_ident(c, i, ident)) {
-        ++i;
-        continue;
-      }
-      const std::string lo = detail::lower_str(ident);
-      std::string_view arg;
-      bool has_arg = false;
-      if (i < c.size() && c[i] == '(') {
-        size_t j = i + 1;
-        int depth = 1;
-        char q = 0;
-        while (j < c.size() && depth > 0) {
-          const char d = c[j];
-          if (q != 0) {
-            if (d == '\\') ++j;
-            else if (d == q) q = 0;
-          } else if (d == '"' || d == '\'') {
-            q = d;
-          } else if (d == '(') {
-            ++depth;
-          } else if (d == ')') {
-            --depth;
-            if (depth == 0) break;
-          }
-          ++j;
-        }
-        arg = std::string_view(c).substr(i + 1, j > i + 1 ? j - i - 1 : 0);
-        i = j < c.size() ? j + 1 : c.size();
-        has_arg = true;
-      }
-      if (lo == "attr" && has_arg) {
-        const std::string_view an = detail::trim_sv(arg);
-        if (const std::string* v = el.attr(an)) out += *v;
-        else if (const std::string* v2 = el.attr(to_lower(an))) out += *v2;
-      } else if (lo == "counter" && has_arg) {
-        const auto parts = detail::split_top_level(arg, ',');
-        const std::string cname(parts.empty() ? std::string() : std::string(detail::trim_sv(parts[0])));
-        const std::string style_name = parts.size() > 1 ? std::string(detail::trim_sv(parts[1])) : "decimal";
-        const auto it = counters_.find(cname);
-        out += format_counter_argument(style_name, it != counters_.end() ? it->second : 0);
-      } else if (lo == "counters" && has_arg) {
-        const auto parts = detail::split_top_level(arg, ',');
-        const std::string cname(parts.empty() ? std::string() : std::string(detail::trim_sv(parts[0])));
-        const std::string style_name = parts.size() > 2 ? std::string(detail::trim_sv(parts[2])) : "decimal";
-        const auto it = counters_.find(cname);
-        out += format_counter_argument(style_name, it != counters_.end() ? it->second : 0);
-      } else if (lo == "open-quote") {
-        out += quote_mark(true);
-        ++quote_depth_;
-      } else if (lo == "close-quote") {
-        out += quote_mark(false);
-        if (quote_depth_ > 0) --quote_depth_;
-      } else if (lo == "no-open-quote") {
-        ++quote_depth_;
-      } else if (lo == "no-close-quote") {
-        if (quote_depth_ > 0) --quote_depth_;
+      raw = inner;
+    } else {
+      for (char ch : raw) {
+        if (detail::is_ws(ch) || ch == '"' || ch == '\'' || ch == '(' || ch == ')' ||
+            static_cast<unsigned char>(ch) < 0x20)
+          return false;
       }
     }
+    if (raw.empty()) return false;
+    static const net::Url kDummy = [] {
+      auto u = net::parse_url("http://example.invalid/");
+      return u ? *u : net::Url{};
+    }();
+    if (!kDummy.valid()) return false;
+    if (!net::parse_url(raw, &kDummy)) return false;
+    out_url = std::string(raw);
+    return true;
+  }
+
+  static const std::string* find_html_attr(const Node& el, std::string_view name) {
+    if (const std::string* v = el.attr(name)) return v;
+    const std::string lo = detail::lower_str(name);
+    if (const std::string* v = el.attr(lo)) return v;
+    for (const Attr& a : el.attrs) {
+      if (detail::ieq(a.name, name)) return &a.value;
+    }
+    return nullptr;
+  }
+
+  struct ContentPart {
+    bool image = false;
+    std::string text;
+    std::string url;
+  };
+
+  static bool resolve_attr_part(const Node& el, const detail::ContentAttrRef& ref, ContentPart& out) {
+    const std::string* val = find_html_attr(el, ref.name);
+    auto use_fallback = [&]() -> bool {
+      if (!ref.has_fallback) return false;
+      if (ref.kind == detail::ContentAttrKind::Url) {
+        std::string u;
+        if (!parse_typed_url_value(ref.fallback, u)) return false;
+        out.image = true;
+        out.url = std::move(u);
+        return true;
+      }
+      out.image = false;
+      out.text = ref.fallback;
+      return true;
+    };
+    if (val == nullptr) return use_fallback();
+    switch (ref.kind) {
+      case detail::ContentAttrKind::Plain:
+      case detail::ContentAttrKind::String:
+        out.image = false;
+        out.text = *val;
+        return true;
+      case detail::ContentAttrKind::Url: {
+        std::string u;
+        if (parse_typed_url_value(*val, u)) {
+          out.image = true;
+          out.url = std::move(u);
+          return true;
+        }
+        return use_fallback();
+      }
+      case detail::ContentAttrKind::Integer: {
+        std::string s;
+        if (parse_strict_integer(*val, s)) {
+          out.image = false;
+          out.text = std::move(s);
+          return true;
+        }
+        return use_fallback();
+      }
+      case detail::ContentAttrKind::Number: {
+        std::string s;
+        if (format_typed_number(*val, s)) {
+          out.image = false;
+          out.text = std::move(s);
+          return true;
+        }
+        return use_fallback();
+      }
+    }
+    return false;
+  }
+
+  std::vector<ContentPart> resolve_content_parts(const Node& el, const ComputedStyle& gst) {
+    std::vector<ContentPart> parts;
+    std::vector<detail::ContentToken> toks;
+    if (!detail::parse_content_tokens(gst.content, toks)) return parts;
+    for (const detail::ContentToken& t : toks) {
+      if (t.kind == detail::ContentToken::Kind::Text) {
+        ContentPart p;
+        p.text = t.text;
+        parts.push_back(std::move(p));
+      } else if (t.kind == detail::ContentToken::Kind::Url) {
+        ContentPart p;
+        p.image = true;
+        p.url = t.text;
+        parts.push_back(std::move(p));
+      } else if (t.kind == detail::ContentToken::Kind::Attr) {
+        ContentPart p;
+        if (resolve_attr_part(el, t.attr, p)) parts.push_back(std::move(p));
+      } else if (t.kind == detail::ContentToken::Kind::Counter ||
+                 t.kind == detail::ContentToken::Kind::Counters) {
+        const auto args = detail::split_top_level(t.arg, ',');
+        const std::string cname(args.empty() ? std::string() : std::string(detail::trim_sv(args[0])));
+        const size_t sty_idx = t.kind == detail::ContentToken::Kind::Counter ? 1 : 2;
+        const std::string style_name =
+            args.size() > sty_idx ? std::string(detail::trim_sv(args[sty_idx])) : "decimal";
+        const auto it = counters_.find(cname);
+        ContentPart p;
+        p.text = format_counter_argument(style_name, it != counters_.end() ? it->second : 0);
+        parts.push_back(std::move(p));
+      } else if (t.kind == detail::ContentToken::Kind::Quote) {
+        ContentPart p;
+        if (t.text == "open-quote") {
+          p.text = quote_mark_for(gst, true);
+          ++quote_depth_;
+        } else if (t.text == "close-quote") {
+          p.text = quote_mark_for(gst, false);
+          if (quote_depth_ > 0) --quote_depth_;
+        } else if (t.text == "no-open-quote") {
+          ++quote_depth_;
+        } else if (t.text == "no-close-quote") {
+          if (quote_depth_ > 0) --quote_depth_;
+        }
+        if (!p.text.empty()) parts.push_back(std::move(p));
+      }
+    }
+    return parts;
+  }
+
+  std::string resolve_content(const Node& el, const ComputedStyle& gst) {
+    std::string out;
+    for (const ContentPart& p : resolve_content_parts(el, gst)) {
+      if (!p.image) out += p.text;
+    }
     return out;
+  }
+
+  const image::Image* find_content_image(std::string_view url) const {
+    if (images_ == nullptr) return nullptr;
+    const std::string_view sv = detail::trim_sv(url);
+    if (sv.empty() || (sv.size() >= 5 && detail::ieq(sv.substr(0, 5), "data:"))) return nullptr;
+    std::string resolved;
+    if (const auto u = net::parse_url(sv, base_ok_ ? &base_obj_ : nullptr)) resolved = u->serialize();
+    if (resolved.empty()) return nullptr;
+    const auto it = images_->find(resolved);
+    if (it == images_->end() || it->second.image == nullptr || it->second.image->empty()) return nullptr;
+    return it->second.image.get();
+  }
+
+  bool render_content_image(const std::string& url, const ComputedStyle& st) {
+    const std::string_view sv = detail::trim_sv(url);
+    if (sv.empty()) return false;
+    if (sv.size() >= 5 && detail::ieq(sv.substr(0, 5), "data:")) {
+      if (sv.size() > 8u * 1024u * 1024u) return false;
+      image::Image img;
+      std::string err;
+      if (!image::decode_image_data_uri(sv, img, err) || img.empty()) return false;
+      render_image_art(img, st, 0, 0, true);
+      return true;
+    }
+    const image::Image* img = find_content_image(sv);
+    if (img == nullptr) return false;
+    render_image_art(*img, st, 0, 0, true);
+    return true;
   }
 
   void apply_counters(const ComputedStyle& st) {
     for (const CounterOp& op : st.counter_reset) counters_[op.name] = op.value;
     for (const CounterOp& op : st.counter_set) counters_[op.name] = op.value;
     for (const CounterOp& op : st.counter_increment) counters_[op.name] += op.value;
+  }
+
+  bool generated_content(const Node& el, const ComputedStyle& elst, PseudoElement pe, ComputedStyle& gst) {
+    if (!sheet_.has_pseudo_rules(pe)) return false;
+    const MatchedRules& matched = matched_rules(el, pe);
+    if (matched.empty() && !elst.has_content) return false;
+    if (matched.empty()) {
+      gst = elst;
+    } else {
+      gst = pseudo_style(el, elst, pe, &matched);
+      apply_counters(gst);
+    }
+    if (!gst.has_content || gst.display == Display::None || !gst.visible) return false;
+    const std::vector<ContentPart> parts = resolve_content_parts(el, gst);
+    bool any = false;
+    for (const ContentPart& p : parts) {
+      if (p.image) {
+        if (render_content_image(p.url, gst)) {
+          any = true;
+        } else if (!gst.content_alt.empty()) {
+          add_text(gst.content_alt, gst);
+          any = true;
+        }
+      } else if (!p.text.empty()) {
+        add_text(p.text, gst);
+        any = true;
+      }
+    }
+    return any;
   }
 
   bool generated_text(const Node& el, const ComputedStyle& elst, PseudoElement pe, std::string& text,
@@ -2372,9 +2508,8 @@ class Engine {
     cf.bg = st.paint_bg;
     cur_flow_ = cf;
     pend_.clear();
-    std::string gtext;
     ComputedStyle gst;
-    if (generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
+    generated_content(*n, st, PseudoElement::Before, gst);
     std::vector<std::pair<const Node*, ComputedStyle>> deferred_abs;
     for (const auto& ch : n->children) {
       const Node* child = ch.get();
@@ -2390,7 +2525,7 @@ class Engine {
       }
       walk_node(child, st, depth + 1);
     }
-    if (generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+    generated_content(*n, st, PseudoElement::After, gst);
     flush();
     if (!deferred_abs.empty()) {
       const int target_h = explicit_content_height(st, content_w);
@@ -2838,9 +2973,8 @@ class Engine {
     cf.bg = st.paint_bg;
     cur_flow_ = cf;
     pend_.clear();
-    std::string gtext;
     ComputedStyle gst;
-    if (gen_before && generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
+    if (gen_before) generated_content(*n, st, PseudoElement::Before, gst);
     std::vector<std::pair<const Node*, ComputedStyle>> deferred_abs;
     for (const Node* child : kids) {
       if (child != nullptr && child->type == NodeType::Element && child->ns == Namespace::Html &&
@@ -2855,7 +2989,7 @@ class Engine {
       }
       walk_node(child, st, depth + 1);
     }
-    if (gen_after && generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+    if (gen_after) generated_content(*n, st, PseudoElement::After, gst);
     flush();
     if (!deferred_abs.empty()) {
       const int target_h = explicit_content_height(st, content_w);
@@ -5705,11 +5839,10 @@ class Engine {
       if (child->ns == Namespace::Html && child->name == "li" && cs.display == Display::Inline) {
         // Inline list items (hlist navbars) flow together on one line and
         // have no list marker; their ::before/::after separators still apply.
-        std::string gtext;
         ComputedStyle gst;
-        if (generated_text(*child, cs, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
+        generated_content(*child, cs, PseudoElement::Before, gst);
         walk_children(child, cs, depth + 1);
-        if (generated_text(*child, cs, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+        generated_content(*child, cs, PseudoElement::After, gst);
         continue;
       }
       if (child->ns == Namespace::Html && (cs.display == Display::ListItem || child->name == "li")) {
@@ -5794,97 +5927,46 @@ class Engine {
   // Approximate width of generated ::before/::after content, used when
   // shrinking inline-block boxes (e.g. nowrap navbars with li separators).
   int estimate_pseudo_width(const Node* n, const ComputedStyle& st, PseudoElement pe, int depth) const {
+    (void)depth;
     if (n == nullptr || !sheet_.has_pseudo_rules(pe)) return 0;
     const MatchedRules& matched = matched_rules(*n, pe);
     if (matched.empty() && !st.has_content) return 0;
     ComputedStyle gst = pseudo_style(*n, st, pe, &matched);
     if (!gst.has_content || gst.display == Display::None || !gst.visible) return 0;
-    const std::string& c = gst.content;
+    std::vector<detail::ContentToken> toks;
+    if (!detail::parse_content_tokens(gst.content, toks)) return 0;
     std::string text;
-    size_t i = 0;
-    auto hexval = [](char h) -> int {
-      if (h >= '0' && h <= '9') return h - '0';
-      if (h >= 'a' && h <= 'f') return h - 'a' + 10;
-      if (h >= 'A' && h <= 'F') return h - 'A' + 10;
-      return -1;
-    };
-    while (i < c.size()) {
-      while (i < c.size() && is_space(c[i])) ++i;
-      if (i >= c.size()) break;
-      if (c[i] == '"' || c[i] == '\'') {
-        const char q = c[i++];
-        while (i < c.size() && c[i] != q) {
-          if (c[i] == '\\' && i + 1 < c.size()) {
-            ++i;
-            const char e = c[i];
-            if (e == '\n' || e == '\f' || e == '\r') {
-              ++i;
-              if (e == '\r' && i < c.size() && c[i] == '\n') ++i;
-              continue;
+    const int cell_w = std::max(1, cell_px_.w > 0 ? cell_px_.w : 8);
+    for (const detail::ContentToken& t : toks) {
+      if (t.kind == detail::ContentToken::Kind::Text) {
+        text += t.text;
+      } else if (t.kind == detail::ContentToken::Kind::Url) {
+        if (const image::Image* im = find_content_image(t.text)) {
+          const int cols = std::max(1, (im->width + cell_w - 1) / cell_w);
+          text.append(static_cast<size_t>(cols), 'x');
+        } else if (!gst.content_alt.empty()) {
+          text += gst.content_alt;
+        }
+      } else if (t.kind == detail::ContentToken::Kind::Attr) {
+        ContentPart p;
+        if (resolve_attr_part(*n, t.attr, p)) {
+          if (p.image) {
+            const image::Image* im = find_content_image(p.url);
+            if (im) {
+              const int cols = std::max(1, (im->width + cell_w - 1) / cell_w);
+              text.append(static_cast<size_t>(cols), 'x');
+            } else if (!gst.content_alt.empty()) {
+              text += gst.content_alt;
             }
-            if (hexval(e) >= 0) {
-              char32_t cp = 0;
-              int digits = 0;
-              while (i < c.size() && digits < 6 && hexval(c[i]) >= 0) {
-                cp = cp * 16 + static_cast<char32_t>(hexval(c[i]));
-                ++i;
-                ++digits;
-              }
-              if (i < c.size() && (c[i] == ' ' || c[i] == '\t' || c[i] == '\n' || c[i] == '\r' || c[i] == '\f')) {
-                const char ws = c[i++];
-                if (ws == '\r' && i < c.size() && c[i] == '\n') ++i;
-              }
-              if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
-              term::append_utf8(text, cp);
-              continue;
-            }
-            term::append_utf8(text, static_cast<unsigned char>(e));
-            ++i;
-            continue;
+          } else {
+            text += p.text;
           }
-          text.push_back(c[i++]);
         }
-        if (i < c.size()) ++i;
-        continue;
-      }
-      std::string ident;
-      if (!detail::read_css_ident(c, i, ident)) {
-        ++i;
-        continue;
-      }
-      if (i < c.size() && c[i] == '(') {
-        size_t j = i + 1;
-        int depth_paren = 1;
-        char q = 0;
-        while (j < c.size() && depth_paren > 0) {
-          const char d = c[j];
-          if (q != 0) {
-            if (d == '\\') ++j;
-            else if (d == q) q = 0;
-          } else if (d == '"' || d == '\'') {
-            q = d;
-          } else if (d == '(') {
-            ++depth_paren;
-          } else if (d == ')') {
-            --depth_paren;
-            if (depth_paren == 0) break;
-          }
-          ++j;
-        }
-        const std::string_view arg = std::string_view(c).substr(i + 1, j > i + 1 ? j - i - 1 : 0);
-        const std::string ilo = detail::lower_str(ident);
-        if (ilo == "attr") {
-          const std::string_view an = detail::trim_sv(arg);
-          if (const std::string* v = n->attr(an)) text += *v;
-        } else if (ilo == "counter" || ilo == "counters") {
-          text += "0";
-        }
-        i = j < c.size() ? j + 1 : c.size();
+      } else if (t.kind == detail::ContentToken::Kind::Counter ||
+                 t.kind == detail::ContentToken::Kind::Counters) {
+        text += "0";
       }
     }
-    (void)depth;
-    // Preserve a trailing space: generated content like "\a0 · " separates
-    // inline items, and that trailing space occupies a cell between them.
     const bool trail = !text.empty() && is_space(text.back());
     return cells_of(collapse_ws(text)) + (trail ? 1 : 0);
   }
@@ -7337,15 +7419,14 @@ class Engine {
 
     if (tag == "details") setup_details(n);
     if (tag == "summary" && summary_markers_.count(n) != 0) {
-      std::string gtext;
       ComputedStyle gst;
-      if (generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
+      generated_content(*n, st, PseudoElement::Before, gst);
       std::string marker = summary_markers_[n];
       ComputedStyle mst = pseudo_style(*n, st, PseudoElement::Marker);
       if (mst.has_content) marker = mst.display == Display::None ? std::string() : resolve_content(*n, mst);
       if (!marker.empty() && mst.visible && st.visible) push_atom(marker, run_style(mst), -1, -1, false, false);
       walk_children(n, st, depth + 1);
-      if (generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+      generated_content(*n, st, PseudoElement::After, gst);
       return;
     }
 
@@ -7411,11 +7492,10 @@ class Engine {
       if (link >= 0) {
         if (st.display == Display::Inline || st.display == Display::Contents) {
           const size_t mark = pend_.size();
-          std::string gtext;
           ComputedStyle gst;
-          if (generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
+          generated_content(*n, st, PseudoElement::Before, gst);
           walk_children(n, st, depth + 1);
-          if (generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+          generated_content(*n, st, PseudoElement::After, gst);
           for (size_t i = mark; i < pend_.size(); ++i) {
             if (pend_[i].link < 0 && pend_[i].control < 0) pend_[i].link = link;
           }
@@ -7459,11 +7539,10 @@ class Engine {
       if (st.visible && left_x > 0) {
         push_atom(std::string(static_cast<size_t>(left_x), ' '), box_space, -1, -1, false, false);
       }
-      std::string gtext;
       ComputedStyle gst;
-      if (generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
+      generated_content(*n, st, PseudoElement::Before, gst);
       walk_children(n, st, depth + 1);
-      if (generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+      generated_content(*n, st, PseudoElement::After, gst);
       if (st.visible && right_x > 0) {
         push_atom(std::string(static_cast<size_t>(right_x), ' '), box_space, -1, -1, false, false);
       }
@@ -7525,9 +7604,8 @@ class Engine {
   // <ruby>base<rt>annotation</rt></ruby>: annotations follow their base in
   // parentheses; <rp> fallback parentheses are hidden.
   void render_ruby(const Node* n, const ComputedStyle& st, int depth) {
-    std::string gtext;
     ComputedStyle gst;
-    if (generated_text(*n, st, PseudoElement::Before, gtext, gst)) add_text(gtext, gst);
+    generated_content(*n, st, PseudoElement::Before, gst);
     for (const auto& c : n->children) {
       if (!c || hidden_nodes_.count(c.get()) != 0) continue;
       if (c->is_html("rt") || c->is_html("rtc")) {
@@ -7544,7 +7622,7 @@ class Engine {
       if (c->is_html("rp")) continue;
       walk_node(c.get(), st, depth + 1);
     }
-    if (generated_text(*n, st, PseudoElement::After, gtext, gst)) add_text(gtext, gst);
+    generated_content(*n, st, PseudoElement::After, gst);
   }
 
   // <q>: inline quotation marks from the CSS quotes property (default
@@ -7564,21 +7642,16 @@ class Engine {
       return open ? kOpen[level & 1] : kClose[level & 1];
     };
     const term::Style rs = run_style(st);
-    std::string gtext;
     ComputedStyle gst;
-    const bool has_before = generated_text(*n, st, PseudoElement::Before, gtext, gst);
-    if (has_before) {
-      add_text(gtext, gst);
-    } else {
+    const bool has_before = generated_content(*n, st, PseudoElement::Before, gst);
+    if (!has_before) {
       const std::string open = pick(true, quote_depth_);
       if (!open.empty()) push_atom(open, rs, -1, -1, false, false);
       ++quote_depth_;
     }
     walk_children(n, st, depth + 1);
     if (!has_before) --quote_depth_;
-    if (generated_text(*n, st, PseudoElement::After, gtext, gst)) {
-      add_text(gtext, gst);
-    } else {
+    if (!generated_content(*n, st, PseudoElement::After, gst)) {
       const std::string close = pick(false, quote_depth_);
       if (!close.empty()) push_atom(close, rs, -1, -1, false, false);
     }
