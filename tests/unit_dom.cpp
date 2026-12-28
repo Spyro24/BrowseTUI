@@ -466,6 +466,58 @@ int main() {
     CHECK(v && *v == "url(\"https://example.test/a.png\") / \"alt\"|url(\"https://example.test/a.png\") / \"alt\"|none");
   }
   {
+    // Typed attr() resolves in cascade, inline style, computed style and pseudo-elements.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "#a { color: attr(data-c type(<color>)); background-color: attr(data-bg type(<color>)); "
+        "width: attr(data-w type(<length>)); opacity: attr(data-o type(<number>)); "
+        "transform: rotate(attr(data-a type(<angle>))); }"
+        "#r { color: #0000ff; background-color: #ff0000; width: 24px; opacity: 0.5; transform: rotate(90deg); }"
+        "#p { color: green; color: attr(missing type(<color>)); } #pr { color: green; }"
+        "#spec { color: red; } #spec.hi { color: attr(data-c type(<color>)); }"
+        "#inl { color: red; }"
+        "#pin::before { content: 'x'; color: attr(data-c type(<color>)); }"
+        "#prin::before { content: 'x'; color: #0000ff; }"
+        "</style></head><body>"
+        "<div id='a' data-c='#0000ff' data-bg='#ff0000' data-w='24px' data-o='0.5' data-a='90deg'></div>"
+        "<div id='r'></div><div id='p'></div><div id='pr'></div>"
+        "<div id='spec' class='hi' data-c='#0000ff'></div>"
+        "<div id='inl' data-c='#0000ff' style='color: attr(data-c type(<color>))'></div>"
+        "<div id='pin' data-c='#0000ff'></div><div id='prin'></div><div id='js' data-c='#0000ff'></div>"
+        "<script>"
+        "function c(id,pe){return getComputedStyle(document.getElementById(id),pe);}"
+        "var a=c('a'), r=c('r');"
+        "document.getElementById('a').setAttribute('data-a',"
+        "[a.color,a.backgroundColor,a.width,a.opacity,a.transform].join('|')+'||'+"
+        "[r.color,r.backgroundColor,r.width,r.opacity,r.transform].join('|'));"
+        "document.getElementById('p').setAttribute('data-p', String(c('p').color===c('pr').color));"
+        "document.getElementById('spec').setAttribute('data-spec', String(c('spec').color===r.color));"
+        "document.getElementById('inl').setAttribute('data-inl', String(c('inl').color===r.color));"
+        "document.getElementById('pin').setAttribute('data-pse',"
+        "String(c('pin','::before').color===c('prin','::before').color));"
+        "var j=document.getElementById('js'); j.style.color='attr(data-c type(<color>))';"
+        "j.setAttribute('data-js', String(c('js').color===r.color));"
+        "</script></body></html>", "https://example.test/");
+    auto* a = by_id(sp->document()->root.get(), "a");
+    const std::string* av = a ? a->attr("data-a") : nullptr;
+    CHECK(av && *av == "rgb(0,0,128)|rgb(128,0,0)|24px|0.5|rotate(90deg)||rgb(0,0,128)|rgb(128,0,0)|24px|0.5|rotate(90deg)");
+    auto* p = by_id(sp->document()->root.get(), "p");
+    const std::string* pv = p ? p->attr("data-p") : nullptr;
+    CHECK(pv && *pv == "true");
+    auto* spec = by_id(sp->document()->root.get(), "spec");
+    const std::string* sv = spec ? spec->attr("data-spec") : nullptr;
+    CHECK(sv && *sv == "true");
+    auto* inl = by_id(sp->document()->root.get(), "inl");
+    const std::string* iv = inl ? inl->attr("data-inl") : nullptr;
+    CHECK(iv && *iv == "true");
+    auto* pin = by_id(sp->document()->root.get(), "pin");
+    const std::string* psev = pin ? pin->attr("data-pse") : nullptr;
+    CHECK(psev && *psev == "true");
+    auto* js = by_id(sp->document()->root.get(), "js");
+    const std::string* jv = js ? js->attr("data-js") : nullptr;
+    CHECK(jv && *jv == "true");
+  }
+  {
     // getComputedStyle exposes list-style-type including custom @counter-style names and inheritance.
     auto sp = make_session(
         "<!doctype html><html><head><style>"

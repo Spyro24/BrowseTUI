@@ -1,11 +1,16 @@
 #include "html/style_internal.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "net/url.hpp"
 
 namespace btui::html::detail {
 
@@ -552,6 +557,570 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
   }
 }
 
+namespace {
+
+enum class AttrValueType : uint8_t {
+  String,
+  Url,
+  Color,
+  Length,
+  LengthPercentage,
+  Percentage,
+  Number,
+  Integer,
+  Angle,
+  Time,
+  Frequency,
+  Resolution,
+};
+
+struct ParsedAttrCall {
+  std::string name;
+  AttrValueType type = AttrValueType::String;
+  bool has_fallback = false;
+  std::string fallback;
+};
+
+bool starts_with_ieq(std::string_view s, std::string_view prefix) {
+  if (s.size() < prefix.size()) return false;
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    if (ascii_lower(s[i]) != ascii_lower(prefix[i])) return false;
+  }
+  return true;
+}
+
+bool looks_like_math_function(std::string_view t) {
+  return starts_with_ieq(t, "calc(") || starts_with_ieq(t, "min(") || starts_with_ieq(t, "max(") ||
+         starts_with_ieq(t, "clamp(") || starts_with_ieq(t, "abs(");
+}
+
+bool find_matching_paren(std::string_view s, size_t open_paren, size_t& close_paren) {
+  int depth = 1;
+  char quote = 0;
+  for (size_t i = open_paren + 1; i < s.size(); ++i) {
+    const char c = s[i];
+    if (quote != 0) {
+      if (c == '\\') {
+        if (i + 1 < s.size()) ++i;
+      } else if (c == quote) {
+        quote = 0;
+      }
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      quote = c;
+    } else if (c == '(') {
+      ++depth;
+    } else if (c == ')') {
+      --depth;
+      if (depth == 0) {
+        close_paren = i;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool find_top_level_comma(std::string_view s, size_t& pos) {
+  int paren = 0;
+  int bracket = 0;
+  int brace = 0;
+  char quote = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (quote != 0) {
+      if (c == '\\') {
+        if (i + 1 < s.size()) ++i;
+      } else if (c == quote) {
+        quote = 0;
+      }
+      continue;
+    }
+    if (c == '"' || c == '\'') quote = c;
+    else if (c == '(') ++paren;
+    else if (c == ')' && paren > 0) --paren;
+    else if (c == '[') ++bracket;
+    else if (c == ']' && bracket > 0) --bracket;
+    else if (c == '{') ++brace;
+    else if (c == '}' && brace > 0) --brace;
+    else if (c == ',' && paren == 0 && bracket == 0 && brace == 0) {
+      pos = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool normalize_attr_type(std::string_view raw, AttrValueType& out) {
+  std::string norm;
+  norm.reserve(raw.size());
+  for (char c : raw) {
+    if (!is_ws(c)) norm.push_back(ascii_lower(c));
+  }
+  if (norm.size() >= 2 && norm.front() == '<' && norm.back() == '>') {
+    norm = norm.substr(1, norm.size() - 2);
+  }
+  if (norm == "string") out = AttrValueType::String;
+  else if (norm == "url") out = AttrValueType::Url;
+  else if (norm == "color") out = AttrValueType::Color;
+  else if (norm == "length") out = AttrValueType::Length;
+  else if (norm == "length-percentage") out = AttrValueType::LengthPercentage;
+  else if (norm == "percentage") out = AttrValueType::Percentage;
+  else if (norm == "number") out = AttrValueType::Number;
+  else if (norm == "integer") out = AttrValueType::Integer;
+  else if (norm == "angle") out = AttrValueType::Angle;
+  else if (norm == "time") out = AttrValueType::Time;
+  else if (norm == "frequency") out = AttrValueType::Frequency;
+  else if (norm == "resolution") out = AttrValueType::Resolution;
+  else return false;
+  return true;
+}
+
+bool parse_attr_type_syntax(std::string_view raw, AttrValueType& out) {
+  const std::string_view t = trim_sv(raw);
+  if (t.empty()) return false;
+  const auto alts = split_top_level(t, '|');
+  if (alts.size() == 1) return normalize_attr_type(t, out);
+  bool have = false;
+  bool same = true;
+  bool has_length = false;
+  bool has_percentage = false;
+  bool has_number = false;
+  bool has_integer = false;
+  AttrValueType first = AttrValueType::String;
+  for (std::string_view alt : alts) {
+    AttrValueType at = AttrValueType::String;
+    if (!normalize_attr_type(trim_sv(alt), at)) return false;
+    if (!have) {
+      first = at;
+      have = true;
+    } else if (at != first) {
+      same = false;
+    }
+    if (at == AttrValueType::Length) has_length = true;
+    else if (at == AttrValueType::Percentage) has_percentage = true;
+    else if (at == AttrValueType::Number) has_number = true;
+    else if (at == AttrValueType::Integer) has_integer = true;
+  }
+  if (same) {
+    out = first;
+    return true;
+  }
+  if (alts.size() == 2 && has_length && has_percentage) {
+    out = AttrValueType::LengthPercentage;
+    return true;
+  }
+  if (alts.size() == 2 && has_number && has_integer) {
+    out = AttrValueType::Number;
+    return true;
+  }
+  return false;
+}
+
+bool parse_general_attr_call(std::string_view spec, ParsedAttrCall& out) {
+  out = ParsedAttrCall{};
+  const size_t n = spec.size();
+  size_t i = 0;
+  while (i < n && is_ws(spec[i])) ++i;
+  if (!read_css_ident(spec, i, out.name) || out.name.empty()) return false;
+  while (i < n && is_ws(spec[i])) ++i;
+  if (i < n) {
+    const size_t save = i;
+    std::string kw;
+    if (read_css_ident(spec, i, kw) && ieq(kw, "type") && i < n && spec[i] == '(') {
+      size_t close = 0;
+      if (!find_matching_paren(spec, i, close)) return false;
+      const std::string_view inner = spec.substr(i + 1, close - i - 1);
+      std::string_view syntax = inner;
+      size_t inner_comma = 0;
+      if (find_top_level_comma(inner, inner_comma)) {
+        syntax = inner.substr(0, inner_comma);
+        out.has_fallback = true;
+        out.fallback = std::string(trim_sv(inner.substr(inner_comma + 1)));
+      }
+      if (!parse_attr_type_syntax(syntax, out.type)) return false;
+      i = close + 1;
+      while (i < n && is_ws(spec[i])) ++i;
+    } else {
+      i = save;
+    }
+    if (i < n) {
+      if (spec[i] != ',') return false;
+      ++i;
+      out.has_fallback = true;
+      out.fallback = std::string(trim_sv(spec.substr(i)));
+      i = n;
+    }
+  }
+  return true;
+}
+
+const std::string* find_attr_for_value(const Node* el, std::string_view name) {
+  if (el == nullptr || el->type != NodeType::Element) return nullptr;
+  if (el->ns == Namespace::Html) {
+    for (const Attr& a : el->attrs) {
+      if (ieq(a.name, name)) return &a.value;
+    }
+    return nullptr;
+  }
+  return el->attr(name);
+}
+
+bool parse_strict_integer_value(std::string_view raw, std::string& out) {
+  const std::string_view t = trim_sv(raw);
+  if (t.empty()) return false;
+  size_t i = 0;
+  bool negative = false;
+  if (t[i] == '+' || t[i] == '-') {
+    negative = t[i] == '-';
+    ++i;
+  }
+  if (i >= t.size()) return false;
+  constexpr long long kMax = std::numeric_limits<long long>::max();
+  long long value = 0;
+  bool any = false;
+  for (; i < t.size(); ++i) {
+    if (!is_digit(t[i])) return false;
+    const int digit = t[i] - '0';
+    if (value > (kMax - digit) / 10) value = kMax;
+    else value = value * 10 + digit;
+    any = true;
+  }
+  if (!any) return false;
+  if (negative) out = std::to_string(value == kMax ? std::numeric_limits<long long>::min() : -value);
+  else out = std::to_string(value);
+  return true;
+}
+
+bool format_attr_number_value(std::string_view raw, std::string& out) {
+  double d = 0.0;
+  if (!parse_css_number(trim_sv(raw), d)) return false;
+  if (d == 0.0) d = 0.0;
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.12g", d);
+  out = buf;
+  return true;
+}
+
+bool split_number_unit(std::string_view raw, double& num, std::string& unit) {
+  const std::string_view t = trim_sv(raw);
+  if (t.empty()) return false;
+  size_t i = 0;
+  if (t[i] == '+' || t[i] == '-') ++i;
+  bool any_digit = false;
+  while (i < t.size() && is_digit(t[i])) {
+    any_digit = true;
+    ++i;
+  }
+  if (i < t.size() && t[i] == '.') {
+    ++i;
+    while (i < t.size() && is_digit(t[i])) {
+      any_digit = true;
+      ++i;
+    }
+  }
+  if (!any_digit) return false;
+  if (i < t.size() && (t[i] == 'e' || t[i] == 'E')) {
+    const size_t exp_pos = i;
+    ++i;
+    if (i < t.size() && (t[i] == '+' || t[i] == '-')) ++i;
+    bool any_exp = false;
+    while (i < t.size() && is_digit(t[i])) {
+      any_exp = true;
+      ++i;
+    }
+    if (!any_exp) i = exp_pos;
+  }
+  double parsed = 0.0;
+  if (!parse_css_number(t.substr(0, i), parsed)) return false;
+  num = parsed;
+  const std::string_view suffix = t.substr(i);
+  if (suffix.empty()) {
+    unit.clear();
+    return true;
+  }
+  for (char c : suffix) {
+    if (is_ws(c)) return false;
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (!((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z'))) return false;
+  }
+  unit = lower_str(suffix);
+  return true;
+}
+
+bool valid_attr_length(std::string_view raw, bool allow_percent) {
+  const std::string_view t = trim_sv(raw);
+  if (t.empty()) return false;
+  if (!allow_percent && t.find('%') != std::string_view::npos) return false;
+  return eval_length_px(t, 16.0, 100.0, 640, 384, 16.0, 640, 384).has_value();
+}
+
+bool valid_attr_angle(std::string_view raw) {
+  const std::string_view t = trim_sv(raw);
+  if (t.empty()) return false;
+  double num = 0.0;
+  std::string unit;
+  if (split_number_unit(t, num, unit)) {
+    if (unit.empty()) return num == 0.0;
+    return unit == "deg" || unit == "rad" || unit == "grad" || unit == "turn";
+  }
+  if (looks_like_math_function(t)) {
+    const std::string lo = lower_str(t);
+    return lo.find("deg") != std::string::npos || lo.find("rad") != std::string::npos ||
+           lo.find("grad") != std::string::npos || lo.find("turn") != std::string::npos;
+  }
+  return false;
+}
+
+bool valid_attr_frequency(std::string_view raw) {
+  const std::string_view t = trim_sv(raw);
+  double num = 0.0;
+  std::string unit;
+  if (split_number_unit(t, num, unit)) return unit == "hz" || unit == "khz";
+  if (looks_like_math_function(t)) {
+    const std::string lo = lower_str(t);
+    return lo.find("hz") != std::string::npos;
+  }
+  return false;
+}
+
+bool valid_attr_resolution(std::string_view raw) {
+  const std::string_view t = trim_sv(raw);
+  double num = 0.0;
+  std::string unit;
+  if (split_number_unit(t, num, unit)) {
+    return unit == "dpi" || unit == "dpcm" || unit == "dppx" || unit == "x";
+  }
+  if (looks_like_math_function(t)) {
+    const std::string lo = lower_str(t);
+    return lo.find("dpi") != std::string::npos || lo.find("dpcm") != std::string::npos ||
+           lo.find("dppx") != std::string::npos;
+  }
+  return false;
+}
+
+bool valid_attr_time(std::string_view raw) {
+  const std::string_view t = trim_sv(raw);
+  double seconds = 0.0;
+  if (parse_css_time_s(t, seconds)) return true;
+  if (looks_like_math_function(t)) {
+    const std::string lo = lower_str(t);
+    return lo.find("ms") != std::string::npos || lo.find('s') != std::string::npos;
+  }
+  return false;
+}
+
+std::string css_quote_string(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  out.push_back('"');
+  for (char ch : s) {
+    const unsigned char u = static_cast<unsigned char>(ch);
+    if (ch == '"' || ch == '\\') {
+      out.push_back('\\');
+      out.push_back(ch);
+    } else if (u == '\n') {
+      out += "\\a ";
+    } else if (u == '\r') {
+      out += "\\d ";
+    } else if (u == '\f') {
+      out += "\\c ";
+    } else if (u == 0) {
+      out += "\\0 ";
+    } else {
+      out.push_back(ch);
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+bool decode_attr_url_value(std::string_view raw, std::string& out_url) {
+  std::string_view raw_trim = trim_sv(raw);
+  if (raw_trim.empty()) return false;
+  std::string_view inner = raw_trim;
+  if (raw_trim.size() >= 5 && ieq(raw_trim.substr(0, 4), "url(") && raw_trim.back() == ')') {
+    inner = trim_sv(raw_trim.substr(4, raw_trim.size() - 5));
+    if (inner.empty()) return false;
+    if (inner.front() == '"' || inner.front() == '\'') {
+      std::string decoded;
+      if (!parse_css_symbol_token(inner, false, decoded)) return false;
+      out_url = std::move(decoded);
+    } else {
+      for (char ch : inner) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (is_ws(ch) || ch == '"' || ch == '\'' || ch == '(' || ch == ')' || u < 0x20) return false;
+      }
+      out_url = std::string(inner);
+    }
+  } else {
+    for (char ch : raw_trim) {
+      const unsigned char u = static_cast<unsigned char>(ch);
+      if (is_ws(ch) || ch == '"' || ch == '\'' || ch == '(' || ch == ')' || u < 0x20) return false;
+    }
+    out_url = std::string(raw_trim);
+  }
+  if (out_url.empty()) return false;
+  static const net::Url kDummy = [] {
+    auto parsed = net::parse_url("http://example.invalid/");
+    return parsed ? *parsed : net::Url{};
+  }();
+  if (!kDummy.valid()) return false;
+  return net::parse_url(out_url, &kDummy).has_value();
+}
+
+bool convert_attr_value(AttrValueType type, std::string_view raw, const PropEnv& env, std::string& out) {
+  switch (type) {
+    case AttrValueType::String:
+      out = css_quote_string(raw);
+      return true;
+    case AttrValueType::Url: {
+      std::string url;
+      if (!decode_attr_url_value(raw, url)) return false;
+      out = "url(" + css_quote_string(url) + ")";
+      return true;
+    }
+    case AttrValueType::Color: {
+      const std::string_view t = trim_sv(raw);
+      if (t.empty()) return false;
+      if (!resolve_color(t, env, term::Color{0})) return false;
+      out.assign(t);
+      return true;
+    }
+    case AttrValueType::Length:
+      if (!valid_attr_length(raw, false)) return false;
+      out.assign(trim_sv(raw));
+      return true;
+    case AttrValueType::LengthPercentage:
+      if (!valid_attr_length(raw, true)) return false;
+      out.assign(trim_sv(raw));
+      return true;
+    case AttrValueType::Percentage: {
+      const std::string_view t = trim_sv(raw);
+      if (t.find('%') == std::string_view::npos || !valid_attr_length(t, true)) return false;
+      out.assign(t);
+      return true;
+    }
+    case AttrValueType::Number:
+      return format_attr_number_value(raw, out);
+    case AttrValueType::Integer:
+      return parse_strict_integer_value(raw, out);
+    case AttrValueType::Angle:
+      if (!valid_attr_angle(raw)) return false;
+      out.assign(trim_sv(raw));
+      return true;
+    case AttrValueType::Time:
+      if (!valid_attr_time(raw)) return false;
+      out.assign(trim_sv(raw));
+      return true;
+    case AttrValueType::Frequency:
+      if (!valid_attr_frequency(raw)) return false;
+      out.assign(trim_sv(raw));
+      return true;
+    case AttrValueType::Resolution:
+      if (!valid_attr_resolution(raw)) return false;
+      out.assign(trim_sv(raw));
+      return true;
+  }
+  return false;
+}
+
+bool substitute_attr_env_impl(std::string_view value, const PropEnv& env, std::string& out, int depth,
+                              bool allow_attr);
+
+bool resolve_env_call(std::string_view inside, const PropEnv& env, std::string& repl, int depth,
+                      bool allow_attr) {
+  const auto args = split_top_level(inside, ',');
+  if (args.size() > 1) {
+    const std::string_view fb = trim_sv(args.back());
+    return substitute_attr_env_impl(fb, env, repl, depth + 1, allow_attr);
+  }
+  repl = "0";
+  return true;
+}
+
+bool resolve_attr_call(std::string_view inside, const PropEnv& env, std::string& repl, int depth,
+                       bool allow_attr) {
+  ParsedAttrCall call;
+  if (!parse_general_attr_call(inside, call)) return false;
+  const std::string* attr_value = find_attr_for_value(env.element, call.name);
+  std::string converted;
+  bool ok = false;
+  if (attr_value != nullptr) ok = convert_attr_value(call.type, *attr_value, env, converted);
+  if (!ok) {
+    if (!call.has_fallback) return false;
+    if (!substitute_attr_env_impl(call.fallback, env, converted, depth + 1, allow_attr)) return false;
+  }
+  repl = std::move(converted);
+  return true;
+}
+
+bool substitute_attr_env_impl(std::string_view value, const PropEnv& env, std::string& out, int depth,
+                              bool allow_attr) {
+  if (depth > 8) return false;
+  std::string result;
+  result.reserve(value.size());
+  size_t i = 0;
+  while (i < value.size()) {
+    const char c = value[i];
+    if (c == '"' || c == '\'') {
+      size_t j = i + 1;
+      while (j < value.size()) {
+        const char d = value[j++];
+        if (d == '\\') {
+          if (j < value.size()) ++j;
+          continue;
+        }
+        if (d == c) break;
+      }
+      result.append(value.substr(i, j - i));
+      i = j;
+      continue;
+    }
+    const bool boundary = i == 0 || !is_ident_char(value[i - 1]);
+    if (allow_attr && boundary && i + 5 <= value.size() && ieq(value.substr(i, 5), "attr(")) {
+      size_t close = 0;
+      if (!find_matching_paren(value, i + 4, close)) return false;
+      const std::string_view inside = value.substr(i + 5, close - i - 5);
+      std::string repl;
+      if (!resolve_attr_call(inside, env, repl, depth, allow_attr)) return false;
+      result += repl;
+      i = close + 1;
+      continue;
+    }
+    if (boundary && i + 4 <= value.size() && ieq(value.substr(i, 4), "env(")) {
+      size_t close = 0;
+      if (!find_matching_paren(value, i + 3, close)) return false;
+      const std::string_view inside = value.substr(i + 4, close - i - 4);
+      std::string repl;
+      if (!resolve_env_call(inside, env, repl, depth, allow_attr)) return false;
+      result += repl;
+      i = close + 1;
+      continue;
+    }
+    result.push_back(c);
+    ++i;
+  }
+  out = std::move(result);
+  return true;
+}
+
+bool has_attr_env_function(std::string_view value) {
+  for (size_t i = 0; i < value.size(); ++i) {
+    if (i > 0 && is_ident_char(value[i - 1])) continue;
+    if (i + 5 <= value.size() && ieq(value.substr(i, 5), "attr(")) return true;
+    if (i + 4 <= value.size() && ieq(value.substr(i, 4), "env(")) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+bool substitute_attr_env(std::string_view value, const PropEnv& env, std::string& out, bool allow_attr) {
+  return substitute_attr_env_impl(value, env, out, 0, allow_attr);
+}
+
 bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string_view value, const PropEnv& env,
                        const ComputedStyle& base, const ComputedStyle* parent,
                        const std::map<std::string, std::string>* custom) {
@@ -562,33 +1131,11 @@ bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string
   name = lower_sv(name, nbuf);
   std::string_view val = trim_sv(value);
   std::string resolved_storage;
-  if (val.find("env(") != std::string_view::npos || (name != "content" && name != "string-set" && val.find("attr(") != std::string_view::npos)) {
-    std::string expanded;
-    expanded.reserve(val.size());
-    for (size_t i = 0; i < val.size();) {
-      const bool is_env = val.substr(i, 4) == "env(";
-      const bool is_attr = val.substr(i, 5) == "attr(";
-      if (!is_env && !is_attr) { expanded.push_back(val[i++]); continue; }
-      const size_t start = i + (is_env ? 4U : 5U);
-      size_t end = start; int depth = 1; char quote = 0;
-      for (; end < val.size() && depth > 0; ++end) { const char c = val[end]; if (quote) { if (c == quote) quote = 0; else if (c == '\\' && end + 1 < val.size()) ++end; } else if (c == '\'' || c == '"') quote = c; else if (c == '(') ++depth; else if (c == ')') --depth; }
-      if (depth != 0) { expanded.append(val.substr(i)); break; }
-      const std::string_view inside = val.substr(start, end - start - 1);
-      const auto args = split_top_level(inside, ',');
-      std::string repl = "0";
-      if (is_attr && env.element && !args.empty()) {
-        std::string_view spec = trim_sv(args[0]);
-        const size_t ws = spec.find_first_of(" \t");
-        const std::string name_attr(trim_sv(spec.substr(0, ws)));
-        const std::string* attr_value = env.element->attr(name_attr);
-        if (attr_value) repl = *attr_value;
-      }
-      if ((is_env || repl == "0") && args.size() > 1) repl = std::string(trim_sv(args.back()));
-      expanded += repl;
-      i = end;
-    }
-    resolved_storage = std::move(expanded);
+  const bool allow_attr = name != "content" && name != "string-set";
+  if (has_attr_env_function(val)) {
+    if (!substitute_attr_env(val, env, resolved_storage, allow_attr)) return false;
     val = trim_sv(resolved_storage);
+    if (val.empty()) return false;
   }
   // var() substitution: an invalid substitution makes the declaration behave as unset.
   if (val.find("var(") != std::string_view::npos || val.find("VAR(") != std::string_view::npos) {
@@ -602,6 +1149,11 @@ bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string
     if (val.empty()) {
       apply_declaration(st, name, "unset", env, base, parent, nullptr);
       return true;
+    }
+    if (has_attr_env_function(val)) {
+      if (!substitute_attr_env(val, env, resolved_storage, allow_attr)) return false;
+      val = trim_sv(resolved_storage);
+      if (val.empty()) return false;
     }
   }
   const int kw = wide_keyword(val);

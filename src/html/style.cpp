@@ -2416,6 +2416,7 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
   const ComputedStyle base = st;
 
   PropEnv env;
+  env.element = &element;
   env.parent = &base;
   env.percent_cols = ctx.percent_base_cols;
   env.percent_rows = ctx.percent_base_rows;

@@ -138,6 +138,8 @@ bool substitute_vars(std::string_view value, const std::function<bool(std::strin
 bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string_view value, const PropEnv& env,
                        const ComputedStyle& base, const ComputedStyle* parent,
                        const std::map<std::string, std::string>* custom);
+// Resolves typed attr() and env() calls in a declaration value.
+bool substitute_attr_env(std::string_view value, const PropEnv& env, std::string& out, bool allow_attr);
 // Applies every longhand of the `all` shorthand.
 void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const ComputedStyle* parent);
 

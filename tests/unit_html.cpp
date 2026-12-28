@@ -9151,6 +9151,144 @@ void test_css_box_and_text_shadows() {
   }
 }
 
+void test_css_typed_attr_values() {
+  auto styled_div = [](const std::string& css, const std::string& html) {
+    const PageContent pc = parse_page(html, "text/html");
+    const Node* el = find_first(pc.doc.root.get(), "div");
+    ComputedStyle st = root_style();
+    StyleSheet sheet;
+    sheet.add_css(css);
+    if (el != nullptr) sheet.apply(*el, st);
+    return st;
+  };
+  auto resolved = [](const std::string& value, const std::string& html, bool allow_attr = true) {
+    const PageContent pc = parse_page(html, "text/html");
+    const Node* el = find_first(pc.doc.root.get(), "div");
+    const ComputedStyle root = root_style();
+    detail::PropEnv env;
+    env.element = el;
+    env.parent = &root;
+    std::string out;
+    if (!detail::substitute_attr_env(value, env, out, allow_attr)) return std::string("#ERR");
+    return out;
+  };
+
+  // Direct substitution across all supported attr() types and fallback forms.
+  CHECK(resolved("attr(data-s type(<string>))", "<div data-s='hello'></div>") == "\"hello\"");
+  CHECK(resolved("attr(data-s type(<string>))", "<div data-s='a\"b'></div>") == "\"a\\\"b\"");
+  CHECK(resolved("attr(data-s)", "<div data-s='hi'></div>") == "\"hi\"");
+  CHECK(resolved("attr(data-u type(<url>))", "<div data-u='img/a.png'></div>") == "url(\"img/a.png\")");
+  CHECK(resolved("attr(data-u type(<url>), url(ok.png))", "<div data-u='not a url'></div>") == "url(ok.png)");
+  CHECK(resolved("attr(data-c type(<color>))", "<div data-c='#ff0000'></div>") == "#ff0000");
+  CHECK(resolved("attr(missing type(<color>), rgb(0, 1, 2))", "<div></div>") == "rgb(0, 1, 2)");
+  CHECK(resolved("attr(missing type(<color>), rgb(0, 1, 2))", "<div data-c='red'></div>") == "rgb(0, 1, 2)");
+  CHECK(resolved("attr(missing type(<string>, 'inner'))", "<div></div>") == "'inner'");
+  CHECK(resolved("attr(data-c type( <color> ), #00ff00)", "<div data-c='red'></div>") == "red");
+  CHECK(resolved("attr(DATA-C TYPE(<COLOR>))", "<div data-c='#00ff00'></div>") == "#00ff00");
+  CHECK(resolved("ATTR(Data-C type(<color>))", "<div DATA-C='blue'></div>") == "blue");
+  CHECK(resolved("attr(missing type(<color>), attr(data-fb type(<color>)))",
+                 "<div data-fb='blue'></div>") == "blue");
+  CHECK(resolved("attr(missing type(<color>), env(safe-area-inset-left, red))", "<div></div>") == "red");
+  CHECK(resolved("attr(data-bad type(<color>))", "<div data-bad='nope'></div>") == "#ERR");
+  CHECK(resolved("attr(data-bad type(<color>), red)", "<div data-bad='nope'></div>") == "red");
+  CHECK(resolved("attr(data-len type(<length>))", "<div data-len='12px'></div>") == "12px");
+  CHECK(resolved("attr(data-pct type(<length>))", "<div data-pct='50%'></div>") == "#ERR");
+  CHECK(resolved("attr(data-pct type(<length-percentage>))", "<div data-pct='50%'></div>") == "50%");
+  CHECK(resolved("attr(data-pct type(<length> | <percentage>))", "<div data-pct='50%'></div>") == "50%");
+  CHECK(resolved("attr(data-pct type(<percentage>))", "<div data-pct='50%'></div>") == "50%");
+  CHECK(resolved("attr(data-len type(<percentage>))", "<div data-len='12px'></div>") == "#ERR");
+  CHECK(resolved("attr(data-num type(<number>))", "<div data-num=' 1.50 '></div>") == "1.5");
+  CHECK(resolved("attr(data-int type(<integer>))", "<div data-int=' -42 '></div>") == "-42");
+  CHECK(resolved("attr(data-num type(<integer>))", "<div data-num='1.5'></div>") == "#ERR");
+  CHECK(resolved("attr(data-num type(<number> | <integer>))", "<div data-num='1.5'></div>") == "1.5");
+  CHECK(resolved("attr(data-a type(<angle>))", "<div data-a='90deg'></div>") == "90deg");
+  CHECK(resolved("attr(data-a type(<angle>))", "<div data-a='90'></div>") == "#ERR");
+  CHECK(resolved("attr(data-t type(<time>))", "<div data-t='250ms'></div>") == "250ms");
+  CHECK(resolved("attr(data-t type(<time>))", "<div data-t='2px'></div>") == "#ERR");
+  CHECK(resolved("attr(data-f type(<frequency>))", "<div data-f='440Hz'></div>") == "440Hz");
+  CHECK(resolved("attr(data-f type(<frequency>))", "<div data-f='440'></div>") == "#ERR");
+  CHECK(resolved("attr(data-r type(<resolution>))", "<div data-r='2dppx'></div>") == "2dppx");
+  CHECK(resolved("attr(data-r type(<resolution>))", "<div data-r='2'></div>") == "#ERR");
+
+  // Declaration-level typing, fallbacks and skip-on-invalid semantics.
+  CHECK(styled_div("div { color: attr(data-c type(<color>)); }",
+                   "<!doctype html><div data-c='#ff0000'></div>").fg.v == xterm_rgb(255, 0, 0));
+  CHECK(styled_div("div { color: #00ff00; color: attr(missing type(<color>)); }",
+                   "<!doctype html><div></div>").fg.v == xterm_rgb(0, 255, 0));
+  CHECK(styled_div("div { color: attr(data-c type(<color>)); }",
+                   "<!doctype html><div data-c='bogus'></div>").fg.v == -1);
+  CHECK(styled_div("div { color: attr(data-c type(<color>), rgb(0, 255, 0)); }",
+                   "<!doctype html><div data-c='bogus'></div>").fg.v == xterm_rgb(0, 255, 0));
+  CHECK(styled_div("div { color: #00ff00; color: attr(data-c type(<bogus>), red); }",
+                   "<!doctype html><div data-c='red'></div>").fg.v == xterm_rgb(0, 255, 0));
+  CHECK(styled_div("div { color: attr(data-c type(<color>)); }",
+                   "<!doctype html><div data-c='#ff0000'></div>").fg.v == xterm_rgb(255, 0, 0));
+  CHECK(styled_div("div { color: ATTR(data-c type(<color>)); }",
+                   "<!doctype html><div data-c='#0000ff'></div>").fg.v == xterm_rgb(0, 0, 255));
+  CHECK(styled_div("div { color: attr(DATA-C type(<color>), red); }",
+                   "<!doctype html><div data-c='#0000ff'></div>").fg.v == xterm_rgb(0, 0, 255));
+  CHECK(styled_div("div { color: attr(missing type(<color>), red); }",
+                   "<!doctype html><div></div>").fg.v == xterm_rgb(255, 0, 0));
+  CHECK(styled_div("div { margin-left: attr(data-m type(<length>)); }",
+                   "<!doctype html><div data-m='16px'></div>").margin_left == 2);
+  CHECK(styled_div("div { margin: 0 0 0 attr(data-m type(<length>)); }",
+                   "<!doctype html><div data-m='16px'></div>").margin_left == 2);
+  CHECK(styled_div("div { width: attr(data-w type(<percentage>)); }",
+                   "<!doctype html><div data-w='50%'></div>").width == 40);
+  CHECK(styled_div("div { width: attr(data-w type(<length>)); }",
+                   "<!doctype html><div data-w='24px'></div>").width == 3);
+  CHECK(styled_div("div { opacity: attr(data-o type(<number>)); }",
+                   "<!doctype html><div data-o='0.5'></div>").opacity == 0.5);
+  {
+    const ComputedStyle zs = styled_div("div { z-index: attr(data-z type(<integer>)); }",
+                                        "<!doctype html><div data-z='7'></div>");
+    CHECK(zs.z_index == 7 && !zs.z_index_auto);
+    const ComputedStyle zf = styled_div("div { z-index: attr(data-z type(<integer>), 3); }",
+                                        "<!doctype html><div data-z='2.5'></div>");
+    CHECK(zf.z_index == 3 && !zf.z_index_auto);
+  }
+  {
+    const ComputedStyle a = styled_div("div { filter: hue-rotate(attr(data-a type(<angle>))); }",
+                                       "<!doctype html><div data-a='90deg'></div>");
+    CHECK(a.filters.size() == 1 && a.filters[0].kind == FilterKind::HueRotate && a.filters[0].value == 90.0);
+    const ComputedStyle lit = styled_div("div { filter: hue-rotate(90deg); }", "<!doctype html><div></div>");
+    CHECK(a.filters == lit.filters);
+  }
+  {
+    const ComputedStyle t = styled_div("div { animation-duration: attr(data-t type(<time>)); }",
+                                       "<!doctype html><div data-t='250ms'></div>");
+    CHECK(t.animation_durations.size() == 1 && std::fabs(t.animation_durations[0] - 0.25) < 1e-9);
+  }
+
+  // attr() inside pseudo-element declarations resolves against the originating element.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><head><style>div::before { content: 'x'; color: attr(data-c type(<color>)); }"
+        "</style></head><body><div data-c='#ff0000'>y</div></body>",
+        "text/html");
+    StyleSheet sheet;
+    collect_style_sheets(pc.doc, sheet);
+    const Node* div = find_first(pc.doc.root.get(), "div");
+    const Node* body = find_first(pc.doc.root.get(), "body");
+    CHECK(div != nullptr && body != nullptr);
+    if (div != nullptr && body != nullptr) {
+      ComputedStyle parent = root_style();
+      parent.display = Display::Block;
+      MatchState state;
+      CascadeContext ctx;
+      ctx.parent = &parent;
+      ctx.state = &state;
+      ComputedStyle st = ua_style(*div, parent);
+      sheet.apply_cascade(*div, st, ctx);
+      ComputedStyle pst = st;
+      ctx.parent = &st;
+      sheet.apply_pseudo(*div, pst, PseudoElement::Before, ctx);
+      CHECK(pst.has_content && pst.content.find("x") != std::string::npos);
+      CHECK(pst.fg.v == xterm_rgb(255, 0, 0));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -9207,6 +9345,7 @@ int main() {
   test_css_text_decoration_longhands();
   test_css_pseudo_lists_forms();
   test_css_content_url_typed_attr_alt();
+  test_css_typed_attr_values();
   test_css_layout_extras();
   test_css_and_image_regressions();
   test_dom_layout_fixes();
