@@ -123,7 +123,8 @@ RenderedPage layout_document(const Document& doc, PageState& state, const std::s
                              ImageCellPixels cell_pixels = {},
                              const std::map<std::string, std::string>* stylesheets = nullptr,
                              int viewport_rows = 24,
-                             const std::map<const Node*, std::string>* node_stylesheets = nullptr);
+                             const std::map<const Node*, std::string>* node_stylesheets = nullptr,
+                             int scroll_y = 0);
 
 // Plain UTF-8 text of a line's runs (no trailing spaces stripped).
 std::string line_text(const PageLine& line);

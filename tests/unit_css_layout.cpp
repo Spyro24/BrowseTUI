@@ -61,6 +61,47 @@ RenderedPage layout_css(const std::string& html, int width, int rows = 24,
   return layout_document(pc.doc, ps, "http://e/", width, nullptr, cells, nullptr, rows);
 }
 
+RenderedPage layout_css_scroll(const std::string& html, int width, int rows, int scroll_y) {
+  PageState ps;
+  const PageContent pc = parse_page(html, "text/html; charset=utf-8");
+  return layout_document(pc.doc, ps, "http://e/", width, nullptr, {}, nullptr, rows, nullptr, scroll_y);
+}
+
+const Node* find_node_by_id(const Node* n, std::string_view id) {
+  if (n == nullptr) return nullptr;
+  if (n->type == NodeType::Element) {
+    if (const std::string* v = n->attr("id"); v != nullptr && *v == id) return n;
+  }
+  for (const auto& c : n->children) {
+    if (const Node* hit = find_node_by_id(c.get(), id); hit != nullptr) return hit;
+  }
+  return nullptr;
+}
+
+ComputedStyle style_with_css(const std::string& css, bool prefers_dark = false) {
+  const PageContent pc = parse_page("<!doctype html><body><div id=target>x</div></body>",
+                                    "text/html; charset=utf-8");
+  const Node* el = find_node_by_id(pc.doc.root.get(), "target");
+  StyleSheet sheet;
+  MediaContext media;
+  media.prefers_dark = prefers_dark;
+  sheet.add_css(css, media);
+  ComputedStyle parent = root_style();
+  ComputedStyle st = ua_style(*el, parent);
+  CascadeContext ctx;
+  ctx.parent = &parent;
+  ctx.prefers_dark = prefers_dark;
+  ctx.viewport_cols = 20;
+  ctx.viewport_rows = 24;
+  ctx.percent_base_cols = 20;
+  ctx.percent_base_rows = 24;
+  sheet.apply_cascade(*el, st, ctx);
+  return st;
+}
+
+btui::term::Style cell_style(const RenderedPage& rp, int line, int col);
+int bg_at(const RenderedPage& rp, int line, int col) { return cell_style(rp, line, col).bg.v; }
+
 std::string line_at(const RenderedPage& rp, int i) {
   if (i < 0 || i >= static_cast<int>(rp.lines.size())) return {};
   return line_text(rp.lines[static_cast<size_t>(i)]);
@@ -465,6 +506,394 @@ void test_replaced_aspect_ratio_and_svg_fit() {
   }
 }
 
+void test_background_layers_and_geometry() {
+  {
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:1lh;"
+        "background-color:#00ff00;background-image:linear-gradient(#ff0000,#ff0000),"
+        "linear-gradient(#0000ff,#0000ff);background-repeat:no-repeat;"
+        "background-position:0 0,32px 0;background-size:32px 16px,32px 16px;\"></div></body>",
+        16);
+    maybe_dump("bg-layers", rp);
+    CHECK(rp.lines.size() >= 1);
+    if (!rp.lines.empty()) {
+      CHECK(bg_at(rp, 0, 0) == rgb_to_xterm(255, 0, 0));
+      CHECK(bg_at(rp, 0, 2) == rgb_to_xterm(255, 0, 0));
+      CHECK(bg_at(rp, 0, 4) == rgb_to_xterm(0, 0, 255));
+      CHECK(bg_at(rp, 0, 7) == rgb_to_xterm(0, 0, 255));
+    }
+  }
+  {
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:2lh;padding:0 2ch;"
+        "background-color:#00ff00;background-image:linear-gradient(#ff0000,#ff0000);"
+        "background-repeat:no-repeat;background-origin:content-box;background-size:100% 100%;"
+        "background-clip:content-box;\">AB</div></body>",
+        16);
+    maybe_dump("bg-clip", rp);
+    if (!rp.lines.empty()) {
+      CHECK(bg_at(rp, 0, 0) == rgb_to_xterm(0, 255, 0));
+      CHECK(bg_at(rp, 0, 4) == rgb_to_xterm(255, 0, 0));
+      CHECK(bg_at(rp, 0, 11) == rgb_to_xterm(0, 255, 0));
+    }
+  }
+  {
+    auto page = [&](const std::string& blend) {
+      return layout_css("<!doctype html><body style=\"margin:0\"><div style=\"width:4ch;height:1lh;"
+                        "background-color:#ff0000\"><div style=\"width:2ch;height:1lh;"
+                        "background-color:#0000ff;" + blend + "\"></div></div></body>",
+                        12);
+    };
+    const RenderedPage normal = page("");
+    const RenderedPage mult = page("mix-blend-mode:multiply");
+    maybe_dump("blend-mult", mult);
+    if (!normal.lines.empty() && !mult.lines.empty()) {
+      CHECK(bg_at(normal, 0, 0) == rgb_to_xterm(0, 0, 255));
+      CHECK(bg_at(normal, 0, 3) == rgb_to_xterm(255, 0, 0));
+      CHECK(bg_at(mult, 0, 0) != rgb_to_xterm(0, 0, 255));
+      CHECK(bg_at(mult, 0, 3) == rgb_to_xterm(255, 0, 0));
+    }
+  }
+  {
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:2lh;"
+        "background-image:linear-gradient(#ff0000,#ff0000);background-size:16px 16px;"
+        "background-repeat:repeat-x;background-position:0 0;\"></div></body>",
+        16);
+    if (!rp.lines.empty()) {
+      CHECK(bg_at(rp, 0, 0) == rgb_to_xterm(255, 0, 0));
+      CHECK(bg_at(rp, 0, 1) == rgb_to_xterm(255, 0, 0));
+      CHECK(bg_at(rp, 0, 3) == rgb_to_xterm(255, 0, 0));
+      CHECK(bg_at(rp, 0, 5) == rgb_to_xterm(255, 0, 0));
+      if (rp.lines.size() >= 2) CHECK(bg_at(rp, 1, 0) == -1);
+    }
+  }
+}
+
+void test_gradient_interpolation_and_light_dark() {
+  {
+    const ComputedStyle st = style_with_css(
+        "div { background-image: linear-gradient(90deg in oklch longer hue, light-dark(#ff0000,#00ff00), #0000ff); }",
+        true);
+    CHECK(st.has_bg_gradient);
+    CHECK(!st.bg_layers.empty());
+    if (!st.bg_layers.empty()) {
+      const Gradient& g = st.bg_layers[0].gradient;
+      CHECK(g.has_interpolation);
+      CHECK(g.color_space == GradientColorSpace::Oklch);
+      CHECK(g.hue_method == GradientHueMethod::Longer);
+      CHECK(g.stops.size() == 2);
+      if (g.stops.size() == 2) {
+        CHECK(g.stops[0].color.r == 0.0 && g.stops[0].color.g == 255.0 && g.stops[0].color.b == 0.0);
+      }
+    }
+  }
+  {
+    auto page = [&](const std::string& interp) {
+      return layout_css("<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:1lh;"
+                        "background-image:linear-gradient(90deg " + interp + ", #ff0000, #0000ff)\">"
+                        "</div></body>",
+                        16);
+    };
+    const RenderedPage srgb = page("");
+    const RenderedPage oklab = page("in oklab");
+    const RenderedPage lin = page("in srgb-linear");
+    if (!srgb.lines.empty() && !oklab.lines.empty() && !lin.lines.empty()) {
+      CHECK(bg_at(srgb, 0, 3) != bg_at(oklab, 0, 3));
+      CHECK(bg_at(srgb, 0, 3) != bg_at(lin, 0, 3));
+    }
+  }
+}
+
+void test_filters_blend_and_backdrop() {
+  {
+    const ComputedStyle st = style_with_css(
+        "div { filter: blur(8px) drop-shadow(8px 16px #ff0000) url(#f); backdrop-filter: grayscale(1); "
+        "mix-blend-mode: multiply; isolation: isolate; }");
+    CHECK(st.filters.size() == 3);
+    if (st.filters.size() == 3) {
+      CHECK(st.filters[0].kind == FilterKind::Blur && st.filters[0].value == 8.0);
+      CHECK(st.filters[1].kind == FilterKind::DropShadow);
+      CHECK(st.filters[1].dx == 8.0 && st.filters[1].dy == 16.0);
+      CHECK(st.filters[2].kind == FilterKind::Url);
+    }
+    CHECK(st.backdrop_filters.size() == 1);
+    CHECK(st.mix_blend_mode == BlendMode::Multiply);
+    CHECK(st.isolation_isolate);
+  }
+  {
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0;background:#ffff00\"><div style=\"width:2ch;height:1lh;"
+        "backdrop-filter:grayscale(1);color:#000000\">X</div></body>",
+        12);
+    maybe_dump("backdrop", rp);
+    if (!rp.lines.empty()) {
+      const int bg = cell_style(rp, 0, 0).bg.v;
+      CHECK(bg >= 0);
+      if (bg >= 0 && bg < 256) {
+        const XtermRgb c = xterm_palette()[static_cast<size_t>(bg)];
+        CHECK(c.r == c.g && c.g == c.b);
+      }
+    }
+  }
+  {
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:2ch;height:1lh;"
+        "filter:drop-shadow(8px 16px #ff0000);background:#0000ff\">X</div></body>",
+        12);
+    maybe_dump("drop-shadow", rp);
+    CHECK(rp.lines.size() >= 2);
+    if (rp.lines.size() >= 2) CHECK(bg_at(rp, 1, 1) >= 0);
+  }
+}
+
+void test_mask_geometry_composite_and_mode() {
+  auto mask_page = [&](const std::string& style) {
+    return layout_css("<!doctype html><body style=\"margin:0\"><div style=\"width:4ch;height:2lh;"
+                      "mask-image:linear-gradient(#000,#000);" + style + "\">ABCD</div></body>",
+                      20);
+  };
+  const RenderedPage alpha = mask_page("mask-mode:alpha");
+  const RenderedPage lum = mask_page("mask-mode:luminance");
+  maybe_dump("mask-alpha", alpha);
+  maybe_dump("mask-lum", lum);
+  CHECK(!alpha.lines.empty() && rtrim(line_at(alpha, 0)).size() >= 4);
+  CHECK(rtrim(line_at(lum, 0)).empty());
+
+  const RenderedPage tiled = mask_page("mask-mode:alpha;mask-size:16px 16px;mask-repeat:no-repeat;mask-position:0 0");
+  maybe_dump("mask-tile", tiled);
+  CHECK(!tiled.lines.empty());
+  if (!tiled.lines.empty()) {
+    const std::string w = line_text(tiled.lines[0]);
+    CHECK(w.size() < line_text(alpha.lines.empty() ? PageLine{} : alpha.lines[0]).size());
+  }
+  auto comp_page = [&](const std::string& css) {
+    return layout_css("<!doctype html><body style=\"margin:0\"><div style=\"width:4ch;height:2lh;"
+                      "mask-image:linear-gradient(#000,#000),linear-gradient(#000,#000);" + css + "\">"
+                      "</div></body>",
+                      20);
+  };
+  const RenderedPage add = comp_page("mask-composite:add,add;mask-mode:alpha");
+  const RenderedPage sub = comp_page("mask-composite:subtract,add;mask-mode:alpha");
+  maybe_dump("mask-sub", sub);
+  CHECK(!add.lines.empty() && !rtrim(line_at(add, 0)).empty());
+  CHECK(sub.lines.empty() || rtrim(line_at(sub, 0)).empty());
+}
+
+void test_clip_path_shape_and_round() {
+  {
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:2lh;background:#0000ff;"
+        "clip-path:shape(from 0 0, line to 32px 0, line to 32px 32px, line to 0 32px, close)\">"
+        "ABCDEFGH<br>IJKLMNOP</div></body>",
+        20);
+    maybe_dump("shape", rp);
+    CHECK(rp.lines.size() == 2);
+    if (rp.lines.size() == 2) {
+      EXPECT_STR(rtrim(line_at(rp, 0)), "ABCD");
+      EXPECT_STR(rtrim(line_at(rp, 1)), "IJKL");
+    }
+  }
+  {
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:4lh;background:#0000ff;"
+        "clip-path:inset(0 round 32px 32px)\">AAAAAAAA<br>BBBBBBBB<br>CCCCCCCC<br>DDDDDDDD</div></body>",
+        20);
+    maybe_dump("round", rp);
+    CHECK(rp.lines.size() == 4);
+    if (rp.lines.size() == 4) {
+      CHECK(bg_at(rp, 0, 0) == -1);
+      CHECK(bg_at(rp, 2, 2) == rgb_to_xterm(0, 0, 255));
+    }
+  }
+}
+
+void test_layout_gaps_table_columns_grid_fit_caption_and_multicol() {
+  {
+    const ComputedStyle col = style_with_css("div { display: table-column; width: 120px; }");
+    CHECK(col.display == Display::TableColumn);
+    const ComputedStyle cg = style_with_css("div { display: table-column-group; }");
+    CHECK(cg.display == Display::TableColumnGroup);
+  }
+  {
+    const RenderedPage base = layout_css(
+        "<!doctype html><body style=\"margin:0\"><table><tr><td>A</td></tr></table></body>", 30);
+    const RenderedPage wide = layout_css(
+        "<!doctype html><body style=\"margin:0\"><table><col style=\"width:12ch\"><col style=\"width:12ch\">"
+        "<tr><td>A</td><td>B</td></tr></table></body>",
+        30);
+    const RenderedPage base2 = layout_css(
+        "<!doctype html><body style=\"margin:0\"><table><tr><td>A</td><td>B</td></tr></table></body>",
+        30);
+    maybe_dump("table-col", wide);
+    CHECK(!base2.lines.empty() && !wide.lines.empty());
+    if (!base2.lines.empty() && !wide.lines.empty()) {
+      const int base_b = col_of(base2, 0, "B");
+      const int wide_b = col_of(wide, 0, "B");
+      CHECK(base_b >= 0 && wide_b >= base_b + 8);
+    }
+  }
+  {
+    auto cap_page = [&](const std::string& side) {
+      return layout_css("<!doctype html><body style=\"margin:0\"><table><caption>CAP</caption>"
+                        "<tr><td>ROW</td></tr></table></body><style>caption{caption-side:" + side + "}</style>",
+                        20);
+    };
+    const RenderedPage bottom = cap_page("block-end");
+    maybe_dump("caption-block-end", bottom);
+    const int row_l = line_with(bottom, "ROW");
+    const int cap_l = line_with(bottom, "CAP");
+    CHECK(row_l >= 0 && cap_l > row_l);
+  }
+  {
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"display:grid;width:8ch;"
+        "grid-template-columns:fit-content(3ch) 1fr\"><div>ABCDEF</div><div>B</div></div></body>",
+        20);
+    maybe_dump("grid-fit", rp);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) CHECK(line_width(rp.lines[0]) <= 8);
+    const ComputedStyle st = style_with_css("div { grid-template-columns: fit-content(3ch) 1fr; }");
+    CHECK(st.grid_columns.tracks.size() == 2);
+    if (st.grid_columns.tracks.size() == 2) {
+      CHECK(st.grid_columns.tracks[0].kind == GridTrack::Kind::FitContent);
+    }
+  }
+  {
+    auto cols_page = [&](const std::string& fill) {
+      return layout_css("<!doctype html><body style=\"margin:0\"><div style=\"column-count:2;" + fill +
+                            "\"><div style=\"height:1lh\">A</div><div style=\"height:1lh\">B</div>"
+                            "<div style=\"height:1lh\">C</div><div style=\"height:1lh\">D</div></div></body>",
+                        20);
+    };
+    const RenderedPage bal = cols_page("column-fill:balance");
+    const RenderedPage aut = cols_page("column-fill:auto");
+    maybe_dump("multicol-auto", aut);
+    CHECK(line_at(bal, 0).find('C') != std::string::npos);
+    CHECK(line_at(aut, 0).find('C') == std::string::npos);
+    CHECK(line_at(aut, 2).find('C') != std::string::npos);
+  }
+  {
+    const RenderedPage hidden = layout_css(
+        "<!doctype html><body><div style=\"content-visibility:hidden\">SECRET</div></body>", 20);
+    CHECK(line_with(hidden, "SECRET") < 0);
+    const ComputedStyle st = style_with_css(
+        "div { writing-mode: vertical-rl; text-orientation: upright; unicode-bidi: isolate; zoom: 150%; "
+        "contain: paint layout; content-visibility: hidden; overflow-clip-margin: 8px; will-change: transform; }");
+    CHECK(st.writing_mode == WritingMode::VerticalRl);
+    CHECK(st.text_orientation == "upright");
+    CHECK(st.unicode_bidi == "isolate");
+    CHECK(st.zoom_percent == 150);
+    CHECK(st.contain_paint && st.contain_layout);
+    CHECK(st.content_visibility_hidden);
+    CHECK(st.overflow_clip_margin == 1);
+    CHECK(!st.will_change.empty());
+  }
+}
+
+void test_css_wide_keywords_and_shorthands() {
+  {
+    const ComputedStyle st = style_with_css(
+        "div { background: url(a.png) no-repeat left top / 10px 20px padding-box content-box fixed #123456; }");
+    CHECK(st.bg_layers.size() == 1);
+    if (st.bg_layers.size() == 1) {
+      const ImageLayer& l = st.bg_layers[0];
+      CHECK(l.kind == ImageLayer::Kind::Url);
+      CHECK(l.repeat_x == BackgroundRepeat::NoRepeat && l.repeat_y == BackgroundRepeat::NoRepeat);
+      CHECK(l.position == "left top");
+      CHECK(l.size == "10px 20px");
+      CHECK(l.origin == LayerBox::PaddingBox && l.clip == LayerBox::ContentBox);
+      CHECK(l.attachment == BackgroundAttachment::Fixed);
+    }
+  }
+  {
+    ComputedStyle st = style_with_css(
+        "div { background: url(a.png); background-clip: content-box; background-clip: initial; "
+        "background-attachment: fixed; background-attachment: unset; mix-blend-mode: multiply; "
+        "mix-blend-mode: initial; column-fill: auto; column-fill: unset; }");
+    CHECK(st.bg_layers.size() == 1);
+    if (st.bg_layers.size() == 1) {
+      CHECK(st.bg_layers[0].clip == LayerBox::BorderBox);
+      CHECK(st.bg_layers[0].attachment == BackgroundAttachment::Scroll);
+    }
+    CHECK(st.mix_blend_mode == BlendMode::Normal);
+    CHECK(st.column_fill == ColumnFill::Balance);
+    st = style_with_css(
+        "div { mix-blend-mode: multiply; column-fill: auto; zoom: 150%; writing-mode: vertical-rl; "
+        "isolation: isolate; content-visibility: hidden; all: initial; }");
+    CHECK(st.mix_blend_mode == BlendMode::Normal);
+    CHECK(st.column_fill == ColumnFill::Balance);
+    CHECK(st.zoom_percent == 100);
+    CHECK(st.writing_mode == WritingMode::HorizontalTb);
+    CHECK(!st.isolation_isolate);
+    CHECK(!st.content_visibility_hidden);
+  }
+  {
+    const ComputedStyle st = style_with_css(
+        "div { mask: url(m.png) no-repeat center / 50% 50% content-box add luminance; }");
+    CHECK(st.mask_layers.size() == 1);
+    if (st.mask_layers.size() == 1) {
+      const ImageLayer& l = st.mask_layers[0];
+      CHECK(l.kind == ImageLayer::Kind::Url);
+      CHECK(l.repeat_x == BackgroundRepeat::NoRepeat);
+      CHECK(l.position == "center");
+      CHECK(l.size == "50% 50%");
+      CHECK(l.origin == LayerBox::ContentBox && l.clip == LayerBox::ContentBox);
+      CHECK(l.mask_composite == MaskComposite::Add);
+      CHECK(l.mask_mode == MaskMode::Luminance);
+    }
+  }
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><head><style>"
+        ".p { writing-mode: vertical-rl; text-orientation: upright; column-fill: auto; }"
+        ".c { writing-mode: inherit; text-orientation: initial; column-fill: inherit; }"
+        "</style></head><body><div id=p class=p><span id=c class=c>x</span></div></body>",
+        "text/html");
+    StyleSheet sheet;
+    collect_style_sheets(pc.doc, sheet);
+    const Node* p = find_node_by_id(pc.doc.root.get(), "p");
+    const Node* c = find_node_by_id(pc.doc.root.get(), "c");
+    CHECK(p != nullptr && c != nullptr);
+    if (p != nullptr && c != nullptr) {
+      ComputedStyle base = root_style();
+      ComputedStyle pst = ua_style(*p, base);
+      CascadeContext pctx;
+      pctx.parent = &base;
+      sheet.apply_cascade(*p, pst, pctx);
+      ComputedStyle cst = ua_style(*c, pst);
+      CascadeContext cctx;
+      cctx.parent = &pst;
+      sheet.apply_cascade(*c, cst, cctx);
+      CHECK(cst.writing_mode == WritingMode::VerticalRl);
+      CHECK(cst.text_orientation == "mixed");
+      CHECK(cst.column_fill == ColumnFill::Auto);
+    }
+  }
+}
+
+void test_fixed_and_sticky_scroll_offsets() {
+  const std::string fixed_html =
+      "<!doctype html><body style=\"margin:0\"><div style=\"position:fixed;top:1lh\">FIX</div>"
+      "<div style=\"height:12lh\"></div><div>END</div></body>";
+  const RenderedPage f0 = layout_css_scroll(fixed_html, 20, 10, 0);
+  const RenderedPage f5 = layout_css_scroll(fixed_html, 20, 10, 5);
+  maybe_dump("fixed-0", f0);
+  maybe_dump("fixed-5", f5);
+  CHECK(line_with(f0, "FIX") == 1);
+  CHECK(line_with(f5, "FIX") == 6);
+
+  const std::string sticky_html =
+      "<!doctype html><body style=\"margin:0\"><div style=\"height:10lh\"></div>"
+      "<div style=\"position:sticky;top:1lh\">STICK</div><div style=\"height:8lh\"></div></body>";
+  const RenderedPage s0 = layout_css_scroll(sticky_html, 20, 10, 0);
+  const RenderedPage s12 = layout_css_scroll(sticky_html, 20, 10, 12);
+  maybe_dump("sticky-0", s0);
+  maybe_dump("sticky-12", s12);
+  CHECK(line_with(s0, "STICK") == 10);
+  CHECK(line_with(s12, "STICK") == 13);
+}
+
 }  // namespace
 
 int main() {
@@ -474,6 +903,14 @@ int main() {
   test_collapsed_border_conflicts();
   test_text_wrap_scoring();
   test_replaced_aspect_ratio_and_svg_fit();
+  test_background_layers_and_geometry();
+  test_gradient_interpolation_and_light_dark();
+  test_filters_blend_and_backdrop();
+  test_mask_geometry_composite_and_mode();
+  test_clip_path_shape_and_round();
+  test_layout_gaps_table_columns_grid_fit_caption_and_multicol();
+  test_css_wide_keywords_and_shorthands();
+  test_fixed_and_sticky_scroll_offsets();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -160,6 +160,20 @@ term::Color apply_color_filters(term::Color color, const std::vector<FilterFunct
         c.b = clamp_channel((c.b - 127.5) * k + 127.5);
         break;
       }
+      case FilterKind::Blur: {
+        // Cell-grid blur: soften the colour toward the known backdrop.
+        if (backdrop.v >= 0 && f.value > 0.0) {
+          const double t = clamp_unit(std::max(0.0, f.value) / 32.0) * 0.5;
+          const FilterRgba bg = filter_rgba(backdrop);
+          c.r = c.r * (1.0 - t) + bg.r * t;
+          c.g = c.g * (1.0 - t) + bg.g * t;
+          c.b = c.b * (1.0 - t) + bg.b * t;
+        }
+        break;
+      }
+      case FilterKind::DropShadow:
+      case FilterKind::Url:
+        break;
     }
   }
   c.a *= clamp_unit(opacity);
@@ -190,16 +204,126 @@ std::string filter_functions_string(const std::vector<FilterFunction>& filters) 
       case FilterKind::Opacity: name = "opacity"; break;
       case FilterKind::Brightness: name = "brightness"; break;
       case FilterKind::Contrast: name = "contrast"; break;
+      case FilterKind::Blur: name = "blur"; break;
+      case FilterKind::DropShadow: name = "drop-shadow"; break;
+      case FilterKind::Url: name = "url"; break;
     }
-    char buf[64];
+    char buf[200];
     if (f.kind == FilterKind::HueRotate) {
       std::snprintf(buf, sizeof(buf), "%s(%.6gdeg)", name, f.value);
+    } else if (f.kind == FilterKind::Blur) {
+      std::snprintf(buf, sizeof(buf), "blur(%.6gpx)", f.value);
+    } else if (f.kind == FilterKind::DropShadow) {
+      std::snprintf(buf, sizeof(buf), "drop-shadow(%.6gpx %.6gpx %.6gpx)", f.dx, f.dy, f.value);
+    } else if (f.kind == FilterKind::Url) {
+      std::string s = "url(\"" + f.url + "\")";
+      out += s;
+      continue;
     } else {
       std::snprintf(buf, sizeof(buf), "%s(%.6g)", name, f.value);
     }
     out += buf;
   }
   return out;
+}
+
+term::Color apply_blend_mode(term::Color source, term::Color backdrop, BlendMode mode, double alpha) {
+  if (source.v < 0) return source;
+  if (backdrop.v < 0 || mode == BlendMode::Normal) {
+    return apply_color_filters(source, {}, backdrop, alpha);
+  }
+  FilterRgba s = filter_rgba(source);
+  const FilterRgba d = filter_rgba(backdrop);
+  double br = d.r, bg = d.g, bb = d.b;
+  auto lum = [](double r, double g, double b) { return 0.3 * r + 0.59 * g + 0.11 * b; };
+  auto set_lum = [&](double& r, double& g, double& b, double L) {
+    const double cur = lum(r, g, b);
+    const double dl = L - cur;
+    r += dl; g += dl; b += dl;
+    const double mn = std::min({r, g, b});
+    const double mx = std::max({r, g, b});
+    if (mn < 0.0) {
+      const double denom = L - mn;
+      if (denom > 1e-12) { r = L + (r - L) * L / denom; g = L + (g - L) * L / denom; b = L + (b - L) * L / denom; }
+    }
+    if (mx > 1.0) {
+      const double denom = mx - L;
+      if (denom > 1e-12) { r = L + (r - L) * (1.0 - L) / denom; g = L + (g - L) * (1.0 - L) / denom; b = L + (b - L) * (1.0 - L) / denom; }
+    }
+  };
+  auto sat = [](double r, double g, double b) { return std::max({r, g, b}) - std::min({r, g, b}); };
+  auto set_sat = [&](double& r, double& g, double& b, double S) {
+    double* c[3] = {&r, &g, &b};
+    if (c[0][0] > c[1][0]) std::swap(c[0], c[1]);
+    if (c[1][0] > c[2][0]) std::swap(c[1], c[2]);
+    if (c[0][0] > c[1][0]) std::swap(c[0], c[1]);
+    if (c[2][0] - c[0][0] <= 1e-12) { *c[0] = *c[1] = *c[2] = 0.0; return; }
+    *c[1] = (*c[1] - *c[0]) * S / (*c[2] - *c[0]);
+    *c[2] = S;
+    *c[0] = 0.0;
+  };
+  const bool nonsep = mode == BlendMode::Hue || mode == BlendMode::Saturation ||
+                      mode == BlendMode::Color || mode == BlendMode::Luminosity;
+  if (nonsep) {
+    double sr = s.r / 255.0, sg = s.g / 255.0, sb = s.b / 255.0;
+    double dr = d.r / 255.0, dg = d.g / 255.0, db = d.b / 255.0;
+    if (mode == BlendMode::Hue) {
+      const double S = sat(sr, sg, sb), L = lum(dr, dg, db);
+      set_sat(sr, sg, sb, S); set_lum(sr, sg, sb, L);
+      br = sr * 255.0; bg = sg * 255.0; bb = sb * 255.0;
+    } else if (mode == BlendMode::Saturation) {
+      const double S = sat(sr, sg, sb), L = lum(dr, dg, db);
+      set_sat(dr, dg, db, S); set_lum(dr, dg, db, L);
+      br = dr * 255.0; bg = dg * 255.0; bb = db * 255.0;
+    } else if (mode == BlendMode::Color) {
+      set_lum(sr, sg, sb, lum(dr, dg, db));
+      br = sr * 255.0; bg = sg * 255.0; bb = sb * 255.0;
+    } else {
+      set_lum(dr, dg, db, lum(sr, sg, sb));
+      br = dr * 255.0; bg = dg * 255.0; bb = db * 255.0;
+    }
+  } else {
+    auto per = [](double sc, double dc, double& out, BlendMode m) {
+      sc /= 255.0;
+      dc /= 255.0;
+      double r = sc;
+      switch (m) {
+        case BlendMode::Multiply: r = sc * dc; break;
+        case BlendMode::Screen: r = sc + dc - sc * dc; break;
+        case BlendMode::Overlay: r = dc <= 0.5 ? 2 * sc * dc : 1 - 2 * (1 - sc) * (1 - dc); break;
+        case BlendMode::Darken: r = std::min(sc, dc); break;
+        case BlendMode::Lighten: r = std::max(sc, dc); break;
+        case BlendMode::ColorDodge: r = dc >= 1.0 ? 1.0 : std::min(1.0, sc / (1.0 - dc)); break;
+        case BlendMode::ColorBurn: r = dc <= 0.0 ? 0.0 : 1.0 - std::min(1.0, (1.0 - sc) / dc); break;
+        case BlendMode::HardLight: r = sc <= 0.5 ? 2 * sc * dc : 1 - 2 * (1 - sc) * (1 - dc); break;
+        case BlendMode::SoftLight: {
+          if (sc <= 0.5) {
+            r = dc - (1.0 - 2.0 * sc) * dc * (1.0 - dc);
+          } else {
+            const double D = dc <= 0.25 ? ((16.0 * dc - 12.0) * dc + 4.0) * dc : std::sqrt(std::max(0.0, dc));
+            r = dc + (2.0 * sc - 1.0) * (D - dc);
+          }
+          break;
+        }
+        case BlendMode::Difference: r = std::fabs(sc - dc); break;
+        case BlendMode::Exclusion: r = sc + dc - 2 * sc * dc; break;
+        default: r = sc; break;
+      }
+      out = std::clamp(r, 0.0, 1.0) * 255.0;
+    };
+    per(s.r, d.r, br, mode);
+    per(s.g, d.g, bg, mode);
+    per(s.b, d.b, bb, mode);
+  }
+  const double a = clamp_unit(alpha);
+  if (a < 1.0) {
+    br = br * a + d.r * (1.0 - a);
+    bg = bg * a + d.g * (1.0 - a);
+    bb = bb * a + d.b * (1.0 - a);
+  }
+  return term::Color{rgb_to_xterm(static_cast<int>(std::lround(std::clamp(br, 0.0, 255.0))),
+                                  static_cast<int>(std::lround(std::clamp(bg, 0.0, 255.0))),
+                                  static_cast<int>(std::lround(std::clamp(bb, 0.0, 255.0))))};
 }
 
 std::string shadow_list_string(const std::vector<Shadow>& shadows, bool text_shadow,
@@ -2985,10 +3109,20 @@ void finalize_style(ComputedStyle& st, const ComputedStyle& parent) {
   st.eff_filters.insert(st.eff_filters.end(), st.filters.begin(), st.filters.end());
   st.eff_filters.insert(st.eff_filters.end(), parent.eff_filters.begin(), parent.eff_filters.end());
   st.paint_backdrop = parent.paint_bg;
+  if (!st.backdrop_filters.empty()) {
+    st.paint_backdrop = apply_color_filters(parent.paint_bg, st.backdrop_filters, parent.paint_bg, 1.0);
+  }
   st.paint_bg = parent.paint_bg;
   if (st.own_bg && st.bg.v >= 0) {
-    st.paint_bg = apply_color_filters(st.bg, st.eff_filters, parent.paint_bg, st.eff_opacity);
+    term::Color painted = apply_color_filters(st.bg, st.eff_filters, st.paint_backdrop, st.eff_opacity);
+    if (st.mix_blend_mode != BlendMode::Normal && st.paint_backdrop.v >= 0) {
+      painted = apply_blend_mode(painted, st.paint_backdrop, st.mix_blend_mode, st.eff_opacity);
+    }
+    st.paint_bg = painted;
   }
+  st.creates_stacking_context = st.isolation_isolate || st.contain_layout || st.contain_paint ||
+                                st.content_visibility_hidden || (!st.z_index_auto && st.position != Position::Static) ||
+                                st.position == Position::Fixed || st.position == Position::Sticky;
   double alpha = st.eff_opacity;
   for (const FilterFunction& f : st.eff_filters) {
     if (f.kind == FilterKind::Opacity) alpha *= clamp_unit(f.value);

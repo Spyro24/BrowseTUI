@@ -748,22 +748,175 @@ static void xyz_to_linear(double X, double Y, double Z, double& lr, double& lg, 
   lb = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
 }
 
+// Converts normalized (0..1) coordinates in a CSS color() RGB/XYZ space to
+// gamma-encoded sRGB (0..255). Returns false for non-RGB/XYZ spaces.
+static bool is_color_fn_space(MixSpace sp) {
+  return sp == MixSpace::Srgb || sp == MixSpace::SrgbLinear || sp == MixSpace::DisplayP3 ||
+         sp == MixSpace::A98Rgb || sp == MixSpace::ProphotoRgb || sp == MixSpace::Rec2020 ||
+         sp == MixSpace::XyzD65 || sp == MixSpace::XyzD50;
+}
+
+static double srgb_decode_unclamped(double v) {
+  const double a = std::fabs(v);
+  const double l = a <= 0.04045 ? a / 12.92 : std::pow((a + 0.055) / 1.055, 2.4);
+  return v < 0.0 ? -l : l;
+}
+
+static double sign_pow(double v, double e) {
+  const double a = std::pow(std::fabs(v), e);
+  return v < 0.0 ? -a : a;
+}
+
+static double srgb_encode_unit_unclamped(double v) {
+  const double a = std::fabs(v);
+  const double e = a <= 0.0031308 ? 12.92 * a : 1.055 * std::pow(a, 1.0 / 2.4) - 0.055;
+  return (v < 0.0 ? -e : e) * 255.0;
+}
+
+static bool color_space_unit_to_srgb(MixSpace sp, const double in[3], double& r, double& g, double& b) {
+  if (!is_color_fn_space(sp)) return false;
+  double lr = 0, lg = 0, lb = 0;
+  if (sp == MixSpace::Srgb) {
+    r = std::clamp(in[0], 0.0, 1.0) * 255.0;
+    g = std::clamp(in[1], 0.0, 1.0) * 255.0;
+    b = std::clamp(in[2], 0.0, 1.0) * 255.0;
+    return true;
+  }
+  if (sp == MixSpace::SrgbLinear) {
+    lr = in[0]; lg = in[1]; lb = in[2];
+  } else if (sp == MixSpace::DisplayP3) {
+    const double pr = srgb_decode_unclamped(in[0]), pg = srgb_decode_unclamped(in[1]), pb = srgb_decode_unclamped(in[2]);
+    const double X = 0.4865709486 * pr + 0.2656676932 * pg + 0.1982172852 * pb;
+    const double Y = 0.2289745641 * pr + 0.6917385218 * pg + 0.0792869141 * pb;
+    const double Z = 0.0 * pr + 0.0451133819 * pg + 1.0439443689 * pb;
+    xyz_to_linear(X, Y, Z, lr, lg, lb);
+  } else if (sp == MixSpace::A98Rgb) {
+    const double ar = sign_pow(in[0], 563.0 / 256.0), ag = sign_pow(in[1], 563.0 / 256.0), ab = sign_pow(in[2], 563.0 / 256.0);
+    const double X = 0.5766690429 * ar + 0.1855582379 * ag + 0.1882286462 * ab;
+    const double Y = 0.2973449753 * ar + 0.6273635663 * ag + 0.0752914585 * ab;
+    const double Z = 0.0270313614 * ar + 0.0706888525 * ag + 0.9913375368 * ab;
+    xyz_to_linear(X, Y, Z, lr, lg, lb);
+  } else if (sp == MixSpace::ProphotoRgb) {
+    auto dec = [](double v) {
+      const double a = std::fabs(v);
+      const double l = a <= 16.0 / 512.0 ? a / 16.0 : std::pow(a, 1.8);
+      return v < 0.0 ? -l : l;
+    };
+    const double pr = dec(in[0]), pg = dec(in[1]), pb = dec(in[2]);
+    const double X50 = 0.7977604897 * pr + 0.1351858372 * pg + 0.0313493496 * pb;
+    const double Y50 = 0.2880711282 * pr + 0.7118432178 * pg + 0.0000856540 * pb;
+    const double Z50 = 0.8251046025 * pb;
+    const double X = 0.9555766 * X50 - 0.0230393 * Y50 + 0.0631636 * Z50;
+    const double Y = -0.0282895 * X50 + 1.0099416 * Y50 + 0.0210077 * Z50;
+    const double Z = 0.0122982 * X50 - 0.0204830 * Y50 + 1.3299098 * Z50;
+    xyz_to_linear(X, Y, Z, lr, lg, lb);
+  } else if (sp == MixSpace::Rec2020) {
+    auto dec = [](double v) {
+      const double a = std::fabs(v);
+      const double l = a < 0.0812428582986315 ? a / 4.5 : std::pow((a + 0.09929682680944) / 1.09929682680944, 1.0 / 0.45);
+      return v < 0.0 ? -l : l;
+    };
+    const double rr = dec(in[0]), rg = dec(in[1]), rb = dec(in[2]);
+    const double X = 0.6369580483 * rr + 0.1446169036 * rg + 0.1688809752 * rb;
+    const double Y = 0.2627002120 * rr + 0.6779980715 * rg + 0.0593017165 * rb;
+    const double Z = 0.0 * rr + 0.0280726930 * rg + 1.0609850577 * rb;
+    xyz_to_linear(X, Y, Z, lr, lg, lb);
+  } else if (sp == MixSpace::XyzD65) {
+    xyz_to_linear(in[0], in[1], in[2], lr, lg, lb);
+  } else if (sp == MixSpace::XyzD50) {
+    const double X = 0.9555766 * in[0] - 0.0230393 * in[1] + 0.0631636 * in[2];
+    const double Y = -0.0282895 * in[0] + 1.0099416 * in[1] + 0.0210077 * in[2];
+    const double Z = 0.0122982 * in[0] - 0.0204830 * in[1] + 1.3299098 * in[2];
+    xyz_to_linear(X, Y, Z, lr, lg, lb);
+  }
+  r = srgb_encode_unit_unclamped(lr);
+  g = srgb_encode_unit_unclamped(lg);
+  b = srgb_encode_unit_unclamped(lb);
+  clamp_rgb(r, g, b);
+  return true;
+}
+
+// Converts gamma-encoded sRGB (0..255) to normalized coordinates in a
+// color() RGB/XYZ space.
+static bool srgb_to_color_space_unit(MixSpace sp, double r, double g, double b, double out[3]) {
+  if (!is_color_fn_space(sp)) return false;
+  if (sp == MixSpace::Srgb) {
+    out[0] = std::clamp(r / 255.0, 0.0, 1.0);
+    out[1] = std::clamp(g / 255.0, 0.0, 1.0);
+    out[2] = std::clamp(b / 255.0, 0.0, 1.0);
+    return true;
+  }
+  const double lr = srgb_dec_unit(r), lg = srgb_dec_unit(g), lb = srgb_dec_unit(b);
+  if (sp == MixSpace::SrgbLinear) {
+    out[0] = lr; out[1] = lg; out[2] = lb;
+    return true;
+  }
+  double X = 0, Y = 0, Z = 0;
+  linear_to_xyz(lr, lg, lb, X, Y, Z);
+  if (sp == MixSpace::XyzD65) {
+    out[0] = X; out[1] = Y; out[2] = Z;
+    return true;
+  }
+  if (sp == MixSpace::XyzD50) {
+    out[0] = 1.0478112 * X + 0.0228866 * Y - 0.0501270 * Z;
+    out[1] = 0.0295424 * X + 0.9904844 * Y - 0.0170491 * Z;
+    out[2] = -0.0092345 * X + 0.0150436 * Y + 0.7521316 * Z;
+    return true;
+  }
+  if (sp == MixSpace::ProphotoRgb) {
+    const double X50 = 1.0478112 * X + 0.0228866 * Y - 0.0501270 * Z;
+    const double Y50 = 0.0295424 * X + 0.9904844 * Y - 0.0170491 * Z;
+    const double Z50 = -0.0092345 * X + 0.0150436 * Y + 0.7521316 * Z;
+    const double pr = 1.3457989731 * X50 - 0.2555801001 * Y50 - 0.0511062851 * Z50;
+    const double pg = -0.5446224938 * X50 + 1.5082327413 * Y50 + 0.0205360323 * Z50;
+    const double pb = 0.0 * X50 + 0.0 * Y50 + 1.2119675457 * Z50;
+    auto enc = [](double v) {
+      const double a = std::fabs(v);
+      const double e = a <= 1.0 / 512.0 ? 16.0 * a : std::pow(a, 1.0 / 1.8);
+      return v < 0.0 ? -e : e;
+    };
+    out[0] = enc(pr); out[1] = enc(pg); out[2] = enc(pb);
+    return true;
+  }
+  double lr2 = 0, lg2 = 0, lb2 = 0;
+  if (sp == MixSpace::DisplayP3) {
+    const double pr = 2.4934969124 * X - 0.9313836182 * Y - 0.4027107844 * Z;
+    const double pg = -0.8294889699 * X + 1.7626640606 * Y + 0.0236246858 * Z;
+    const double pb = 0.0358458303 * X - 0.0761723893 * Y + 0.9568845240 * Z;
+    lr2 = pr; lg2 = pg; lb2 = pb;
+  } else if (sp == MixSpace::A98Rgb) {
+    const double ar = 2.0415879039 * X - 0.5650069743 * Y - 0.3447313507 * Z;
+    const double ag = -0.9692436364 * X + 1.8759675014 * Y + 0.0415550574 * Z;
+    const double ab = 0.0134442806 * X - 0.1183623922 * Y + 1.0151749944 * Z;
+    lr2 = ar; lg2 = ag; lb2 = ab;
+  } else if (sp == MixSpace::Rec2020) {
+    const double rr = 1.7166511880 * X - 0.3556707838 * Y - 0.2533662814 * Z;
+    const double rg = -0.6666843518 * X + 1.6164812367 * Y + 0.0157685458 * Z;
+    const double rb = 0.0176398574 * X - 0.0427706132 * Y + 0.9421031212 * Z;
+    lr2 = rr; lg2 = rg; lb2 = rb;
+  }
+  auto enc = [sp](double v) {
+    if (sp == MixSpace::A98Rgb) return sign_pow(v, 256.0 / 563.0);
+    if (sp == MixSpace::Rec2020) {
+      const double a = std::fabs(v);
+      const double e = a < 0.018053968510807 ? 4.5 * a : 1.09929682680944 * std::pow(a, 0.45) - 0.09929682680944;
+      return v < 0.0 ? -e : e;
+    }
+    return srgb_encode_unit_unclamped(v) / 255.0;
+  };
+  out[0] = enc(lr2); out[1] = enc(lg2); out[2] = enc(lb2);
+  return true;
+}
+
 static void rgb_to_mix_space(MixSpace sp, double r, double g, double b, double out[3], bool& powerless) {
   powerless = false;
+  if (sp == MixSpace::Srgb) { out[0] = r; out[1] = g; out[2] = b; return; }
+  if (sp == MixSpace::SrgbLinear) { out[0] = srgb_dec_unit(r); out[1] = srgb_dec_unit(g); out[2] = srgb_dec_unit(b); return; }
+  if (is_color_fn_space(sp)) {
+    srgb_to_color_space_unit(sp, r, g, b, out);
+    return;
+  }
   switch (sp) {
-    case MixSpace::Srgb:
-      out[0] = r; out[1] = g; out[2] = b; return;
-    case MixSpace::SrgbLinear: {
-      out[0] = srgb_dec_unit(r); out[1] = srgb_dec_unit(g); out[2] = srgb_dec_unit(b); return;
-    }
-    case MixSpace::DisplayP3: {
-      const double lr = srgb_dec_unit(r), lg = srgb_dec_unit(g), lb = srgb_dec_unit(b);
-      double X, Y, Z; linear_to_xyz(lr, lg, lb, X, Y, Z);
-      const double pr = 2.4934969 * X - 0.9313836 * Y - 0.4027108 * Z;
-      const double pg = -0.8294890 * X + 1.7626641 * Y + 0.0236247 * Z;
-      const double pb = 0.0358458 * X - 0.0761724 * Y + 0.9568845 * Z;
-      out[0] = srgb_enc_unit(pr); out[1] = srgb_enc_unit(pg); out[2] = srgb_enc_unit(pb); return;
-    }
     case MixSpace::Lab: {
       const MixColor c = rgb_to_lab(r, g, b); out[0] = c.x; out[1] = c.y; out[2] = c.z; return;
     }
@@ -794,35 +947,18 @@ static void rgb_to_mix_space(MixSpace sp, double r, double g, double b, double o
       out[1] = w; out[2] = bl; powerless = (w + bl) > 1.0 - 1e-6;
       return;
     }
-    case MixSpace::XyzD65: {
-      double X, Y, Z; linear_to_xyz(srgb_dec_unit(r), srgb_dec_unit(g), srgb_dec_unit(b), X, Y, Z);
-      out[0] = X; out[1] = Y; out[2] = Z; return;
-    }
-    case MixSpace::XyzD50: {
-      double X, Y, Z; linear_to_xyz(srgb_dec_unit(r), srgb_dec_unit(g), srgb_dec_unit(b), X, Y, Z);
-      out[0] = 1.0478112 * X + 0.0228866 * Y - 0.0501270 * Z;
-      out[1] = 0.0295424 * X + 0.9904844 * Y - 0.0170491 * Z;
-      out[2] = -0.0092345 * X + 0.0150436 * Y + 0.7521316 * Z;
-      return;
-    }
-    default: {  // wide-gamut RGB spaces: interpolate in linear sRGB approximation.
-      out[0] = srgb_dec_unit(r); out[1] = srgb_dec_unit(g); out[2] = srgb_dec_unit(b); return;
-    }
+    default: out[0] = 0; out[1] = 0; out[2] = 0; return;
   }
 }
 
 static void mix_space_to_rgb(MixSpace sp, const double in[3], double& r, double& g, double& b) {
+  if (sp == MixSpace::Srgb) { r = in[0]; g = in[1]; b = in[2]; return; }
+  if (sp == MixSpace::SrgbLinear) { r = srgb_enc_unit(in[0]); g = srgb_enc_unit(in[1]); b = srgb_enc_unit(in[2]); return; }
+  if (is_color_fn_space(sp)) {
+    color_space_unit_to_srgb(sp, in, r, g, b);
+    return;
+  }
   switch (sp) {
-    case MixSpace::Srgb: r = in[0]; g = in[1]; b = in[2]; break;
-    case MixSpace::SrgbLinear: r = srgb_enc_unit(in[0]); g = srgb_enc_unit(in[1]); b = srgb_enc_unit(in[2]); break;
-    case MixSpace::DisplayP3: {
-      const double pr = srgb_dec_unit(in[0]), pg = srgb_dec_unit(in[1]), pb = srgb_dec_unit(in[2]);
-      const double X = 0.4865709 * pr + 0.2656677 * pg + 0.1982173 * pb;
-      const double Y = 0.2289746 * pr + 0.6917385 * pg + 0.0792869 * pb;
-      const double Z = 0.0 * pr + 0.0451134 * pg + 1.0439444 * pb;
-      double lr, lg, lb; xyz_to_linear(X, Y, Z, lr, lg, lb);
-      r = srgb_enc_unit(lr); g = srgb_enc_unit(lg); b = srgb_enc_unit(lb); break;
-    }
     case MixSpace::Lab: lab_to_rgb(MixColor{in[0], in[1], in[2]}, r, g, b); break;
     case MixSpace::Lch: {
       const double rad = in[2] * 3.14159265358979323846 / 180.0;
@@ -835,18 +971,7 @@ static void mix_space_to_rgb(MixSpace sp, const double in[3], double& r, double&
     }
     case MixSpace::Hsl: hsl_to_rgb(in[0], in[1], in[2], r, g, b); break;
     case MixSpace::Hwb: hwb_to_rgb(in[0], in[1], in[2], r, g, b); break;
-    case MixSpace::XyzD65: {
-      double lr, lg, lb; xyz_to_linear(in[0], in[1], in[2], lr, lg, lb);
-      r = srgb_enc_unit(lr); g = srgb_enc_unit(lg); b = srgb_enc_unit(lb); break;
-    }
-    case MixSpace::XyzD50: {
-      const double X = 0.9555766 * in[0] - 0.0230393 * in[1] + 0.0631636 * in[2];
-      const double Y = -0.0282895 * in[0] + 1.0099416 * in[1] + 0.0210077 * in[2];
-      const double Z = 0.0122982 * in[0] - 0.0204830 * in[1] + 1.3299098 * in[2];
-      double lr, lg, lb; xyz_to_linear(X, Y, Z, lr, lg, lb);
-      r = srgb_enc_unit(lr); g = srgb_enc_unit(lg); b = srgb_enc_unit(lb); break;
-    }
-    default: r = srgb_enc_unit(in[0]); g = srgb_enc_unit(in[1]); b = srgb_enc_unit(in[2]); break;
+    default: break;
   }
   clamp_rgb(r, g, b);
 }
@@ -916,7 +1041,7 @@ static bool eval_rel_value(std::string_view expr, const std::map<std::string, do
         }
         const std::string id = lower_str(t.substr(i, j - i));
         const bool followed_open = j < t.size() && t[j] == '(';
-        static const char* const kMathFns[] = {"calc", "min", "max", "clamp", "abs", "sign", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "mod", "rem", "hypot", "log", "exp", "round", "progress"};
+        static const char* const kMathFns[] = {"calc", "min", "max", "clamp", "abs", "sign", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "mod", "rem", "hypot", "log", "exp", "round", "progress", "random", "calc-size", "anchor", "anchor-size"};
         bool is_math_fn = false;
         if (followed_open) {
           for (const char* fn : kMathFns) if (id == fn) { is_math_fn = true; break; }
@@ -1060,6 +1185,88 @@ static bool color_function(std::string_view name, std::string_view inner, double
     if (!split_first_top_token(inner.substr(5), origin_sv, tail)) return false;
     double or_ = 0, og = 0, ob = 0, oa = 1;
     if (!parse_color_rgb(origin_sv, or_, og, ob, oa)) return false;
+    // Relative color() keeps the destination color space token before channels.
+    if (name == "color") {
+      std::string_view space_sv, chan_sv;
+      if (!split_first_top_token(tail, space_sv, chan_sv)) return false;
+      MixSpace sp;
+      if (!parse_mix_space(lower_str(space_sv), sp) || !is_color_fn_space(sp)) return false;
+      std::vector<std::string_view> ch;
+      std::string_view av;
+      if (!split_color_args(chan_sv, ch, av) || ch.size() != 3) return false;
+      double coords[3] = {0, 0, 0};
+      srgb_to_color_space_unit(sp, or_, og, ob, coords);
+      std::map<std::string, double> vars;
+      vars["alpha"] = oa;
+      if (sp == MixSpace::XyzD65 || sp == MixSpace::XyzD50) {
+        vars["x"] = coords[0]; vars["y"] = coords[1]; vars["z"] = coords[2];
+      } else {
+        vars["r"] = coords[0]; vars["g"] = coords[1]; vars["b"] = coords[2];
+      }
+      double vals[3] = {0, 0, 0};
+      for (size_t j = 0; j < 3; ++j) {
+        if (!eval_rel_value(ch[j], vars, 1.0, vals[j])) return false;
+      }
+      if (!color_space_unit_to_srgb(sp, vals, r, g, b)) return false;
+      clamp_rgb(r, g, b);
+      if (av.empty()) a = oa;
+      else {
+        if (!eval_rel_value(av, vars, 1.0, a)) return false;
+        a = std::clamp(a, 0.0, 1.0);
+      }
+      return true;
+    }
+    // Relative lab()/lch()/oklab()/oklch() channel keywords.
+    if (name == "lab" || name == "lch" || name == "oklab" || name == "oklch") {
+      const bool lchlike = name == "lch" || name == "oklch";
+      const bool oklab_space = name == "oklab" || name == "oklch";
+      std::vector<std::string_view> ch;
+      std::string_view av;
+      if (!split_color_args(tail, ch, av) || ch.size() != 3) return false;
+      std::map<std::string, double> vars;
+      vars["alpha"] = oa;
+      double L = 0.0, A = 0.0, B = 0.0;
+      if (oklab_space) {
+        const MixColor c = rgb_to_oklab(or_, og, ob);
+        L = c.x; A = c.y; B = c.z;
+      } else {
+        const MixColor c = rgb_to_lab(or_, og, ob);
+        L = c.x; A = c.y; B = c.z;
+      }
+      vars["l"] = L;
+      if (lchlike) {
+        vars["c"] = std::hypot(A, B);
+        vars["h"] = norm_hue(std::atan2(B, A) * 180.0 / 3.14159265358979323846);
+      } else {
+        vars["a"] = A; vars["b"] = B;
+      }
+      double vals[3] = {0, 0, 0};
+      const double pct0 = oklab_space ? 1.0 : 100.0;
+      const double pct1 = oklab_space ? 0.4 : (lchlike ? 150.0 : 125.0);
+      const double pct2 = oklab_space ? 0.4 : 125.0;
+      if (!eval_rel_value(ch[0], vars, pct0, vals[0])) return false;
+      if (lchlike) {
+        if (!eval_rel_value(ch[1], vars, pct1, vals[1])) return false;
+        if (!eval_rel_value(ch[2], vars, 360.0, vals[2], true)) return false;
+        const double rad = vals[2] * 3.14159265358979323846 / 180.0;
+        const double aa = vals[1] * std::cos(rad);
+        const double bb = vals[1] * std::sin(rad);
+        if (oklab_space) oklab_to_rgb(MixColor{vals[0], aa, bb}, r, g, b);
+        else lab_to_rgb(MixColor{vals[0], aa, bb}, r, g, b);
+      } else {
+        if (!eval_rel_value(ch[1], vars, pct1, vals[1])) return false;
+        if (!eval_rel_value(ch[2], vars, pct2, vals[2])) return false;
+        if (oklab_space) oklab_to_rgb(MixColor{vals[0], vals[1], vals[2]}, r, g, b);
+        else lab_to_rgb(MixColor{vals[0], vals[1], vals[2]}, r, g, b);
+      }
+      clamp_rgb(r, g, b);
+      if (av.empty()) a = oa;
+      else {
+        if (!eval_rel_value(av, vars, 1.0, a)) return false;
+        a = std::clamp(a, 0.0, 1.0);
+      }
+      return true;
+    }
     std::vector<std::string_view> ch; std::string_view av;
     if (!split_color_args(tail, ch, av) || ch.size() != 3) return false;
     std::map<std::string, double> vars;
@@ -1101,6 +1308,43 @@ static bool color_function(std::string_view name, std::string_view inner, double
       if (!eval_rel_value(av, vars, 1.0, a)) return false;
       a = std::clamp(a, 0.0, 1.0);
     }
+    return true;
+  }
+  if (name == "color") {
+    // color() uses space-separated unit channels with an optional / alpha; the
+    // fourth token is the third channel, not a legacy alpha value.
+    std::string_view body = trim_sv(inner);
+    std::string_view alpha_sv;
+    int paren = 0;
+    char quote = 0;
+    for (size_t j = 0; j < body.size(); ++j) {
+      const char d = body[j];
+      if (quote != 0) {
+        if (d == '\\') ++j;
+        else if (d == quote) quote = 0;
+        continue;
+      }
+      if (d == '"' || d == '\'') quote = d;
+      else if (d == '(') ++paren;
+      else if (d == ')' && paren > 0) --paren;
+      else if (d == '/' && paren == 0) {
+        alpha_sv = trim_sv(body.substr(j + 1));
+        body = trim_sv(body.substr(0, j));
+        break;
+      }
+    }
+    if (!parse_alpha(alpha_sv, a)) return false;
+    const auto toks = split_top_level_ws(body);
+    if (toks.size() != 4) return false;
+    MixSpace sp;
+    if (!parse_mix_space(lower_str(toks[0]), sp) || !is_color_fn_space(sp)) return false;
+    double vals[3] = {0, 0, 0};
+    for (size_t j = 0; j < 3; ++j) {
+      if (ieq(trim_sv(toks[j + 1]), "none")) vals[j] = 0.0;
+      else if (!parse_pct_or_num(toks[j + 1], 1.0, vals[j])) return false;
+    }
+    if (!color_space_unit_to_srgb(sp, vals, r, g, b)) return false;
+    clamp_rgb(r, g, b);
     return true;
   }
   std::vector<std::string_view> comps;
@@ -1211,37 +1455,6 @@ static bool color_function(std::string_view name, std::string_view inner, double
     r = srgb_encode(lr);
     g = srgb_encode(lg);
     b = srgb_encode(lb);
-    return true;
-  }
-  if (name == "color") {
-    if (comps.size() < 4) return false;
-    const std::string space = lower_str(comps[0]);
-    double v1 = 0, v2 = 0, v3 = 0;
-    if (!parse_pct_or_num(comps[1], 1.0, v1) || !parse_pct_or_num(comps[2], 1.0, v2) ||
-        !parse_pct_or_num(comps[3], 1.0, v3)) return false;
-    if (v1 > 1.0) v1 /= 255.0;
-    if (v2 > 1.0) v2 /= 255.0;
-    if (v3 > 1.0) v3 /= 255.0;
-    if (space == "srgb-linear") {
-      r = srgb_encode(v1);
-      g = srgb_encode(v2);
-      b = srgb_encode(v3);
-    } else if (space == "display-p3") {
-      const double lr = v1 <= 0.04045 ? v1 / 12.92 : std::pow((v1 + 0.055) / 1.055, 2.4);
-      const double lg = v2 <= 0.04045 ? v2 / 12.92 : std::pow((v2 + 0.055) / 1.055, 2.4);
-      const double lb = v3 <= 0.04045 ? v3 / 12.92 : std::pow((v3 + 0.055) / 1.055, 2.4);
-      const double xr = 1.2249401 * lr - 0.2249404 * lg;
-      const double xg = -0.0420569 * lr + 1.0420571 * lg;
-      const double xb = -0.0196376 * lr - 0.0786361 * lg + 1.0982735 * lb;
-      r = srgb_encode(xr);
-      g = srgb_encode(xg);
-      b = srgb_encode(xb);
-    } else {
-      r = std::clamp(v1, 0.0, 1.0) * 255.0;
-      g = std::clamp(v2, 0.0, 1.0) * 255.0;
-      b = std::clamp(v3, 0.0, 1.0) * 255.0;
-    }
-    clamp_rgb(r, g, b);
     return true;
   }
   return false;
@@ -1422,6 +1635,163 @@ struct CalcParser {
       skip_ws();
       if (i < s.size() && s[i] == '(') {
         ++i;
+        auto extract_call_args = [&](std::string_view& inner) -> bool {
+          size_t depth = 1;
+          char q = 0;
+          size_t j = i;
+          while (j < s.size()) {
+            const char d = s[j];
+            if (q != 0) {
+              if (d == '\\') { j += 2; continue; }
+              if (d == q) q = 0;
+              ++j;
+              continue;
+            }
+            if (d == '"' || d == '\'') { q = d; ++j; continue; }
+            if (d == '(') ++depth;
+            else if (d == ')') {
+              --depth;
+              if (depth == 0) {
+                inner = s.substr(i, j - i);
+                i = j + 1;
+                return true;
+              }
+            }
+            ++j;
+          }
+          return false;
+        };
+        auto parse_sub_calc = [&](std::string_view piece, CalcVal& out) -> bool {
+          CalcParser sub;
+          sub.s = trim_sv(piece);
+          sub.em_px = em_px;
+          sub.base_px = base_px;
+          sub.vw = vw;
+          sub.vh = vh;
+          sub.root_px = root_px;
+          sub.cqw = cqw;
+          sub.cqh = cqh;
+          if (sub.s.empty()) return false;
+          out = sub.parse_expr();
+          sub.skip_ws();
+          if (!sub.ok || sub.i != sub.s.size()) return false;
+          return true;
+        };
+        if (fn == "random") {
+          std::string_view inner;
+          if (!extract_call_args(inner)) { ok = false; return {}; }
+          const auto raw_parts = split_top_level(inner, ',');
+          if (raw_parts.size() < 2 || raw_parts.size() > 4) { ok = false; return {}; }
+          std::vector<std::string_view> parts;
+          for (std::string_view p : raw_parts) parts.push_back(trim_sv(p));
+          // Optional <random-key> prefix: dashed-ident or keyword tokens that do
+          // not parse as a calc-sum.
+          size_t start_arg = 0;
+          CalcVal probe;
+          if (parts.size() >= 3 && !parse_sub_calc(parts[0], probe)) start_arg = 1;
+          if (parts.size() - start_arg < 2 || parts.size() - start_arg > 3) { ok = false; return {}; }
+          CalcVal lo_val, hi_val;
+          if (!parse_sub_calc(parts[start_arg], lo_val) || !parse_sub_calc(parts[start_arg + 1], hi_val)) {
+            ok = false;
+            return {};
+          }
+          if (lo_val.num != hi_val.num) { ok = false; return {}; }
+          bool has_step = parts.size() - start_arg == 3;
+          CalcVal step_val;
+          if (has_step) {
+            std::string_view st = parts[start_arg + 2];
+            if (st.size() > 2 && ieq(st.substr(0, 2), "by") && is_ws(st[2])) st = trim_sv(st.substr(2));
+            if (!parse_sub_calc(st, step_val)) { ok = false; return {}; }
+            if (step_val.num != lo_val.num || step_val.v <= 0.0) { ok = false; return {}; }
+          }
+          // Deterministic random value derived from the function text (FNV-1a).
+          uint64_t h = 1469598103934665603ULL;
+          for (char ch : inner) {
+            h ^= static_cast<unsigned char>(ch);
+            h *= 1099511628211ULL;
+          }
+          const double u = static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+          double v = lo_val.v;
+          if (hi_val.v > lo_val.v) {
+            v = lo_val.v + (hi_val.v - lo_val.v) * u;
+            if (has_step) {
+              const double span = (hi_val.v - lo_val.v) / step_val.v;
+              const double max_steps = std::floor(span + 1e-12);
+              double k = std::floor((v - lo_val.v) / step_val.v + 1e-12);
+              if (k > max_steps) k = max_steps;
+              if (k < 0.0) k = 0.0;
+              v = lo_val.v + k * step_val.v;
+              if (v > hi_val.v) v = hi_val.v;
+            }
+          }
+          CalcVal out;
+          out.num = lo_val.num;
+          out.v = v;
+          return out;
+        }
+        if (fn == "calc-size") {
+          std::string_view inner;
+          if (!extract_call_args(inner)) { ok = false; return {}; }
+          const auto raw_parts = split_top_level(inner, ',');
+          if (raw_parts.size() != 2) { ok = false; return {}; }
+          const std::string basis = lower_str(trim_sv(raw_parts[0]));
+          double basis_px = 0.0;
+          if (basis == "auto" || basis == "fit-content" || basis == "stretch" || basis == "max-content") {
+            basis_px = base_px;
+          } else if (basis == "min-content") {
+            basis_px = 0.0;
+          } else {
+            ok = false;
+            return {};
+          }
+          const std::string_view expr = trim_sv(raw_parts[1]);
+          if (expr.empty()) { ok = false; return {}; }
+          char numbuf[64];
+          std::snprintf(numbuf, sizeof numbuf, "%.10gpx", basis_px);
+          std::string sub;
+          sub.reserve(expr.size() + 16);
+          for (size_t j = 0; j < expr.size();) {
+            const char ec = expr[j];
+            const bool ident_start = (ec >= 'a' && ec <= 'z') || (ec >= 'A' && ec <= 'Z') || ec == '_' || ec == '-';
+            if (ident_start) {
+              size_t k = j + 1;
+              while (k < expr.size()) {
+                const char d = expr[k];
+                const bool id = (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') ||
+                                (d >= '0' && d <= '9') || d == '_' || d == '-';
+                if (!id) break;
+                ++k;
+              }
+              const std::string_view id = expr.substr(j, k - j);
+              if (ieq(id, "size")) sub += numbuf;
+              else sub.append(id);
+              j = k;
+            } else {
+              sub.push_back(ec);
+              ++j;
+            }
+          }
+          CalcVal out;
+          if (!parse_sub_calc(sub, out)) { ok = false; return {}; }
+          // A calc-size() result behaves as a length in sizing contexts.
+          if (out.num && out.v == 0.0) out.num = false;
+          return out;
+        }
+        if (fn == "anchor" || fn == "anchor-size") {
+          std::string_view inner;
+          if (!extract_call_args(inner)) { ok = false; return {}; }
+          if (trim_sv(inner).empty()) { ok = false; return {}; }
+          const auto parts = split_top_level(inner, ',');
+          CalcVal out;
+          out.num = false;
+          out.v = 0.0;
+          if (parts.size() > 2) { ok = false; return {}; }
+          if (parts.size() == 2) {
+            std::string_view fb = trim_sv(parts[1]);
+            if (fb.empty() || !parse_sub_calc(fb, out)) { ok = false; return {}; }
+          }
+          return out;
+        }
         if (fn == "calc") {
           CalcVal v = parse_expr();
           skip_ws();

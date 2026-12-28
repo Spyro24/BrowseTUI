@@ -682,6 +682,45 @@ bool eval_single_media_query(std::string_view q, const MediaContext& m) {
   return negate ? !result : result;
 }
 
+// Parses the argument of font-tech()/font-format() in @supports. The engine
+// has no real font loader/shaping stack yet, so every recognized capability
+// reports unsupported; invalid capability names are still syntactically
+// recognized as unsupported per CSS Conditional Rules.
+bool valid_font_tech(std::string_view raw) {
+  const std::string t = lower_str(trim_sv(raw));
+  static const char* const kTech[] = {
+      "features-opentype", "features-aat", "features-graphite",
+      "color-colrv0", "color-colrv1", "color-svg", "color-sbix", "color-cbdt",
+      "variations", "incremental", "palettes", "features-trak"};
+  for (const char* k : kTech) if (t == k) return true;
+  return false;
+}
+
+bool valid_font_format(std::string_view raw) {
+  const std::string t = lower_str(trim_sv(raw));
+  static const char* const kFormats[] = {
+      "collection", "embedded-opentype", "opentype", "svg", "truetype", "woff", "woff2"};
+  for (const char* k : kFormats) if (t == k) return true;
+  return false;
+}
+
+bool eval_font_supports_fn(std::string_view lo, std::string_view t, bool& ok) {
+  // Capability flags: no font tech or web-font format is implemented yet.
+  constexpr bool kSupportsFontTech = false;
+  constexpr bool kSupportsFontFormat = false;
+  if (lo.rfind("font-tech(", 0) == 0 && t.back() == ')') {
+    const std::string_view arg = trim_sv(t.substr(10, t.size() - 11));
+    ok = valid_font_tech(arg) && kSupportsFontTech;
+    return true;
+  }
+  if (lo.rfind("font-format(", 0) == 0 && t.back() == ')') {
+    const std::string_view arg = trim_sv(t.substr(12, t.size() - 13));
+    ok = valid_font_format(arg) && kSupportsFontFormat;
+    return true;
+  }
+  return false;
+}
+
 struct SupportsParser {
   std::string_view s;
   const MediaContext& media;
@@ -739,10 +778,7 @@ struct SupportsParser {
            !list.selectors.empty();
       return true;
     }
-    if (lo.rfind("font-tech(", 0) == 0 || lo.rfind("font-format(", 0) == 0) {
-      ok = false;
-      return true;
-    }
+    if (eval_font_supports_fn(lo, t, ok)) return true;
     return false;
   }
 
@@ -805,7 +841,11 @@ struct SupportsParser {
       if (!parse_selector_list(inner.substr(9, inner.size() - 10), false, false, list)) return false;
       return !list.selectors.empty();
     }
-    if (lo.rfind("font-tech(", 0) == 0 || lo.rfind("font-format(", 0) == 0) return false;
+    if (lo.rfind("font-tech(", 0) == 0 || lo.rfind("font-format(", 0) == 0) {
+      bool ok = false;
+      if (eval_font_supports_fn(lo, lo, ok)) return ok;
+      return false;
+    }
     // Declaration test.
     int paren = 0;
     char qc = 0;
@@ -1549,6 +1589,151 @@ struct CssParser {
     namespaces_[has_prefix ? prefix : std::string()] = std::move(uri);
   }
 
+  std::vector<AtRuleDescriptor> parse_descriptors(std::string_view block) {
+    std::vector<AtRuleDescriptor> out;
+    for (Declaration d : parse_declaration_list(block)) {
+      std::string name = lower_str(trim_sv(d.name));
+      std::string value = std::string(trim_sv(d.value));
+      if (name.empty() || value.empty()) continue;
+      if (value.find("url(") != std::string::npos) value = resolve_css_url_refs(value, base_url);
+      bool found = false;
+      for (AtRuleDescriptor& e : out) {
+        if (e.name == name) {
+          e.value = std::move(value);
+          e.important = d.important;
+          found = true;
+          break;
+        }
+      }
+      if (!found) out.push_back(AtRuleDescriptor{std::move(name), std::move(value), d.important});
+    }
+    return out;
+  }
+
+  static bool valid_dashed_ident(std::string_view s) {
+    if (s.size() < 3 || s[0] != '-' || s[1] != '-') return false;
+    for (char c : s) {
+      if (!is_ident_char(c)) return false;
+    }
+    return true;
+  }
+
+  static bool valid_page_selector(std::string_view raw, std::string& normalized) {
+    std::string t;
+    for (char c : trim_sv(raw)) {
+      if (is_ws(c)) continue;
+      t.push_back(c);
+    }
+    normalized.clear();
+    if (t.empty()) return true;
+    size_t colon = t.find(':');
+    std::string name = colon == std::string::npos ? t : t.substr(0, colon);
+    std::string pseudo = colon == std::string::npos ? std::string() : t.substr(colon + 1);
+    if (!name.empty()) {
+      size_t i = 0;
+      std::string ident;
+      if (!read_css_ident(name, i, ident) || i != name.size()) return false;
+      if (ident == "auto") return false;
+    }
+    if (colon != std::string::npos) {
+      if (pseudo.empty()) return false;
+      const std::string plo = lower_str(pseudo);
+      if (plo != "first" && plo != "left" && plo != "right" && plo != "blank") return false;
+      pseudo = plo;
+    }
+    normalized = name;
+    if (colon != std::string::npos) normalized += ":" + pseudo;
+    return true;
+  }
+
+  void handle_page_rule(std::string_view rest, std::string_view block) {
+    const std::vector<AtRuleDescriptor> desc = parse_descriptors(block);
+    std::vector<std::string_view> sels;
+    if (trim_sv(rest).empty()) sels.push_back(std::string_view());
+    else sels = split_top_level(rest, ',');
+    for (const std::string_view raw : sels) {
+      std::string sel;
+      if (!valid_page_selector(raw, sel)) continue;
+      PageRule rule;
+      rule.selector = std::move(sel);
+      rule.descriptors = desc;
+      rule.order = sheet.next_order_++;
+      sheet.register_page_rule(std::move(rule));
+    }
+  }
+
+  void handle_font_feature_values_rule(std::string_view rest, std::string_view block) {
+    rest = trim_sv(rest);
+    if (rest.empty()) return;
+    std::map<std::string, std::vector<AtRuleDescriptor>> blocks;
+    size_t pos = 0;
+    while (pos < block.size()) {
+      while (pos < block.size() && (is_ws(block[pos]) || block[pos] == ';')) ++pos;
+      if (pos >= block.size()) break;
+      char delim = 0;
+      const size_t at = find_next_delim(block, pos, delim);
+      if (delim != '{') {
+        pos = delim == 0 ? block.size() : at + 1;
+        continue;
+      }
+      const std::string_view prelude = trim_sv(block.substr(pos, at - pos));
+      const size_t close = find_block_end(block, at);
+      const std::string_view body = block.substr(at + 1, close > at + 1 ? close - at - 1 : 0);
+      pos = close < block.size() ? close + 1 : block.size();
+      if (prelude.size() < 2 || prelude[0] != '@') continue;
+      size_t i = 1;
+      std::string fname;
+      if (!read_css_ident(prelude, i, fname)) continue;
+      const std::string flo = lower_str(fname);
+      if (flo != "styleset" && flo != "stylistic" && flo != "character-variant" &&
+          flo != "swash" && flo != "ornaments" && flo != "annotation") continue;
+      // Descriptor names in feature value blocks are custom identifiers
+      // (e.g. nice: 1); keep their original spelling but trim whitespace.
+      std::vector<AtRuleDescriptor> desc;
+      for (Declaration d : parse_declaration_list(body)) {
+        std::string name = std::string(trim_sv(d.name));
+        std::string value = std::string(trim_sv(d.value));
+        if (name.empty() || value.empty()) continue;
+        bool found = false;
+        for (AtRuleDescriptor& e : desc) {
+          if (e.name == name) { e.value = std::move(value); e.important = d.important; found = true; break; }
+        }
+        if (!found) desc.push_back(AtRuleDescriptor{std::move(name), std::move(value), d.important});
+      }
+      if (!desc.empty()) blocks[flo] = std::move(desc);
+    }
+    if (blocks.empty()) return;
+    for (const std::string_view raw_family : split_top_level(rest, ',')) {
+      std::string family = std::string(trim_sv(raw_family));
+      if (family.empty()) continue;
+      FontFeatureValuesRule rule;
+      rule.family = family;
+      rule.blocks = blocks;
+      rule.order = sheet.next_order_++;
+      sheet.register_font_feature_values_rule(std::move(rule));
+    }
+  }
+
+  void handle_position_try_rule(std::string_view rest, std::string_view block) {
+    const std::string name = std::string(trim_sv(rest));
+    if (!valid_dashed_ident(name)) return;
+    PositionTryRule rule;
+    rule.name = name;
+    rule.descriptors = parse_descriptors(block);
+    rule.order = sheet.next_order_++;
+    sheet.register_position_try_rule(std::move(rule));
+  }
+
+  void handle_font_palette_values_rule(std::string_view rest, std::string_view block) {
+    const std::string name = std::string(trim_sv(rest));
+    if (!valid_dashed_ident(name)) return;
+    FontPaletteValuesRule rule;
+    rule.name = name;
+    rule.descriptors = parse_descriptors(block);
+    rule.order = sheet.next_order_++;
+    sheet.register_font_palette_values_rule(std::move(rule));
+  }
+
   void handle_statement(std::string_view prelude, LayerCtx& ctx, int& order_counter, bool top_level) {
     if (prelude.empty() || prelude[0] != '@') return;
     size_t i = 1;
@@ -2070,6 +2255,39 @@ struct CssParser {
       if (!read_css_ident(prelude, i, name)) return;
       const std::string lo = lower_str(name);
       const std::string_view rest = trim_sv(prelude.substr(i));
+      if (lo == "page") {
+        handle_page_rule(rest, block);
+        return;
+      }
+      if (lo == "font-face") {
+        if (!rest.empty()) return;
+        FontFaceRule rule;
+        rule.descriptors = parse_descriptors(block);
+        if (rule.descriptors.empty()) return;
+        rule.order = sheet.next_order_++;
+        sheet.register_font_face_rule(std::move(rule));
+        return;
+      }
+      if (lo == "font-feature-values") {
+        handle_font_feature_values_rule(rest, block);
+        return;
+      }
+      if (lo == "font-palette-values") {
+        handle_font_palette_values_rule(rest, block);
+        return;
+      }
+      if (lo == "position-try") {
+        handle_position_try_rule(rest, block);
+        return;
+      }
+      if (lo == "view-transition") {
+        if (!rest.empty()) return;
+        ViewTransitionRule rule;
+        rule.descriptors = parse_descriptors(block);
+        rule.order = sheet.next_order_++;
+        sheet.register_view_transition_rule(std::move(rule));
+        return;
+      }
       if (lo == "counter-style") {
         parse_counter_style_rule(rest, block);
         return;
@@ -2400,6 +2618,41 @@ struct CssParser {
     }
   }
 };
+
+void StyleSheet::register_page_rule(PageRule rule) { page_rules_.push_back(std::move(rule)); }
+void StyleSheet::register_font_face_rule(FontFaceRule rule) { font_face_rules_.push_back(std::move(rule)); }
+void StyleSheet::register_font_feature_values_rule(FontFeatureValuesRule rule) {
+  for (FontFeatureValuesRule& existing : font_feature_values_rules_) {
+    if (existing.family == rule.family) {
+      for (auto& kv : rule.blocks) existing.blocks[kv.first] = std::move(kv.second);
+      existing.order = rule.order;
+      return;
+    }
+  }
+  font_feature_values_rules_.push_back(std::move(rule));
+}
+void StyleSheet::register_font_palette_values_rule(FontPaletteValuesRule rule) {
+  for (FontPaletteValuesRule& existing : font_palette_values_rules_) {
+    if (existing.name == rule.name) {
+      existing = std::move(rule);
+      return;
+    }
+  }
+  font_palette_values_rules_.push_back(std::move(rule));
+}
+void StyleSheet::register_view_transition_rule(ViewTransitionRule rule) {
+  view_transition_rules_.clear();
+  view_transition_rules_.push_back(std::move(rule));
+}
+void StyleSheet::register_position_try_rule(PositionTryRule rule) {
+  for (PositionTryRule& existing : position_try_rules_) {
+    if (existing.name == rule.name) {
+      existing = std::move(rule);
+      return;
+    }
+  }
+  position_try_rules_.push_back(std::move(rule));
+}
 
 void StyleSheet::add_css(std::string_view css) {
   MediaContext media;

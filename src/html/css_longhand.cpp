@@ -196,11 +196,68 @@ bool parse_filter_list(std::string_view value, std::vector<FilterFunction>& out)
     if (open == std::string_view::npos || open == 0 || tok.back() != ')' || open + 1 >= tok.size()) return false;
     const std::string name = lower_str(trim_sv(tok.substr(0, open)));
     const std::string_view arg = trim_sv(tok.substr(open + 1, tok.size() - open - 2));
-    if (name == "blur" || name == "drop-shadow" || name == "url") {
-      // Valid filter functions that cannot be represented as terminal colours.
+    FilterFunction f;
+    if (name == "blur") {
+      f.kind = FilterKind::Blur;
+      double px = 0.0;
+      if (arg.empty()) px = 0.0;
+      else {
+        const auto vpx = eval_length_px(arg, 16.0, 0.0, 640, 384, 16.0, 640, 384);
+        if (!vpx || *vpx < 0.0) return false;
+        px = *vpx;
+      }
+      f.value = px;
+      out.push_back(f);
       continue;
     }
-    FilterFunction f;
+    if (name == "drop-shadow") {
+      f.kind = FilterKind::DropShadow;
+      if (arg.empty()) return false;
+      const auto toks = split_top_level_ws(arg);
+      std::array<double, 3> lens{};
+      int nlen = 0;
+      bool have_color = false;
+      double cr = 0, cg = 0, cb = 0, ca = 1;
+      for (std::string_view raw_lt : toks) {
+        const std::string_view lt = trim_sv(raw_lt);
+        if (lt.empty()) continue;
+        const auto lpx = eval_length_px(lt, 16.0, 0.0, 640, 384, 16.0, 640, 384);
+        if (lpx && nlen < 3 && lt.find('%') == std::string_view::npos) {
+          lens[static_cast<size_t>(nlen++)] = *lpx;
+          continue;
+        }
+        if (have_color) return false;
+        have_color = true;
+        if (ieq(lt, "currentcolor")) {
+          f.current_color = true;
+        } else {
+          if (!parse_color_rgb(lt, cr, cg, cb, ca)) return false;
+          f.has_color = true;
+          f.current_color = false;
+          f.value = ca;
+          f.cr = cr;
+          f.cg = cg;
+          f.cb = cb;
+        }
+      }
+      if (nlen < 2) return false;
+      f.dx = lens[0];
+      f.dy = lens[1];
+      if (nlen >= 3) {
+        f.value = lens[2];
+      } else if (!have_color) {
+        f.value = 0.0;
+      }
+      if (!have_color) f.current_color = true;
+      out.push_back(f);
+      continue;
+    }
+    if (name == "url") {
+      f.kind = FilterKind::Url;
+      f.url = std::string(arg);
+      out.push_back(f);
+      continue;
+    }
     if (name == "grayscale") {
       f.kind = FilterKind::Grayscale;
       if (!parse_filter_amount(arg, 1.0, true, f.value)) return false;
@@ -253,8 +310,22 @@ size_t find_top_comma(std::string_view s) {
 
 bool parse_simple_track(std::string_view tok, bool horizontal, const PropEnv& env, const ComputedStyle& st,
                         GridTrack& out) {
-  const std::string lo = lower_str(tok);
-  if (lo == "auto" || lo == "fit-content") {
+  const std::string_view tv = trim_sv(tok);
+  const std::string lo = lower_str(tv);
+  if (lo == "auto") {
+    out.kind = GridTrack::Kind::Auto;
+    return true;
+  }
+  if (lo.rfind("fit-content(", 0) == 0 && lo.back() == ')') {
+    const std::string_view inner = trim_sv(tv.substr(12, tv.size() - 13));
+    if (inner.empty()) return false;
+    const auto cells = len_cells(inner, !horizontal, env, st, false);
+    if (!cells) return false;
+    out.kind = GridTrack::Kind::FitContent;
+    out.value = static_cast<double>(std::max(1, *cells));
+    return true;
+  }
+  if (lo == "fit-content") {
     out.kind = GridTrack::Kind::Auto;
     return true;
   }
@@ -1394,8 +1465,11 @@ bool parse_clip_shape_function(std::string_view tok, const PropEnv& env, const C
     const auto toks = split_top_level_ws(inner);
     geom.clear();
     has_round = false;
+    out.round = ClipLength{};
+    out.round_ry = ClipLength{};
+    out.has_round_ry = false;
     bool seen_round = false;
-    int after_count = 0;
+    std::vector<std::string_view> after;
     for (std::string_view t : toks) {
       if (!seen_round && ieq(trim_sv(t), "round")) {
         seen_round = true;
@@ -1403,12 +1477,21 @@ bool parse_clip_shape_function(std::string_view tok, const PropEnv& env, const C
         continue;
       }
       if (seen_round) {
-        ++after_count;
+        after.push_back(t);
       } else {
         geom.push_back(t);
       }
     }
-    if (seen_round && after_count == 0) return false;
+    if (seen_round) {
+      if (after.empty() || after.size() > 2) return false;
+      if (!parse_clip_length_token(after[0], env, st, out.round, false)) return false;
+      if (after.size() == 2) {
+        if (!parse_clip_length_token(after[1], env, st, out.round_ry, false)) return false;
+        out.has_round_ry = true;
+      } else {
+        out.round_ry = out.round;
+      }
+    }
     return true;
   };
 
@@ -1538,6 +1621,89 @@ bool parse_clip_shape_function(std::string_view tok, const PropEnv& env, const C
     if (!parse_clip_length_token(toks[3], env, st, out.h, false)) return false;
     out.kind = ClipPathKind::Xywh;
     out.has_round = has_round;
+    return true;
+  }
+  if (name == "shape") {
+    // CSS shape(): convert supported commands to SVG path data in CSS px so
+    // the existing clip rasteriser can flatten curves/arcs.
+    auto shape_coord = [&](std::string_view tk, bool horizontal, double& value) -> bool {
+      ClipLength l;
+      if (!parse_clip_length_token(tk, env, st, l, true)) return false;
+      if (l.percent) {
+        const double extent = horizontal ? static_cast<double>(env.viewport_w_px) : static_cast<double>(env.viewport_h_px);
+        value = l.value * 0.01 * extent;
+      } else {
+        value = l.value;
+      }
+      return true;
+    };
+    auto num = [](double v) -> std::string {
+      char buf[64];
+      std::snprintf(buf, sizeof buf, "%.6g", v);
+      return buf;
+    };
+    const auto parts = split_top_level(inner, ',');
+    if (parts.empty()) return false;
+    const auto from_toks = split_top_level_ws(trim_sv(parts[0]));
+    if (from_toks.size() != 3 || !ieq(trim_sv(from_toks[0]), "from")) return false;
+    double cx = 0.0, cy = 0.0;
+    if (!shape_coord(from_toks[1], true, cx) || !shape_coord(from_toks[2], false, cy)) return false;
+    std::string path = "M" + num(cx) + " " + num(cy);
+    for (size_t pi = 1; pi < parts.size(); ++pi) {
+      const auto toks = split_top_level_ws(trim_sv(parts[pi]));
+      if (toks.empty()) return false;
+      const std::string cmd = lower_str(trim_sv(toks[0]));
+      if (cmd == "close") {
+        if (toks.size() != 1) return false;
+        path += " Z";
+        continue;
+      }
+      bool relative = false;
+      size_t ti = 1;
+      if (ti < toks.size()) {
+        const std::string rel = lower_str(trim_sv(toks[ti]));
+        if (rel == "to") { relative = false; ++ti; }
+        else if (rel == "by") { relative = true; ++ti; }
+      }
+      const size_t nargs = toks.size() - ti;
+      if (cmd == "move" || cmd == "line") {
+        if (nargs != 2) return false;
+        double x = 0, y = 0;
+        if (!shape_coord(toks[ti], true, x) || !shape_coord(toks[ti + 1], false, y)) return false;
+        if (relative) { x += cx; y += cy; }
+        cx = x; cy = y;
+        path += cmd == "move" ? " M" : " L";
+        path += num(cx) + " " + num(cy);
+      } else if (cmd == "hline") {
+        if (nargs != 1) return false;
+        double x = 0;
+        if (!shape_coord(toks[ti], true, x)) return false;
+        if (relative) x += cx;
+        cx = x;
+        path += " H" + num(cx);
+      } else if (cmd == "vline") {
+        if (nargs != 1) return false;
+        double y = 0;
+        if (!shape_coord(toks[ti], false, y)) return false;
+        if (relative) y += cy;
+        cy = y;
+        path += " V" + num(cy);
+      } else if (cmd == "curve") {
+        if (nargs != 6) return false;
+        double vals[6]{};
+        for (size_t k = 0; k < 6; ++k) {
+          if (!shape_coord(toks[ti + k], k % 2 == 0, vals[k])) return false;
+          if (relative) vals[k] += (k % 2 == 0) ? cx : cy;
+        }
+        path += " C";
+        for (size_t k = 0; k < 6; ++k) path += (k ? " " : "") + num(vals[k]);
+        cx = vals[4]; cy = vals[5];
+      } else {
+        return false;
+      }
+    }
+    out.kind = ClipPathKind::Shape;
+    out.path_data = std::move(path);
     return true;
   }
   if (name == "path") {
@@ -1694,13 +1860,19 @@ bool parse_grad_component(std::string_view tok, const PropEnv& env, const Comput
   return true;
 }
 
-bool parse_grad_color(std::string_view tok, GradientColor& out) {
+bool parse_grad_color(std::string_view tok, GradientColor& out, bool prefers_dark = false) {
   tok = trim_sv(tok);
   if (tok.empty()) return false;
   if (ieq(tok, "currentcolor")) {
     out = GradientColor{};
     out.current_color = true;
     return true;
+  }
+  if (tok.size() > 11 && ieq(tok.substr(0, 11), "light-dark(") && tok.back() == ')') {
+    const auto parts = split_top_level(tok.substr(11, tok.size() - 12), ',');
+    if (parts.size() != 2) return false;
+    const std::string_view pick = trim_sv(prefers_dark ? parts[1] : parts[0]);
+    return parse_grad_color(pick, out, prefers_dark);
   }
   double r = 0.0, g = 0.0, b = 0.0, a = 1.0;
   if (!parse_color_rgb(tok, r, g, b, a)) return false;
@@ -1884,7 +2056,7 @@ bool parse_gradient_stops(const std::vector<std::string_view>& args, size_t star
     const auto toks = split_top_level_ws(arg);
     if (toks.empty()) return false;
     GradientStop stop;
-    const bool color = parse_grad_color(toks[0], stop.color);
+    const bool color = parse_grad_color(toks[0], stop.color, env.prefers_dark);
     if (color) {
       if (toks.size() > 3) return false;
       std::vector<GradientComponent> positions;
@@ -1951,11 +2123,62 @@ bool parse_gradient_impl(std::string_view text, const PropEnv& env, const Comput
   const auto args = split_top_level(inner, ',');
   if (args.empty()) return false;
   size_t start = 0;
-  if (!grad_arg_starts_with_color(args[0])) {
+  std::string first_arg(args[0]);
+  // Extract an optional interpolate method clause (`in <space> [<hue> hue]`)
+  // from the first gradient argument. The prelude before it may be a
+  // direction/shape/position; a gradient whose first argument is only the
+  // method starts its colour stops at the next argument.
+  {
+    const auto toks = split_top_level_ws(trim_sv(args[0]));
+    size_t in_idx = toks.size();
+    for (size_t ti = 0; ti < toks.size(); ++ti) {
+      if (ieq(trim_sv(toks[ti]), "in")) { in_idx = ti; break; }
+    }
+    if (in_idx < toks.size()) {
+      if (in_idx + 1 >= toks.size()) return false;
+      const std::string cs = lower_str(trim_sv(toks[in_idx + 1]));
+      g.has_interpolation = true;
+      if (cs == "srgb") g.color_space = GradientColorSpace::SRGB;
+      else if (cs == "srgb-linear") g.color_space = GradientColorSpace::SRGBLinear;
+      else if (cs == "display-p3") g.color_space = GradientColorSpace::DisplayP3;
+      else if (cs == "xyz-d50") g.color_space = GradientColorSpace::XYZD50;
+      else if (cs == "xyz" || cs == "xyz-d65") g.color_space = GradientColorSpace::XYZD65;
+      else if (cs == "lab") g.color_space = GradientColorSpace::Lab;
+      else if (cs == "lch") g.color_space = GradientColorSpace::LCH;
+      else if (cs == "oklab") g.color_space = GradientColorSpace::Oklab;
+      else if (cs == "oklch") g.color_space = GradientColorSpace::Oklch;
+      else if (cs == "hsl") g.color_space = GradientColorSpace::HSL;
+      else if (cs == "hwb") g.color_space = GradientColorSpace::HWB;
+      else return false;
+      size_t extra = in_idx + 2;
+      if (extra < toks.size()) {
+        const std::string hm = lower_str(trim_sv(toks[extra]));
+        if (hm == "shorter") g.hue_method = GradientHueMethod::Shorter;
+        else if (hm == "longer") g.hue_method = GradientHueMethod::Longer;
+        else if (hm == "increasing") g.hue_method = GradientHueMethod::Increasing;
+        else if (hm == "decreasing") g.hue_method = GradientHueMethod::Decreasing;
+        else return false;
+        ++extra;
+        if (extra >= toks.size() || !ieq(trim_sv(toks[extra]), "hue")) return false;
+        ++extra;
+      }
+      if (extra != toks.size()) return false;
+      if (in_idx == 0) {
+        start = 1;  // no direction/shape prelude before the colour stops
+      } else {
+        first_arg.clear();
+        for (size_t ti = 0; ti < in_idx; ++ti) {
+          if (!first_arg.empty()) first_arg += ' ';
+          first_arg.append(toks[ti].data(), toks[ti].size());
+        }
+      }
+    }
+  }
+  if (start == 0 && !grad_arg_starts_with_color(first_arg)) {
     bool ok = false;
-    if (g.kind == GradientKind::Linear) ok = parse_linear_direction(args[0], g);
-    else if (g.kind == GradientKind::Radial) ok = parse_radial_prelude(args[0], env, st, g);
-    else ok = parse_conic_prelude(args[0], env, st, g);
+    if (g.kind == GradientKind::Linear) ok = parse_linear_direction(first_arg, g);
+    else if (g.kind == GradientKind::Radial) ok = parse_radial_prelude(first_arg, env, st, g);
+    else ok = parse_conic_prelude(first_arg, env, st, g);
     if (!ok) return false;
     start = 1;
   }
@@ -2056,6 +2279,40 @@ std::string serialize_image_layer(const ImageLayer& layer) {
     out += serialize_grad_position(g.position);
     out += ", ";
   }
+  if (g.has_interpolation) {
+    // Canonical form puts the interpolation method after any direction or
+    // shape prelude, before the first comma.
+    const char* sp = "srgb";
+    switch (g.color_space) {
+      case GradientColorSpace::SRGB: sp = "srgb"; break;
+      case GradientColorSpace::SRGBLinear: sp = "srgb-linear"; break;
+      case GradientColorSpace::DisplayP3: sp = "display-p3"; break;
+      case GradientColorSpace::XYZD50: sp = "xyz-d50"; break;
+      case GradientColorSpace::XYZD65: sp = "xyz"; break;
+      case GradientColorSpace::Lab: sp = "lab"; break;
+      case GradientColorSpace::LCH: sp = "lch"; break;
+      case GradientColorSpace::Oklab: sp = "oklab"; break;
+      case GradientColorSpace::Oklch: sp = "oklch"; break;
+      case GradientColorSpace::HSL: sp = "hsl"; break;
+      case GradientColorSpace::HWB: sp = "hwb"; break;
+    }
+    if (out.size() >= 2 && out.compare(out.size() - 2, 2, ", ") == 0) {
+      out.insert(out.size() - 2, std::string(" in ") + sp);
+    } else {
+      if (out.back() != '(') out += ' ';
+      out += "in ";
+      out += sp;
+      out += ", ";
+    }
+    if (g.hue_method != GradientHueMethod::Shorter) {
+      // Insert the hue method before the comma separator.
+      const char* hm = g.hue_method == GradientHueMethod::Longer ? "longer"
+                       : g.hue_method == GradientHueMethod::Increasing ? "increasing"
+                                                                     : "decreasing";
+      const size_t pos = out.rfind(", ");
+      if (pos != std::string::npos) out.insert(pos, std::string(" ") + hm + " hue");
+    }
+  }
   auto emit_hint = [&](size_t before) {
     for (const GradientHint& h : g.hints) {
       if (h.stop_index == before) {
@@ -2130,27 +2387,41 @@ bool parse_image_layers_impl(std::string_view value, const PropEnv& env, const C
   return true;
 }
 
+bool parse_layer_box(std::string_view tok, LayerBox& out, bool allow_text);
+bool parse_repeat_pair(std::string_view value, BackgroundRepeat& rx, BackgroundRepeat& ry);
+
 bool parse_mask_shorthand_layers(std::string_view value, const PropEnv& env, const ComputedStyle& st,
                                  std::vector<ImageLayer>& out) {
   std::vector<ImageLayer> layers;
   bool any_image = false;
+  auto looks_len_or_pct = [](std::string_view t) {
+    if (t.empty()) return false;
+    const std::string s = lower_str(trim_sv(t));
+    if (s == "auto" || s == "cover" || s == "contain" || s == "center" || s == "left" ||
+        s == "right" || s == "top" || s == "bottom") return true;
+    const char last = s.back();
+    if (last == '%' || (last >= '0' && last <= '9') || s.find('(') != std::string::npos) return true;
+    return eval_length_px(t, 16.0, 0.0, 640, 384).has_value();
+  };
   for (const std::string_view raw_part : split_top_level(trim_sv(value), ',')) {
     const std::string_view part = trim_sv(raw_part);
     if (part.empty()) return false;
+    ImageLayer layer;
     bool layer_has_image = false;
+    bool slash = false;
+    bool box_seen = false;
+    std::string pos, size;
     for (const std::string_view raw_tok : split_top_level_ws(part)) {
       const std::string_view tok = trim_sv(raw_tok);
       if (tok.empty()) continue;
       bool is_none = false;
       std::string url;
       if (parse_css_url_or_none(tok, is_none, url)) {
-        ImageLayer layer;
         if (is_none) layer.kind = ImageLayer::Kind::None;
         else {
           layer.kind = ImageLayer::Kind::Url;
           layer.url = std::move(url);
         }
-        layers.push_back(std::move(layer));
         layer_has_image = true;
         any_image = true;
         continue;
@@ -2161,20 +2432,54 @@ bool parse_mask_shorthand_layers(std::string_view value, const PropEnv& env, con
           lo.rfind("repeating-radial-gradient(", 0) == 0 || lo.rfind("repeating-conic-gradient(", 0) == 0) {
         Gradient g;
         if (!parse_gradient_impl(tok, env, st, g)) return false;
-        ImageLayer layer;
         layer.kind = ImageLayer::Kind::Gradient;
         layer.gradient = std::move(g);
-        layers.push_back(std::move(layer));
         layer_has_image = true;
         any_image = true;
         continue;
       }
+      if (lo == "match-source") { layer.mask_mode = MaskMode::MatchSource; continue; }
+      if (lo == "alpha") { layer.mask_mode = MaskMode::Alpha; continue; }
+      if (lo == "luminance") { layer.mask_mode = MaskMode::Luminance; continue; }
+      if (lo == "add") { layer.mask_composite = MaskComposite::Add; continue; }
+      if (lo == "subtract") { layer.mask_composite = MaskComposite::Subtract; continue; }
+      if (lo == "intersect") { layer.mask_composite = MaskComposite::Intersect; continue; }
+      if (lo == "exclude") { layer.mask_composite = MaskComposite::Exclude; continue; }
+      if (lo == "no-repeat" || lo == "repeat" || lo == "repeat-x" || lo == "repeat-y" ||
+          lo == "space" || lo == "round") {
+        parse_repeat_pair(tok, layer.repeat_x, layer.repeat_y);
+        continue;
+      }
+      LayerBox box = LayerBox::BorderBox;
+      if (parse_layer_box(tok, box, false)) {
+        if (!box_seen) { layer.origin = box; layer.clip = box; box_seen = true; }
+        else layer.clip = box;
+        continue;
+      }
+      if (lo == "/") { slash = true; continue; }
+      const size_t sp = tok.find('/');
+      if (sp != std::string_view::npos) {
+        const std::string_view before = trim_sv(tok.substr(0, sp));
+        const std::string_view after = trim_sv(tok.substr(sp + 1));
+        if (!before.empty()) pos += (pos.empty() ? "" : " ") + std::string(before);
+        if (!after.empty()) size += (size.empty() ? "" : " ") + std::string(after);
+        slash = true;
+        continue;
+      }
+      if (slash) {
+        if (!size.empty()) size += ' ';
+        size += std::string(tok);
+        continue;
+      }
+      if (looks_len_or_pct(tok)) {
+        if (!pos.empty()) pos += ' ';
+        pos += std::string(tok);
+      }
     }
-    if (!layer_has_image) {
-      ImageLayer layer;
-      layer.kind = ImageLayer::Kind::None;
-      layers.push_back(std::move(layer));
-    }
+    if (!pos.empty()) layer.position = lower_str(pos);
+    if (!size.empty()) layer.size = lower_str(size);
+    if (!layer_has_image) layer.kind = ImageLayer::Kind::None;
+    layers.push_back(std::move(layer));
   }
   if (!any_image) {
     out.clear();
@@ -2196,17 +2501,112 @@ void assign_image_layer_flags(ComputedStyle& st, const std::vector<ImageLayer>& 
       has_gradient = true;
     }
   }
+  std::vector<ImageLayer> out = layers;
+  // Preserve geometry/compositing longhands parsed before the image list.
+  const std::vector<ImageLayer>& old = mask ? st.mask_layers : st.bg_layers;
+  for (size_t i = 0; i < out.size() && i < old.size(); ++i) {
+    out[i].repeat_x = old[i].repeat_x;
+    out[i].repeat_y = old[i].repeat_y;
+    out[i].position = old[i].position;
+    out[i].size = old[i].size;
+    out[i].clip = old[i].clip;
+    out[i].origin = old[i].origin;
+    out[i].attachment = old[i].attachment;
+    out[i].blend_mode = old[i].blend_mode;
+    out[i].mask_mode = old[i].mask_mode;
+    out[i].mask_composite = old[i].mask_composite;
+  }
   if (mask) {
-    st.mask_layers = layers;
+    st.mask_layers = std::move(out);
     st.mask_url = first_url;
     st.has_mask = has_url || has_gradient;
     st.has_mask_gradient = has_gradient;
   } else {
-    st.bg_layers = layers;
+    st.bg_layers = std::move(out);
     st.bg_image_url = first_url;
     st.has_bg_image = has_url;
     st.has_bg_gradient = has_gradient;
   }
+}
+
+// Ensures a layer list has at least n entries so longhands can be parsed in
+// any order relative to background-image/mask-image.
+void ensure_layer_count(std::vector<ImageLayer>& layers, size_t n) {
+  while (layers.size() < n) {
+    ImageLayer l;
+    if (!layers.empty()) {
+      l.repeat_x = layers.back().repeat_x;
+      l.repeat_y = layers.back().repeat_y;
+      l.position = layers.back().position;
+      l.size = layers.back().size;
+      l.clip = layers.back().clip;
+      l.origin = layers.back().origin;
+      l.attachment = layers.back().attachment;
+      l.blend_mode = layers.back().blend_mode;
+      l.mask_mode = layers.back().mask_mode;
+      l.mask_composite = layers.back().mask_composite;
+    }
+    layers.push_back(std::move(l));
+  }
+}
+
+bool parse_layer_box(std::string_view tok, LayerBox& out, bool allow_text) {
+  const std::string lo = lower_str(trim_sv(tok));
+  if (lo == "border-box") out = LayerBox::BorderBox;
+  else if (lo == "padding-box") out = LayerBox::PaddingBox;
+  else if (lo == "content-box" || lo == "fill-box") out = LayerBox::ContentBox;
+  else if (lo == "margin-box" || lo == "stroke-box" || lo == "view-box" || lo == "no-clip")
+    out = LayerBox::BorderBox;
+  else if (allow_text && lo == "text") out = LayerBox::Text;
+  else return false;
+  return true;
+}
+
+bool parse_blend_mode(std::string_view tok, BlendMode& out) {
+  const std::string lo = lower_str(trim_sv(tok));
+  if (lo == "normal") out = BlendMode::Normal;
+  else if (lo == "multiply") out = BlendMode::Multiply;
+  else if (lo == "screen") out = BlendMode::Screen;
+  else if (lo == "overlay") out = BlendMode::Overlay;
+  else if (lo == "darken") out = BlendMode::Darken;
+  else if (lo == "lighten") out = BlendMode::Lighten;
+  else if (lo == "color-dodge") out = BlendMode::ColorDodge;
+  else if (lo == "color-burn") out = BlendMode::ColorBurn;
+  else if (lo == "hard-light") out = BlendMode::HardLight;
+  else if (lo == "soft-light") out = BlendMode::SoftLight;
+  else if (lo == "difference") out = BlendMode::Difference;
+  else if (lo == "exclusion") out = BlendMode::Exclusion;
+  else if (lo == "hue") out = BlendMode::Hue;
+  else if (lo == "saturation") out = BlendMode::Saturation;
+  else if (lo == "color") out = BlendMode::Color;
+  else if (lo == "luminosity") out = BlendMode::Luminosity;
+  else return false;
+  return true;
+}
+
+bool parse_repeat_pair(std::string_view value, BackgroundRepeat& rx, BackgroundRepeat& ry) {
+  const auto toks = split_top_level_ws(trim_sv(value));
+  if (toks.empty() || toks.size() > 2) return false;
+  auto one = [](std::string_view t, BackgroundRepeat& out) -> bool {
+    const std::string lo = lower_str(trim_sv(t));
+    if (lo == "repeat") out = BackgroundRepeat::Repeat;
+    else if (lo == "no-repeat") out = BackgroundRepeat::NoRepeat;
+    else if (lo == "space") out = BackgroundRepeat::Space;
+    else if (lo == "round") out = BackgroundRepeat::Round;
+    else if (lo == "repeat-x" || lo == "repeat-y") return false;
+    else return false;
+    return true;
+  };
+  const std::string first = lower_str(trim_sv(toks[0]));
+  if (toks.size() == 1 && (first == "repeat-x" || first == "repeat-y")) {
+    rx = first == "repeat-x" ? BackgroundRepeat::Repeat : BackgroundRepeat::NoRepeat;
+    ry = first == "repeat-y" ? BackgroundRepeat::Repeat : BackgroundRepeat::NoRepeat;
+    return true;
+  }
+  if (!one(toks[0], rx)) return false;
+  ry = rx;
+  if (toks.size() == 2 && !one(toks[1], ry)) return false;
+  return true;
 }
 
 }  // namespace
@@ -2504,6 +2904,8 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       st.display = Display::TableRowGroup;
     else if (lo == "table-row") st.display = Display::TableRow;
     else if (lo == "table-cell") st.display = Display::TableCell;
+    else if (lo == "table-column") st.display = Display::TableColumn;
+    else if (lo == "table-column-group") st.display = Display::TableColumnGroup;
     else if (lo == "table-caption") st.display = Display::TableCaption;
     else if (lo == "flow-root") st.display = Display::FlowRoot;
     else if (lo == "contents") st.display = Display::Contents;
@@ -2622,18 +3024,71 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "background-position") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.bg_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const std::string_view p = trim_sv(parts[i]);
+      if (p.empty()) return false;
+      st.bg_layers[i].position = lower_str(p);
+    }
     st.bg_position = lower_str(trim_sv(v));
     return true;
   }
   if (n == "background-size") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.bg_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const std::string_view p = trim_sv(parts[i]);
+      if (p.empty()) return false;
+      st.bg_layers[i].size = lower_str(p);
+    }
     st.bg_size = lower_str(trim_sv(v));
     return true;
   }
   if (n == "background-repeat") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.bg_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (!parse_repeat_pair(parts[i], st.bg_layers[i].repeat_x, st.bg_layers[i].repeat_y)) return false;
+    }
     st.bg_repeat = lo.find("no-repeat") == std::string::npos;
     return true;
   }
-  if (n == "background-attachment" || n == "background-clip" || n == "background-origin" || n == "background-blend-mode") {
+  if (n == "background-attachment") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.bg_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const std::string t = lower_str(trim_sv(parts[i]));
+      if (t == "scroll") st.bg_layers[i].attachment = BackgroundAttachment::Scroll;
+      else if (t == "fixed") st.bg_layers[i].attachment = BackgroundAttachment::Fixed;
+      else if (t == "local") st.bg_layers[i].attachment = BackgroundAttachment::Local;
+      else return false;
+    }
+    return true;
+  }
+  if (n == "background-clip" || n == "background-origin") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.bg_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      LayerBox box = LayerBox::BorderBox;
+      if (!parse_layer_box(parts[i], box, n == "background-clip")) return false;
+      if (n == "background-clip") st.bg_layers[i].clip = box;
+      else st.bg_layers[i].origin = box;
+    }
+    return true;
+  }
+  if (n == "background-blend-mode") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.bg_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (!parse_blend_mode(parts[i], st.bg_layers[i].blend_mode)) return false;
+    }
     return true;
   }
   if (n == "width" || n == "height" || n == "min-width" || n == "min-height" || n == "max-width" ||
@@ -3086,9 +3541,23 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "caption-side") {
-    if (lo.rfind("bottom", 0) == 0) st.caption_bottom = true;
-    else if (lo.rfind("top", 0) == 0) st.caption_bottom = false;
-    else return false;
+    if (lo == "bottom") {
+      st.caption_bottom = true;
+      st.caption_block_start = false;
+      st.caption_block_end = true;
+    } else if (lo == "top") {
+      st.caption_bottom = false;
+      st.caption_block_start = true;
+      st.caption_block_end = false;
+    } else if (lo == "block-start" || lo == "inline-start") {
+      st.caption_bottom = false;
+      st.caption_block_start = true;
+      st.caption_block_end = false;
+    } else if (lo == "block-end" || lo == "inline-end") {
+      st.caption_bottom = true;
+      st.caption_block_start = false;
+      st.caption_block_end = true;
+    } else return false;
     return true;
   }
   if (n == "table-layout") {
@@ -3253,6 +3722,12 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   // Multi-column layout.
+  if (n == "column-fill") {
+    if (lo == "auto") st.column_fill = ColumnFill::Auto;
+    else if (lo == "balance") st.column_fill = ColumnFill::Balance;
+    else return false;
+    return true;
+  }
   if (n == "column-count") {
     if (lo == "auto") {
       st.column_count = -1;
@@ -3386,6 +3861,98 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     st.filters = std::move(funcs);
     return true;
   }
+  if (n == "backdrop-filter" || n == "-webkit-backdrop-filter") {
+    std::vector<FilterFunction> funcs;
+    if (!parse_filter_list(v, funcs)) return false;
+    st.backdrop_filters = std::move(funcs);
+    return true;
+  }
+  if (n == "mix-blend-mode") {
+    BlendMode bm = BlendMode::Normal;
+    if (!parse_blend_mode(v, bm)) return false;
+    st.mix_blend_mode = bm;
+    return true;
+  }
+  if (n == "isolation") {
+    if (lo == "isolate") st.isolation_isolate = true;
+    else if (lo == "auto") st.isolation_isolate = false;
+    else return false;
+    return true;
+  }
+  if (n == "overflow-clip-margin") {
+    const auto c = len_cells(v, false, env, st, false);
+    if (!c) return false;
+    st.overflow_clip_margin = std::clamp(*c, 0, 50);
+    return true;
+  }
+  if (n == "zoom") {
+    double z = 1.0;
+    if (v.back() == '%') {
+      if (!parse_plain_number(v.substr(0, v.size() - 1), z)) return false;
+      z /= 100.0;
+    } else if (!parse_plain_number(v, z)) {
+      return false;
+    }
+    if (!std::isfinite(z) || z <= 0.0) return false;
+    st.zoom_percent = std::clamp(static_cast<int>(std::lround(z * 100.0)), 25, 500);
+    return true;
+  }
+  if (n == "contain") {
+    if (lo == "none") {
+      st.contain_paint = false;
+      st.contain_layout = false;
+      return true;
+    }
+    bool paint = false, layout = false;
+    for (std::string_view raw_tok : split_top_level_ws(v)) {
+      const std::string t = lower_str(trim_sv(raw_tok));
+      if (t == "strict" || t == "content") { paint = true; layout = true; }
+      else if (t == "paint") paint = true;
+      else if (t == "layout" || t == "inline-size" || t == "size" || t == "style") layout = true;
+      else return false;
+    }
+    st.contain_paint = paint;
+    st.contain_layout = layout;
+    return true;
+  }
+  if (n == "content-visibility") {
+    if (lo == "visible" || lo == "auto") st.content_visibility_hidden = false;
+    else if (lo == "hidden") st.content_visibility_hidden = true;
+    else return false;
+    return true;
+  }
+  if (n == "will-change") {
+    if (lo == "auto" || lo == "scroll-position" || lo == "contents" || lo == "opacity" || lo == "transform" ||
+        lo.find(' ') != std::string::npos) {
+      st.will_change = std::string(lo);
+      return true;
+    }
+    return false;
+  }
+  if (n == "writing-mode") {
+    if (lo == "horizontal-tb") st.writing_mode = WritingMode::HorizontalTb;
+    else if (lo == "vertical-rl") st.writing_mode = WritingMode::VerticalRl;
+    else if (lo == "vertical-lr") st.writing_mode = WritingMode::VerticalLr;
+    else if (lo == "sideways-rl") st.writing_mode = WritingMode::SidewaysRl;
+    else if (lo == "sideways-lr") st.writing_mode = WritingMode::SidewaysLr;
+    else return false;
+    return true;
+  }
+  if (n == "text-orientation") {
+    if (lo == "mixed" || lo == "upright" || lo == "sideways" || lo == "sideways-right") {
+      st.text_orientation = std::string(lo);
+      return true;
+    }
+    return false;
+  }
+  if (n == "unicode-bidi") {
+    if (lo == "normal" || lo == "embed" || lo == "isolate" || lo == "bidi-override" ||
+        lo == "isolate-override" || lo == "plaintext") {
+      st.unicode_bidi = std::string(lo);
+      return true;
+    }
+    return false;
+  }
   if (n == "list-style-type") {
     if (lo.rfind("symbols(", 0) == 0) {
       auto parsed = parse_symbols_counter_style(v);
@@ -3436,6 +4003,76 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
                                 : parse_image_layers_impl(v, env, st, layers);
     if (!ok) return false;
     assign_image_layer_flags(st, layers, true);
+    return true;
+  }
+  if (n == "mask-position") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.mask_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const std::string_view p = trim_sv(parts[i]);
+      if (p.empty()) return false;
+      st.mask_layers[i].position = lower_str(p);
+    }
+    return true;
+  }
+  if (n == "mask-size") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.mask_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const std::string_view p = trim_sv(parts[i]);
+      if (p.empty()) return false;
+      st.mask_layers[i].size = lower_str(p);
+    }
+    return true;
+  }
+  if (n == "mask-repeat") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.mask_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (!parse_repeat_pair(parts[i], st.mask_layers[i].repeat_x, st.mask_layers[i].repeat_y)) return false;
+    }
+    return true;
+  }
+  if (n == "mask-origin" || n == "mask-clip") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.mask_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      LayerBox box = LayerBox::BorderBox;
+      if (!parse_layer_box(parts[i], box, false)) return false;
+      if (n == "mask-origin") st.mask_layers[i].origin = box;
+      else st.mask_layers[i].clip = box;
+    }
+    return true;
+  }
+  if (n == "mask-mode") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.mask_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const std::string t = lower_str(trim_sv(parts[i]));
+      if (t == "match-source") st.mask_layers[i].mask_mode = MaskMode::MatchSource;
+      else if (t == "alpha") st.mask_layers[i].mask_mode = MaskMode::Alpha;
+      else if (t == "luminance") st.mask_layers[i].mask_mode = MaskMode::Luminance;
+      else return false;
+    }
+    return true;
+  }
+  if (n == "mask-composite") {
+    const auto parts = split_top_level(v, ',');
+    if (parts.empty()) return false;
+    ensure_layer_count(st.mask_layers, parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const std::string t = lower_str(trim_sv(parts[i]));
+      if (t == "add") st.mask_layers[i].mask_composite = MaskComposite::Add;
+      else if (t == "subtract") st.mask_layers[i].mask_composite = MaskComposite::Subtract;
+      else if (t == "intersect") st.mask_layers[i].mask_composite = MaskComposite::Intersect;
+      else if (t == "exclude") st.mask_layers[i].mask_composite = MaskComposite::Exclude;
+      else return false;
+    }
     return true;
   }
   if (n == "box-shadow" || n == "text-shadow") {

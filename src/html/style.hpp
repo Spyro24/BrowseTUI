@@ -32,6 +32,8 @@ enum class Display {
   TableRow,
   TableCell,
   TableCaption,
+  TableColumn,
+  TableColumnGroup,
   Flex,
   InlineFlex,
   Grid,
@@ -119,7 +121,7 @@ struct Shadow {
 };
 
 struct GridTrack {
-  enum class Kind { Auto, MinContent, MaxContent, Fixed, Percent, Fraction, MinMax };
+  enum class Kind { Auto, MinContent, MaxContent, FitContent, Fixed, Percent, Fraction, MinMax };
   Kind kind = Kind::Auto;
   double value = 0.0;  // cells (Fixed), percent (Percent), fr (Fraction)
   Kind min_kind = Kind::Auto;
@@ -221,7 +223,7 @@ struct ObjectPosition {
 
 // CSS clip-path basic shapes and geometry boxes. Lengths are stored either as
 // a raw percentage (0..100) or as CSS pixels resolved at style time.
-enum class ClipPathKind : uint8_t { None, Inset, Circle, Ellipse, Polygon, Xywh, Rect, Box, Path };
+enum class ClipPathKind : uint8_t { None, Inset, Circle, Ellipse, Polygon, Xywh, Rect, Box, Path, Shape };
 enum class ClipBox : uint8_t { BorderBox, PaddingBox, ContentBox, MarginBox, FillBox, StrokeBox, ViewBox };
 enum class ClipFillRule : uint8_t { NonZero, EvenOdd };
 enum class ClipRadiusKind : uint8_t { Length, ClosestSide, FarthestSide };
@@ -279,6 +281,8 @@ struct ClipShape {
   ClipLength h{};
   bool has_round = false;
   ClipLength round{};
+  ClipLength round_ry{};
+  bool has_round_ry = false;
   std::string path_data;
   bool operator==(const ClipShape&) const = default;
 };
@@ -310,14 +314,36 @@ struct TransformOrigin {
   TransformLength z{0.0, false};
 };
 
-// One CSS filter function. Only deterministic colour-affecting functions are
-// represented; blur()/drop-shadow()/url() are accepted but have no effect.
-enum class FilterKind : uint8_t { Grayscale, Sepia, Saturate, HueRotate, Invert, Opacity, Brightness, Contrast };
+// One CSS filter function. blur() and drop-shadow() are approximated on the
+// cell grid; url() is parsed/stored as a no-op because external SVG filters
+// are not loaded.
+enum class FilterKind : uint8_t { Grayscale, Sepia, Saturate, HueRotate, Invert, Opacity, Brightness, Contrast, Blur, DropShadow, Url };
 struct FilterFunction {
   FilterKind kind = FilterKind::Grayscale;
-  double value = 1.0;
+  double value = 1.0;  // amount/angle/blur radius in px
+  double dx = 0.0;     // drop-shadow x offset in px
+  double dy = 0.0;     // drop-shadow y offset in px
+  bool current_color = true;
+  bool has_color = false;
+  double cr = 0.0, cg = 0.0, cb = 0.0;  // drop-shadow colour when !current_color
+  std::string url;
+  FilterFunction() = default;
+  FilterFunction(FilterKind k, double v) : kind(k), value(v) {}
   bool operator==(const FilterFunction&) const = default;
 };
+
+// Background/mask layer geometry and compositing enums.
+enum class BackgroundRepeat : uint8_t { Repeat, NoRepeat, RepeatX, RepeatY, Space, Round };
+enum class LayerBox : uint8_t { BorderBox, PaddingBox, ContentBox, Text };
+enum class BackgroundAttachment : uint8_t { Scroll, Fixed, Local };
+enum class BlendMode : uint8_t {
+  Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn,
+  HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity
+};
+enum class MaskMode : uint8_t { MatchSource, Alpha, Luminance };
+enum class MaskComposite : uint8_t { Add, Subtract, Intersect, Exclude };
+enum class ColumnFill : uint8_t { Balance, Auto };
+enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr, SidewaysRl, SidewaysLr };
 
 // Structured CSS gradient representation shared by background-image and
 // mask-image. Percentages are stored as 0..100, lengths as CSS pixels, angles
@@ -365,6 +391,10 @@ enum class GradientDirection : uint8_t {
 };
 enum class GradientShape : uint8_t { Circle, Ellipse };
 enum class GradientExtent : uint8_t { FarthestCorner, ClosestSide, FarthestSide, ClosestCorner, Explicit };
+enum class GradientColorSpace : uint8_t {
+  SRGB, SRGBLinear, DisplayP3, XYZD50, XYZD65, Lab, LCH, Oklab, Oklch, HSL, HWB
+};
+enum class GradientHueMethod : uint8_t { Shorter, Longer, Increasing, Decreasing };
 
 struct GradientRadialSize {
   GradientExtent kind = GradientExtent::FarthestCorner;
@@ -397,6 +427,9 @@ struct Gradient {
   GradientRadialSize radial_size;
   GradientPosition position;
   double from_angle_deg = 0.0;
+  bool has_interpolation = false;
+  GradientColorSpace color_space = GradientColorSpace::SRGB;
+  GradientHueMethod hue_method = GradientHueMethod::Shorter;
   std::vector<GradientStop> stops;
   std::vector<GradientHint> hints;
   bool operator==(const Gradient&) const = default;
@@ -407,6 +440,16 @@ struct ImageLayer {
   Kind kind = Kind::None;
   Gradient gradient;
   std::string url;
+  BackgroundRepeat repeat_x = BackgroundRepeat::Repeat;
+  BackgroundRepeat repeat_y = BackgroundRepeat::Repeat;
+  std::string position = "0% 0%";
+  std::string size = "auto";
+  LayerBox clip = LayerBox::BorderBox;
+  LayerBox origin = LayerBox::PaddingBox;
+  BackgroundAttachment attachment = BackgroundAttachment::Scroll;
+  BlendMode blend_mode = BlendMode::Normal;
+  MaskMode mask_mode = MaskMode::MatchSource;
+  MaskComposite mask_composite = MaskComposite::Add;
   bool operator==(const ImageLayer&) const = default;
 };
 
@@ -423,6 +466,10 @@ struct ComputedStyle {
   double eff_opacity = 1.0;   // own and ancestor opacities multiplied
   std::vector<FilterFunction> filters;      // own filter list
   std::vector<FilterFunction> eff_filters;  // own filters then ancestor filters
+  std::vector<FilterFunction> backdrop_filters;  // own backdrop-filter list
+  BlendMode mix_blend_mode = BlendMode::Normal;
+  bool isolation_isolate = false;
+  bool creates_stacking_context = false;
   std::vector<Shadow> box_shadows;          // own box-shadow list
   std::vector<Shadow> text_shadows;         // own text-shadow list
   term::Color paint_backdrop{-1};  // painted background behind this element
@@ -534,6 +581,12 @@ struct ComputedStyle {
   bool clip_hidden = false;  // fully collapsed clip-path:inset(...)/clip:rect(...) hides the box
   ClipShape clip_path{};     // parsed clip-path basic shape / geometry box
   ClipFillRule clip_rule = ClipFillRule::NonZero;  // inherited clip-rule fill rule
+  int overflow_clip_margin = 0;  // cells beyond the clip edge (approximate)
+  int zoom_percent = 100;        // CSS zoom; scales lengths/font cells approximately
+  bool contain_paint = false;
+  bool contain_layout = false;
+  bool content_visibility_hidden = false;
+  std::string will_change;
   bool has_mask = false;     // CSS mask image (URL or gradient, no bg fill)
   std::string mask_url;      // first mask url(...), if any
   bool has_mask_gradient = false;  // mask-image contains a gradient layer
@@ -584,6 +637,8 @@ struct ComputedStyle {
   int border_spacing_y = 0;
   bool border_spacing_explicit = false;
   bool caption_bottom = false;
+  bool caption_block_start = false;
+  bool caption_block_end = false;
   bool table_fixed = false;
   bool empty_cells_hide = false;
 
@@ -605,7 +660,13 @@ struct ComputedStyle {
   int column_width = -1;   // cells; -1 = auto
   bool column_gap_explicit = false;
   bool column_span_all = false;
+  ColumnFill column_fill = ColumnFill::Balance;
   BorderSide column_rule{};
+
+  // Writing modes (parsed/stored; horizontal-tb is the layout default).
+  WritingMode writing_mode = WritingMode::HorizontalTb;
+  std::string text_orientation = "mixed";
+  std::string unicode_bidi = "normal";
 
   // CSS transforms: individual properties apply before the transform list
   // (translate, rotate, scale, then transform). All are non-inherited.
@@ -769,6 +830,8 @@ int rgb_to_xterm(int r, int g, int b);
 // known, partial alpha is composited against it.
 term::Color apply_color_filters(term::Color color, const std::vector<FilterFunction>& filters,
                                 term::Color backdrop, double opacity);
+// Applies a CSS blend mode to a source colour over a known backdrop.
+term::Color apply_blend_mode(term::Color source, term::Color backdrop, BlendMode mode, double alpha = 1.0);
 // Canonical serialization of a filter function list (empty for none).
 std::string filter_functions_string(const std::vector<FilterFunction>& filters);
 // Serialization of a box-shadow/text-shadow list for computed style/CSSOM.
@@ -849,6 +912,7 @@ enum class PseudoClassKind {
   Blank,
   NthCol,
   NthLastCol,
+  LocalLink,
   Unknown,
 };
 
@@ -967,6 +1031,7 @@ struct MediaContext {
 
 // Dynamic element state used by pseudo-classes while matching selectors.
 struct MatchState {
+  std::string document_url;       // URL of the styled document (:local-link)
   std::string target_id;          // fragment of the document URL (:target)
   const Node* hovered = nullptr;  // element under the mouse pointer, if any
   const Node* active = nullptr;   // element being activated, if any
@@ -1112,6 +1177,57 @@ struct PropertyRegistration {
   bool operator==(const PropertyRegistration&) const = default;
 };
 
+// Parsed descriptor-style at-rules stored for CSSOM/inspection. Descriptor
+// names are lowercased; values preserve their original spelling (with URL
+// references resolved against the stylesheet URL).
+struct AtRuleDescriptor {
+  std::string name;
+  std::string value;
+  bool important = false;
+  bool operator==(const AtRuleDescriptor&) const = default;
+};
+
+struct PageRule {
+  std::string selector;  // empty = default @page, or e.g. ":first", "wide:left"
+  std::vector<AtRuleDescriptor> descriptors;
+  size_t order = 0;
+  bool operator==(const PageRule&) const = default;
+};
+
+struct FontFaceRule {
+  std::vector<AtRuleDescriptor> descriptors;
+  size_t order = 0;
+  bool operator==(const FontFaceRule&) const = default;
+};
+
+struct FontFeatureValuesRule {
+  std::string family;
+  // Feature block name (@styleset, @swash, ...) -> descriptors.
+  std::map<std::string, std::vector<AtRuleDescriptor>> blocks;
+  size_t order = 0;
+  bool operator==(const FontFeatureValuesRule&) const = default;
+};
+
+struct FontPaletteValuesRule {
+  std::string name;  // dashed-ident (--name)
+  std::vector<AtRuleDescriptor> descriptors;
+  size_t order = 0;
+  bool operator==(const FontPaletteValuesRule&) const = default;
+};
+
+struct ViewTransitionRule {
+  std::vector<AtRuleDescriptor> descriptors;
+  size_t order = 0;
+  bool operator==(const ViewTransitionRule&) const = default;
+};
+
+struct PositionTryRule {
+  std::string name;  // dashed-ident (--name)
+  std::vector<AtRuleDescriptor> descriptors;
+  size_t order = 0;
+  bool operator==(const PositionTryRule&) const = default;
+};
+
 // An author stylesheet: parsed rules, @layer order and keyframe names.
 class StyleSheet {
  public:
@@ -1174,6 +1290,30 @@ class StyleSheet {
     std::string key = style.name;
     counter_styles_[std::move(key)] = std::move(style);
   }
+  const std::vector<PageRule>& page_rules() const { return page_rules_; }
+  const std::vector<FontFaceRule>& font_face_rules() const { return font_face_rules_; }
+  const std::vector<FontFeatureValuesRule>& font_feature_values_rules() const { return font_feature_values_rules_; }
+  const std::vector<FontPaletteValuesRule>& font_palette_values_rules() const { return font_palette_values_rules_; }
+  const std::vector<ViewTransitionRule>& view_transition_rules() const { return view_transition_rules_; }
+  const std::vector<PositionTryRule>& position_try_rules() const { return position_try_rules_; }
+  const FontFeatureValuesRule* find_font_feature_values(std::string_view family) const {
+    for (const FontFeatureValuesRule& r : font_feature_values_rules_) {
+      if (r.family == family) return &r;
+    }
+    return nullptr;
+  }
+  const FontPaletteValuesRule* find_font_palette_values(std::string_view name) const {
+    for (const FontPaletteValuesRule& r : font_palette_values_rules_) {
+      if (r.name == name) return &r;
+    }
+    return nullptr;
+  }
+  const PositionTryRule* find_position_try(std::string_view name) const {
+    for (const PositionTryRule& r : position_try_rules_) {
+      if (r.name == name) return &r;
+    }
+    return nullptr;
+  }
 
  private:
   friend struct CssParser;
@@ -1183,6 +1323,12 @@ class StyleSheet {
     std::string key = ruleset.name;
     keyframes_[std::move(key)] = std::move(ruleset);
   }
+  void register_page_rule(PageRule rule);
+  void register_font_face_rule(FontFaceRule rule);
+  void register_font_feature_values_rule(FontFeatureValuesRule rule);
+  void register_font_palette_values_rule(FontPaletteValuesRule rule);
+  void register_view_transition_rule(ViewTransitionRule rule);
+  void register_position_try_rule(PositionTryRule rule);
   void note_layer_order(int id, int order) {
     if (layer_order_.find(id) == layer_order_.end()) layer_order_[id] = order;
   }
@@ -1222,6 +1368,12 @@ class StyleSheet {
   std::map<std::string, KeyframeRuleSet> keyframes_;
   std::map<std::string, PropertyRegistration> property_registrations_;
   std::map<std::string, CounterStyle> counter_styles_;
+  std::vector<PageRule> page_rules_;
+  std::vector<FontFaceRule> font_face_rules_;
+  std::vector<FontFeatureValuesRule> font_feature_values_rules_;
+  std::vector<FontPaletteValuesRule> font_palette_values_rules_;
+  std::vector<ViewTransitionRule> view_transition_rules_;
+  std::vector<PositionTryRule> position_try_rules_;
   uint32_t next_order_ = 0;
   int anonymous_layers_ = 0;
 };

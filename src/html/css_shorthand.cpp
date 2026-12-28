@@ -433,18 +433,20 @@ bool expand_shorthand(std::string_view name, std::string_view value, const PropE
   if (nm == "background") {
     if (kw) {
       emit_kw(out, {"background-color", "background-image", "background-position", "background-size",
-                    "background-repeat"}, v);
+                    "background-repeat", "background-attachment", "background-origin", "background-clip"}, v);
       return true;
     }
-    // Keep every layer's image (URL or gradient) in background-image; the
-    // first layer also supplies the colour/position/size/repeat longhands.
+    // Expand every layer's image/geometry/clip/origin/attachment longhands.
     const auto layers = split_top_level(v, ',');
+    const size_t nlayers = layers.empty() ? 1 : layers.size();
     std::string color = "transparent";
-    std::string pos;
-    std::string size;
-    std::string repeat = "repeat";
-    bool slash = false;
     std::vector<std::string> images;
+    std::vector<std::string> poses(nlayers, "0% 0%");
+    std::vector<std::string> sizes(nlayers, "auto");
+    std::vector<std::string> repeats(nlayers, "repeat");
+    std::vector<std::string> attachments(nlayers, "scroll");
+    std::vector<std::string> origins(nlayers, "padding-box");
+    std::vector<std::string> clips(nlayers, "border-box");
     auto looks_len_or_pct = [](std::string_view t) {
       if (t.empty()) return false;
       const std::string s = lower_str(t);
@@ -459,9 +461,12 @@ bool expand_shorthand(std::string_view name, std::string_view value, const PropE
              s.rfind("conic-gradient(", 0) == 0 || s.rfind("repeating-linear-gradient(", 0) == 0 ||
              s.rfind("repeating-radial-gradient(", 0) == 0 || s.rfind("repeating-conic-gradient(", 0) == 0;
     };
-    for (size_t li = 0; li < (layers.empty() ? 1 : layers.size()); ++li) {
+    for (size_t li = 0; li < nlayers; ++li) {
       const std::string_view cur = layers.empty() ? v : layers[li];
       bool layer_has_image = false;
+      bool slash = false;
+      bool box_seen = false;
+      std::string pos, size;
       for (const std::string_view tok : split_top_level_ws(cur)) {
         const std::string tl = lower_str(tok);
         const size_t u = tl.find("url(");
@@ -478,6 +483,7 @@ bool expand_shorthand(std::string_view name, std::string_view value, const PropE
           }
           const std::string_view raw = trim_sv(tok.substr(a, b - a));
           if (!raw.empty() && !ieq(raw, "none")) images.push_back("url(\"" + std::string(raw) + "\")");
+          else images.emplace_back("none");
           layer_has_image = true;
           continue;
         }
@@ -491,14 +497,29 @@ bool expand_shorthand(std::string_view name, std::string_view value, const PropE
           layer_has_image = true;
           continue;
         }
-        if (li != 0) continue;
         if (tl == "no-repeat" || tl == "repeat" || tl == "repeat-x" || tl == "repeat-y" || tl == "space" || tl == "round") {
-          repeat = tl == "no-repeat" ? "no-repeat" : "repeat";
+          repeats[li] = tl;
           continue;
         }
-        if (ieq(tok, "currentcolor")) { color = "currentcolor"; continue; }
-        double cr = 0, cg = 0, cb = 0, ca = 1;
-        if (parse_color_rgb(tok, cr, cg, cb, ca)) { color = std::string(tok); continue; }
+        if (tl == "border-box" || tl == "padding-box" || tl == "content-box" || tl == "text") {
+          if (!box_seen) {
+            origins[li] = tl == "text" ? "padding-box" : tl;
+            clips[li] = tl;
+            box_seen = true;
+          } else {
+            clips[li] = tl;
+          }
+          continue;
+        }
+        if (tl == "scroll" || tl == "fixed" || tl == "local") {
+          attachments[li] = tl;
+          continue;
+        }
+        if (li + 1 == nlayers) {
+          if (ieq(tok, "currentcolor")) { color = "currentcolor"; continue; }
+          double cr = 0, cg = 0, cb = 0, ca = 1;
+          if (parse_color_rgb(tok, cr, cg, cb, ca)) { color = std::string(tok); continue; }
+        }
         if (tl == "/") { slash = true; continue; }
         const size_t sp = tok.find('/');
         if (sp != std::string_view::npos) {
@@ -517,26 +538,25 @@ bool expand_shorthand(std::string_view name, std::string_view value, const PropE
         if (tl == "left" || tl == "right" || tl == "top" || tl == "bottom" || tl == "center" || looks_len_or_pct(tok)) {
           if (!pos.empty()) pos += ' ';
           pos += std::string(tok);
-          continue;
         }
       }
+      if (!pos.empty()) poses[li] = pos;
+      if (!size.empty()) sizes[li] = size;
       if (!layer_has_image) images.emplace_back("none");
     }
-    std::string image = "none";
-    if (!images.empty()) {
-      image = images[0];
-      for (size_t i = 1; i < images.size(); ++i) {
-        image += ", ";
-        image += images[i];
-      }
-    }
-    if (pos.empty()) pos = "0% 0%";
-    if (size.empty()) size = "auto";
+    auto join_list = [](const std::vector<std::string>& vals) {
+      std::string r = vals[0];
+      for (size_t i = 1; i < vals.size(); ++i) { r += ", "; r += vals[i]; }
+      return r;
+    };
     out.emplace_back("background-color", color);
-    out.emplace_back("background-image", image);
-    out.emplace_back("background-position", pos);
-    out.emplace_back("background-size", size);
-    out.emplace_back("background-repeat", repeat);
+    out.emplace_back("background-image", join_list(images));
+    out.emplace_back("background-position", join_list(poses));
+    out.emplace_back("background-size", join_list(sizes));
+    out.emplace_back("background-repeat", join_list(repeats));
+    out.emplace_back("background-attachment", join_list(attachments));
+    out.emplace_back("background-origin", join_list(origins));
+    out.emplace_back("background-clip", join_list(clips));
     return true;
   }
   if (nm == "font") {

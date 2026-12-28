@@ -1,6 +1,7 @@
 // Unit tests for btui's DOM scripting session (no network).
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <thread>
 
@@ -1047,6 +1048,202 @@ int main() {
     auto* out = by_id(sp->document()->root.get(), "out");
     const std::string* v = out ? out->attr("data-reg3") : nullptr;
     CHECK(v && *v == "0|1234:1|idle:0|running:1|2500");
+  }
+  {
+    // CSSOM: view-transition, position-try, font-feature-values and font-palette-values rules.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head>
+        <style id="sty">
+        @view-transition { navigation: auto; types: slide fade; }
+        @position-try --pop { top: 10px; }
+        @font-feature-values Demo { @styleset { nice: 1 2; } @annotation { box: 3; } }
+        @font-palette-values --pal { font-family: Demo; base-palette: 1; override-colors: 0 #fff; }
+        </style>
+        <link rel="stylesheet" href="/x.css">
+        </head><body><script>
+        var out = [];
+        try {
+          var sh = document.styleSheets[0], r = sh.cssRules;
+          var vt = r[0], pt = r[1], ff = r[2], fp = r[3];
+          out.push(String(vt instanceof CSSViewTransitionRule) + ':' + String(vt instanceof CSSRule) + ':' + vt.type + ':' + vt.navigation + ':' + vt.types.join(','));
+          out.push(String(pt instanceof CSSPositionTryRule) + ':' + pt.name + ':' + pt.style.top + ':' + String(pt.style instanceof CSSStyleDeclaration));
+          out.push(String(ff instanceof CSSFontFeatureValuesRule) + ':' + ff.type + ':' + ff.fontFamily + ':' + ff.styleset.get('nice').join('+') + ':' + ff.annotation.get('box')[0]);
+          out.push(String(fp instanceof CSSFontPaletteValuesRule) + ':' + fp.name + ':' + fp.fontFamily + ':' + fp.basePalette + ':' + fp.overrideColors);
+          pt.name = '--bar'; pt.style.top = '20px';
+          fp.name = '--new'; fp.basePalette = '2';
+          ff.fontFamily = 'Other'; ff.styleset.set('nice', [4, 5]); ff.annotation.delete('box');
+          sh.insertRule('@view-transition { navigation: none; }', r.length);
+          var txt = document.getElementById('sty').textContent;
+          out.push(String(txt.indexOf('@position-try --bar') >= 0) + ':' + String(txt.indexOf('top: 20px') >= 0));
+          out.push(String(txt.indexOf('@font-palette-values --new') >= 0) + ':' + String(txt.indexOf('base-palette: 2') >= 0));
+          out.push(String(txt.indexOf('@font-feature-values Other') >= 0) + ':' + String(txt.indexOf('nice: 4 5') >= 0) + ':' + String(txt.indexOf('box: 3') < 0));
+          var link = document.querySelector('link'), st = document.getElementById('sty');
+          out.push(String(link.sheet instanceof CSSStyleSheet) + ':' + String(st.sheet instanceof CSSStyleSheet) + ':' + String(st.sheet === sh) + ':' + String(document.styleSheets.length));
+          out.push(String(document.styleSheets[0].cssRules[4] instanceof CSSViewTransitionRule));
+          document.body.setAttribute('data-cssom2', out.join('|'));
+        } catch (err) { document.body.setAttribute('data-cssom2', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* body = find_tag(sp->document()->root.get(), "body");
+    const std::string* v = body ? body->attr("data-cssom2") : nullptr;
+    CHECK(v && *v == "true:true:0:auto:slide,fade|true:--pop:10px:true|true:14:Demo:1+2:3|"
+                    "true:--pal:Demo:1:0 #fff|true:true|true:true|true:true:true|true:true:true:2|true");
+  }
+  {
+    // Typed OM: CSSMathValue hierarchy, CSSNumericValue.parse, CSSUnparsedValue and variable references.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <div id="t"></div><script>
+        var el = document.getElementById('t'), out = [];
+        try {
+          var s = new CSSMathSum(CSS.px(1), CSS.px(2));
+          out.push(String(s instanceof CSSMathSum) + ':' + String(s instanceof CSSMathValue) + ':' + String(s instanceof CSSNumericValue) + ':' + s.operator + ':' + s.values.length + ':' + s.values[0].unit + ':' + String(s));
+          out.push(String(new CSSMathProduct(CSS.number(2), CSS.number(3))));
+          out.push(String(new CSSMathMin(CSS.px(1), CSS.px(2))) + ':' + String(new CSSMathMax(CSS.px(1), CSS.px(2))));
+          var cl = new CSSMathClamp(CSS.px(1), CSS.px(2), CSS.px(3));
+          out.push(cl.operator + ':' + cl.lower.value + ':' + cl.value.value + ':' + cl.upper.value + ':' + String(cl));
+          out.push(String(new CSSMathNegate(CSS.px(5))) + ':' + String(new CSSMathInvert(CSS.number(2))));
+          var p1 = CSSNumericValue.parse('calc(10px + 2em)');
+          out.push(String(p1 instanceof CSSMathSum) + ':' + p1.values.length + ':' + String(p1));
+          out.push(String(CSSNumericValue.parse('min(1px, 2px)') instanceof CSSMathMin) + ':' + String(CSSNumericValue.parse('clamp(1px, 2px, 3px)') instanceof CSSMathClamp));
+          var neg = CSSNumericValue.parse('calc(-10px)');
+          out.push(String(neg instanceof CSSMathNegate) + ':' + String(neg));
+          var sv = CSSStyleValue.parse('width', 'calc(10px + 5px)');
+          out.push(String(sv instanceof CSSMathSum) + ':' + sv.values.length);
+          var vr = CSSStyleValue.parse('--x', 'var(--tone, 1px)');
+          out.push(String(vr instanceof CSSVariableReferenceValue) + ':' + vr.variable + ':' + String(vr.fallback) + ':' + String(vr));
+          var up = new CSSUnparsedValue(['a', new CSSVariableReferenceValue('--x'), 'b']);
+          out.push(String(up instanceof CSSUnparsedValue) + ':' + up.length + ':' + String(up) + ':' + up[1].variable);
+          var all = CSSStyleValue.parseAll('x', '1px, calc(2px + 3px), var(--a)');
+          out.push(String(all.length) + ':' + String(all[1] instanceof CSSMathSum) + ':' + String(all[2] instanceof CSSVariableReferenceValue));
+          el.attributeStyleMap.set('width', new CSSMathSum(CSS.px(2), CSS.px(4)));
+          var mw = el.attributeStyleMap.get('width');
+          out.push(el.style.width + ':' + String(mw instanceof CSSMathSum) + ':' + String(mw));
+          var bad = [];
+          try { new CSSMathSum(); bad.push('sum'); } catch (e) { bad.push(e.name); }
+          try { new CSSMathClamp(CSS.px(1), CSS.px(2)); bad.push('clamp'); } catch (e) { bad.push(e.name); }
+          try { new CSSVariableReferenceValue('x'); bad.push('var'); } catch (e) { bad.push(e.name); }
+          out.push(bad.join(':'));
+          el.setAttribute('data-typed2', out.join('|'));
+        } catch (err) { el.setAttribute('data-typed2', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "t");
+    const std::string* v = el ? el->attr("data-typed2") : nullptr;
+    CHECK(v && *v == "true:true:true:sum:2:px:calc(1px + 2px)|calc(2 * 3)|min(1px, 2px):max(1px, 2px)|"
+                    "clamp:1:2:3:clamp(1px, 2px, 3px)|calc(-1 * 5px):calc(1 / 2)|"
+                    "true:2:calc(10px + 2em)|true:true|true:calc(-1 * 10px)|true:2|true:--tone:1px:var(--tone, 1px)|"
+                    "true:3:avar(--x)b:--x|3:true:true|calc(2px + 4px):true:calc(2px + 4px)|TypeError:TypeError:TypeError");
+  }
+  {
+    // CSS @keyframes/animation runtime, events, inline transitions and View Transitions API.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+        #a { animation: fade 2000ms linear 1 both; }
+        #b { animation: fade 80ms linear 1 both; }
+        #t { transition: opacity 150ms linear; opacity: 1; }
+        #tm { transition: opacity 2000ms linear; opacity: 1; }
+        </style></head><body><div id="a"></div><div id="b"></div><div id="t" style="opacity: 1"></div><div id="tm"></div><script>
+        window.log = [];
+        var a = document.getElementById('a'), b = document.getElementById('b'), t = document.getElementById('t'), tm = document.getElementById('tm');
+        function record(entry) { log.push(entry); a.setAttribute('data-log', log.join('|')); }
+        ['animationstart', 'animationiteration', 'animationend'].forEach(function (tp) {
+          a.addEventListener(tp, function (e) { record('a:' + tp + ':' + e.animationName); });
+          b.addEventListener(tp, function (e) { record('b:' + tp + ':' + e.animationName); });
+        });
+        t.addEventListener('transitionrun', function (e) { record('t:run:' + e.propertyName); });
+        t.addEventListener('transitionend', function (e) { record('t:end:' + e.propertyName); });
+        window.addEventListener('load', function () {
+          var anims = a.getAnimations(), gs = getComputedStyle(a);
+          a.setAttribute('data-an', String(anims.length) + ':' + anims[0].animationName + ':' + gs.animationName + ':' + gs.animationDuration + ':' + gs.animationTimingFunction);
+          t.style.opacity = '0';
+          tm.style.opacity = '0';
+          t.setAttribute('data-tr', String(t.getAnimations().length) + ':' + t.getAnimations()[0].transitionProperty + ':' + getComputedStyle(t).transitionDuration);
+        });
+        setTimeout(function () {
+          b.setAttribute('data-b', getComputedStyle(b).opacity + ':' + b.style.opacity);
+          t.setAttribute('data-te', getComputedStyle(t).opacity + ':' + t.style.opacity);
+          tm.setAttribute('data-tm', getComputedStyle(tm).opacity + ':' + tm.style.opacity);
+          a.setAttribute('data-mid', String(parseFloat(getComputedStyle(a).opacity) > 0 && parseFloat(getComputedStyle(a).opacity) < 1));
+        }, 350);
+        var changed = document.getElementById('a');
+        var vt = document.startViewTransition(function () { changed.setAttribute('data-vt-cb', 'yes'); return Promise.resolve(); });
+        vt.finished.then(function () { changed.setAttribute('data-vt', String(vt instanceof ViewTransition) + ':' + (vt.ready instanceof Promise)); });
+        var vt2 = document.startViewTransition(function () {});
+        vt2.finished.then(function () { changed.setAttribute('data-vt-skip', 'resolved'); }, function (e) { changed.setAttribute('data-vt-skip', e.name); });
+        vt2.skipTransition();
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    pump(*sp, 450);
+    auto* a = by_id(sp->document()->root.get(), "a");
+    auto* b = by_id(sp->document()->root.get(), "b");
+    auto* t = by_id(sp->document()->root.get(), "t");
+    auto* tm = by_id(sp->document()->root.get(), "tm");
+    const std::string* v = a ? a->attr("data-an") : nullptr;
+    CHECK(v && *v == "1:fade:fade:2s:linear");
+    v = a ? a->attr("data-mid") : nullptr;
+    CHECK(v && *v == "true");
+    v = b ? b->attr("data-b") : nullptr;
+    CHECK(v && *v == "1:1");
+    v = t ? t->attr("data-tr") : nullptr;
+    CHECK(v && *v == "1:opacity:0.15s");
+    v = t ? t->attr("data-te") : nullptr;
+    CHECK(v && *v == "0:0");
+    if (tm) {
+      const std::string* mv = tm->attr("data-tm");
+      CHECK(mv && !mv->empty());
+      if (mv) {
+        const size_t c1 = mv->find(':');
+        const double mid = c1 == std::string::npos ? -1.0 : std::stod(mv->substr(0, c1));
+        const double inline_mid = c1 == std::string::npos ? -1.0 : std::stod(mv->substr(c1 + 1));
+        CHECK(mid > 0.0 && mid < 1.0);
+        CHECK(inline_mid > 0.0 && inline_mid < 1.0);
+      }
+    }
+    v = a ? a->attr("data-log") : nullptr;
+    CHECK(v && v->find("a:animationstart:fade") != std::string::npos && v->find("b:animationstart:fade") != std::string::npos &&
+          v->find("b:animationend:fade") != std::string::npos && v->find("t:run:opacity") != std::string::npos &&
+          v->find("t:end:opacity") != std::string::npos);
+    v = a ? a->attr("data-vt-cb") : nullptr;
+    CHECK(v && *v == "yes");
+    v = a ? a->attr("data-vt") : nullptr;
+    CHECK(v && *v == "true:true");
+    v = a ? a->attr("data-vt-skip") : nullptr;
+    CHECK(v && *v == "AbortError");
+  }
+  {
+    // Environment-driven media features in matchMedia and getComputedStyle.
+    setenv("BTUI_COLOR_SCHEME", "dark", 1);
+    setenv("BTUI_REDUCED_MOTION", "1", 1);
+    setenv("BTUI_POINTER", "coarse", 1);
+    setenv("BTUI_HOVER", "none", 1);
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        #m { color: red; }
+        @media (prefers-color-scheme: dark) { #m { color: blue; } }
+        </style></head><body><div id="m"></div><script>
+        var m = document.getElementById('m'), out = [];
+        out.push(String(matchMedia('(prefers-color-scheme: dark)').matches));
+        out.push(String(matchMedia('(prefers-reduced-motion: reduce)').matches));
+        out.push(String(matchMedia('(pointer: coarse)').matches) + ':' + String(matchMedia('(hover: none)').matches));
+        out.push(getComputedStyle(m).color);
+        m.setAttribute('data-env', out.join('|'));
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* m = by_id(sp->document()->root.get(), "m");
+    const std::string* v = m ? m->attr("data-env") : nullptr;
+    CHECK(v && *v == "true|true|true:true|rgb(0,0,128)");
+    unsetenv("BTUI_COLOR_SCHEME");
+    unsetenv("BTUI_REDUCED_MOTION");
+    unsetenv("BTUI_POINTER");
+    unsetenv("BTUI_HOVER");
+  }
+  {
+    // ResizeObserver callbacks are rescheduled by DOM tree mutations.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <div id="o"></div><div id="box"></div><script>
+        var n = 0, o = document.getElementById('o'), box = document.getElementById('box');
+        var ro = new ResizeObserver(function (entries) { n++; o.setAttribute('data-obsm', String(n)); });
+        ro.observe(o);
+        setTimeout(function () { box.appendChild(document.createElement('span')); }, 20);
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    pump(*sp, 130);
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-obsm") : nullptr;
+    CHECK(v && *v == "2");
   }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

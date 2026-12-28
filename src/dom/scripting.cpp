@@ -4,6 +4,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -162,6 +163,71 @@ bool parse_port(std::string_view s, uint16_t& out) {
   return true;
 }
 
+html::MediaContext media_from_environment(int viewport_cells_w, int viewport_cells_h) {
+  html::MediaContext m;
+  m.viewport_w_px = viewport_cells_w * 8;
+  m.viewport_h_px = viewport_cells_h * 16;
+  const char* scheme = std::getenv("BTUI_COLOR_SCHEME");
+  if (scheme != nullptr && *scheme != '\0') {
+    const std::string v = lower_ascii(trim_ws(scheme));
+    if (v == "dark") m.prefers_dark = true;
+    else if (v == "light") m.prefers_dark = false;
+  } else if (const char* fgbg = std::getenv("COLORFGBG"); fgbg != nullptr && *fgbg != '\0') {
+    const std::string v(fgbg);
+    const size_t semi = v.rfind(';');
+    if (semi != std::string::npos) {
+      try {
+        const int bg = std::stoi(v.substr(semi + 1));
+        if (bg >= 0 && bg < 7) m.prefers_dark = true;
+      } catch (...) {
+      }
+    }
+  } else if (const char* gtk = std::getenv("GTK_THEME"); gtk != nullptr) {
+    const std::string v = lower_ascii(gtk);
+    if (v.find("dark") != std::string::npos) m.prefers_dark = true;
+  }
+  const char* reduced = std::getenv("BTUI_REDUCED_MOTION");
+  if (reduced == nullptr || *reduced == '\0') reduced = std::getenv("PREFERS_REDUCED_MOTION");
+  if (reduced != nullptr) {
+    const std::string v = lower_ascii(std::string(reduced));
+    if (!v.empty() && v != "0" && v != "false" && v != "no") m.prefers_reduced_motion = true;
+  }
+  const char* contrast = std::getenv("BTUI_CONTRAST");
+  if (contrast != nullptr) {
+    const std::string v = lower_ascii(std::string(contrast));
+    if (v == "more") m.prefers_contrast_more = true;
+  }
+  const char* pointer = std::getenv("BTUI_POINTER");
+  if (pointer != nullptr) {
+    const std::string v = lower_ascii(std::string(pointer));
+    if (v == "coarse") { m.pointer_fine = false; m.pointer_coarse = true; m.pointer_none = false; }
+    else if (v == "none") { m.pointer_fine = false; m.pointer_coarse = false; m.pointer_none = true; }
+    else if (v == "fine") { m.pointer_fine = true; m.pointer_coarse = false; m.pointer_none = false; }
+    m.any_pointer_fine = m.pointer_fine;
+    m.any_pointer_coarse = m.pointer_coarse;
+    m.any_pointer_none = m.pointer_none;
+  }
+  const char* hover = std::getenv("BTUI_HOVER");
+  if (hover != nullptr) {
+    const std::string v = lower_ascii(std::string(hover));
+    m.hover_hover = v != "none";
+    m.hover_none = !m.hover_hover;
+    m.any_hover_hover = m.hover_hover;
+    m.any_hover_none = m.hover_none;
+  }
+  if (const char* gamut = std::getenv("BTUI_COLOR_GAMUT"); gamut != nullptr) {
+    const std::string v = lower_ascii(std::string(gamut));
+    if (v == "srgb" || v == "p3" || v == "rec2020") { m.color_gamut = v; m.video_color_gamut = v; }
+  }
+  if (const char* ct = std::getenv("COLORTERM"); ct != nullptr) {
+    const std::string v = lower_ascii(std::string(ct));
+    if (v == "truecolor" || v == "24bit") {
+      if (std::getenv("BTUI_COLOR_GAMUT") == nullptr) m.color_gamut = "srgb";
+    }
+  }
+  return m;
+}
+
 html::Namespace ns_from_url(std::string_view ns) {
   if (ns == "http://www.w3.org/2000/svg") return html::Namespace::Svg;
   if (ns == "http://www.w3.org/1998/Math/MathML") return html::Namespace::MathMl;
@@ -229,6 +295,7 @@ struct ScriptSession::Impl {
   bool events_fired_ = false;
   bool scripts_dirty_ = true;
   std::chrono::steady_clock::time_point start_time_;
+  std::chrono::steady_clock::time_point last_css_sync_{};
   std::string cookie_;
 
   Impl(const html::Document& source, std::string document_url)
@@ -1045,6 +1112,13 @@ struct ScriptSession::Impl {
     for (auto& kv : timers_) {
       if (kv.second && kv.second->due <= now && !kv.second->cancelled) due.push_back(kv.first);
     }
+    std::sort(due.begin(), due.end(), [this](int a, int b) {
+      const auto& ta = timers_[a];
+      const auto& tb = timers_[b];
+      if (!ta || !tb) return a < b;
+      if (ta->due != tb->due) return ta->due < tb->due;
+      return a < b;
+    });
     for (int id : due) {
       auto it = timers_.find(id);
       if (it == timers_.end()) continue;
@@ -1070,6 +1144,16 @@ struct ScriptSession::Impl {
     }
   }
 
+  void invoke_css_sync() {
+    js::Value fn;
+    if (rt_.get_property(rt_.global_object(), "__btui_sync_css_animations", fn) &&
+        rt_.is_callable_value(fn)) {
+      js::Value out;
+      std::string err;
+      if (!rt_.invoke(fn, rt_.global_object(), {}, out, err) && !err.empty()) errors_.push_back(err);
+    }
+  }
+
   // ------------------------------------------------------------- host ops
   bool host_call(const std::vector<js::Value>& a, js::Value& result, std::string& err) {
     if (a.empty() || !a[0].is_string()) {
@@ -1081,11 +1165,7 @@ struct ScriptSession::Impl {
     if (op == "media_query" || op == "css_supports") {
       std::string query;
       if (!arg_string(a, 1, query, err)) return false;
-      html::MediaContext media;
-      media.viewport_w_px = viewport_width_ * 8;
-      media.viewport_h_px = viewport_height_ * 16;
-      media.prefers_dark = false;
-      media.prefers_reduced_motion = false;
+      html::MediaContext media = media_from_environment(viewport_width_, viewport_height_);
       const bool matches = op == "media_query" ? html::media_query_matches(query, media)
                                                  : html::detail::supports_condition_matches(query, media);
       result = js::Value::boolean(matches);
@@ -1142,8 +1222,7 @@ struct ScriptSession::Impl {
       if (a.size() > 2 && !a[2].is_null() && !a[2].is_undefined()) pseudo = a[2].to_utf8();
       js::Value obj = rt_.make_object();
       if (!pseudo.empty() && pseudo != "::before" && pseudo != "::after" && pseudo != "::marker") { result = obj; return true; }
-      html::MediaContext media;
-      media.viewport_w_px = viewport_width_ * 8; media.viewport_h_px = viewport_height_ * 16;
+      html::MediaContext media = media_from_environment(viewport_width_, viewport_height_);
       html::StyleSheet sheet;
       const std::string base = html::document_base_url(*doc_, url_);
       html::collect_style_sheets(*doc_, sheet, media, base, &external_css_, &link_css_overrides_);
@@ -1153,6 +1232,7 @@ struct ScriptSession::Impl {
       std::reverse(chain.begin(), chain.end());
       html::ComputedStyle parent = html::root_style();
       html::MatchState state;
+      state.document_url = url_;
       for (html::Node* el : chain) {
         html::ComputedStyle st = html::ua_style(*el, parent);
         html::apply_presentational_hints(*el, st, viewport_width_, viewport_height_);
@@ -1256,6 +1336,93 @@ struct ScriptSession::Impl {
       };
       put("object-position", axis_text(st.object_position.x, "left", "right") + " " +
                                  axis_text(st.object_position.y, "top", "bottom"));
+      {
+        auto timing_css = [](const html::TimingFunction& tf) -> std::string {
+          using K = html::TimingFunction::Kind;
+          switch (tf.kind) {
+            case K::Ease: return "ease";
+            case K::Linear: return "linear";
+            case K::EaseIn: return "ease-in";
+            case K::EaseOut: return "ease-out";
+            case K::EaseInOut: return "ease-in-out";
+            case K::StepStart: return "step-start";
+            case K::StepEnd: return "step-end";
+            case K::Steps: {
+              const char* pos = "end";
+              using P = html::TimingFunction::StepPosition;
+              if (tf.step_position == P::JumpStart || tf.step_position == P::Start) pos = "start";
+              else if (tf.step_position == P::JumpNone) pos = "jump-none";
+              else if (tf.step_position == P::JumpBoth) pos = "jump-both";
+              return "steps(" + std::to_string(tf.steps) + ", " + pos + ")";
+            }
+            case K::CubicBezier: {
+              auto num = [](double v) { char b[48]; std::snprintf(b, sizeof b, "%g", v); return std::string(b); };
+              return "cubic-bezier(" + num(tf.x1) + ", " + num(tf.y1) + ", " + num(tf.x2) + ", " + num(tf.y2) + ")";
+            }
+          }
+          return "ease";
+        };
+        auto seconds_css = [](double s) {
+          char b[48];
+          std::snprintf(b, sizeof b, "%gs", s);
+          return std::string(b);
+        };
+        auto join_list = [](const std::vector<std::string>& v, const char* fallback) {
+          if (v.empty()) return std::string(fallback);
+          std::string out;
+          for (size_t i = 0; i < v.size(); ++i) {
+            if (i) out += ", ";
+            out += v[i];
+          }
+          return out;
+        };
+        std::string an, ad, atf, adl, aic, adir, afill, aps, atl;
+        const size_t acount = std::max<size_t>(1, st.animation_names.size());
+        for (size_t i = 0; i < acount; ++i) {
+          if (i) { an += ", "; ad += ", "; atf += ", "; adl += ", "; aic += ", "; adir += ", "; afill += ", "; aps += ", "; atl += ", "; }
+          an += i < st.animation_names.size() ? st.animation_names[i] : "none";
+          ad += seconds_css(st.effective_animation_duration(i));
+          atf += timing_css(st.effective_animation_timing(i));
+          adl += seconds_css(st.effective_animation_delay(i));
+          const double ic = st.effective_animation_iteration_count(i);
+          if (ic < 0.0) aic += "infinite";
+          else { char b[48]; std::snprintf(b, sizeof b, "%g", ic); aic += b; }
+          static const char* dirs[] = {"normal", "reverse", "alternate", "alternate-reverse"};
+          adir += dirs[static_cast<int>(st.effective_animation_direction(i))];
+          static const char* fills[] = {"none", "forwards", "backwards", "both"};
+          afill += fills[static_cast<int>(st.effective_animation_fill_mode(i))];
+          static const char* states[] = {"running", "paused"};
+          aps += states[static_cast<int>(st.effective_animation_play_state(i))];
+          atl += i < st.animation_timelines.size() ? st.animation_timelines[i] : "auto";
+        }
+        put("animation-name", an);
+        put("animation-duration", ad);
+        put("animation-timing-function", atf);
+        put("animation-delay", adl);
+        put("animation-iteration-count", aic);
+        put("animation-direction", adir);
+        put("animation-fill-mode", afill);
+        put("animation-play-state", aps);
+        put("animation-timeline", atl);
+        put("animation", an + " " + ad + " " + atf + " " + adl + " " + aic + " " + adir + " " + afill + " " + aps);
+        std::string tp, td, ttf, tdl, tb;
+        const size_t tcount = std::max<size_t>(1, st.transition_properties.size());
+        for (size_t i = 0; i < tcount; ++i) {
+          if (i) { tp += ", "; td += ", "; ttf += ", "; tdl += ", "; tb += ", "; }
+          tp += i < st.transition_properties.size() ? st.transition_properties[i] : "all";
+          td += seconds_css(st.effective_transition_duration(i));
+          ttf += timing_css(st.effective_transition_timing(i));
+          tdl += seconds_css(st.effective_transition_delay(i));
+          tb += st.effective_transition_behavior(i) == html::TransitionBehavior::AllowDiscrete ? "allow-discrete" : "normal";
+        }
+        put("transition-property", tp);
+        put("transition-duration", td);
+        put("transition-timing-function", ttf);
+        put("transition-delay", tdl);
+        put("transition-behavior", tb);
+        put("transition", tp + " " + td + " " + ttf + " " + tdl);
+        (void)join_list;
+      }
       {
         std::string lt = "disc";
         if (st.list_style_inline) {
@@ -1718,6 +1885,7 @@ struct ScriptSession::Impl {
       html::SelectorList list;
       if (!parse_selector(sel, list, err)) return false;
       html::MatchState state;
+      state.document_url = url_;
       result = js::Value::boolean(n->is_element() && html::detail::matches_selector_list(list, *n, state));
       return true;
     }
@@ -1729,6 +1897,7 @@ struct ScriptSession::Impl {
       html::SelectorList list;
       if (!parse_selector(sel, list, err)) return false;
       html::MatchState state;
+      state.document_url = url_;
       const bool all = op == "query_selector_all";
       std::vector<int> found;
       int first = 0;
@@ -2382,10 +2551,19 @@ struct ScriptSession::Impl {
       events_fired_ = true;
       ready_state_ = "interactive";
       fire_event_id(id_of(doc_->root.get()), "DOMContentLoaded", true, false);
+      last_css_sync_ = std::chrono::steady_clock::now();
+      invoke_css_sync();
       ready_state_ = "complete";
       fire_event_id(0, "load", false, false);
       if (const html::Node* body = html::find_first(doc_->root.get(), "body")) {
         if (body->has_attr("onload")) fire_event_id(id_of(body), "load", false, false);
+      }
+    }
+    if (events_fired_) {
+      const auto now = std::chrono::steady_clock::now();
+      if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_css_sync_).count() >= 50) {
+        last_css_sync_ = now;
+        invoke_css_sync();
       }
     }
     tick_timers();
@@ -2397,14 +2575,10 @@ struct ScriptSession::Impl {
 
   bool has_async_requests() const {
     for (const PendingRequest& p : requests_) {
-      if (!p.job) continue;
-      std::lock_guard<std::mutex> lk(p.job->mu);
-      if (!p.job->done) return true;
+      if (p.job) return true;
     }
     for (const auto& kv : script_jobs_) {
-      if (!kv.second) continue;
-      std::lock_guard<std::mutex> lk(kv.second->mu);
-      if (!kv.second->done) return true;
+      if (kv.second) return true;
     }
     return false;
   }
@@ -2519,6 +2693,7 @@ void ScriptSession::set_viewport(int width, int height) {
     if (!impl_->rt_.invoke(fn, impl_->rt_.global_object(), {}, out, err) && !err.empty())
       impl_->errors_.push_back(err);
   }
+  if (impl_->started_ && impl_->events_fired_) impl_->invoke_css_sync();
 }
 
 void ScriptSession::set_external_css(std::map<std::string, std::string> css) {

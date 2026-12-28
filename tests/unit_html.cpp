@@ -4642,8 +4642,14 @@ void test_css_filter_opacity() {
     CHECK(styled("div { filter: grayscale(2); }").filters[0].value == 1.0);
     CHECK(styled("div { filter: saturate(-1); }").filters[0].value == 0.0);
     CHECK(styled("div { filter: none; }").filters.empty());
-    // Unsupported value syntax keeps the previous declaration.
-    CHECK(styled("div { filter: invert(1); filter: blur(2px) drop-shadow(1px 2px red); }").filters.empty());
+    // blur() and drop-shadow() are represented; invalid functions keep the previous declaration.
+    const ComputedStyle blur_ds = styled("div { filter: invert(1); filter: blur(2px) drop-shadow(1px 2px red); }");
+    CHECK(blur_ds.filters.size() == 2);
+    if (blur_ds.filters.size() == 2) {
+      CHECK(blur_ds.filters[0].kind == FilterKind::Blur && blur_ds.filters[0].value == 2.0);
+      CHECK(blur_ds.filters[1].kind == FilterKind::DropShadow);
+      CHECK(blur_ds.filters[1].dx == 1.0 && blur_ds.filters[1].dy == 2.0);
+    }
     CHECK(styled("div { filter: invert(1); filter: bogus(2); }").filters.size() == 1);
     CHECK(styled("div { filter: invert(1); filter: brightness(abc); }").filters.size() == 1);
     CHECK(styled("div { filter: invert(1); filter: grayscale(1); filter: none; }").filters.empty());
@@ -8257,7 +8263,7 @@ void test_css_clip_path_basic_shapes() {
       {
         const ComputedStyle st = styled(
             "div { clip-path: circle(25%); clip-path: circle(10% 20%); clip-path: polygon(0 0, 10 10);"
-            " clip-path: url(#x); clip-path: shape(from 0 0, line to 10px 10px); clip-path: inset(); }");
+            " clip-path: url(#x); clip-path: inset(); }");
         CHECK(st.clip_path.kind == ClipPathKind::Circle);
         CHECK(st.clip_path.radius_x.length.value == 25.0);
       }
@@ -9325,6 +9331,413 @@ void test_css_core_remaining_gaps() {
   }
 }
 
+void test_css_values_atrules_selectors() {
+  // ---------------------------------------------------------- :local-link
+  {
+    auto find_id_in = [](const Node* n, std::string_view id, auto&& self) -> const Node* {
+      if (n == nullptr) return nullptr;
+      if (n->is_element()) {
+        const std::string* v = n->attr("id");
+        if (v != nullptr && *v == id) return n;
+      }
+      for (const auto& ch : n->children) {
+        if (const Node* f = self(ch.get(), id, self)) return f;
+      }
+      return nullptr;
+    };
+    auto match_url = [&](const char* selector, const Node* el, const std::string& doc_url) {
+      SelectorList list;
+      if (!detail::parse_selector_list(selector, false, false, list)) return false;
+      MatchState state;
+      state.document_url = doc_url;
+      return detail::matches_selector_list(list, *el, state);
+    };
+    const PageContent pc = parse_page(
+        "<!doctype html><body>"
+        "<a id=here href=\"#section\">here</a>"
+        "<a id=query href=\"http://user:pw@example.com/2011/03/?x=1#frag\">query</a>"
+        "<a id=clean href=\"http://example.com/2011/03/?x=1#frag\">clean</a>"
+        "<a id=other href=\"http://example.com/2011/03/21\">other</a>"
+        "<a id=cross href=\"https://example.com/2011/03/\">cross</a>"
+        "<a id=home href=\"/\">home</a>"
+        "<a id=blank href=\"about:blank#frag\">blank</a>"
+        "<div id=notlink href=\"#section\"></div>"
+        "<a id=nohref>nohref</a></body>",
+        "text/html");
+    const Node* here = find_id_in(pc.doc.root.get(), "here", find_id_in);
+    const Node* query = find_id_in(pc.doc.root.get(), "query", find_id_in);
+    const Node* clean = find_id_in(pc.doc.root.get(), "clean", find_id_in);
+    const Node* other = find_id_in(pc.doc.root.get(), "other", find_id_in);
+    const Node* cross = find_id_in(pc.doc.root.get(), "cross", find_id_in);
+    const Node* home = find_id_in(pc.doc.root.get(), "home", find_id_in);
+    const Node* blank = find_id_in(pc.doc.root.get(), "blank", find_id_in);
+    const Node* notlink = find_id_in(pc.doc.root.get(), "notlink", find_id_in);
+    const Node* nohref = find_id_in(pc.doc.root.get(), "nohref", find_id_in);
+    CHECK(here && query && clean && other && cross && home && blank && notlink && nohref);
+    if (here && query && clean && other && cross && home && blank && notlink && nohref) {
+      const std::string doc = "http://example.com/page";
+      CHECK(match_url(":local-link", here, doc));
+      CHECK(!match_url(":local-link", other, doc));
+      CHECK(!match_url(":local-link", cross, doc));
+      CHECK(!match_url(":local-link", notlink, doc));
+      CHECK(!match_url(":local-link", nohref, doc));
+      // Fragments are ignored; queries are significant for the non-functional form.
+      CHECK(match_url(":local-link", here, "http://example.com/page#frag"));
+      CHECK(!match_url(":local-link", query, doc));
+      CHECK(!match_url(":local-link", query, "http://EXAMPLE.com:80/2011/03/?x=1"));
+      CHECK(match_url(":local-link", clean, "http://EXAMPLE.com:80/2011/03/?x=1"));
+      // Functional :local-link(n) compares origin + first n path segments.
+      const std::string deep = "http://example.com/2011/03/page";
+      CHECK(match_url(":local-link(0)", other, deep));
+      CHECK(match_url(":local-link(1)", other, deep));
+      CHECK(match_url(":local-link(2)", other, deep));
+      CHECK(!match_url(":local-link(3)", other, deep));
+      CHECK(!match_url(":local-link(4)", other, deep));
+      CHECK(match_url(":local-link(0)", home, deep));
+      CHECK(!match_url(":local-link(1)", home, deep));
+      CHECK(!match_url(":local-link(2)", cross, deep));
+      CHECK(match_url(":local-link(2)", query, "http://example.com/2011/03/page"));
+      CHECK(match_url(":local-link", blank, "about:blank"));
+      CHECK(!match_url(":local-link(0)", blank, "about:blank"));
+      CHECK(!match_url(":local-link", here, ""));
+      // Duplicate shots of links to the same page.
+      SelectorList l1, l2;
+      CHECK(detail::parse_selector_list(":local-link", false, false, l1));
+      CHECK(detail::parse_selector_list(":local-link(0)", false, false, l2));
+      CHECK(detail::specificity_of(l1.selectors[0]) == detail::specificity_of(l2.selectors[0]));
+      SelectorList invalid;
+      CHECK(!detail::parse_selector_list(":local-link(-1)", false, false, invalid));
+      CHECK(!detail::parse_selector_list(":local-link(abc)", false, false, invalid));
+      CHECK(!detail::parse_selector_list(":local-link(1 2)", false, false, invalid));
+    }
+  }
+
+  // ----------------------------------------------- @supports font-* queries
+  {
+    auto p_style = [](const std::string& css) {
+      const PageContent pc = parse_page("<!doctype html><body><p>x</p></body>", "text/html");
+      const Node* p = find_first(pc.doc.root.get(), "p");
+      ComputedStyle st = root_style();
+      StyleSheet sheet;
+      sheet.add_css(css);
+      if (p != nullptr) sheet.apply(*p, st);
+      return st;
+    };
+    {
+      const ComputedStyle st = p_style(
+          "@supports (font-tech(color-COLRv0)) { p { color: #ff0000; } }"
+          "@supports not (font-tech(color-COLRv0)) { p { color: #0000ff; } }");
+      CHECK(st.fg.v == xterm_rgb(0, 0, 255));
+    }
+    {
+      const ComputedStyle st = p_style(
+          "@supports (font-format(woff2)) { p { color: #ff0000; } }"
+          "@supports not (font-format(woff2)) { p { text-decoration: underline; } }");
+      CHECK(st.fg.v == -1 && st.underline);
+    }
+    {
+      // Bare function forms and mixed boolean conditions in both spellings.
+      const ComputedStyle st = p_style(
+          "@supports font-format(woff2) and (display: grid) { p { color: #ff0000; } }"
+          "@supports not font-tech(features-opentype) { p { font-style: italic; } }"
+          "@supports (FONT-FORMAT(WOFF2)) { p { font-weight: bold; } }");
+      CHECK(st.fg.v == -1 && st.italic && !st.bold);
+    }
+    {
+      const ComputedStyle st = p_style(
+          "@supports not (font-tech(variations) or font-format(opentype)) { p { color: #00ff00; } }");
+      CHECK(st.fg.v == xterm_rgb(0, 255, 0));
+    }
+    {
+      // Malformed query forms are not accepted as supported.
+      const ComputedStyle st = p_style(
+          "@supports font-format() { p { color: #ff0000; } }"
+          "@supports font-tech(bogus) { p { color: #00ff00; } }");
+      CHECK(st.fg.v == -1);
+    }
+  }
+
+  // -------------------------------------------- descriptor at-rule storage
+  {
+    StyleSheet sheet;
+    const MediaContext media;
+    sheet.add_css(
+        "@font-face { font-family: Demo; src: url(fonts/demo.woff2) format('woff2'); "
+        "font-weight: 400; font-weight: bold; }"
+        "@page :first, wide:left { margin: 1cm; size: A4 portrait; }"
+        "@page { margin: 2cm; }"
+        "@page :bogus { margin: 9cm; }"
+        "@font-feature-values \"Fancy Font\", Other { "
+        "  @styleset { nice: 1 2; more: 3; } @swash { swishy: 1; } @bogus { x: 1; } "
+        "}"
+        "@font-palette-values --brand { font-family: Fancy; base-palette: 1; "
+        "override-colors: 0 #ff0000; }"
+        "@font-palette-values --brand { font-family: Fancy; override-colors: 1 #00ff00; }"
+        "@position-try --slide { top: 10px; bottom: auto; }"
+        "@position-try --slide { top: 20px; }"
+        "@position-try not-dashed { top: 0px; }"
+        "@view-transition { navigation: auto; }"
+        "@view-transition { types: slide; }"
+        "@media print { @page { margin: 9cm; } }"
+        "@media screen { @page :left { margin: 3cm; } }",
+        media, "https://example.com/css/base.css");
+    CHECK(sheet.font_face_rules().size() == 1);
+    if (!sheet.font_face_rules().empty()) {
+      const FontFaceRule& ff = sheet.font_face_rules()[0];
+      CHECK(ff.descriptors.size() == 3);
+      bool family = false, src = false, weight = false;
+      for (const AtRuleDescriptor& d : ff.descriptors) {
+        if (d.name == "font-family" && d.value == "Demo") family = true;
+        if (d.name == "src" && d.value.find("https://example.com/css/fonts/demo.woff2") != std::string::npos) src = true;
+        if (d.name == "font-weight" && d.value == "bold") weight = true;
+      }
+      CHECK(family && src && weight);
+    }
+    // Two page selectors from the comma list, default @page, and screen-nested
+    // :left; :bogus and print-nested rules are skipped.
+    CHECK(sheet.page_rules().size() == 4);
+    if (sheet.page_rules().size() == 4) {
+      CHECK(sheet.page_rules()[0].selector == ":first");
+      CHECK(sheet.page_rules()[1].selector == "wide:left");
+      CHECK(sheet.page_rules()[2].selector.empty());
+      CHECK(sheet.page_rules()[3].selector == ":left");
+      CHECK(sheet.page_rules()[0].descriptors.size() == 2);
+      CHECK(sheet.page_rules()[0].descriptors[0].name == "margin");
+      CHECK(sheet.page_rules()[0].descriptors[0].value == "1cm");
+      CHECK(sheet.page_rules()[2].descriptors[0].value == "2cm");
+      CHECK(sheet.page_rules()[3].descriptors[0].value == "3cm");
+    }
+    CHECK(sheet.font_feature_values_rules().size() == 2);
+    if (sheet.font_feature_values_rules().size() == 2) {
+      CHECK(sheet.font_feature_values_rules()[0].family == "\"Fancy Font\"");
+      CHECK(sheet.font_feature_values_rules()[1].family == "Other");
+      const FontFeatureValuesRule* fancy = sheet.find_font_feature_values("\"Fancy Font\"");
+      CHECK(fancy != nullptr);
+      if (fancy != nullptr) {
+        CHECK(fancy->blocks.size() == 2);
+        CHECK(fancy->blocks.count("styleset") == 1 && fancy->blocks.count("swash") == 1);
+        if (fancy->blocks.count("styleset") == 1) {
+          CHECK(fancy->blocks.at("styleset").size() == 2);
+          CHECK(fancy->blocks.at("styleset")[0].name == "nice");
+          CHECK(fancy->blocks.at("styleset")[0].value == "1 2");
+        }
+      }
+    }
+    CHECK(sheet.font_palette_values_rules().size() == 1);
+    const FontPaletteValuesRule* pal = sheet.find_font_palette_values("--brand");
+    CHECK(pal != nullptr);
+    if (pal != nullptr) {
+      CHECK(pal->descriptors.size() == 2);
+      CHECK(pal->descriptors[1].name == "override-colors");
+      CHECK(pal->descriptors[1].value == "1 #00ff00");
+    }
+    CHECK(sheet.position_try_rules().size() == 1);
+    const PositionTryRule* pt = sheet.find_position_try("--slide");
+    CHECK(pt != nullptr);
+    if (pt != nullptr) {
+      CHECK(pt->descriptors.size() == 1);
+      CHECK(pt->descriptors[0].value == "20px");
+    }
+    CHECK(sheet.view_transition_rules().size() == 1);
+    if (!sheet.view_transition_rules().empty()) {
+      CHECK(sheet.view_transition_rules()[0].descriptors.size() == 1);
+      CHECK(sheet.view_transition_rules()[0].descriptors[0].name == "types");
+    }
+  }
+
+  // ------------------------------------- color() spaces and relative colors
+  {
+    auto col = [](const std::string& css, double& r, double& g, double& b, double& a) {
+      return detail::parse_color_rgb(css, r, g, b, a);
+    };
+    double r = 0, g = 0, b = 0, a = 1;
+    CHECK(col("color(srgb 50% 0% 0%)", r, g, b, a));
+    CHECK(std::fabs(r - 127.5) < 0.5 && g == 0 && b == 0 && a == 1);
+    CHECK(col("color(srgb-linear 0.5 0.5 0.5)", r, g, b, a));
+    CHECK(std::fabs(r - 188.0) < 1.0 && std::fabs(g - r) < 0.01 && std::fabs(b - r) < 0.01);
+    CHECK(col("color(display-p3 1 1 1)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 0.5 && std::fabs(g - 255) < 0.5 && std::fabs(b - 255) < 0.5);
+    CHECK(col("color(a98-rgb 1 1 1)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1.0 && std::fabs(g - 255) < 1.0 && std::fabs(b - 255) < 1.0);
+    CHECK(col("color(prophoto-rgb 1 1 1)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 2.0 && std::fabs(g - 255) < 2.0 && std::fabs(b - 255) < 2.0);
+    CHECK(col("color(rec2020 1 1 1)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1.0 && std::fabs(g - 255) < 1.0 && std::fabs(b - 255) < 1.0);
+    // D65/D50 white points convert to sRGB white.
+    CHECK(col("color(xyz-d65 0.95047 1.0 1.08883)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1.5 && std::fabs(g - 255) < 1.5 && std::fabs(b - 255) < 1.5);
+    CHECK(col("color(xyz-d50 0.96422 1.0 0.82521)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 2.0 && std::fabs(g - 255) < 2.0 && std::fabs(b - 255) < 2.0);
+    CHECK(col("color(xyz 0.95047 1.0 1.08883)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1.5 && std::fabs(g - 255) < 1.5 && std::fabs(b - 255) < 1.5);
+    // Non-sRGB primaries are valid and map to plausible terminal colours.
+    CHECK(col("color(a98-rgb 1 0 0)", r, g, b, a));
+    CHECK(r > 200 && g < 80 && b < 80);
+    CHECK(col("color(prophoto-rgb 0 1 0)", r, g, b, a));
+    CHECK(g > 180 && r < 120 && b < 120);
+    CHECK(col("color(rec2020 0 0 1)", r, g, b, a));
+    CHECK(b > 200 && r < 80 && g < 120);
+    CHECK(col("color(display-p3 0.5 0.5 0.5)", r, g, b, a));
+    CHECK(std::fabs(r - g) < 0.05 && std::fabs(g - b) < 0.05 && std::fabs(r - 127.5) < 1.5);
+    // Invalid spaces, channels and arity are rejected.
+    CHECK(!col("color(bogus 1 0 0)", r, g, b, a));
+    CHECK(!col("color(hsl 1 0 0)", r, g, b, a));
+    CHECK(!col("color(srgb 1 0)", r, g, b, a));
+    CHECK(!col("color(srgb 1 0 0 0 0)", r, g, b, a));
+    CHECK(col("color(srgb none 0 0)", r, g, b, a));
+    CHECK(r == 0 && g == 0 && b == 0);
+
+    // Relative color() channel keywords.
+    CHECK(col("color(from red srgb r g b)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 0.5 && g < 0.5 && b < 0.5);
+    CHECK(col("color(from red srgb b g r)", r, g, b, a));
+    CHECK(r < 0.5 && g < 0.5 && std::fabs(b - 255) < 0.5);
+    CHECK(col("color(from rgb(255 0 0) srgb calc(r - 0.5) g b)", r, g, b, a));
+    CHECK(std::fabs(r - 127.5) < 1.0 && g < 0.5 && b < 0.5);
+    CHECK(col("color(from red srgb r g b / 0.5)", r, g, b, a));
+    CHECK(std::fabs(a - 0.5) < 1e-6);
+    CHECK(col("color(from red xyz x y z)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 2.0 && g < 2.0 && b < 2.0);
+    CHECK(!col("color(from red hsl h s l)", r, g, b, a));
+    CHECK(!col("color(from red srgb r g bogus)", r, g, b, a));
+
+    // Relative lab/lch/oklab/oklch channel keywords.
+    CHECK(col("lab(from red l a b)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 2.5 && g < 2.5 && b < 2.5);
+    CHECK(col("lch(from red l c h)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 2.5 && g < 2.5 && b < 2.5);
+    CHECK(col("oklab(from #00ff00 l a b)", r, g, b, a));
+    CHECK(r < 2.5 && std::fabs(g - 255) < 2.5 && b < 2.5);
+    CHECK(col("oklch(from #0000ff l c h)", r, g, b, a));
+    CHECK(r < 2.5 && g < 2.5 && std::fabs(b - 255) < 2.5);
+    CHECK(col("oklch(from red l c calc(h + 180))", r, g, b, a));
+    CHECK(r < 60 && g > 100 && b > 200);
+    CHECK(col("lab(from rgb(255 0 0 / 0.5) l a b / alpha)", r, g, b, a));
+    CHECK(std::fabs(a - 0.5) < 1e-6);
+    CHECK(!col("lab(from red l c h)", r, g, b, a));
+    CHECK(col("oklch(from red l calc(c + 0.1) h)", r, g, b, a));
+
+    // Wide-gamut color-mix() spaces use their real conversions.
+    CHECK(col("color-mix(in rec2020, white, white)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1.5 && std::fabs(g - 255) < 1.5 && std::fabs(b - 255) < 1.5);
+    CHECK(col("color-mix(in a98-rgb, red, red)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1.5 && g < 1.5 && b < 1.5);
+    CHECK(col("color-mix(in prophoto-rgb, white, white)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 2.0 && std::fabs(g - 255) < 2.0 && std::fabs(b - 255) < 2.0);
+    CHECK(col("color-mix(in xyz-d50, white, white)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 2.0 && std::fabs(g - 255) < 2.0 && std::fabs(b - 255) < 2.0);
+  }
+
+  // -------------------------------------- random(), calc-size(), anchor()*()
+  {
+    auto len = [](const char* css, double base = 0.0) {
+      return detail::eval_length_px(css, 16.0, base, 640, 384, 16.0, 640, 384);
+    };
+    const auto r1 = len("random(10px, 20px)");
+    const auto r2 = len("random(10px, 20px)");
+    CHECK(r1.has_value() && r2.has_value() && r1 == r2);
+    if (r1) CHECK(*r1 >= 10.0 && *r1 <= 20.0);
+    const auto rq = len("random(20px, 10px)");
+    CHECK(rq && *rq == 20.0);
+    for (const char* expr : {"random(10px, 20px, 5px)", "random(10px, 20px, by 5px)",
+                             "random(--seed, 10px, 20px, 5px)", "random(fixed 0.5, 10px, 20px, 5px)"}) {
+      const auto v = len(expr);
+      CHECK(v.has_value());
+      if (v) {
+        CHECK(*v >= 10.0 - 1e-6 && *v <= 20.0 + 1e-6);
+        const double steps = (*v - 10.0) / 5.0;
+        CHECK(std::fabs(steps - std::round(steps)) < 1e-6);
+      }
+    }
+    const auto rn = len("calc(random(0, 100, 10) * 1px)");
+    CHECK(rn.has_value());
+    if (rn) {
+      CHECK(*rn >= 0.0 && *rn <= 100.0);
+      const double steps = *rn / 10.0;
+      CHECK(std::fabs(steps - std::round(steps)) < 1e-6);
+    }
+    const auto rn2 = len("calc(random(auto, 0, 360, 30) * 1px)");
+    CHECK(rn2.has_value());
+    if (rn2) CHECK(*rn2 >= 0.0 && *rn2 <= 360.0);
+    CHECK(!len("random(0, 10px)").has_value());
+    CHECK(!len("random(0px, 10px, 0px)").has_value());
+    CHECK(!len("random(0px, 10px, -1px)").has_value());
+    CHECK(!len("random(0px)").has_value());
+    CHECK(!len("random(0px, 10px, 1px, 2px, 3px)").has_value());
+
+    // calc-size() substitutes the intrinsic keyword approximation.
+    const auto cs1 = len("calc-size(auto, size + 16px)", 100.0);
+    CHECK(cs1 && std::fabs(*cs1 - 116.0) < 1e-6);
+    const auto cs2 = len("calc-size(auto, 100px)", 100.0);
+    CHECK(cs2 && std::fabs(*cs2 - 100.0) < 1e-6);
+    const auto cs3 = len("calc-size(min-content, size + 8px)", 100.0);
+    CHECK(cs3 && std::fabs(*cs3 - 8.0) < 1e-6);
+    const auto cs4 = len("calc-size(fit-content, size * 0.5)", 100.0);
+    CHECK(cs4 && std::fabs(*cs4 - 50.0) < 1e-6);
+    const auto cs5 = len("calc-size(stretch, size)", 120.0);
+    CHECK(cs5 && std::fabs(*cs5 - 120.0) < 1e-6);
+    const auto cs6 = len("calc-size(max-content, calc(size * 0.5 + 4px))", 100.0);
+    CHECK(cs6 && std::fabs(*cs6 - 54.0) < 1e-6);
+    CHECK(!len("calc-size(bogus, size)", 100.0).has_value());
+    CHECK(!len("calc-size(auto)", 100.0).has_value());
+    CHECK(!len("calc-size(auto, 1, 2)", 100.0).has_value());
+
+    // Anchors use the explicit fallback when present and a zero length otherwise.
+    const auto a1 = len("anchor(--foo top, 12px)");
+    CHECK(a1 && std::fabs(*a1 - 12.0) < 1e-6);
+    const auto a2 = len("calc(anchor(--foo, 10px) + 5px)");
+    CHECK(a2 && std::fabs(*a2 - 15.0) < 1e-6);
+    const auto a3 = len("anchor-size(--foo width, 2em)");
+    CHECK(a3 && std::fabs(*a3 - 32.0) < 1e-6);
+    const auto a4 = len("anchor(--foo)");
+    CHECK(a4 && std::fabs(*a4) < 1e-6);
+    CHECK(!len("anchor()").has_value());
+    CHECK(!len("anchor(--foo, nope)").has_value());
+  }
+
+  // ------------------------------------------ extra media types and attr()
+  {
+    MediaContext m;
+    CHECK(!media_query_matches("speech", m));
+    CHECK(media_query_matches("not speech", m));
+    CHECK(media_query_matches("only screen", m));
+    CHECK(!media_query_matches("tv", m));
+    CHECK(media_query_matches("not tv", m));
+    CHECK(!media_query_matches("tv and (min-width: 1px)", m));
+    CHECK(!media_query_matches("projection", m));
+    CHECK(!media_query_matches("braille", m));
+    CHECK(!media_query_matches("embossed", m));
+    CHECK(!media_query_matches("handheld", m));
+    CHECK(!media_query_matches("tty", m));
+    CHECK(!media_query_matches("aural", m));
+    CHECK(media_query_matches("all and (min-width: 1px)", m));
+    CHECK(!media_query_matches("speech garbage", m));
+
+    auto resolved = [](const std::string& value, const std::string& html) {
+      const PageContent pc = parse_page(html, "text/html");
+      const Node* el = find_first(pc.doc.root.get(), "div");
+      const ComputedStyle root = root_style();
+      detail::PropEnv env;
+      env.element = el;
+      env.parent = &root;
+      std::string out;
+      if (!detail::substitute_attr_env(value, env, out, true)) return std::string("#ERR");
+      return out;
+    };
+    CHECK(resolved("attr(data-pct type(<percentage> | <length>))", "<div data-pct='50%'></div>") == "50%");
+    CHECK(resolved("attr(data-len type(<percentage> | <length>))", "<div data-len='12px'></div>") == "12px");
+    CHECK(resolved("attr(data-pct type(<length>|<length-percentage>))", "<div data-pct='50%'></div>") == "50%");
+    CHECK(resolved("attr(data-len type(<length-percentage> | <percentage>))", "<div data-len='12px'></div>") == "12px");
+    CHECK(resolved("attr(data-num type(<integer> | <number>))", "<div data-num='1.50'></div>") == "1.5");
+    CHECK(resolved("attr(data-num type(<integer> | <number>))", "<div data-num='42'></div>") == "42");
+    CHECK(resolved("attr(data-bad type(<color> | <length>), red)", "<div data-bad='nope'></div>") == "#ERR");
+    CHECK(resolved("attr(data-bad type(<length> | <number>))", "<div data-bad='1'></div>") == "#ERR");
+    CHECK(resolved("attr(data-bad type(<string> | <url>))", "<div data-bad='x'></div>") == "#ERR");
+    CHECK(resolved("attr(data-bad type(<length> |))", "<div data-bad='1px'></div>") == "#ERR");
+    CHECK(resolved("attr(data-s type(<string>, 'inner'))", "<div></div>") == "'inner'");
+  }
+}
+
 void test_css_gradients() {
   auto parse = [](const char* css, Gradient& g) {
     detail::PropEnv env;
@@ -9928,6 +10341,7 @@ int main() {
   test_css_transforms();
   test_css_gradients();
   test_css_core_remaining_gaps();
+  test_css_values_atrules_selectors();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

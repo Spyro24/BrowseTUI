@@ -1,5 +1,9 @@
 #include "html/style_internal.hpp"
 
+#include <cstdlib>
+
+#include "net/url.hpp"
+
 #include <algorithm>
 #include <functional>
 #include <map>
@@ -267,6 +271,7 @@ PseudoClassKind pseudo_class_from_name(std::string_view lo) {
   if (lo == "blank") return PseudoClassKind::Blank;
   if (lo == "nth-col") return PseudoClassKind::NthCol;
   if (lo == "nth-last-col") return PseudoClassKind::NthLastCol;
+  if (lo == "local-link") return PseudoClassKind::LocalLink;
   return PseudoClassKind::Unknown;
 }
 
@@ -570,6 +575,19 @@ bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& 
           sel.value = lower_str(a);
           break;
         }
+        case PseudoClassKind::LocalLink: {
+          if (!has_arg) break;
+          const std::string_view a = trim_sv(arg);
+          if (a.empty()) return false;
+          long long n = 0;
+          for (char ch : a) {
+            if (!is_digit(ch)) return false;
+            if (n > 1000000000LL) return false;
+            n = n * 10 + (ch - '0');
+          }
+          sel.value = std::to_string(n);
+          break;
+        }
         default:
           break;
       }
@@ -608,6 +626,56 @@ bool is_descendant_or_self(const Node* node, const Node* anc) {
 std::string attr_value(const Node& el, std::string_view name) {
   const std::string* a = el.attr(name);
   return a != nullptr ? *a : std::string();
+}
+
+std::vector<std::string> url_path_segments(const std::string& path) {
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i < path.size()) {
+    while (i < path.size() && path[i] == '/') ++i;
+    if (i >= path.size()) break;
+    size_t start = i;
+    while (i < path.size() && path[i] != '/') ++i;
+    out.push_back(path.substr(start, i - start));
+  }
+  return out;
+}
+
+bool local_link_matches(const Node& el, const MatchState& state, std::string_view arg) {
+  const bool is_link_tag = ieq(el.name, "a") || ieq(el.name, "area") || ieq(el.name, "link");
+  if (!is_link_tag) return false;
+  const std::string* href = el.attr("href");
+  if (href == nullptr) return false;
+  if (state.document_url.empty()) return false;
+  const auto doc = net::parse_url(state.document_url);
+  if (!doc) return false;
+  const auto target = net::parse_url(*href, &*doc);
+  if (!target) return false;
+  const bool functional = !arg.empty();
+  if (!functional) {
+    // Strip fragments from both URLs; every other component must match.
+    return target->serialize(false) == doc->serialize(false);
+  }
+  // Functional :local-link(n) compares origin and the first n path segments;
+  // credentials, query and fragment are ignored. Non-hierarchical document
+  // URLs (e.g. about:blank) never match.
+  if (!doc->is_special() || doc->path.empty() || doc->path.front() != '/') return false;
+  if (target->scheme != doc->scheme || target->host != doc->host ||
+      target->effective_port() != doc->effective_port()) return false;
+  long long n = 0;
+  for (char ch : arg) {
+    if (ch < '0' || ch > '9') return false;
+    n = n * 10 + (ch - '0');
+    if (n > 1000000000LL) n = 1000000000LL;
+  }
+  const std::vector<std::string> dseg = url_path_segments(doc->path);
+  if (static_cast<size_t>(n) > dseg.size()) return false;
+  const std::vector<std::string> tseg = url_path_segments(target->path);
+  if (tseg.size() < static_cast<size_t>(n)) return false;
+  for (size_t i = 0; i < static_cast<size_t>(n); ++i) {
+    if (tseg[i] != dseg[i]) return false;
+  }
+  return true;
 }
 
 bool has_attr_ci(const Node& el, std::string_view name) { return el.attr(name) != nullptr; }
@@ -1119,6 +1187,9 @@ bool matches_compound(const CompoundSelector& comp, const Node& el, const MatchS
           }
           case PseudoClassKind::Visited:
             return false;
+          case PseudoClassKind::LocalLink:
+            if (!local_link_matches(el, state, ss.value)) return false;
+            break;
           case PseudoClassKind::Checked: {
             if (state.live_checked) {
               const int r = state.live_checked(el);

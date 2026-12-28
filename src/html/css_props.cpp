@@ -63,7 +63,7 @@ bool is_inherited(std::string_view prop) {
       "font-variant-caps", "line-height", "letter-spacing", "word-spacing", "text-align", "text-align-last", "text-justify", "text-indent",
       "text-transform", "white-space", "white-space-collapse", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens",
       "tab-size", "list-style-type", "list-style-position", "list-style-image", "quotes", "border-collapse",
-      "border-spacing", "caption-side", "empty-cells", "clip-rule",
+      "border-spacing", "caption-side", "empty-cells", "clip-rule", "writing-mode", "text-orientation",
   };
   return kInherited.count(std::string(n)) != 0;
 }
@@ -89,11 +89,46 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
     dst.has_bg_gradient = src.has_bg_gradient;
     dst.bg_layers = src.bg_layers;
   }
-  else if (n == "background-position") { dst.bg_position = src.bg_position; }
-  else if (n == "background-size") { dst.bg_size = src.bg_size; }
-  else if (n == "background-repeat") { dst.bg_repeat = src.bg_repeat; }
-  else if (n == "background-attachment" || n == "background-clip" ||
-           n == "background-origin" || n == "background-blend-mode") {}
+  else if (n == "background-position") {
+    dst.bg_position = src.bg_position;
+    for (size_t i = 0; i < dst.bg_layers.size(); ++i) {
+      dst.bg_layers[i].position = i < src.bg_layers.size() ? src.bg_layers[i].position : ImageLayer{}.position;
+    }
+  }
+  else if (n == "background-size") {
+    dst.bg_size = src.bg_size;
+    for (size_t i = 0; i < dst.bg_layers.size(); ++i) {
+      dst.bg_layers[i].size = i < src.bg_layers.size() ? src.bg_layers[i].size : ImageLayer{}.size;
+    }
+  }
+  else if (n == "background-repeat") {
+    dst.bg_repeat = src.bg_repeat;
+    for (size_t i = 0; i < dst.bg_layers.size(); ++i) {
+      const ImageLayer& s = i < src.bg_layers.size() ? src.bg_layers[i] : ImageLayer{};
+      dst.bg_layers[i].repeat_x = s.repeat_x;
+      dst.bg_layers[i].repeat_y = s.repeat_y;
+    }
+  }
+  else if (n == "background-attachment") {
+    for (size_t i = 0; i < dst.bg_layers.size(); ++i) {
+      dst.bg_layers[i].attachment = i < src.bg_layers.size() ? src.bg_layers[i].attachment : ImageLayer{}.attachment;
+    }
+  }
+  else if (n == "background-clip") {
+    for (size_t i = 0; i < dst.bg_layers.size(); ++i) {
+      dst.bg_layers[i].clip = i < src.bg_layers.size() ? src.bg_layers[i].clip : ImageLayer{}.clip;
+    }
+  }
+  else if (n == "background-origin") {
+    for (size_t i = 0; i < dst.bg_layers.size(); ++i) {
+      dst.bg_layers[i].origin = i < src.bg_layers.size() ? src.bg_layers[i].origin : ImageLayer{}.origin;
+    }
+  }
+  else if (n == "background-blend-mode") {
+    for (size_t i = 0; i < dst.bg_layers.size(); ++i) {
+      dst.bg_layers[i].blend_mode = i < src.bg_layers.size() ? src.bg_layers[i].blend_mode : ImageLayer{}.blend_mode;
+    }
+  }
   else if (n == "width") dst.width = src.width;
   else if (n == "height") dst.height = src.height;
   else if (n == "min-width") dst.min_width = src.min_width;
@@ -134,7 +169,11 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "border-bottom-left-radius") dst.border_radius[3] = src.border_radius[3];
   else if (n == "border-collapse") dst.border_collapse = src.border_collapse;
   else if (n == "border-spacing") { dst.border_spacing_x = src.border_spacing_x; dst.border_spacing_y = src.border_spacing_y; dst.border_spacing_explicit = src.border_spacing_explicit; }
-  else if (n == "caption-side") dst.caption_bottom = src.caption_bottom;
+  else if (n == "caption-side") {
+    dst.caption_bottom = src.caption_bottom;
+    dst.caption_block_start = src.caption_block_start;
+    dst.caption_block_end = src.caption_block_end;
+  }
   else if (n == "table-layout") dst.table_fixed = src.table_fixed;
   else if (n == "empty-cells") dst.empty_cells_hide = src.empty_cells_hide;
   else if (n == "vertical-align") dst.vertical_align = src.vertical_align;
@@ -149,6 +188,43 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
     dst.mask_url = src.mask_url;
     dst.has_mask_gradient = src.has_mask_gradient;
     dst.mask_layers = src.mask_layers;
+  }
+  else if (n == "mask-position") {
+    for (size_t i = 0; i < dst.mask_layers.size(); ++i) {
+      dst.mask_layers[i].position = i < src.mask_layers.size() ? src.mask_layers[i].position : ImageLayer{}.position;
+    }
+  }
+  else if (n == "mask-size") {
+    for (size_t i = 0; i < dst.mask_layers.size(); ++i) {
+      dst.mask_layers[i].size = i < src.mask_layers.size() ? src.mask_layers[i].size : ImageLayer{}.size;
+    }
+  }
+  else if (n == "mask-repeat") {
+    for (size_t i = 0; i < dst.mask_layers.size(); ++i) {
+      const ImageLayer& s = i < src.mask_layers.size() ? src.mask_layers[i] : ImageLayer{};
+      dst.mask_layers[i].repeat_x = s.repeat_x;
+      dst.mask_layers[i].repeat_y = s.repeat_y;
+    }
+  }
+  else if (n == "mask-mode") {
+    for (size_t i = 0; i < dst.mask_layers.size(); ++i) {
+      dst.mask_layers[i].mask_mode = i < src.mask_layers.size() ? src.mask_layers[i].mask_mode : ImageLayer{}.mask_mode;
+    }
+  }
+  else if (n == "mask-composite") {
+    for (size_t i = 0; i < dst.mask_layers.size(); ++i) {
+      dst.mask_layers[i].mask_composite = i < src.mask_layers.size() ? src.mask_layers[i].mask_composite : ImageLayer{}.mask_composite;
+    }
+  }
+  else if (n == "mask-origin") {
+    for (size_t i = 0; i < dst.mask_layers.size(); ++i) {
+      dst.mask_layers[i].origin = i < src.mask_layers.size() ? src.mask_layers[i].origin : ImageLayer{}.origin;
+    }
+  }
+  else if (n == "mask-clip") {
+    for (size_t i = 0; i < dst.mask_layers.size(); ++i) {
+      dst.mask_layers[i].clip = i < src.mask_layers.size() ? src.mask_layers[i].clip : ImageLayer{}.clip;
+    }
   }
   else if (n == "text-overflow") dst.text_ellipsis = src.text_ellipsis;
   else if (n == "line-clamp") dst.line_clamp = src.line_clamp;
@@ -272,6 +348,18 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "counter-increment") dst.counter_increment = src.counter_increment;
   else if (n == "counter-set") dst.counter_set = src.counter_set;
   else if (n == "filter") { dst.dim = src.dim; dst.filters = src.filters; }
+  else if (n == "backdrop-filter" || n == "-webkit-backdrop-filter") dst.backdrop_filters = src.backdrop_filters;
+  else if (n == "mix-blend-mode") dst.mix_blend_mode = src.mix_blend_mode;
+  else if (n == "isolation") dst.isolation_isolate = src.isolation_isolate;
+  else if (n == "column-fill") dst.column_fill = src.column_fill;
+  else if (n == "content-visibility") dst.content_visibility_hidden = src.content_visibility_hidden;
+  else if (n == "contain") { dst.contain_paint = src.contain_paint; dst.contain_layout = src.contain_layout; }
+  else if (n == "overflow-clip-margin") dst.overflow_clip_margin = src.overflow_clip_margin;
+  else if (n == "zoom") dst.zoom_percent = src.zoom_percent;
+  else if (n == "will-change") dst.will_change = src.will_change;
+  else if (n == "writing-mode") dst.writing_mode = src.writing_mode;
+  else if (n == "text-orientation") dst.text_orientation = src.text_orientation;
+  else if (n == "unicode-bidi") dst.unicode_bidi = src.unicode_bidi;
   else if (n == "container-name") dst.container_names = src.container_names;
   else if (n == "container-type") dst.container_type = src.container_type;
 }
@@ -527,7 +615,8 @@ bool apply_longhand_or_keyword(ComputedStyle& st, std::string_view name, std::st
 void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const ComputedStyle* parent) {
   static const char* const kAll[] = {
       "display", "visibility", "opacity", "color", "background-color", "background-image", "background-position",
-      "background-size", "background-repeat", "width", "height", "min-width", "min-height",
+      "background-size", "background-repeat", "background-attachment", "background-clip", "background-origin",
+      "background-blend-mode", "width", "height", "min-width", "min-height",
       "max-width", "max-height", "box-sizing", "aspect-ratio", "object-fit", "object-position", "margin-top", "margin-right", "margin-bottom",
       "margin-left", "padding-top", "padding-right", "padding-bottom", "padding-left", "border-top-width",
       "border-top-style", "border-top-color", "border-right-width", "border-right-style", "border-right-color",
@@ -535,7 +624,8 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "border-left-color", "outline-width", "outline-style", "outline-color", "outline-offset",
       "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius", "border-collapse",
       "border-spacing", "caption-side", "table-layout", "empty-cells", "vertical-align", "overflow-x", "overflow-y",
-      "text-overflow", "line-clamp", "clip-path", "clip", "clip-rule", "mask", "mask-image", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-underline-offset", "text-decoration-skip-ink", "letter-spacing",
+      "text-overflow", "line-clamp", "clip-path", "clip", "clip-rule", "mask", "mask-image", "mask-position",
+      "mask-size", "mask-repeat", "mask-mode", "mask-composite", "mask-origin", "mask-clip", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-underline-offset", "text-decoration-skip-ink", "letter-spacing",
       "word-spacing", "line-height", "white-space", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens", "font-size",
       "font-weight", "font-style", "font-variant-caps", "font-family", "tab-size", "direction", "list-style-type",
       "list-style-position", "list-style-image", "flex-direction", "flex-wrap", "justify-content", "align-items",
@@ -544,7 +634,9 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "column-rule-style", "column-rule-color", "grid-template-columns", "grid-template-rows", "grid-template-areas",
       "grid-auto-flow", "grid-auto-columns", "grid-auto-rows", "grid-column-start", "grid-column-end",
       "grid-row-start", "grid-row-end", "transform", "translate", "rotate", "scale", "transform-origin", "content", "string-set", "quotes", "counter-reset", "counter-increment",
-      "counter-set", "filter", "box-shadow", "text-shadow", "animation-name", "animation-duration", "animation-timing-function",
+      "counter-set", "filter", "backdrop-filter", "mix-blend-mode", "isolation", "box-shadow", "text-shadow", "column-fill",
+      "content-visibility", "contain", "overflow-clip-margin", "zoom", "will-change", "writing-mode", "text-orientation",
+      "unicode-bidi", "animation-name", "animation-duration", "animation-timing-function",
       "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode",
       "animation-play-state", "animation-timeline", "animation-range-start", "animation-range-end",
       "transition-property", "transition-duration", "transition-timing-function", "transition-delay",
@@ -552,7 +644,8 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
   };
   for (const char* p : kAll) {
     const ComputedStyle* src = nullptr;
-    if (keyword == 1 || keyword == 3) src = parent;
+    if (keyword == 1) src = parent;
+    else if (keyword == 3) src = (is_inherited(p) && parent != nullptr) ? parent : nullptr;
     else if (keyword == 4 || keyword == 5) src = &base;
     if (src != nullptr) copy_property(st, *src, p);
     else {
@@ -687,40 +780,37 @@ bool parse_attr_type_syntax(std::string_view raw, AttrValueType& out) {
   if (t.empty()) return false;
   const auto alts = split_top_level(t, '|');
   if (alts.size() == 1) return normalize_attr_type(t, out);
-  bool have = false;
-  bool same = true;
   bool has_length = false;
   bool has_percentage = false;
+  bool has_length_percentage = false;
   bool has_number = false;
   bool has_integer = false;
-  AttrValueType first = AttrValueType::String;
   for (std::string_view alt : alts) {
     AttrValueType at = AttrValueType::String;
     if (!normalize_attr_type(trim_sv(alt), at)) return false;
-    if (!have) {
-      first = at;
-      have = true;
-    } else if (at != first) {
-      same = false;
-    }
     if (at == AttrValueType::Length) has_length = true;
     else if (at == AttrValueType::Percentage) has_percentage = true;
+    else if (at == AttrValueType::LengthPercentage) has_length_percentage = true;
     else if (at == AttrValueType::Number) has_number = true;
     else if (at == AttrValueType::Integer) has_integer = true;
+    else return false;  // other types cannot be narrowed as unions
   }
-  if (same) {
-    out = first;
+  const bool length_family = has_length || has_percentage || has_length_percentage;
+  const bool number_family = has_number || has_integer;
+  if (length_family && number_family) return false;
+  if (!length_family && !number_family) return false;
+  if (length_family) {
+    // <length> | <percentage>, <length> | <length-percentage>, etc. narrow to
+    // a length-percentage when more than one dimension kind can match.
+    if (has_percentage || has_length_percentage) {
+      out = AttrValueType::LengthPercentage;
+    } else {
+      out = AttrValueType::Length;
+    }
     return true;
   }
-  if (alts.size() == 2 && has_length && has_percentage) {
-    out = AttrValueType::LengthPercentage;
-    return true;
-  }
-  if (alts.size() == 2 && has_number && has_integer) {
-    out = AttrValueType::Number;
-    return true;
-  }
-  return false;
+  out = AttrValueType::Number;
+  return true;
 }
 
 bool parse_general_attr_call(std::string_view spec, ParsedAttrCall& out) {

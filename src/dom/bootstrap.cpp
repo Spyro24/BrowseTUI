@@ -329,20 +329,24 @@ const char* bootstrap_js() {
   defMethod(NodeProto, 'appendChild', function (child) {
     var id = nodeIdOf(child);
     H('append_child', this.__id, id);
+    scheduleDomObservers();
     return child;
   });
   defMethod(NodeProto, 'insertBefore', function (newChild, ref) {
     var nid = nodeIdOf(newChild);
     var rid = ref ? nodeIdOf(ref) : 0;
     H('insert_before', this.__id, nid, rid);
+    scheduleDomObservers();
     return newChild;
   });
   defMethod(NodeProto, 'removeChild', function (child) {
     H('remove_child', this.__id, nodeIdOf(child));
+    scheduleDomObservers();
     return child;
   });
   defMethod(NodeProto, 'replaceChild', function (newChild, oldChild) {
     H('replace_child', this.__id, nodeIdOf(newChild), nodeIdOf(oldChild));
+    scheduleDomObservers();
     return oldChild;
   });
   defMethod(NodeProto, 'cloneNode', function (deep) {
@@ -413,7 +417,12 @@ const char* bootstrap_js() {
     for (var i = 0; i < parts.length; i++) if (parts[i]) out.push(parts[i]);
     return out;
   }
-  function saveTokens(elId, arr) { H('set_attr', elId, 'class', arr.join(' ')); }
+  function saveTokens(elId, arr) {
+    var el = wrapRef(elId), snap = __btui_transition_begin(el);
+    H('set_attr', elId, 'class', arr.join(' '));
+    __btui_transition_end(el, snap);
+    scheduleDomObservers();
+  }
   defGet(DOMTokenList.prototype, 'length', function () { return tokensOf(this.__elId).length; });
   defGetSet(DOMTokenList.prototype, 'value', function () { var v = H('get_attr', this.__elId, 'class'); return v === null || v === undefined ? '' : String(v); },
     function (v) { H('set_attr', this.__elId, 'class', String(v)); });
@@ -526,7 +535,12 @@ const char* bootstrap_js() {
     return out;
   }
   defGetSet(cssProto, 'cssText', function () { var v = H('style_text', this.__elId); return v || ''; },
-    function (v) { H('set_style_text', this.__elId, String(v)); defineExistingStyleAccessors(this, this.__elId); });
+    function (v) {
+      var el = wrapRef(this.__elId), snap = __btui_transition_begin(el);
+      H('set_style_text', this.__elId, String(v)); defineExistingStyleAccessors(this, this.__elId);
+      __btui_transition_end(el, snap);
+      scheduleDomObservers();
+    });
   defMethod(cssProto, 'getPropertyValue', function (name) {
     var v = H('style_get', this.__elId, cssPropKey(name));
     return v === null || v === undefined ? '' : String(v);
@@ -536,13 +550,17 @@ const char* bootstrap_js() {
     return v === null || v === undefined ? '' : String(v);
   });
   defMethod(cssProto, 'setProperty', function (name, value, priority) {
-    var lo = cssPropKey(name);
+    var lo = cssPropKey(name), el = wrapRef(this.__elId), snap = __btui_transition_begin(el);
     H('style_set', this.__elId, lo, value === null || value === undefined ? '' : String(value), String(priority).toLowerCase() === 'important' ? 'important' : '');
     if (lo.indexOf('-') >= 0) defineStyleNamedAccessor(this, lo);
+    __btui_transition_end(el, snap);
+    scheduleDomObservers();
   });
   defMethod(cssProto, 'removeProperty', function (name) {
-    var old = this.getPropertyValue(name);
+    var old = this.getPropertyValue(name), el = wrapRef(this.__elId), snap = __btui_transition_begin(el);
     H('style_set', this.__elId, cssPropKey(name), '', '');
+    __btui_transition_end(el, snap);
+    scheduleDomObservers();
     return old;
   });
   defMethod(cssProto, 'item', function (i) { var n = H('style_names', this.__elId); return i >= 0 && i < n.length ? n[i] : ''; });
@@ -613,9 +631,14 @@ const char* bootstrap_js() {
   function CSSPropertyRule() {}
   function CSSCounterStyleRule() {}
   function CSSNamespaceRule() {}
+  function CSSViewTransitionRule() {}
+  function CSSPositionTryRule() {}
+  function CSSFontFeatureValuesRule() {}
+  function CSSFontPaletteValuesRule() {}
   var ruleClasses = [CSSStyleRule, CSSImportRule, CSSMediaRule, CSSFontFaceRule, CSSPageRule,
     CSSKeyframesRule, CSSKeyframeRule, CSSNamespaceRule, CSSCounterStyleRule, CSSSupportsRule,
-    CSSLayerBlockRule, CSSContainerRule, CSSScopeRule, CSSPropertyRule];
+    CSSLayerBlockRule, CSSContainerRule, CSSScopeRule, CSSPropertyRule,
+    CSSViewTransitionRule, CSSPositionTryRule, CSSFontFeatureValuesRule, CSSFontPaletteValuesRule];
   for (var rc = 0; rc < ruleClasses.length; rc++) {
     ruleClasses[rc].prototype = Object.create(CSSRule.prototype);
     ruleClasses[rc].prototype.constructor = ruleClasses[rc];
@@ -635,11 +658,102 @@ const char* bootstrap_js() {
     return ({ style: CSSStyleRule, import: CSSImportRule, media: CSSMediaRule, supports: CSSSupportsRule,
       layer: CSSLayerBlockRule, container: CSSContainerRule, scope: CSSScopeRule, keyframes: CSSKeyframesRule,
       keyframe: CSSKeyframeRule, 'font-face': CSSFontFaceRule, page: CSSPageRule, property: CSSPropertyRule,
-      'counter-style': CSSCounterStyleRule, namespace: CSSNamespaceRule })[key] || CSSRule;
+      'counter-style': CSSCounterStyleRule, namespace: CSSNamespaceRule,
+      'view-transition': CSSViewTransitionRule, 'position-try': CSSPositionTryRule,
+      'font-feature-values': CSSFontFeatureValuesRule, 'font-palette-values': CSSFontPaletteValuesRule })[key] || CSSRule;
   }
   var ruleTypes = { style: 1, charset: 2, import: 3, media: 4, 'font-face': 5, page: 6, keyframes: 7,
     keyframe: 8, namespace: 10, 'counter-style': 11, supports: 12, document: 13,
-    property: 0, layer: 0, container: 0, scope: 0 };
+    'font-feature-values': 14, property: 0, layer: 0, container: 0, scope: 0,
+    'view-transition': 0, 'position-try': 0, 'font-palette-values': 0 };
+  function setRuleDescriptor(rule, cssName, value) {
+    var parts = splitDecls(rule.__body), kept = [];
+    for (var j = 0; j < parts.length; j++) {
+      var ix = parts[j].indexOf(':');
+      if (ix >= 0 && parts[j].slice(0, ix).trim().toLowerCase() !== cssName) kept.push(parts[j]);
+    }
+    if (value !== null && value !== undefined && String(value) !== '') kept.push(cssName + ': ' + String(value));
+    rule.__body = kept.map(function (p) { return p + ';'; }).join(' ');
+    if (rule.style) rule.style.__body = rule.__body;
+    persistRule(rule);
+  }
+  function parseFeatureValueBlocks(body) {
+    var out = Object.create(null), s = String(body || ''), i = 0;
+    while (i < s.length) {
+      var at = s.indexOf('@', i);
+      if (at < 0) break;
+      var open = s.indexOf('{', at);
+      if (open < 0) break;
+      var head = s.slice(at + 1, open).trim();
+      var depth = 0, close = -1, quote = '';
+      for (var k = open; k < s.length; k++) {
+        var c = s.charAt(k);
+        if (quote) { if (c === quote && s.charAt(k - 1) !== '\\') quote = ''; continue; }
+        if (c === '"' || c === "'") { quote = c; continue; }
+        if (c === '{') depth++;
+        else if (c === '}' && --depth === 0) { close = k; break; }
+      }
+      if (close < 0) break;
+      var parts = head.split(/\s+/), name = parts[0].toLowerCase(), blockBody = s.slice(open + 1, close);
+      if (name) {
+        var entries = Object.create(null), decls = splitDecls(blockBody);
+        for (var d = 0; d < decls.length; d++) {
+          var ix = decls[d].indexOf(':');
+          if (ix < 0) continue;
+          var key = decls[d].slice(0, ix).trim(), raw = decls[d].slice(ix + 1).trim();
+          var nums = raw.split(/\s+/).map(function (x) { return parseInt(x, 10); }).filter(function (x) { return isFinite(x); });
+          entries[key] = nums;
+        }
+        out[name] = entries;
+      }
+      i = close + 1;
+    }
+    return out;
+  }
+  function makeFeatureValuesMap(rule, blockName, syncFn) {
+    var map = { __rule: rule, __block: blockName, __entries: Object.create(null) };
+    map.__sync = function () {
+      var all = parseFeatureValueBlocks(rule.__body);
+      map.__entries = all[blockName] || Object.create(null);
+    };
+    map.get = function (k) { var v = this.__entries[String(k)]; return v ? v.slice() : undefined; };
+    map.has = function (k) { return Object.prototype.hasOwnProperty.call(this.__entries, String(k)); };
+    map.set = function (k, values) {
+      syncFn();
+      var key = String(k), vals = Array.isArray(values) ? values.map(function (x) { return Number(x) >>> 0; }) : [Number(values) >>> 0];
+      this.__entries[key] = vals;
+      this.__commit();
+      return this;
+    };
+    map.delete = function (k) { syncFn(); var had = this.has(k); delete this.__entries[String(k)]; if (had) this.__commit(); return had; };
+    map.clear = function () { syncFn(); this.__entries = Object.create(null); this.__commit(); };
+    map.__commit = function () {
+      var all = parseFeatureValueBlocks(rule.__body);
+      var inner = [];
+      var names = Object.keys(all);
+      for (var i = 0; i < names.length; i++) {
+        var bn = names[i], entries = all[bn];
+        if (bn === this.__block) entries = this.__entries;
+        var decls = [], ks = Object.keys(entries);
+        for (var j = 0; j < ks.length; j++) decls.push(ks[j] + ': ' + entries[ks[j]].join(' ') + ';');
+        inner.push('@' + bn + ' { ' + decls.join(' ') + ' }');
+      }
+      if (names.indexOf(this.__block) < 0) {
+        var decls2 = [], ks2 = Object.keys(this.__entries);
+        for (var j2 = 0; j2 < ks2.length; j2++) decls2.push(ks2[j2] + ': ' + this.__entries[ks2[j2]].join(' ') + ';');
+        inner.push('@' + this.__block + ' { ' + decls2.join(' ') + ' }');
+      }
+      rule.__body = inner.join('\n');
+      persistRule(rule);
+    };
+    Object.defineProperty(map, 'size', { configurable: true, enumerable: true, get: function () { return Object.keys(this.__entries).length; } });
+    map.keys = function () { return Object.keys(this.__entries); };
+    map.values = function () { var s = this; return this.keys().map(function (k) { return s.get(k); }); };
+    map.entries = function () { var s = this; return this.keys().map(function (k) { return [k, s.get(k)]; }); };
+    map.forEach = function (fn, thisArg) { var e = this.entries(); for (var i = 0; i < e.length; i++) fn.call(thisArg, e[i][1], e[i][0], this); };
+    if (typeof Symbol !== 'undefined' && Symbol.iterator) map[Symbol.iterator] = map.entries;
+    return map;
+  }
   function makeMediaList(text, onSet, getText) {
     var fallback = String(text || '').trim();
     var list = {
@@ -896,6 +1010,47 @@ const char* bootstrap_js() {
             this.initialValue = d['initial-value'] !== undefined ? d['initial-value'] : null;
           };
           r.__syncDecls();
+        } else if (key === 'view-transition') {
+          Object.defineProperty(r, 'navigation', { configurable: true, enumerable: true,
+            get: function () { return (parseDecls(this.__body)['navigation'] || 'none').trim(); },
+            set: function (v) { setRuleDescriptor(this, 'navigation', v); } });
+          Object.defineProperty(r, 'types', { configurable: true, enumerable: true,
+            get: function () { var t = (parseDecls(this.__body)['types'] || '').trim(); var arr = t ? t.split(/\s+/) : []; return Object.freeze(arr); } });
+        } else if (key === 'position-try') {
+          r.name = rest;
+          Object.defineProperty(r, 'name', { configurable: true, enumerable: true,
+            get: function () { return this.__head.replace(/^@position-try\s*/i, '').trim(); },
+            set: function (v) { var n = String(v).trim(); this.__head = n ? '@position-try ' + n : '@position-try'; persistRule(this); } });
+          r.style = makeRuleStyle(r, body.trim());
+        } else if (key === 'font-palette-values') {
+          r.style = makeRuleStyle(r, body.trim());
+          r.name = rest;
+          Object.defineProperty(r, 'name', { configurable: true, enumerable: true,
+            get: function () { return this.__head.replace(/^@font-palette-values\s*/i, '').trim(); },
+            set: function (v) { var n = String(v).trim(); this.__head = n ? '@font-palette-values ' + n : '@font-palette-values'; persistRule(this); } });
+          Object.defineProperty(r, 'fontFamily', { configurable: true, enumerable: true,
+            get: function () { return parseDecls(this.__body)['font-family'] || ''; },
+            set: function (v) { setRuleDescriptor(this, 'font-family', v); } });
+          Object.defineProperty(r, 'basePalette', { configurable: true, enumerable: true,
+            get: function () { return parseDecls(this.__body)['base-palette'] || ''; },
+            set: function (v) { setRuleDescriptor(this, 'base-palette', v); } });
+          Object.defineProperty(r, 'overrideColors', { configurable: true, enumerable: true,
+            get: function () { return parseDecls(this.__body)['override-colors'] || ''; },
+            set: function (v) { setRuleDescriptor(this, 'override-colors', v); } });
+        } else if (key === 'font-feature-values') {
+          Object.defineProperty(r, 'fontFamily', { configurable: true, enumerable: true,
+            get: function () { return this.__head.replace(/^@font-feature-values\s*/i, '').trim(); },
+            set: function (v) { this.__head = '@font-feature-values ' + String(v).trim(); persistRule(this); } });
+          r.__featureBlocks = {};
+          var syncFeatureBlocks = function () { r.__featureBlocks = parseFeatureValueBlocks(r.__body); };
+          syncFeatureBlocks();
+          var mapNames = [['annotation', 'annotation'], ['ornaments', 'ornaments'], ['stylistic', 'stylistic'],
+            ['swash', 'swash'], ['characterVariant', 'character-variant'], ['styleset', 'styleset']];
+          for (var fmi = 0; fmi < mapNames.length; fmi++) (function (jsName, blockName) {
+            var map = makeFeatureValuesMap(r, blockName, syncFeatureBlocks);
+            Object.defineProperty(r, jsName, { configurable: true, enumerable: true,
+              get: function () { syncFeatureBlocks(); map.__sync(); return map; } });
+          })(mapNames[fmi][0], mapNames[fmi][1]);
         } else if (key === 'media') {
           r.conditionText = rest;
           r.media = makeMediaList(rest, function (v) {
@@ -1113,12 +1268,17 @@ const char* bootstrap_js() {
     return out;
   });
   defMethod(ElementProto, 'setAttribute', function (name, value) {
-    var lo = String(name).toLowerCase();
+    var lo = String(name).toLowerCase(), snap = (lo === 'class' || lo === 'style') ? __btui_transition_begin(this) : null;
     H('set_attr', this.__id, lo, String(value));
     if (lo === 'style' && this.__styleObj) defineExistingStyleAccessors(this.__styleObj, this.__id);
+    if (snap) __btui_transition_end(this, snap);
+    if (lo === 'class' || lo === 'style') scheduleDomObservers();
   });
   defMethod(ElementProto, 'removeAttribute', function (name) {
-    H('remove_attr', this.__id, String(name).toLowerCase());
+    var lo = String(name).toLowerCase(), snap = (lo === 'class' || lo === 'style') ? __btui_transition_begin(this) : null;
+    H('remove_attr', this.__id, lo);
+    if (snap) __btui_transition_end(this, snap);
+    if (lo === 'class' || lo === 'style') scheduleDomObservers();
   });
   defMethod(ElementProto, 'toggleAttribute', function (name, force) {
     name = String(name).toLowerCase();
@@ -1343,6 +1503,26 @@ const char* bootstrap_js() {
   defMethod(HTMLElementProto, 'getBoundingClientRect', function () {
     return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
   });
+  defGet(HTMLElementProto, 'sheet', function () {
+    var tag = H('local_name', this.__id);
+    if (tag === 'style') {
+      if (!this.__sheetObj) {
+        var sh = new CSSStyleSheet(null, this);
+        Object.defineProperty(this, '__sheetObj', { value: sh, configurable: true });
+      }
+      return this.__sheetObj;
+    }
+    if (tag === 'link') {
+      var rel = String(this.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+      if (rel.indexOf('stylesheet') < 0) return null;
+      if (!this.__sheetObj) {
+        var shl = new CSSStyleSheet(null, this);
+        Object.defineProperty(this, '__sheetObj', { value: shl, configurable: true });
+      }
+      return this.__sheetObj;
+    }
+    return null;
+  });
   defMethod(HTMLElementProto, 'scrollIntoView', function () {});
   defGetSet(HTMLElementProto, 'tabIndex', function () {
     var v = this.getAttribute('tabindex');
@@ -1466,6 +1646,8 @@ const char* bootstrap_js() {
     return table[from] / table[to];
   }
   function CSSNumericValue() {}
+  CSSNumericValue.prototype = Object.create(CSSStyleValue.prototype);
+  CSSNumericValue.prototype.constructor = CSSNumericValue;
   function CSSUnitValue(value, unit) {
     if (!(this instanceof CSSUnitValue)) throw new TypeError("Failed to construct 'CSSUnitValue'");
     if (arguments.length < 2) throw new TypeError('CSSUnitValue requires value and unit');
@@ -1536,26 +1718,305 @@ const char* bootstrap_js() {
     if (typedUnits.indexOf(unit) < 0) return null;
     return new CSSUnitValue(Number(m[1]), unit);
   }
+  function CSSMathValue() {}
+  CSSMathValue.prototype = Object.create(CSSNumericValue.prototype);
+  CSSMathValue.prototype.constructor = CSSMathValue;
+  function typedMathOperand(v) {
+    if (typeof v === 'number') return new CSSUnitValue(v, 'number');
+    if (v instanceof CSSNumericValue) return v;
+    throw new TypeError('CSSMathValue arguments must be numbers or CSSNumericValue objects');
+  }
+  function typedMathArgs(args) {
+    var list = [];
+    if (args.length === 1 && Array.isArray(args[0])) args = args[0];
+    for (var i = 0; i < args.length; i++) list.push(typedMathOperand(args[i]));
+    return list;
+  }
+  function typedMathValueList(values) {
+    var out = values.slice();
+    Object.defineProperty(out, 'length', { value: values.length, configurable: true });
+    return out;
+  }
+  function CSSMathSum() {
+    if (!(this instanceof CSSMathSum)) throw new TypeError("Failed to construct 'CSSMathSum'");
+    var vals = typedMathArgs(Array.prototype.slice.call(arguments));
+    if (!vals.length) throw new TypeError('CSSMathSum requires at least one value');
+    this.__values = vals;
+  }
+  CSSMathSum.prototype = Object.create(CSSMathValue.prototype);
+  CSSMathSum.prototype.constructor = CSSMathSum;
+  defGet(CSSMathSum.prototype, 'operator', function () { return 'sum'; });
+  defGet(CSSMathSum.prototype, 'values', function () { return typedMathValueList(this.__values); });
+  defMethod(CSSMathSum.prototype, 'toString', function () {
+    return 'calc(' + this.__values.map(function (v) { return String(v); }).join(' + ') + ')';
+  });
+  function CSSMathProduct() {
+    if (!(this instanceof CSSMathProduct)) throw new TypeError("Failed to construct 'CSSMathProduct'");
+    var vals = typedMathArgs(Array.prototype.slice.call(arguments));
+    if (!vals.length) throw new TypeError('CSSMathProduct requires at least one value');
+    this.__values = vals;
+  }
+  CSSMathProduct.prototype = Object.create(CSSMathValue.prototype);
+  CSSMathProduct.prototype.constructor = CSSMathProduct;
+  defGet(CSSMathProduct.prototype, 'operator', function () { return 'product'; });
+  defGet(CSSMathProduct.prototype, 'values', function () { return typedMathValueList(this.__values); });
+  defMethod(CSSMathProduct.prototype, 'toString', function () {
+    return 'calc(' + this.__values.map(function (v) { return String(v); }).join(' * ') + ')';
+  });
+  function CSSMathMin() {
+    if (!(this instanceof CSSMathMin)) throw new TypeError("Failed to construct 'CSSMathMin'");
+    var vals = typedMathArgs(Array.prototype.slice.call(arguments));
+    if (!vals.length) throw new TypeError('CSSMathMin requires at least one value');
+    this.__values = vals;
+  }
+  CSSMathMin.prototype = Object.create(CSSMathValue.prototype);
+  CSSMathMin.prototype.constructor = CSSMathMin;
+  defGet(CSSMathMin.prototype, 'operator', function () { return 'min'; });
+  defGet(CSSMathMin.prototype, 'values', function () { return typedMathValueList(this.__values); });
+  defMethod(CSSMathMin.prototype, 'toString', function () {
+    return 'min(' + this.__values.map(function (v) { return String(v); }).join(', ') + ')';
+  });
+  function CSSMathMax() {
+    if (!(this instanceof CSSMathMax)) throw new TypeError("Failed to construct 'CSSMathMax'");
+    var vals = typedMathArgs(Array.prototype.slice.call(arguments));
+    if (!vals.length) throw new TypeError('CSSMathMax requires at least one value');
+    this.__values = vals;
+  }
+  CSSMathMax.prototype = Object.create(CSSMathValue.prototype);
+  CSSMathMax.prototype.constructor = CSSMathMax;
+  defGet(CSSMathMax.prototype, 'operator', function () { return 'max'; });
+  defGet(CSSMathMax.prototype, 'values', function () { return typedMathValueList(this.__values); });
+  defMethod(CSSMathMax.prototype, 'toString', function () {
+    return 'max(' + this.__values.map(function (v) { return String(v); }).join(', ') + ')';
+  });
+  function CSSMathClamp() {
+    if (!(this instanceof CSSMathClamp)) throw new TypeError("Failed to construct 'CSSMathClamp'");
+    var vals = typedMathArgs(Array.prototype.slice.call(arguments));
+    if (vals.length !== 3) throw new TypeError('CSSMathClamp requires three values');
+    this.__values = vals;
+  }
+  CSSMathClamp.prototype = Object.create(CSSMathValue.prototype);
+  CSSMathClamp.prototype.constructor = CSSMathClamp;
+  defGet(CSSMathClamp.prototype, 'operator', function () { return 'clamp'; });
+  defGet(CSSMathClamp.prototype, 'values', function () { return typedMathValueList(this.__values); });
+  defGet(CSSMathClamp.prototype, 'lower', function () { return this.__values[0]; });
+  defGet(CSSMathClamp.prototype, 'value', function () { return this.__values[1]; });
+  defGet(CSSMathClamp.prototype, 'upper', function () { return this.__values[2]; });
+  defMethod(CSSMathClamp.prototype, 'toString', function () {
+    return 'clamp(' + this.__values.map(function (v) { return String(v); }).join(', ') + ')';
+  });
+  function CSSMathNegate() {
+    if (!(this instanceof CSSMathNegate)) throw new TypeError("Failed to construct 'CSSMathNegate'");
+    if (!arguments.length) throw new TypeError('CSSMathNegate requires one value');
+    this.__values = [typedMathOperand(arguments[0])];
+  }
+  CSSMathNegate.prototype = Object.create(CSSMathValue.prototype);
+  CSSMathNegate.prototype.constructor = CSSMathNegate;
+  defGet(CSSMathNegate.prototype, 'operator', function () { return 'negate'; });
+  defGet(CSSMathNegate.prototype, 'value', function () { return this.__values[0]; });
+  defGet(CSSMathNegate.prototype, 'values', function () { return typedMathValueList(this.__values); });
+  defMethod(CSSMathNegate.prototype, 'toString', function () { return 'calc(-1 * ' + String(this.__values[0]) + ')'; });
+  function CSSMathInvert() {
+    if (!(this instanceof CSSMathInvert)) throw new TypeError("Failed to construct 'CSSMathInvert'");
+    if (!arguments.length) throw new TypeError('CSSMathInvert requires one value');
+    this.__values = [typedMathOperand(arguments[0])];
+  }
+  CSSMathInvert.prototype = Object.create(CSSMathValue.prototype);
+  CSSMathInvert.prototype.constructor = CSSMathInvert;
+  defGet(CSSMathInvert.prototype, 'operator', function () { return 'invert'; });
+  defGet(CSSMathInvert.prototype, 'value', function () { return this.__values[0]; });
+  defGet(CSSMathInvert.prototype, 'values', function () { return typedMathValueList(this.__values); });
+  defMethod(CSSMathInvert.prototype, 'toString', function () { return 'calc(1 / ' + String(this.__values[0]) + ')'; });
+  function typedParseMathExpression(text) {
+    var s = String(text), pos = 0;
+    function ws() { while (pos < s.length && /\s/.test(s.charAt(pos))) pos++; }
+    function parseSum() {
+      var left = parseProduct();
+      for (;;) {
+        ws();
+        var c = s.charAt(pos);
+        if (c !== '+' && c !== '-') break;
+        pos++;
+        var right = parseProduct();
+        left = c === '+' ? new CSSMathSum(left, right) : new CSSMathSum(left, new CSSMathNegate(right));
+      }
+      return left;
+    }
+    function parseProduct() {
+      var left = parseUnary();
+      for (;;) {
+        ws();
+        var c = s.charAt(pos);
+        if (c !== '*' && c !== '/') break;
+        pos++;
+        var right = parseUnary();
+        left = c === '*' ? new CSSMathProduct(left, right) : new CSSMathProduct(left, new CSSMathInvert(right));
+      }
+      return left;
+    }
+    function parseUnary() {
+      ws();
+      if (s.charAt(pos) === '-') { pos++; return new CSSMathNegate(parseUnary()); }
+      if (s.charAt(pos) === '+') { pos++; return parseUnary(); }
+      return parsePrimary();
+    }
+    function parseArgs(fnName) {
+      var args = [];
+      ws();
+      if (s.charAt(pos) !== '(') throw new Error('Expected (');
+      pos++;
+      ws();
+      if (s.charAt(pos) === ')') { pos++; return args; }
+      for (;;) {
+        args.push(parseSum());
+        ws();
+        var c = s.charAt(pos);
+        if (c === ',') { pos++; continue; }
+        if (c === ')') { pos++; break; }
+        throw new Error('Expected , or )');
+      }
+      return args;
+    }
+    function parsePrimary() {
+      ws();
+      if (pos >= s.length) throw new Error('Unexpected end');
+      var c = s.charAt(pos);
+      if (c === '(') {
+        pos++; var v = parseSum(); ws();
+        if (s.charAt(pos) !== ')') throw new Error('Expected )');
+        pos++; return v;
+      }
+      var fm = /^(calc|min|max|clamp)\(/i.exec(s.slice(pos));
+      if (fm) {
+        pos += fm[0].length - 1;
+        var args = parseArgs(fm[1].toLowerCase());
+        var fn = fm[1].toLowerCase();
+        if (fn === 'calc') {
+          if (args.length !== 1) throw new Error('calc requires one argument');
+          return args[0];
+        }
+        if (fn === 'min' || fn === 'max') {
+          if (!args.length) throw new Error(fn + ' requires arguments');
+          return fn === 'min' ? new CSSMathMin(args) : new CSSMathMax(args);
+        }
+        if (args.length !== 3) throw new Error('clamp requires three arguments');
+        return new CSSMathClamp(args[0], args[1], args[2]);
+      }
+      var rest = s.slice(pos);
+      var nm = /^((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-zA-Z%]*)/i.exec(rest);
+      if (!nm) throw new Error('Expected number');
+      pos += nm[0].length;
+      var unit = typedCanonicalUnit(nm[2]);
+      if (typedUnits.indexOf(unit) < 0) throw new Error('Unknown unit');
+      return new CSSUnitValue(Number(nm[1]), unit);
+    }
+    pos = 0;
+    var result = parseSum();
+    ws();
+    if (pos !== s.length) throw new Error('Unexpected token');
+    return result;
+  }
+  function parseTypedMathValue(text) {
+    var s = String(text).trim();
+    if (!/^(?:calc|min|max|clamp)\s*\(/i.test(s)) return null;
+    try { return typedParseMathExpression(s); } catch (e) { return null; }
+  }
   CSSNumericValue.parse = function (cssText) {
     var v = parseTypedUnitValue(cssText);
     if (v) return v;
+    v = parseTypedMathValue(cssText);
+    if (v) return v;
     throw domError('SyntaxError', 'Invalid CSSNumericValue: ' + String(cssText));
   };
+  function CSSUnparsedValue() {
+    if (!(this instanceof CSSUnparsedValue)) throw new TypeError("Failed to construct 'CSSUnparsedValue'");
+    var src = arguments.length ? arguments[0] : [];
+    var segs = [];
+    if (src instanceof CSSUnparsedValue) segs = src.__segments.slice();
+    else if (typeof src === 'string') segs = [src];
+    else if (src && typeof src.length === 'number') {
+      for (var i = 0; i < src.length; i++) {
+        var item = src[i];
+        if (typeof item === 'string' || item instanceof CSSVariableReferenceValue) segs.push(item);
+        else throw new TypeError('CSSUnparsedValue members must be strings or CSSVariableReferenceValue');
+      }
+    } else throw new TypeError('CSSUnparsedValue requires a sequence');
+    this.__segments = segs;
+    for (var si = 0; si < segs.length; si++) {
+      Object.defineProperty(this, String(si), { value: segs[si], enumerable: true, configurable: true });
+    }
+  }
+  CSSStyleValue.__unparsedSetUp = true;
+  CSSUnparsedValue.prototype = Object.create(CSSStyleValue.prototype);
+  CSSUnparsedValue.prototype.constructor = CSSUnparsedValue;
+  defGet(CSSUnparsedValue.prototype, 'length', function () { return this.__segments.length; });
+  defMethod(CSSUnparsedValue.prototype, 'toString', function () {
+    return this.__segments.map(function (x) { return String(x); }).join('');
+  });
+  defMethod(CSSUnparsedValue.prototype, 'values', function () { return this.__segments.slice(); });
+  defMethod(CSSUnparsedValue.prototype, 'entries', function () {
+    var out = []; for (var i = 0; i < this.__segments.length; i++) out.push([i, this.__segments[i]]); return out;
+  });
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) CSSUnparsedValue.prototype[Symbol.iterator] = function () { return this.__segments[Symbol.iterator](); };
+  function CSSVariableReferenceValue(variable, fallback) {
+    if (!(this instanceof CSSVariableReferenceValue)) throw new TypeError("Failed to construct 'CSSVariableReferenceValue'");
+    if (arguments.length < 1) throw new TypeError('CSSVariableReferenceValue requires a variable name');
+    var name = String(variable);
+    if (name.indexOf('--') !== 0 || name.length < 3) throw new TypeError('Invalid custom property name');
+    this.__variable = name;
+    if (fallback !== undefined && fallback !== null) {
+      this.__fallback = fallback instanceof CSSUnparsedValue ? fallback : new CSSUnparsedValue(fallback);
+    } else this.__fallback = null;
+  }
+  CSSVariableReferenceValue.prototype = Object.create(CSSStyleValue.prototype);
+  CSSVariableReferenceValue.prototype.constructor = CSSVariableReferenceValue;
+  defGet(CSSVariableReferenceValue.prototype, 'variable', function () { return this.__variable; });
+  defGet(CSSVariableReferenceValue.prototype, 'fallback', function () { return this.__fallback; });
+  defMethod(CSSVariableReferenceValue.prototype, 'toString', function () {
+    return 'var(' + this.__variable + (this.__fallback ? ', ' + String(this.__fallback) : '') + ')';
+  });
+  function parseTypedVariableValue(text) {
+    var s = String(text).trim();
+    var m = /^var\(\s*(--[a-zA-Z0-9_-]+)\s*(?:,\s*([\s\S]*))?\)$/i.exec(s);
+    if (!m) return null;
+    try {
+      if (m[2] !== undefined) return new CSSVariableReferenceValue(m[1], m[2].trim());
+      return new CSSVariableReferenceValue(m[1]);
+    } catch (e) { return null; }
+  }
   function CSSStyleValue() { this.__text = ''; }
   defMethod(CSSStyleValue.prototype, 'toString', function () { return this.__text !== undefined ? String(this.__text) : ''; });
+  function splitTypedCssList(text) {
+    var out = [], s = String(text), cur = '', depth = 0, quote = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charAt(i);
+      if (quote) { cur += c; if (c === quote && s.charAt(i - 1) !== '\\') quote = ''; continue; }
+      if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+      if (c === '(') depth++;
+      else if (c === ')' && depth) depth--;
+      if (c === ',' && depth === 0) { if (cur.trim()) out.push(cur.trim()); cur = ''; continue; }
+      cur += c;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
   CSSStyleValue.parse = function (property, cssText) {
     var s = String(cssText).trim();
     if (!s) return null;
     if (property !== undefined && String(property).trim() === '') throw new TypeError('CSSStyleValue.parse requires a property name');
     var num = parseTypedUnitValue(s);
     if (num) return num;
+    var math = parseTypedMathValue(s);
+    if (math) return math;
+    var varr = parseTypedVariableValue(s);
+    if (varr) return varr;
     if (/^-?[a-zA-Z_][\w-]*$/.test(s)) return new CSSKeywordValue(s);
-    var v = new CSSStyleValue(); v.__text = s; return v;
+    var unparsed = new CSSUnparsedValue([s]);
+    return unparsed;
   };
   CSSStyleValue.parseAll = function (property, cssText) {
-    var parts = String(cssText).split(/\s*,\s*/), out = [];
+    var parts = splitTypedCssList(cssText), out = [];
     for (var i = 0; i < parts.length; i++) {
-      if (!parts[i]) continue;
       var v = CSSStyleValue.parse(property, parts[i]);
       if (v) out.push(v);
     }
@@ -1577,6 +2038,10 @@ const char* bootstrap_js() {
     if (!text) return undefined;
     var num = parseTypedUnitValue(text);
     if (num) return num;
+    var math = parseTypedMathValue(text);
+    if (math) return math;
+    var varr = parseTypedVariableValue(text);
+    if (varr) return varr;
     if (/^-?[a-zA-Z_][\w-]*$/.test(text)) return new CSSKeywordValue(text);
     var v = new CSSStyleValue(); v.__text = text; return v;
   }
@@ -2017,6 +2482,24 @@ const char* bootstrap_js() {
     });
     anim.__finished.catch(function () {});
   }
+  function cssTargetEvent(anim, type, elapsed) {
+    if (!anim || !anim.__cssAnimation || !anim.__cssTargetId) return;
+    var ev = new Event(type, { bubbles: true, cancelable: false });
+    ev.isTrusted = true;
+    ev.animationName = anim.__cssName || '';
+    ev.elapsedTime = typeof elapsed === 'number' ? elapsed / 1000 : 0;
+    ev.pseudoElement = '';
+    dispatchToId(anim.__cssTargetId, ev);
+  }
+  function cssTransitionEvent(anim, type, elapsed) {
+    if (!anim || !anim.__transitionProperty || !anim.__effect || !anim.__effect.target) return;
+    var ev = new Event(type, { bubbles: true, cancelable: false });
+    ev.isTrusted = true;
+    ev.propertyName = anim.__transitionProperty;
+    ev.elapsedTime = typeof elapsed === 'number' ? elapsed / 1000 : 0;
+    ev.pseudoElement = '';
+    dispatchToId(anim.__effect.target.__id, ev);
+  }
   function animationEvent(anim, type) {
     var ev = new Event(type);
     ev.target = anim; ev.currentTarget = anim; ev.isTrusted = true;
@@ -2026,6 +2509,13 @@ const char* bootstrap_js() {
     if (arr) {
       var snap = arr.slice();
       for (var i = 0; i < snap.length; i++) snap[i].call(anim, ev);
+    }
+    if (anim.__cssAnimation) {
+      if (type === 'finish') cssTargetEvent(anim, 'animationend', anim.__currentTime || 0);
+      else if (type === 'cancel') cssTargetEvent(anim, 'animationcancel', 0);
+    } else if (anim.__transitionProperty) {
+      if (type === 'finish') cssTransitionEvent(anim, 'transitionend', anim.__currentTime || 0);
+      else if (type === 'cancel') cssTransitionEvent(anim, 'transitioncancel', 0);
     }
   }
   function Animation(effect, timeline) {
@@ -2081,6 +2571,8 @@ const char* bootstrap_js() {
   defGet(animationProto, 'pending', function () { return false; });
   defGet(animationProto, 'finished', function () { return this.__finished; });
   defGetSet(animationProto, 'id', function () { return this.__id; }, function (v) { this.__id = String(v); });
+  defGet(animationProto, 'animationName', function () { return this.__cssName || ''; });
+  defGet(animationProto, 'transitionProperty', function () { return this.__transitionProperty || ''; });
   defGetSet(animationProto, 'startTime', function () { return this.__startTime; }, function (v) {
     if (v === null || v === undefined) { this.__startTime = null; return; }
     this.__startTime = Number(v);
@@ -2226,6 +2718,7 @@ const char* bootstrap_js() {
         entry.desired[ds[j]] = desired[ds[j]];
       }
     }
+    suppressTransitions = true;
     byEl.forEach(function (entry, id) {
       var state = animationStyleState.get(id);
       if (!state) { state = { base: new Map(), applied: new Map() }; animationStyleState.set(id, state); }
@@ -2262,6 +2755,7 @@ const char* bootstrap_js() {
       animationStyleState.delete(dead[d]);
       animElById.delete(dead[d]);
     }
+    suppressTransitions = false;
   }
   function hasRunningAnimations() {
     for (var i = 0; i < animationList.length; i++) {
@@ -2293,7 +2787,23 @@ const char* bootstrap_js() {
       } else if (anim.__playbackRate < 0 && ct <= 0) {
         anim.__holdTime = 0; anim.__startTime = null; anim.__state = 'finished'; anim.__currentTime = 0;
         done.push(anim);
-      } else anim.__currentTime = ct;
+      } else {
+        anim.__currentTime = ct;
+        if (anim.__cssAnimation && anim.__effect) {
+          var et = anim.__effect.__timing;
+          if (isFinite(et.duration) && et.duration > 0) {
+            var active = ct - et.delay;
+            if (active >= 0) {
+              var iter = Math.floor(active / et.duration);
+              if (anim.__lastCssIteration === undefined) anim.__lastCssIteration = iter;
+              else if (iter > anim.__lastCssIteration) {
+                anim.__lastCssIteration = iter;
+                cssTargetEvent(anim, 'animationiteration', ct);
+              }
+            }
+          }
+        }
+      }
     }
     applyAnimationStylesNow();
     for (var j = 0; j < done.length; j++) {
@@ -2303,6 +2813,244 @@ const char* bootstrap_js() {
     }
     if (hasRunningAnimations()) scheduleAnimationTick();
   }
+  // ---------------------------------------------- CSS animations / transitions
+  var cssAnimRecords = [];
+  function cssParseTimeList(value, fallback, isIterations) {
+    var parts = String(value || '').split(/\s*,\s*/), out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i].trim().toLowerCase();
+      if (!p) continue;
+      if (isIterations) {
+        if (p === 'infinite') out.push(Infinity);
+        else { var n = Number(p); out.push(isFinite(n) && n >= 0 ? n : fallback); }
+      } else {
+        var m = /^([+-]?(?:\d+\.?\d*|\.\d+))(ms|s)?$/.exec(p), ms = fallback;
+        if (m) ms = Number(m[1]) * (m[2] === 's' ? 1000 : 1);
+        out.push(isFinite(ms) ? ms : fallback);
+      }
+    }
+    return out.length ? out : [fallback];
+  }
+  function cssSplitList(value, fallback) {
+    var parts = String(value || '').split(/\s*,\s*/), out = [];
+    for (var i = 0; i < parts.length; i++) { var t = parts[i].trim(); if (t) out.push(t); }
+    return out.length ? out : [fallback];
+  }
+  function cssCollectKeyframes() {
+    var map = Object.create(null);
+    function addRules(rules) {
+      if (!rules) return;
+      for (var i = 0; i < rules.length; i++) {
+        var r = rules[i];
+        if (!r) continue;
+        if (r.type === 7) {
+          var name = String(r.name || '').trim();
+          if (!name) continue;
+          var frames = [], kids = r.cssRules || [];
+          for (var j = 0; j < kids.length; j++) {
+            var fr = kids[j];
+            if (!fr) continue;
+            var decls = parseDecls(fr.style ? fr.style.cssText : '');
+            var easing = decls['animation-timing-function']; delete decls['animation-timing-function'];
+            var sels = String(fr.keyText || '').split(/\s*,\s*/), offsets = [];
+            for (var k = 0; k < sels.length; k++) {
+              var s = sels[k].trim().toLowerCase();
+              if (s === 'from') offsets.push(0);
+              else if (s === 'to') offsets.push(1);
+              else if (s.charAt(s.length - 1) === '%') {
+                var p = Number(s.slice(0, -1));
+                if (isFinite(p)) offsets.push(p / 100);
+              }
+            }
+            var ps = Object.keys(decls);
+            for (var oi = 0; oi < offsets.length; oi++) {
+              var frame = { offset: offsets[oi] };
+              if (easing) frame.easing = easing;
+              for (var pi = 0; pi < ps.length; pi++) frame[ps[pi]] = decls[ps[pi]];
+              frames.push(frame);
+            }
+          }
+          map[name] = frames;
+        } else if (r.cssRules && r.type !== 7 && r.type !== 8 && (r.cssRules.length !== undefined)) {
+          addRules(r.cssRules);
+        }
+      }
+    }
+    var sheets = document.styleSheets || [];
+    for (var si = 0; si < sheets.length; si++) {
+      try { addRules(sheets[si].cssRules); } catch (e) {}
+    }
+    return map;
+  }
+  function cssAnimationKey(elId, name, occurrence, spec) {
+    return elId + '|' + name + '|' + occurrence + '|' + spec;
+  }
+  function startCssAnimation(el, name, occurrence, timing, frames, spec, baseStyle) {
+    if (!frames || !frames.length) return null;
+    // Complete implicit 0%/100% keyframes from the element's computed style.
+    var props = {};
+    for (var i = 0; i < frames.length; i++) {
+      var ps = Object.keys(frames[i]);
+      for (var j = 0; j < ps.length; j++) {
+        if (ps[j] !== 'offset' && ps[j] !== 'easing' && ps[j] !== 'composite') props[ps[j]] = true;
+      }
+    }
+    var have0 = {}, have1 = {};
+    for (var k = 0; k < frames.length; k++) {
+      if (frames[k].offset <= 0) { var k0 = Object.keys(frames[k]); for (var a = 0; a < k0.length; a++) have0[k0[a]] = true; }
+      if (frames[k].offset >= 1) { var k1 = Object.keys(frames[k]); for (var b = 0; b < k1.length; b++) have1[k1[b]] = true; }
+    }
+    var pkeys = Object.keys(props);
+    for (var pi = 0; pi < pkeys.length; pi++) {
+      var prop = pkeys[pi];
+      if (!have0[prop]) {
+        var v0 = baseStyle ? baseStyle.getPropertyValue(prop) : '';
+        if (v0) { var f0 = { offset: 0 }; f0[prop] = v0; frames.push(f0); }
+      }
+      if (!have1[prop]) {
+        var v1 = baseStyle ? baseStyle.getPropertyValue(prop) : '';
+        if (v1) { var f1 = { offset: 1 }; f1[prop] = v1; frames.push(f1); }
+      }
+    }
+    var effect = new KeyframeEffect(el, frames, timing);
+    var anim = new Animation(effect, document.timeline);
+    anim.__cssAnimation = true;
+    anim.__cssName = name;
+    anim.__cssTargetId = el.__id;
+    anim.__cssSpec = spec;
+    anim.__cssOccurrence = occurrence;
+    anim.__lastCssIteration = 0;
+    if (timing.playState === 'paused') {
+      anim.__state = 'paused';
+      anim.__holdTime = timing.delay || 0;
+      registerAnimation(anim);
+      applyAnimationStylesNow();
+    } else {
+      // Start the animation clock directly so CSS animations begin at page load.
+      anim.__state = 'running';
+      anim.__startTime = animationNowMs();
+      anim.__holdTime = null;
+      registerAnimation(anim);
+      scheduleAnimationTick();
+      applyAnimationStylesNow();
+    }
+    cssTargetEvent(anim, 'animationstart', 0);
+    return anim;
+  }
+  function syncCssAnimations() {
+    if (typeof document === 'undefined' || !document.documentElement) return;
+    var keyframes = cssCollectKeyframes();
+    var hasKeyframes = false;
+    for (var kfName in keyframes) { if (Object.prototype.hasOwnProperty.call(keyframes, kfName)) { hasKeyframes = true; break; } }
+    if (!hasKeyframes && cssAnimRecords.length === 0) return;
+    var elements = [];
+    try { elements = document.querySelectorAll('*'); } catch (e) { return; }
+    if (elements.length > 4000) elements = Array.prototype.slice.call(elements, 0, 4000);
+    var wanted = Object.create(null);
+    for (var ei = 0; ei < elements.length; ei++) {
+      var el = elements[ei];
+      if (!el || typeof el.__id !== 'number') continue;
+      if (H('is_connected', el.__id) === false) continue;
+      var cs = null;
+      try { cs = getComputedStyle(el); } catch (e) { continue; }
+      if (!cs) continue;
+      var names = cssSplitList(cs.getPropertyValue('animation-name'), 'none');
+      var durs = cssParseTimeList(cs.getPropertyValue('animation-duration'), 0, false);
+      var timings = cssSplitList(cs.getPropertyValue('animation-timing-function'), 'ease');
+      var delays = cssParseTimeList(cs.getPropertyValue('animation-delay'), 0, false);
+      var iters = cssParseTimeList(cs.getPropertyValue('animation-iteration-count'), 1, true);
+      var dirs = cssSplitList(cs.getPropertyValue('animation-direction'), 'normal');
+      var fills = cssSplitList(cs.getPropertyValue('animation-fill-mode'), 'none');
+      var states = cssSplitList(cs.getPropertyValue('animation-play-state'), 'running');
+      var seenNames = Object.create(null);
+      for (var i = 0; i < names.length; i++) {
+        var name = names[i].trim();
+        if (!name || name === 'none') continue;
+        var occ = seenNames[name] || 0; seenNames[name] = occ + 1;
+        var frames = keyframes[name];
+        if (!frames) continue;
+        var timing = {
+          duration: durs[i % durs.length], delay: delays[i % delays.length],
+          iterations: iters[i % iters.length], direction: dirs[i % dirs.length],
+          fill: fills[i % fills.length], easing: timings[i % timings.length],
+          endDelay: 0, iterationStart: 0, playState: states[i % states.length]
+        };
+        var spec = [timing.duration, timing.delay, timing.iterations, timing.direction, timing.fill, timing.easing, timing.playState].join('/');
+        var key = cssAnimationKey(el.__id, name, occ, spec);
+        wanted[key] = true;
+        var existing = null;
+        for (var ci = 0; ci < cssAnimRecords.length; ci++) if (cssAnimRecords[ci].key === key) { existing = cssAnimRecords[ci]; break; }
+        if (existing) { existing.anim.__cssStale = false; continue; }
+        var anim = startCssAnimation(el, name, occ, timing, frames.map(function (f) { return Object.assign({}, f); }), spec, cs);
+        if (anim) cssAnimRecords.push({ key: key, anim: anim });
+      }
+    }
+    for (var ri = cssAnimRecords.length - 1; ri >= 0; ri--) {
+      var rec = cssAnimRecords[ri];
+      if (wanted[rec.key]) continue;
+      cssAnimRecords.splice(ri, 1);
+      try { rec.anim.cancel(); } catch (e) {}
+      unregisterAnimation(rec.anim);
+    }
+  }
+  G.__btui_sync_css_animations = syncCssAnimations;
+
+  // Transition support for inline style and class changes.
+  var transitionTrackedProps = ['color', 'background-color', 'opacity', 'width', 'height', 'transform', 'filter', 'border-color', 'font-size'];
+  var suppressTransitions = false;
+  function transitionSnapshot(el) {
+    if (suppressTransitions) return null;
+    if (!el || typeof el.__id !== 'number' || H('is_connected', el.__id) === false) return null;
+    if (String(H('ready_state') || '') === 'loading') return null;
+    var cs;
+    try { cs = getComputedStyle(el); } catch (e) { return null; }
+    var snap = { __cs: cs, __values: {} };
+    for (var i = 0; i < transitionTrackedProps.length; i++) {
+      snap.__values[transitionTrackedProps[i]] = cs.getPropertyValue(transitionTrackedProps[i]);
+    }
+    return snap;
+  }
+  function cssTimeMsSimple(text, fallback) {
+    var p = String(text || '').trim().toLowerCase();
+    var m = /^([+-]?(?:\d+\.?\d*|\.\d+))(ms|s)?$/.exec(p);
+    if (!m) return fallback;
+    return Number(m[1]) * (m[2] === 's' ? 1000 : 1);
+  }
+  function applyTransitionsFromSnapshot(el, snap) {
+    if (!el || !snap) return;
+    var after;
+    try { after = getComputedStyle(el); } catch (e) { return; }
+    var propList = cssSplitList(snap.__cs.getPropertyValue('transition-property'), 'all');
+    var durList = cssSplitList(snap.__cs.getPropertyValue('transition-duration'), '0s');
+    var delayList = cssSplitList(snap.__cs.getPropertyValue('transition-delay'), '0s');
+    var timingList = cssSplitList(snap.__cs.getPropertyValue('transition-timing-function'), 'ease');
+    for (var i = 0; i < transitionTrackedProps.length; i++) {
+      var prop = transitionTrackedProps[i];
+      var oldV = snap.__values[prop], newV = after.getPropertyValue(prop);
+      if (oldV === newV) continue;
+      var idx = -1;
+      for (var j = 0; j < propList.length; j++) {
+        var tp = propList[j].trim().toLowerCase();
+        if (tp === prop || tp === 'all') { idx = j; break; }
+      }
+      if (idx < 0) continue;
+      var dur = cssTimeMsSimple(durList[idx % durList.length], 0);
+      if (!(dur > 0)) continue;
+      var delay = cssTimeMsSimple(delayList[idx % delayList.length], 0);
+      var easing = timingList[idx % timingList.length] || 'ease';
+      var fromFrame = { offset: 0 }; fromFrame[prop] = oldV;
+      var toFrame = { offset: 1 }; toFrame[prop] = newV;
+      var effect = new KeyframeEffect(el, [fromFrame, toFrame],
+        { duration: dur, delay: delay, easing: easing, fill: 'backwards' });
+      var anim = new Animation(effect, document.timeline);
+      anim.__transitionProperty = prop;
+      anim.play();
+      cssTransitionEvent(anim, 'transitionrun', 0);
+      cssTransitionEvent(anim, 'transitionstart', 0);
+    }
+  }
+  function __btui_transition_begin(el) { return transitionSnapshot(el); }
+  function __btui_transition_end(el, snap) { if (snap) applyTransitionsFromSnapshot(el, snap); }
   defMethod(ElementProto, 'animate', function (keyframes, options) {
     var effect = new KeyframeEffect(this, keyframes, options);
     var anim = new Animation(effect, document.timeline);
@@ -2329,6 +3077,16 @@ const char* bootstrap_js() {
                top: Number(r.top) || 0, left: Number(r.left) || 0, right: Number(r.right) || 0, bottom: Number(r.bottom) || 0 };
     }
     return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+  }
+  var domObserverScheduled = false;
+  function scheduleDomObservers() {
+    if (domObserverScheduled) return;
+    domObserverScheduled = true;
+    G.setTimeout(function () {
+      domObserverScheduled = false;
+      for (var i = 0; i < resizeObservers.length; i++) scheduleResizeObserver(resizeObservers[i]);
+      for (var j = 0; j < intersectionObservers.length; j++) scheduleIntersectionObserver(intersectionObservers[j]);
+    }, 0);
   }
   function ResizeObserver(callback) {
     if (!(this instanceof ResizeObserver)) throw new TypeError("Failed to construct 'ResizeObserver'");
@@ -2610,6 +3368,36 @@ const char* bootstrap_js() {
   defMethod(highlightRegistryProto, 'entries', function () { var out = []; this.__map.forEach(function (v, k) { out.push([k, v]); }); return out; });
   if (typeof Symbol !== 'undefined' && Symbol.iterator) highlightRegistryProto[Symbol.iterator] = highlightRegistryProto.entries;
 
+  // ----------------------------------------------------------- View Transitions
+  function ViewTransition(updateCallback) {
+    this.__updateCallback = updateCallback || null;
+    this.__skipped = false;
+    var self = this;
+    this.updateCallbackDone = new Promise(function (resolve, reject) {
+      var run = function () {
+        try {
+          var ret = typeof updateCallback === 'function' ? updateCallback() : undefined;
+          Promise.resolve(ret).then(function () { resolve(self); }, function (e) { reject(e); self.__error = e; if (self.__finishReject) self.__finishReject(e); });
+        } catch (e) { reject(e); self.__error = e; if (self.__finishReject) self.__finishReject(e); }
+      };
+      if (typeof Promise.resolve === 'function') Promise.resolve().then(run); else run();
+    });
+    this.ready = this.updateCallbackDone.then(function () { return self; });
+    this.finished = new Promise(function (resolve, reject) {
+      self.__finishResolve = resolve; self.__finishReject = reject;
+      self.ready.then(function () {
+        if (self.__skipped) { reject(domError('AbortError', 'View transition was skipped')); return; }
+        resolve(self);
+      }, reject);
+    });
+    this.finished.catch(function () {});
+  }
+  defMethod(ViewTransition.prototype, 'skipTransition', function () {
+    if (this.__skipped) return;
+    this.__skipped = true;
+    if (this.__finishReject) { var rej = this.__finishReject; this.__finishReject = null; rej(domError('AbortError', 'View transition was skipped')); }
+  });
+
   // ---------------------------------------------------------------- Document
   function Document() {}
   Document.prototype = Object.create(Node.prototype);
@@ -2623,6 +3411,13 @@ const char* bootstrap_js() {
       if (!a.__removed && a.__state !== 'idle') out.push(a);
     }
     return out;
+  });
+  defMethod(DocumentProto, 'startViewTransition', function (updateCallback) {
+    if (updateCallback !== undefined && updateCallback !== null && typeof updateCallback !== 'function')
+      throw new TypeError('startViewTransition callback must be a function');
+    var vt = new ViewTransition(typeof updateCallback === 'function' ? updateCallback : null);
+    G.__btui_last_view_transition = vt;
+    return vt;
   });
   defGet(DocumentProto, 'styleSheets', collectSheets);
   defGetSet(DocumentProto, 'adoptedStyleSheets', function () { return (this.__adoptedSheets || []).slice(); }, function (v) {
@@ -3196,8 +3991,19 @@ const char* bootstrap_js() {
   G.CSSKeywordValue = CSSKeywordValue;
   G.CSSNumericValue = CSSNumericValue;
   G.CSSUnitValue = CSSUnitValue;
+  G.CSSMathValue = CSSMathValue;
+  G.CSSMathSum = CSSMathSum;
+  G.CSSMathProduct = CSSMathProduct;
+  G.CSSMathMin = CSSMathMin;
+  G.CSSMathMax = CSSMathMax;
+  G.CSSMathClamp = CSSMathClamp;
+  G.CSSMathNegate = CSSMathNegate;
+  G.CSSMathInvert = CSSMathInvert;
+  G.CSSUnparsedValue = CSSUnparsedValue;
+  G.CSSVariableReferenceValue = CSSVariableReferenceValue;
   G.Animation = Animation;
   G.KeyframeEffect = KeyframeEffect;
+  G.ViewTransition = ViewTransition;
   G.ResizeObserver = ResizeObserver;
   G.IntersectionObserver = IntersectionObserver;
   G.AbstractRange = AbstractRange;
@@ -3216,6 +4022,8 @@ const char* bootstrap_js() {
   G.CSSScopeRule = CSSScopeRule; G.CSSKeyframesRule = CSSKeyframesRule; G.CSSKeyframeRule = CSSKeyframeRule;
   G.CSSFontFaceRule = CSSFontFaceRule; G.CSSPageRule = CSSPageRule; G.CSSPropertyRule = CSSPropertyRule;
   G.CSSCounterStyleRule = CSSCounterStyleRule; G.CSSNamespaceRule = CSSNamespaceRule;
+  G.CSSViewTransitionRule = CSSViewTransitionRule; G.CSSPositionTryRule = CSSPositionTryRule;
+  G.CSSFontFeatureValuesRule = CSSFontFeatureValuesRule; G.CSSFontPaletteValuesRule = CSSFontPaletteValuesRule;
   G.CSSRuleList = CSSRuleList; G.StyleSheetList = StyleSheetList;
   function cssUnitFactory(unit) {
     return function (v) { return new CSSUnitValue(Number(v), unit); };

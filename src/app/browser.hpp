@@ -92,6 +92,7 @@ struct HistoryEntry {
   mutable std::chrono::steady_clock::time_point rendered_at;
   mutable int rendered_w = -1;
   mutable int rendered_h = -1;
+  mutable int rendered_scroll = -1;
   mutable bool rendered_dirty = true;
   // Live scripting session for HTML documents (cloned DOM, timers, fetch).
   // Static documents (no scripts, inline handlers or javascript: URLs) skip

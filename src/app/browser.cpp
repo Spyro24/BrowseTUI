@@ -865,6 +865,83 @@ bool is_inline_handler_attr(const std::string& name) {
   return (a == 'o' || a == 'O') && (b == 'n' || b == 'N');
 }
 
+bool css_needs_animation_runtime(std::string_view css) {
+  // Strip comments and lowercase. Only real @keyframes or non-none animation
+  // declarations should opt a page into the scripting animation runtime.
+  std::string s;
+  s.reserve(css.size());
+  for (size_t i = 0; i < css.size(); ++i) {
+    if (css[i] == '/' && i + 1 < css.size() && css[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < css.size() && !(css[i] == '*' && css[i + 1] == '/')) ++i;
+      ++i;
+      continue;
+    }
+    s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(css[i]))));
+  }
+  auto is_id = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+  };
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '@' && i + 10 <= s.size() && s.compare(i, 10, "@keyframes") == 0 &&
+        (i + 10 == s.size() || !is_id(s[i + 10]))) {
+      return true;
+    }
+  }
+  char prev_sig = 0;
+  for (size_t i = 0; i < s.size();) {
+    if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < s.size() && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+      i += 2;
+      continue;
+    }
+    if (s[i] == '{' || s[i] == '}' || s[i] == ';') {
+      prev_sig = s[i];
+      ++i;
+      continue;
+    }
+    if (!is_id(s[i]) || s[i] == '-' || (s[i] >= '0' && s[i] <= '9')) {
+      if (s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r') prev_sig = s[i];
+      ++i;
+      continue;
+    }
+    const size_t start = i;
+    while (i < s.size() && is_id(s[i])) ++i;
+    const size_t ident_end = i;
+    size_t j = i;
+    while (j < s.size() && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r')) ++j;
+    if (j < s.size() && s[j] == ':' && (prev_sig == 0 || prev_sig == '{' || prev_sig == ';')) {
+      const std::string_view prop(s.data() + start, ident_end - start);
+      const bool anim = prop == "animation" || prop.rfind("animation-", 0) == 0 ||
+                        prop == "transition" || prop.rfind("transition-", 0) == 0;
+      if (anim) {
+        size_t k = j + 1;
+        while (k < s.size() && s[k] != ';' && s[k] != '}') ++k;
+        size_t vs = j + 1, ve = k;
+        while (vs < ve && (s[vs] == ' ' || s[vs] == '\t' || s[vs] == '\n' || s[vs] == '\r')) ++vs;
+        while (ve > vs && (s[ve - 1] == ' ' || s[ve - 1] == '\t' || s[ve - 1] == '\n' || s[ve - 1] == '\r')) --ve;
+        const std::string_view val(s.data() + vs, ve - vs);
+        if (!val.empty() && val != "none" && val != "initial" && val != "inherit" && val != "unset" &&
+            val != "revert" && val != "revert-layer" && val != "0s" && val != "0ms") {
+          return true;
+        }
+      }
+      prev_sig = ':'; // skip the declaration value below
+      i = j + 1;
+      continue;
+    }
+    prev_sig = s[ident_end - 1];
+  }
+  return false;
+}
+
+void collect_node_text(const html::Node* n, std::string& out) {
+  if (n == nullptr) return;
+  if (n->type == html::NodeType::Text) { out += n->text; return; }
+  for (const auto& c : n->children) if (c) collect_node_text(c.get(), out);
+}
+
 bool document_needs_scripting(const html::Document& doc) {
   if (!doc.root) return false;
   std::vector<const html::Node*> stack;
@@ -875,8 +952,14 @@ bool document_needs_scripting(const html::Document& doc) {
     if (n == nullptr) continue;
     if (n->type == html::NodeType::Element) {
       if (n->name == "script" || n->name == "SCRIPT") return true;
+      if (n->name == "style" || n->name == "STYLE") {
+        std::string css;
+        collect_node_text(n, css);
+        if (css_needs_animation_runtime(css)) return true;
+      }
       for (const html::Attr& a : n->attrs) {
         if (is_inline_handler_attr(a.name)) return true;
+        if (a.name == "style" && css_needs_animation_runtime(a.value)) return true;
         if ((a.name == "href" || a.name == "src" || a.name == "action" || a.name == "formaction") &&
             starts_with_js_url(a.value)) {
           return true;
@@ -895,7 +978,8 @@ bool document_needs_scripting(const html::Document& doc) {
 void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) return;
   if (e.state == nullptr) e.state = std::make_shared<html::PageState>();
-  if (e.rendered != nullptr && e.rendered_w == tw && e.rendered_h == rows && !e.rendered_dirty) return;
+  if (e.rendered != nullptr && e.rendered_w == tw && e.rendered_h == rows &&
+      e.rendered_scroll == e.view.scroll && !e.rendered_dirty) return;
   auto sess = ensure_session(e);
   if (sess) {
     sess->set_viewport(std::max(8, tw), std::max(1, rows));
@@ -924,7 +1008,9 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   auto run_layout = [&]() {
     e.rendered = std::make_shared<html::RenderedPage>(html::layout_document(
         source_doc, *e.state, final_url, std::max(8, tw), images,
-        html::ImageCellPixels{cell_w_px_, cell_h_px_}, sheets, std::max(1, rows), node_sheets));
+        html::ImageCellPixels{cell_w_px_, cell_h_px_}, sheets, std::max(1, rows), node_sheets,
+        e.view.scroll));
+    e.rendered_scroll = e.view.scroll;
     e.rendered_at = std::chrono::steady_clock::now();
   };
   run_layout();
@@ -1003,6 +1089,11 @@ std::shared_ptr<dom::ScriptSession> Browser::ensure_session(const HistoryEntry& 
   if (!e.scripting_checked) {
     e.scripting_checked = true;
     e.scripting_needed = document_needs_scripting(e.doc->page.doc);
+  }
+  if (!e.scripting_needed && e.resources != nullptr) {
+    for (const auto& kv : e.resources->stylesheets) {
+      if (css_needs_animation_runtime(kv.second)) { e.scripting_needed = true; break; }
+    }
   }
   if (!e.scripting_needed) return nullptr;
   const std::string url = e.doc->response.url.serialize();

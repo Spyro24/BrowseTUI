@@ -1428,6 +1428,8 @@ struct ClipTester {
   double l = 0.0, t = 0.0, r = 0.0, b = 0.0;
   double cx = 0.0, cy = 0.0, rx = 0.0, ry = 0.0;
   ClipFillRule rule = ClipFillRule::NonZero;
+  bool round = false;
+  double rrx = 0.0, rry = 0.0;
   std::vector<std::pair<double, double>> pts;
   std::vector<ClipContour> contours;
   bool has_bounds = false;
@@ -1453,7 +1455,13 @@ struct ClipTester {
       case ClipPathKind::Rect:
       case ClipPathKind::Xywh:
       case ClipPathKind::Box:
-        return px >= l && px < r && py >= t && py < b;
+        if (!(px >= l && px < r && py >= t && py < b)) return false;
+        if (round && rrx > 0.0 && rry > 0.0) {
+          const double qx = px < l + rrx ? (l + rrx - px) / rrx : (px > r - rrx ? (px - (r - rrx)) / rrx : 0.0);
+          const double qy = py < t + rry ? (t + rry - py) / rry : (py > b - rry ? (py - (b - rry)) / rry : 0.0);
+          if (qx > 0.0 && qy > 0.0 && qx * qx + qy * qy > 1.0) return false;
+        }
+        return true;
       case ClipPathKind::Circle:
       case ClipPathKind::Ellipse: {
         if (!(rx > 0.0) || !(ry > 0.0)) return false;
@@ -1462,7 +1470,8 @@ struct ClipTester {
         return dx * dx + dy * dy <= 1.0;
       }
       case ClipPathKind::Polygon:
-      case ClipPathKind::Path: {
+      case ClipPathKind::Path:
+      case ClipPathKind::Shape: {
         if (has_bounds && (px < min_x || px > max_x || py < min_y || py > max_y)) return false;
         int winding = 0;
         bool even = false;
@@ -1629,7 +1638,8 @@ ClipTester make_clip_tester(const ComputedStyle& st, int total_w, int box_h, int
       }
       break;
     }
-    case ClipPathKind::Path: {
+    case ClipPathKind::Path:
+    case ClipPathKind::Shape: {
       std::vector<ClipContour> parsed;
       if (!parse_svg_path_contours(sh.path_data, parsed)) {
         // Malformed path data stays conservative (no clipping), like an
@@ -1652,6 +1662,14 @@ ClipTester make_clip_tester(const ComputedStyle& st, int total_w, int box_h, int
     }
     default:
       break;
+  }
+  if (sh.has_round && (sh.kind == ClipPathKind::Inset || sh.kind == ClipPathKind::Rect ||
+                       sh.kind == ClipPathKind::Xywh)) {
+    ct.round = true;
+    ct.rrx = clip_len_x(sh.round, w);
+    ct.rry = clip_len_y(sh.has_round_ry ? sh.round_ry : sh.round, h);
+    ct.rrx = std::min(ct.rrx, std::max(0.0, (ct.r - ct.l) * 0.5));
+    ct.rry = std::min(ct.rry, std::max(0.0, (ct.b - ct.t) * 0.5));
   }
   return ct;
 }
@@ -2167,6 +2185,8 @@ struct PreparedGradStop {
 struct PreparedGradient {
   GradientKind kind = GradientKind::Linear;
   bool repeating = false;
+  GradientColorSpace color_space = GradientColorSpace::SRGB;
+  GradientHueMethod hue_method = GradientHueMethod::Shorter;
   double w = 1.0;
   double h = 1.0;
   double dx = 0.0;
@@ -2208,6 +2228,8 @@ PreparedGradient prepare_gradient(const Gradient& g, const ComputedStyle& st, do
   PreparedGradient pg;
   pg.kind = g.kind;
   pg.repeating = g.repeating;
+  pg.color_space = g.has_interpolation ? g.color_space : GradientColorSpace::SRGB;
+  pg.hue_method = g.has_interpolation ? g.hue_method : GradientHueMethod::Shorter;
   pg.w = w;
   pg.h = h;
   double scale = 1.0;
@@ -2371,6 +2393,232 @@ PreparedGradient prepare_gradient(const Gradient& g, const ComputedStyle& st, do
   return pg;
 }
 
+// ---- Colour-space interpolation for gradients -----------------------------
+struct GradVec3 { double x = 0.0, y = 0.0, z = 0.0; };
+struct GradPolar { double l = 0.0, c = 0.0, h = 0.0; double a = 1.0; };
+double clamp01(double x);
+
+double grad_srgb_to_linear(double c) {
+  c /= 255.0;
+  return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+}
+double grad_linear_to_srgb(double c) {
+  c = std::clamp(c, 0.0, 1.0);
+  const double v = c <= 0.0031308 ? c * 12.92 : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055;
+  return std::clamp(v, 0.0, 1.0) * 255.0;
+}
+GradVec3 grad_srgb_to_linear3(const GradRgba& c) {
+  return {grad_srgb_to_linear(c.r), grad_srgb_to_linear(c.g), grad_srgb_to_linear(c.b)};
+}
+GradRgba grad_linear3_to_srgb(const GradVec3& v, double a) {
+  return {grad_linear_to_srgb(v.x), grad_linear_to_srgb(v.y), grad_linear_to_srgb(v.z), a};
+}
+GradVec3 grad_lin_to_xyz_d65(const GradVec3& c) {
+  return {0.4124564 * c.x + 0.3575761 * c.y + 0.1804375 * c.z,
+          0.2126729 * c.x + 0.7151522 * c.y + 0.0721750 * c.z,
+          0.0193339 * c.x + 0.1191920 * c.y + 0.9503041 * c.z};
+}
+GradVec3 grad_xyz_d65_to_lin(const GradVec3& c) {
+  return {3.2404542 * c.x - 1.5371385 * c.y - 0.4985314 * c.z,
+          -0.9692660 * c.x + 1.8760108 * c.y + 0.0415560 * c.z,
+          0.0556434 * c.x - 0.2040259 * c.y + 1.0572252 * c.z};
+}
+GradVec3 grad_xyz_d65_to_d50(const GradVec3& c) {
+  return {1.0478112 * c.x + 0.0228866 * c.y - 0.0501270 * c.z,
+          0.0295424 * c.x + 0.9904844 * c.y - 0.0170491 * c.z,
+          -0.0092345 * c.x + 0.0150436 * c.y + 0.7521316 * c.z};
+}
+GradVec3 grad_xyz_d50_to_d65(const GradVec3& c) {
+  return {0.9555766 * c.x - 0.0230393 * c.y + 0.0631636 * c.z,
+          -0.0282895 * c.x + 1.0099416 * c.y + 0.0210077 * c.z,
+          0.0122982 * c.x - 0.0204830 * c.y + 1.3299098 * c.z};
+}
+GradVec3 grad_xyz_d50_to_lab(const GradVec3& c) {
+  auto f = [](double v) { const double e = 216.0 / 24389.0, k = 24389.0 / 27.0; return v > e ? std::cbrt(v) : (k * v + 16.0) / 116.0; };
+  const double fx = f(c.x / 0.96422), fy = f(c.y / 1.0), fz = f(c.z / 0.82521);
+  return {116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)};
+}
+GradVec3 grad_lab_to_xyz_d50(const GradVec3& lab) {
+  const double fy = (lab.x + 16.0) / 116.0;
+  const double fx = lab.y / 500.0 + fy;
+  const double fz = fy - lab.z / 200.0;
+  auto finv = [](double v) { const double d = 6.0 / 29.0; return v > d ? v * v * v : 3.0 * d * d * (v - 4.0 / 29.0); };
+  return {0.96422 * finv(fx), finv(fy), 0.82521 * finv(fz)};
+}
+GradVec3 grad_lin_to_oklab(const GradVec3& c) {
+  const double l = 0.4122214708 * c.x + 0.5363325363 * c.y + 0.0514459929 * c.z;
+  const double m = 0.2119034982 * c.x + 0.6806995451 * c.y + 0.1073969566 * c.z;
+  const double s = 0.0883024619 * c.x + 0.2817188376 * c.y + 0.6299787005 * c.z;
+  const double l_ = std::cbrt(l), m_ = std::cbrt(m), s_ = std::cbrt(s);
+  return {0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+          1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+          0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_};
+}
+GradVec3 grad_oklab_to_lin(const GradVec3& c) {
+  const double l_ = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;
+  const double m_ = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;
+  const double s_ = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;
+  const double l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+  return {4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+          -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+          -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s};
+}
+GradVec3 grad_lin_to_p3(const GradVec3& c) {
+  return {0.8224621 * c.x + 0.1775380 * c.y,
+          0.0331941 * c.x + 0.9668058 * c.y,
+          0.0170827 * c.x + 0.0723974 * c.y + 0.9105199 * c.z};
+}
+GradVec3 grad_p3_to_lin(const GradVec3& c) {
+  return {1.2249401 * c.x - 0.2249404 * c.y,
+          -0.0420569 * c.x + 1.0420571 * c.y,
+          -0.0196376 * c.x - 0.0786361 * c.y + 1.0982735 * c.z};
+}
+struct GradHsl { double h = 0.0, s = 0.0, l = 0.0; };
+GradHsl grad_rgb_to_hsl(const GradRgba& c) {
+  const double r = clamp01(c.r / 255.0), g = clamp01(c.g / 255.0), b = clamp01(c.b / 255.0);
+  const double mx = std::max({r, g, b}), mn = std::min({r, g, b});
+  const double d = mx - mn;
+  double h = 0.0;
+  if (d > 1e-12) {
+    if (mx == r) h = 60.0 * std::fmod((g - b) / d, 6.0);
+    else if (mx == g) h = 60.0 * ((b - r) / d + 2.0);
+    else h = 60.0 * ((r - g) / d + 4.0);
+  }
+  if (h < 0.0) h += 360.0;
+  const double l = (mx + mn) * 0.5;
+  const double s = d <= 1e-12 ? 0.0 : d / (1.0 - std::fabs(2.0 * l - 1.0));
+  return {h, std::clamp(s, 0.0, 1.0), l};
+}
+GradRgba grad_hsl_to_rgb(const GradHsl& hsl, double a) {
+  const double c = (1.0 - std::fabs(2.0 * hsl.l - 1.0)) * hsl.s;
+  const double hp = std::fmod(hsl.h, 360.0);
+  const double hh = (hp < 0.0 ? hp + 360.0 : hp) / 60.0;
+  const double x = c * (1.0 - std::fabs(std::fmod(hh, 2.0) - 1.0));
+  double r = 0, g = 0, b = 0;
+  if (hh < 1) { r = c; g = x; }
+  else if (hh < 2) { r = x; g = c; }
+  else if (hh < 3) { g = c; b = x; }
+  else if (hh < 4) { g = x; b = c; }
+  else if (hh < 5) { r = x; b = c; }
+  else { r = c; b = x; }
+  const double m = hsl.l - c * 0.5;
+  return {(r + m) * 255.0, (g + m) * 255.0, (b + m) * 255.0, a};
+}
+struct GradHwb { double h = 0.0, w = 0.0, b = 0.0; };
+GradHwb grad_rgb_to_hwb(const GradRgba& c) {
+  const GradHsl hsl = grad_rgb_to_hsl(c);
+  const double r = clamp01(c.r / 255.0), g = clamp01(c.g / 255.0), b = clamp01(c.b / 255.0);
+  return {hsl.h, std::min({r, g, b}), 1.0 - std::max({r, g, b})};
+}
+GradRgba grad_hwb_to_rgb(const GradHwb& hwb, double a) {
+  double w = clamp01(hwb.w), bl = clamp01(hwb.b);
+  if (w + bl >= 1.0) {
+    const double gray = w / (w + bl);
+    return {gray * 255.0, gray * 255.0, gray * 255.0, a};
+  }
+  GradHsl hsl{hwb.h, 1.0, 0.5};
+  GradRgba base = grad_hsl_to_rgb(hsl, 1.0);
+  const double f = 1.0 - w - bl;
+  return {base.r * f + w * 255.0, base.g * f + w * 255.0, base.b * f + w * 255.0, a};
+}
+double grad_adjust_hue(double h1, double h2, GradientHueMethod method) {
+  h1 = std::fmod(h1, 360.0); if (h1 < 0.0) h1 += 360.0;
+  h2 = std::fmod(h2, 360.0); if (h2 < 0.0) h2 += 360.0;
+  double d = h2 - h1;
+  switch (method) {
+    case GradientHueMethod::Shorter:
+      if (d > 180.0) d -= 360.0; else if (d < -180.0) d += 360.0; break;
+    case GradientHueMethod::Longer:
+      if (d > 0.0 && d < 180.0) d -= 360.0; else if (d > -180.0 && d <= 0.0) d += 360.0; break;
+    case GradientHueMethod::Increasing:
+      if (d < 0.0) d += 360.0;
+      break;
+    case GradientHueMethod::Decreasing:
+      if (d > 0.0) d -= 360.0;
+      break;
+  }
+  return h1 + d;
+}
+double clamp01(double x) { return x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x); }
+GradRgba grad_interp_color(const GradRgba& a, const GradRgba& b, double u, GradientColorSpace space,
+                           GradientHueMethod hue) {
+  u = std::clamp(u, 0.0, 1.0);
+  if (space == GradientColorSpace::SRGB) return grad_lerp(a, b, u);
+  auto mix = [u](double x, double y) { return x + (y - x) * u; };
+  const double alpha = mix(a.a, b.a);
+  auto xyz_from_srgb = [](const GradRgba& c) {
+    return grad_lin_to_xyz_d65(grad_srgb_to_linear3(c));
+  };
+  auto srgb_from_xyz = [alpha](const GradVec3& x) {
+    return grad_linear3_to_srgb(grad_xyz_d65_to_lin(x), alpha);
+  };
+  auto oklab_from_srgb = [&](const GradRgba& c) { return grad_lin_to_oklab(grad_srgb_to_linear3(c)); };
+  switch (space) {
+    case GradientColorSpace::SRGBLinear: {
+      GradVec3 x = grad_srgb_to_linear3(a), y = grad_srgb_to_linear3(b);
+      return grad_linear3_to_srgb({mix(x.x, y.x), mix(x.y, y.y), mix(x.z, y.z)}, alpha);
+    }
+    case GradientColorSpace::DisplayP3: {
+      GradVec3 x = grad_lin_to_p3(grad_srgb_to_linear3(a));
+      GradVec3 y = grad_lin_to_p3(grad_srgb_to_linear3(b));
+      GradVec3 lin = grad_p3_to_lin({mix(x.x, y.x), mix(x.y, y.y), mix(x.z, y.z)});
+      return grad_linear3_to_srgb(lin, alpha);
+    }
+    case GradientColorSpace::XYZD65: {
+      GradVec3 x = xyz_from_srgb(a), y = xyz_from_srgb(b);
+      return srgb_from_xyz({mix(x.x, y.x), mix(x.y, y.y), mix(x.z, y.z)});
+    }
+    case GradientColorSpace::XYZD50: {
+      GradVec3 x = grad_xyz_d65_to_d50(xyz_from_srgb(a));
+      GradVec3 y = grad_xyz_d65_to_d50(xyz_from_srgb(b));
+      return srgb_from_xyz(grad_xyz_d50_to_d65({mix(x.x, y.x), mix(x.y, y.y), mix(x.z, y.z)}));
+    }
+    case GradientColorSpace::Lab: {
+      GradVec3 x = grad_xyz_d50_to_lab(grad_xyz_d65_to_d50(xyz_from_srgb(a)));
+      GradVec3 y = grad_xyz_d50_to_lab(grad_xyz_d65_to_d50(xyz_from_srgb(b)));
+      GradVec3 xyz = grad_lab_to_xyz_d50({mix(x.x, y.x), mix(x.y, y.y), mix(x.z, y.z)});
+      return srgb_from_xyz(grad_xyz_d50_to_d65(xyz));
+    }
+    case GradientColorSpace::LCH: {
+      GradVec3 xl = grad_xyz_d50_to_lab(grad_xyz_d65_to_d50(xyz_from_srgb(a)));
+      GradVec3 yl = grad_xyz_d50_to_lab(grad_xyz_d65_to_d50(xyz_from_srgb(b)));
+      GradPolar x{xl.x, std::hypot(xl.y, xl.z), std::atan2(xl.z, xl.y) * 180.0 / kGradPi, alpha};
+      GradPolar y{yl.x, std::hypot(yl.y, yl.z), std::atan2(yl.z, yl.y) * 180.0 / kGradPi, alpha};
+      const double h = grad_adjust_hue(x.h, y.h, hue);
+      const double c = mix(x.c, y.c), hh = (x.h + (h - x.h) * u) * kGradPi / 180.0;
+      GradVec3 lab{mix(x.l, y.l), c * std::cos(hh), c * std::sin(hh)};
+      return srgb_from_xyz(grad_xyz_d50_to_d65(grad_lab_to_xyz_d50(lab)));
+    }
+    case GradientColorSpace::Oklab: {
+      GradVec3 x = oklab_from_srgb(a), y = oklab_from_srgb(b);
+      return grad_linear3_to_srgb(grad_oklab_to_lin({mix(x.x, y.x), mix(x.y, y.y), mix(x.z, y.z)}), alpha);
+    }
+    case GradientColorSpace::Oklch: {
+      GradVec3 xl = oklab_from_srgb(a), yl = oklab_from_srgb(b);
+      GradPolar x{xl.x, std::hypot(xl.y, xl.z), std::atan2(xl.z, xl.y) * 180.0 / kGradPi, alpha};
+      GradPolar y{yl.x, std::hypot(yl.y, yl.z), std::atan2(yl.z, yl.y) * 180.0 / kGradPi, alpha};
+      const double h = grad_adjust_hue(x.h, y.h, hue);
+      const double c = mix(x.c, y.c), hh = (x.h + (h - x.h) * u) * kGradPi / 180.0;
+      const GradVec3 lab{mix(x.l, y.l), c * std::cos(hh), c * std::sin(hh)};
+      return grad_linear3_to_srgb(grad_oklab_to_lin(lab), alpha);
+    }
+    case GradientColorSpace::HSL: {
+      GradHsl x = grad_rgb_to_hsl(a), y = grad_rgb_to_hsl(b);
+      const double h = grad_adjust_hue(x.h, y.h, hue);
+      return grad_hsl_to_rgb({x.h + (h - x.h) * u, mix(x.s, y.s), mix(x.l, y.l)}, alpha);
+    }
+    case GradientColorSpace::HWB: {
+      GradHwb x = grad_rgb_to_hwb(a), y = grad_rgb_to_hwb(b);
+      const double h = grad_adjust_hue(x.h, y.h, hue);
+      return grad_hwb_to_rgb({x.h + (h - x.h) * u, mix(x.w, y.w), mix(x.b, y.b)}, alpha);
+    }
+    case GradientColorSpace::SRGB:
+    default:
+      break;
+  }
+  return grad_lerp(a, b, u);
+}
+
 GradRgba sample_prepared_gradient(const PreparedGradient& pg, double x, double y) {
   const size_t n = pg.stops.size();
   if (n == 0) return GradRgba{0.0, 0.0, 0.0, 0.0};
@@ -2426,16 +2674,173 @@ GradRgba sample_prepared_gradient(const PreparedGradient& pg, double x, double y
   } else {
     u = 0.5 + 0.5 * (t - hint) / (b.pos - hint);
   }
-  return grad_lerp(a.color, b.color, u);
+  return grad_interp_color(a.color, b.color, u, pg.color_space, pg.hue_method);
 }
 
-GradRgba sample_gradient_layers(const std::vector<PreparedGradient>& layers, double x, double y, const GradRgba& base) {
-  GradRgba out = base;
-  for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
-    const GradRgba src = sample_prepared_gradient(*it, x, y);
-    out = grad_over(src, out);
+GradRgba grad_blend_rgb(const GradRgba& src, const GradRgba& dst, BlendMode mode) {
+  if (mode == BlendMode::Normal) return src;
+  auto ch = [&](double s, double d) {
+    s = std::clamp(s, 0.0, 255.0) / 255.0;
+    d = std::clamp(d, 0.0, 255.0) / 255.0;
+    double r = s;
+    switch (mode) {
+      case BlendMode::Multiply: r = s * d; break;
+      case BlendMode::Screen: r = s + d - s * d; break;
+      case BlendMode::Overlay: r = d <= 0.5 ? 2.0 * s * d : 1.0 - 2.0 * (1.0 - s) * (1.0 - d); break;
+      case BlendMode::Darken: r = std::min(s, d); break;
+      case BlendMode::Lighten: r = std::max(s, d); break;
+      case BlendMode::ColorDodge: r = d >= 1.0 ? 1.0 : std::min(1.0, s / (1.0 - d)); break;
+      case BlendMode::ColorBurn: r = d <= 0.0 ? 0.0 : 1.0 - std::min(1.0, (1.0 - s) / d); break;
+      case BlendMode::Difference: r = std::fabs(s - d); break;
+      case BlendMode::Exclusion: r = s + d - 2.0 * s * d; break;
+      case BlendMode::HardLight: r = s <= 0.5 ? 2.0 * s * d : 1.0 - 2.0 * (1.0 - s) * (1.0 - d); break;
+      case BlendMode::SoftLight:
+        r = s <= 0.5 ? d - (1.0 - 2.0 * s) * d * (1.0 - d)
+                     : d + (2.0 * s - 1.0) * ((d <= 0.25 ? ((16.0 * d - 12.0) * d + 4.0) * d
+                                                           : std::sqrt(std::max(0.0, d))) - d);
+        break;
+      default: r = s; break;
+    }
+    return std::clamp(r, 0.0, 1.0) * 255.0;
+  };
+  return {ch(src.r, dst.r), ch(src.g, dst.g), ch(src.b, dst.b), src.a};
+}
+
+struct LayerPlacement {
+  double x = 0.0, y = 0.0;
+  double w = 0.0, h = 0.0;
+  bool repeat_x = false;
+  bool repeat_y = false;
+  bool valid = false;
+};
+
+bool layer_len_px(std::string_view tok, double base, double font_px, int vw_px, int vh_px, double& out) {
+  tok = detail::trim_sv(tok);
+  if (tok.empty()) return false;
+  if (tok.back() == '%') {
+    double n = 0.0;
+    if (!detail::parse_css_number(tok.substr(0, tok.size() - 1), n) || !std::isfinite(n)) return false;
+    out = n * 0.01 * base;
+    return true;
   }
-  return out;
+  const std::string lo = to_lower(tok);
+  if (lo == "auto") return false;
+  const auto px = detail::eval_length_px(tok, font_px, base, vw_px, vh_px, 16.0, vw_px, vh_px);
+  if (!px) return false;
+  out = *px;
+  return true;
+}
+
+LayerPlacement compute_layer_placement(const ImageLayer& layer, double origin_w_px, double origin_h_px,
+                                       const ComputedStyle& st, int vw_px, int vh_px) {
+  LayerPlacement pl;
+  pl.valid = true;
+  const double font_px = st.font_size_px > 0 ? static_cast<double>(st.font_size_px) : 16.0;
+  // background-size / mask-size
+  double tw = origin_w_px, th = origin_h_px;
+  {
+    const auto toks = detail::split_top_level_ws(layer.size.empty() ? std::string_view("auto") : std::string_view(layer.size));
+    if (!toks.empty()) {
+      const std::string t0 = to_lower(detail::trim_sv(toks[0]));
+      if (t0 == "cover" || t0 == "contain") {
+        tw = origin_w_px;
+        th = origin_h_px;
+      } else if (t0 != "auto") {
+        double v = 0.0;
+        if (!layer_len_px(toks[0], origin_w_px, font_px, vw_px, vh_px, v)) return pl;
+        tw = std::max(0.0, v);
+      }
+      if (toks.size() >= 2) {
+        const std::string t1 = to_lower(detail::trim_sv(toks[1]));
+        if (t1 != "auto") {
+          double v = 0.0;
+          if (!layer_len_px(toks[1], origin_h_px, font_px, vw_px, vh_px, v)) return pl;
+          th = std::max(0.0, v);
+        }
+      }
+    }
+  }
+  // background-position / mask-position
+  double fx = 0.0, fy = 0.0, off_x = 0.0, off_y = 0.0;
+  const auto ptoks = detail::split_top_level_ws(layer.position.empty() ? std::string_view("0% 0%") : std::string_view(layer.position));
+  auto is_vert = [](std::string_view t) {
+    const std::string s = to_lower(detail::trim_sv(t));
+    return s == "top" || s == "bottom";
+  };
+  auto is_horiz = [](std::string_view t) {
+    const std::string s = to_lower(detail::trim_sv(t));
+    return s == "left" || s == "right";
+  };
+  auto eval_axis = [&](std::string_view tok, bool vert, double& frac, double& off) -> bool {
+    const std::string s = to_lower(detail::trim_sv(tok));
+    if (s == "left" || s == "top") { frac = 0.0; off = 0.0; return true; }
+    if (s == "right" || s == "bottom") { frac = 1.0; off = 0.0; return true; }
+    if (s == "center") { frac = 0.5; off = 0.0; return true; }
+    if (!tok.empty() && tok.back() == '%') {
+      double n = 0.0;
+      if (!detail::parse_css_number(tok.substr(0, tok.size() - 1), n) || !std::isfinite(n)) return false;
+      frac = n * 0.01;
+      off = 0.0;
+      return true;
+    }
+    const double base = vert ? origin_h_px : origin_w_px;
+    double px = 0.0;
+    if (!layer_len_px(tok, base, font_px, vw_px, vh_px, px)) return false;
+    frac = 0.0;
+    off = px;
+    return true;
+  };
+  if (ptoks.size() == 1) {
+    if (is_vert(ptoks[0])) {
+      if (!eval_axis(ptoks[0], true, fy, off_y)) return pl;
+      fx = 0.5;
+    } else {
+      if (!eval_axis(ptoks[0], false, fx, off_x)) return pl;
+      fy = 0.5;
+    }
+  } else if (ptoks.size() == 2) {
+    if (is_vert(ptoks[0]) || is_horiz(ptoks[1])) {
+      if (!eval_axis(ptoks[0], true, fy, off_y) || !eval_axis(ptoks[1], false, fx, off_x)) return pl;
+    } else {
+      if (!eval_axis(ptoks[0], false, fx, off_x) || !eval_axis(ptoks[1], true, fy, off_y)) return pl;
+    }
+  } else if (ptoks.size() == 3) {
+    return pl;
+  } else if (ptoks.size() == 4) {
+    // left L top T / right R bottom B style: apply edge keywords with offsets.
+    for (size_t pi = 0; pi < 4; pi += 2) {
+      const std::string kw = to_lower(detail::trim_sv(ptoks[pi]));
+      double px = 0.0;
+      if (!layer_len_px(ptoks[pi + 1], origin_w_px, font_px, vw_px, vh_px, px)) return pl;
+      if (kw == "left") { fx = 0.0; off_x = px; }
+      else if (kw == "right") { fx = 1.0; off_x = -px; }
+      else if (kw == "top") { fy = 0.0; off_y = px; }
+      else if (kw == "bottom") { fy = 1.0; off_y = -px; }
+      else return pl;
+    }
+  } else {
+    return pl;
+  }
+  pl.w = tw;
+  pl.h = th;
+  pl.x = fx * (origin_w_px - tw) + off_x;
+  pl.y = fy * (origin_h_px - th) + off_y;
+  pl.repeat_x = layer.repeat_x != BackgroundRepeat::NoRepeat && layer.repeat_x != BackgroundRepeat::RepeatY;
+  pl.repeat_y = layer.repeat_y != BackgroundRepeat::NoRepeat && layer.repeat_y != BackgroundRepeat::RepeatX;
+  return pl;
+}
+
+bool layer_sample_coords(const LayerPlacement& pl, double px, double py, double& lx, double& ly) {
+  if (!pl.valid || pl.w <= 1e-9 || pl.h <= 1e-9) return false;
+  double x = px - pl.x;
+  double y = py - pl.y;
+  if (pl.repeat_x) x -= std::floor(x / pl.w) * pl.w;
+  else if (x < 0.0 || x >= pl.w) return false;
+  if (pl.repeat_y) y -= std::floor(y / pl.h) * pl.h;
+  else if (y < 0.0 || y >= pl.h) return false;
+  lx = std::clamp(x, 0.0, pl.w - 1e-6);
+  ly = std::clamp(y, 0.0, pl.h - 1e-6);
+  return true;
 }
 
 class Engine {
@@ -2443,10 +2848,10 @@ class Engine {
   Engine(const Document& doc, PageState& state, const std::string& base_url, int width,
          const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels,
          const std::map<std::string, std::string>* stylesheets, int viewport_rows,
-         const std::map<const Node*, std::string>* node_stylesheets)
+         const std::map<const Node*, std::string>* node_stylesheets, int scroll_y)
       : doc_(doc), state_(state), base_url_(base_url), width_(std::max(8, width)), images_(images),
         cell_px_(cell_pixels), stylesheets_(stylesheets), node_stylesheets_(node_stylesheets),
-        viewport_rows_(std::max(1, viewport_rows)) {
+        viewport_rows_(std::max(1, viewport_rows)), scroll_y_(std::max(0, scroll_y)) {
     if (const auto u = net::parse_url(base_url_)) {
       base_obj_ = *u;
       base_ok_ = true;
@@ -2495,6 +2900,7 @@ class Engine {
     collect_style_sheets(doc_, sheet_, media_, base, stylesheets_, node_stylesheets_);
 
     match_state_ = MatchState{};
+    match_state_.document_url = base_url_;
     match_state_.live_checked = [this](const Node& el) -> int {
       const auto it = node_to_control_.find(&el);
       if (it != node_to_control_.end()) {
@@ -2693,8 +3099,12 @@ class Engine {
     s.bold = st.bold || st.font_level >= 2;
     term::Color raw_fg = st.fg;
     if (st.link && raw_fg.v < 0) raw_fg = term::Color{kLinkColor};
-    const term::Color content_backdrop = st.own_bg ? st.paint_backdrop : st.paint_bg;
+    const term::Color content_backdrop =
+        st.own_bg || !st.backdrop_filters.empty() ? st.paint_backdrop : st.paint_bg;
     s.fg = raw_fg.v >= 0 ? apply_color_filters(raw_fg, st.eff_filters, content_backdrop, st.eff_opacity) : raw_fg;
+    if (s.fg.v >= 0 && st.mix_blend_mode != BlendMode::Normal && content_backdrop.v >= 0) {
+      s.fg = apply_blend_mode(s.fg, content_backdrop, st.mix_blend_mode, 1.0);
+    }
     s.dim = st.dim && !(raw_fg.v >= 0 && content_backdrop.v >= 0);
     if (!st.deco_color_transparent && !(st.deco_thickness_kind == TextDecorationThicknessKind::Length &&
                                         st.deco_thickness_px <= 0.0)) {
@@ -2733,13 +3143,17 @@ class Engine {
       case TextDecorationSkipInk::None: s.decoration_skip_ink = term::DecorationSkipInk::None; break;
       case TextDecorationSkipInk::All: s.decoration_skip_ink = term::DecorationSkipInk::All; break;
     }
-    s.bg = st.paint_bg;
+    s.bg = (!st.backdrop_filters.empty() && !st.own_bg) ? st.paint_backdrop : st.paint_bg;
     return s;
   }
 
   static term::Color paint_color(const ComputedStyle& st, term::Color raw, term::Color backdrop) {
     if (raw.v < 0) return raw;
-    return apply_color_filters(raw, st.eff_filters, backdrop, st.eff_opacity);
+    term::Color painted = apply_color_filters(raw, st.eff_filters, backdrop, st.eff_opacity);
+    if (painted.v >= 0 && st.mix_blend_mode != BlendMode::Normal && backdrop.v >= 0) {
+      painted = apply_blend_mode(painted, backdrop, st.mix_blend_mode, 1.0);
+    }
+    return painted;
   }
 
   // ------------------------------------------------------------- resources
@@ -4767,6 +5181,7 @@ class Engine {
   static term::Style bg_space_style(const ComputedStyle& st) {
     term::Style s;
     if (st.paint_bg.v >= 0) s.bg = st.paint_bg;
+    else if (!st.backdrop_filters.empty() && st.paint_backdrop.v >= 0) s.bg = st.paint_backdrop;
     return s;
   }
 
@@ -5120,7 +5535,9 @@ class Engine {
       }
     }
     const bool gradient_bg_painted = !url_bg_painted && st.visible && st.has_bg_gradient && !st.has_mask;
-    if (gradient_bg_painted) bg_lines = gradient_background_lines(st, bg_area_w, bg_area_h);
+    if (gradient_bg_painted) {
+      bg_lines = gradient_background_lines(st, bg_area_w, bg_area_h, pad_l, pad_t, content_w, content_rows);
+    }
 
     const int box_h = (bt ? 1 : 0) + pad_t + content_rows + pad_b + (bb ? 1 : 0);
     RoundedGeom rg;
@@ -5290,6 +5707,31 @@ class Engine {
       for (size_t yi = 0; yi < out.size() && static_cast<int>(yi) < box_h; ++yi) {
         apply_rounded_clip_to_line(out[yi], static_cast<int>(yi), rg, total_w, box_h);
       }
+    }
+    if (st.visible) {
+      bool any_drop = false;
+      ComputedStyle drop_st = st;
+      for (const FilterFunction& f : st.filters) {
+        if (f.kind != FilterKind::DropShadow) continue;
+        if (!any_drop) {
+          any_drop = true;
+          drop_st.box_shadows.clear();
+        }
+        Shadow sh;
+        sh.x = f.dx;
+        sh.y = f.dy;
+        sh.blur = f.value;
+        if (f.current_color) {
+          sh.current_color = true;
+        } else {
+          sh.current_color = false;
+          sh.color = term::Color{rgb_to_xterm(static_cast<int>(std::lround(std::clamp(f.cr, 0.0, 255.0))),
+                                             static_cast<int>(std::lround(std::clamp(f.cg, 0.0, 255.0))),
+                                             static_cast<int>(std::lround(std::clamp(f.cb, 0.0, 255.0))))};
+        }
+        drop_st.box_shadows.push_back(sh);
+      }
+      if (any_drop) paint_box_shadows(drop_st, out, total_w, box_h, bl, br, bt, bb, rg);
     }
     if (st.visible && !st.box_shadows.empty()) {
       paint_box_shadows(st, out, total_w, box_h, bl, br, bt, bb, rg);
@@ -5504,6 +5946,16 @@ class Engine {
     return g;
   }
 
+  // Extra rows to push a sticky box down so it sticks to the viewport top at
+  // the supplied scroll offset (approximation: the whole document is laid out
+  // and the scroll offset shifts the viewport window).
+  int sticky_top_shift(const ComputedStyle& st) const {
+    if (st.position != Position::Sticky || !st.has_top) return 0;
+    const int cur_doc_y = scope_base_y() + static_cast<int>(out_->size());
+    const int want_doc_y = scroll_y_ + std::max(0, st.top);
+    return std::max(0, want_doc_y - cur_doc_y);
+  }
+
   void append_shifted_lines(std::vector<PageLine>&& lines, int left, bool blank_ok,
                             term::Color pad_bg = term::Color{-1}) {
     for (PageLine& ln : lines) {
@@ -5528,6 +5980,7 @@ class Engine {
   enum class BlockContent { Normal, Flex, Grid };
 
   std::vector<PageLine> box_content(const Node* n, const ComputedStyle& st, int content_w, int depth, BlockContent kind) {
+    if (st.content_visibility_hidden) return {};
     if (kind == BlockContent::Flex) return layout_flex_content(n, st, content_w, depth);
     if (kind == BlockContent::Grid) return layout_grid_content(n, st, content_w, depth);
     return layout_block_content(n, st, content_w, depth);
@@ -5642,7 +6095,10 @@ class Engine {
     trim_blank_edges(raw);
     if (raw.empty()) return {};
     const int total = static_cast<int>(raw.size());
-    const int col_h = std::max(1, (total + ncols - 1) / ncols);
+    int col_h = std::max(1, (total + ncols - 1) / ncols);
+    if (st.column_fill == ColumnFill::Auto) {
+      col_h = st.height > 0 ? std::max(1, st.height) : total;
+    }
     std::vector<PageLine> flow_lines(static_cast<size_t>(col_h));
     for (int c = 0; c < ncols; ++c) {
       const int start = c * col_h;
@@ -5777,7 +6233,8 @@ class Engine {
     }
     flush();
     space_before(st.margin_before);
-    for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
+    const int sticky = sticky_top_shift(st);
+    for (int i = 0; i < g.vertical_shift + sticky; ++i) push_blank_line();
     append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
     space_after(st.margin_after);
   }
@@ -5812,7 +6269,8 @@ class Engine {
     }
     flush();
     space_before(st.margin_before);
-    for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
+    const int sticky = sticky_top_shift(st);
+    for (int i = 0; i < g.vertical_shift + sticky; ++i) push_blank_line();
     append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
     space_after(st.margin_after);
   }
@@ -6324,16 +6782,46 @@ class Engine {
 
   // Paints all gradient layers of background-image as per-cell background
   // colours sampled at the cell centre (8x16 px cells). First layer is on top.
-  std::vector<PageLine> gradient_background_lines(const ComputedStyle& st, int area_w, int area_h) const {
+  std::vector<PageLine> gradient_background_lines(const ComputedStyle& st, int area_w, int area_h, int pad_l,
+                                                   int pad_t, int content_w, int content_rows) const {
     std::vector<PageLine> lines;
     if (area_w <= 0 || area_h <= 0) return lines;
-    const double w_px = static_cast<double>(area_w) * 8.0;
-    const double h_px = static_cast<double>(area_h) * 16.0;
-    std::vector<PreparedGradient> prepared;
-    prepared.reserve(st.bg_layers.size());
+    struct PreparedLayer {
+      PreparedGradient pg;
+      LayerPlacement pl;
+      BlendMode blend = BlendMode::Normal;
+      LayerBox clip = LayerBox::BorderBox;
+    };
+    std::vector<PreparedLayer> prepared;
+    const int vw_px = width_ * 8;
+    const int vh_px = viewport_rows_ * 16;
+    auto box_rect_px = [&](LayerBox box, bool content_ok, double& bx, double& by, double& bw, double& bh) {
+      if (box == LayerBox::ContentBox || box == LayerBox::Text || (content_ok && box == LayerBox::ContentBox)) {
+        bx = static_cast<double>(pad_l) * 8.0;
+        by = static_cast<double>(pad_t) * 16.0;
+        bw = static_cast<double>(std::max(1, content_w)) * 8.0;
+        bh = static_cast<double>(std::max(1, content_rows)) * 16.0;
+      } else {
+        bx = 0.0;
+        by = 0.0;
+        bw = static_cast<double>(area_w) * 8.0;
+        bh = static_cast<double>(area_h) * 16.0;
+      }
+    };
     for (const ImageLayer& layer : st.bg_layers) {
       if (layer.kind != ImageLayer::Kind::Gradient) continue;
-      prepared.push_back(prepare_gradient(layer.gradient, st, w_px, h_px));
+      double ox = 0, oy = 0, ow = 0, oh = 0;
+      box_rect_px(layer.origin, false, ox, oy, ow, oh);
+      LayerPlacement pl = compute_layer_placement(layer, ow, oh, st, vw_px, vh_px);
+      if (!pl.valid) continue;
+      PreparedLayer plr;
+      plr.pg = prepare_gradient(layer.gradient, st, pl.w, pl.h);
+      plr.pl = pl;
+      plr.pl.x += ox;
+      plr.pl.y += oy;
+      plr.blend = layer.blend_mode;
+      plr.clip = layer.clip;
+      prepared.push_back(std::move(plr));
     }
     if (prepared.empty()) return lines;
     const bool own_bg = st.own_bg && st.bg.v >= 0;
@@ -6347,7 +6835,25 @@ class Engine {
       for (int col = 0; col < area_w; ++col) {
         const double px = (static_cast<double>(col) + 0.5) * 8.0;
         const double py = (static_cast<double>(row) + 0.5) * 16.0;
-        GradRgba c = sample_gradient_layers(prepared, px, py, own);
+        GradRgba c = own;
+        for (auto it = prepared.rbegin(); it != prepared.rend(); ++it) {
+          const double bx = static_cast<double>(col) * 8.0;
+          const double by = static_cast<double>(row) * 16.0;
+          double cx = 0, cy = 0, cw = 0, ch = 0;
+          if (it->clip == LayerBox::ContentBox || it->clip == LayerBox::Text) {
+            cx = static_cast<double>(pad_l) * 8.0;
+            cy = static_cast<double>(pad_t) * 16.0;
+            cw = static_cast<double>(std::max(1, content_w)) * 8.0;
+            ch = static_cast<double>(std::max(1, content_rows)) * 16.0;
+            if (bx + 4.0 < cx || bx + 4.0 >= cx + cw || by + 8.0 < cy || by + 8.0 >= cy + ch) continue;
+          }
+          double lx = 0, ly = 0;
+          if (!layer_sample_coords(it->pl, px, py, lx, ly)) continue;
+          GradRgba src = sample_prepared_gradient(it->pg, lx, ly);
+          if (src.a <= 1e-5) continue;
+          if (it->blend != BlendMode::Normal) src = grad_blend_rgb(src, c, it->blend);
+          c = grad_over(src, c);
+        }
         if (c.a < 0.9999 && has_backdrop) c = grad_over(c, backdrop);
         term::Style cell;
         if (c.a > 1e-4) {
@@ -6355,6 +6861,8 @@ class Engine {
           const int gg = static_cast<int>(std::lround(std::clamp(c.g, 0.0, 255.0)));
           const int bb = static_cast<int>(std::lround(std::clamp(c.b, 0.0, 255.0)));
           cell.bg = paint_color(st, term::Color{rgb_to_xterm(rr, gg, bb)}, st.paint_backdrop);
+        } else if (own_bg) {
+          cell.bg = st.paint_bg;
         }
         PageRun run;
         run.text = " ";
@@ -6377,11 +6885,25 @@ class Engine {
     out_rows.clear();
     const double w_px = static_cast<double>(cols) * 8.0;
     const double h_px = static_cast<double>(rows) * 16.0;
-    std::vector<PreparedGradient> prepared;
-    prepared.reserve(st.mask_layers.size());
+    struct MaskLayer {
+      PreparedGradient pg;
+      LayerPlacement pl;
+      MaskMode mode = MaskMode::MatchSource;
+      MaskComposite composite = MaskComposite::Add;
+    };
+    std::vector<MaskLayer> prepared;
+    const int vw_px = width_ * 8;
+    const int vh_px = viewport_rows_ * 16;
     for (const ImageLayer& layer : st.mask_layers) {
       if (layer.kind != ImageLayer::Kind::Gradient) continue;
-      prepared.push_back(prepare_gradient(layer.gradient, st, w_px, h_px));
+      LayerPlacement pl = compute_layer_placement(layer, w_px, h_px, st, vw_px, vh_px);
+      if (!pl.valid) continue;
+      MaskLayer ml;
+      ml.pg = prepare_gradient(layer.gradient, st, pl.w, pl.h);
+      ml.pl = pl;
+      ml.mode = layer.mask_mode;
+      ml.composite = layer.mask_composite;
+      prepared.push_back(std::move(ml));
     }
     if (prepared.empty()) {
       cols = 0;
@@ -6391,7 +6913,6 @@ class Engine {
     out_rows.reserve(static_cast<size_t>(rows));
     static const int kDx[8] = {0, 0, 0, 1, 1, 1, 0, 1};
     static const int kDy[8] = {0, 1, 2, 0, 1, 2, 3, 3};
-    const GradRgba empty;
     for (int ry = 0; ry < rows; ++ry) {
       std::string line;
       for (int rx = 0; rx < cols; ++rx) {
@@ -6401,8 +6922,34 @@ class Engine {
           const int py_i = ry * 4 + kDy[d];
           const double u = (static_cast<double>(px_i) + 0.5) / (static_cast<double>(cols) * 2.0);
           const double v = (static_cast<double>(py_i) + 0.5) / (static_cast<double>(rows) * 4.0);
-          const GradRgba c = sample_gradient_layers(prepared, u * w_px, v * h_px, empty);
-          if (c.a > 0.5) bits |= 1 << d;
+          const double px = u * w_px;
+          const double py = v * h_px;
+          double acc = 0.0;
+          bool first_layer = true;
+          for (auto it = prepared.rbegin(); it != prepared.rend(); ++it) {
+            double lx = 0, ly = 0;
+            double a = 0.0;
+            if (layer_sample_coords(it->pl, px, py, lx, ly)) {
+              const GradRgba c = sample_prepared_gradient(it->pg, lx, ly);
+              if (it->mode == MaskMode::Luminance) {
+                a = (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255.0 * c.a;
+              } else {
+                a = c.a;
+              }
+            }
+            if (first_layer) {
+              acc = a;
+              first_layer = false;
+            } else {
+              switch (it->composite) {
+                case MaskComposite::Add: acc = a + acc * (1.0 - a); break;
+                case MaskComposite::Subtract: acc = acc * (1.0 - a); break;
+                case MaskComposite::Intersect: acc = acc * a; break;
+                case MaskComposite::Exclude: acc = a + acc - 2.0 * a * acc; break;
+              }
+            }
+          }
+          if (acc > 0.5) bits |= 1 << d;
         }
         if (bits == 0) line.push_back(' ');
         else term::append_utf8(line, static_cast<char32_t>(0x2800 + bits));
@@ -7410,6 +7957,10 @@ class Engine {
       } else if (tr.kind == GridTrack::Kind::MinContent || tr.kind == GridTrack::Kind::MaxContent) {
         col_content[ci] = true;
         col_w[ci] = 1;
+      } else if (tr.kind == GridTrack::Kind::FitContent) {
+        col_content[ci] = true;
+        col_w[ci] = 1;
+        col_max[ci] = std::max(1, static_cast<int>(std::lround(tr.value)));
       } else if (tr.kind == GridTrack::Kind::Auto) {
         col_auto[ci] = true;
       } else if (tr.kind == GridTrack::Kind::MinMax && tr.max_kind == GridTrack::Kind::Fraction) {
@@ -7457,6 +8008,10 @@ class Engine {
         const size_t ci = static_cast<size_t>(c);
         if (col_auto[ci] || col_content[ci]) col_w[ci] = std::max(col_w[ci], want);
       }
+    }
+    for (int c = 0; c < ncols; ++c) {
+      const size_t ci = static_cast<size_t>(c);
+      if (col_max[ci] >= 0 && col_w[ci] > col_max[ci]) col_w[ci] = col_max[ci];
     }
     int sum_non_auto = 0;
     for (int c = 0; c < ncols; ++c) sum_non_auto += col_w[static_cast<size_t>(c)];
@@ -7629,6 +8184,12 @@ class Engine {
       const GridPlace& pl = places[i];
       if (pl.row_span == 1 && pl.row < nrows && !row_fixed[static_cast<size_t>(pl.row)]) {
         row_h[static_cast<size_t>(pl.row)] = std::max(row_h[static_cast<size_t>(pl.row)], boxes[i].natural_h);
+      }
+    }
+    for (int r = 0; r < nrows; ++r) {
+      if (r < static_cast<int>(row_tracks.size()) && row_tracks[static_cast<size_t>(r)].kind == GridTrack::Kind::FitContent) {
+        const int cap = std::max(1, static_cast<int>(std::lround(row_tracks[static_cast<size_t>(r)].value)));
+        row_h[static_cast<size_t>(r)] = std::min(row_h[static_cast<size_t>(r)], cap);
       }
     }
     for (size_t i = 0; i < items.size(); ++i) {
@@ -9513,7 +10074,8 @@ class Engine {
     }
     space_before(st.margin_before);
     for (PageLine& ln : top_caps) out_->push_back(std::move(ln));
-    for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
+    const int sticky = sticky_top_shift(st);
+    for (int i = 0; i < g.vertical_shift + sticky; ++i) push_blank_line();
     append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
     for (PageLine& ln : bottom_caps) out_->push_back(std::move(ln));
     space_after(st.margin_after);
@@ -9554,6 +10116,23 @@ class Engine {
 
     std::vector<Row> rows;
     std::vector<const Node*> captions;
+    std::vector<int> col_spec;
+    auto add_col_spec = [&](const Node* col, const ComputedStyle& cst) {
+      if (cst.display == Display::None) return;
+      if (cst.display != Display::TableColumn && !(col->ns == Namespace::Html && col->name == "col")) return;
+      int span = table_int_attr(col, "span", 1, 1, 100);
+      int w = cst.width >= 0 ? cst.width : -1;
+      if (w < 0) return;
+      if (static_cast<int>(col_spec.size()) < 200) col_spec.resize(200, 0);
+      size_t start = col_spec.size();
+      for (size_t ci = 0; ci < col_spec.size(); ++ci) {
+        if (col_spec[ci] == 0) { start = ci; break; }
+      }
+      if (start >= col_spec.size()) return;
+      for (int k = 0; k < span && start + static_cast<size_t>(k) < col_spec.size(); ++k) {
+        col_spec[start + static_cast<size_t>(k)] = std::max(col_spec[start + static_cast<size_t>(k)], w);
+      }
+    };
     auto collect_row = [&](const Node* tr, const ComputedStyle& rst) {
       if (rst.display == Display::None) return;
       Row row;
@@ -9588,6 +10167,29 @@ class Engine {
         }
       } else if (kst.display == Display::TableCaption || k->name == "caption") {
         captions.push_back(k);
+      } else if (kst.display == Display::TableColumn || k->name == "col") {
+        add_col_spec(k, kst);
+      } else if (kst.display == Display::TableColumnGroup || k->name == "colgroup") {
+        if (kst.width >= 0) {
+          int span = table_int_attr(k, "span", 1, 1, 100);
+          if (static_cast<int>(col_spec.size()) < 200) col_spec.resize(200, 0);
+          size_t start = col_spec.size();
+          for (size_t ci = 0; ci < col_spec.size(); ++ci) {
+            if (col_spec[ci] == 0) { start = ci; break; }
+          }
+          if (start < col_spec.size()) {
+            for (int si = 0; si < span && start + static_cast<size_t>(si) < col_spec.size(); ++si) {
+              col_spec[start + static_cast<size_t>(si)] = kst.width;
+            }
+          }
+        }
+        for (const auto& cc : k->children) {
+          const Node* cn = cc.get();
+          if (cn == nullptr || cn->type != NodeType::Element || cn->ns != Namespace::Html) continue;
+          if (cn->name != "col") continue;
+          ComputedStyle cst = compute_style(*cn, kst);
+          add_col_spec(cn, cst);
+        }
       }
     }
 
@@ -9609,7 +10211,10 @@ class Engine {
         }
         if (c->type != NodeType::Element) continue;
         ComputedStyle cst = compute_style(*c, st);
-        if (cst.display == Display::None || cst.display == Display::TableCaption || c->name == "caption") continue;
+        if (cst.display == Display::None || cst.display == Display::TableCaption || c->name == "caption" ||
+            cst.display == Display::TableColumn || cst.display == Display::TableColumnGroup || c->name == "col" ||
+            c->name == "colgroup")
+          continue;
         const int ce = estimate_width_styled(c.get(), cst, depth + 1);
         est = std::max(est, ce);
       }
@@ -9751,6 +10356,11 @@ class Engine {
     for (int c = 0; c < ncols; ++c) {
       min_w[static_cast<size_t>(c)] = std::min(min_w[static_cast<size_t>(c)], 400);
       natural[static_cast<size_t>(c)] = std::clamp(natural[static_cast<size_t>(c)], min_w[static_cast<size_t>(c)], 400);
+      if (c < static_cast<int>(col_spec.size()) && col_spec[static_cast<size_t>(c)] > 0) {
+        const int spec = std::clamp(col_spec[static_cast<size_t>(c)], kMinTabCols, 400);
+        natural[static_cast<size_t>(c)] = std::max(natural[static_cast<size_t>(c)], spec);
+        min_w[static_cast<size_t>(c)] = std::max(min_w[static_cast<size_t>(c)], spec);
+      }
     }
 
     const bool definite_w = st.width >= 0;
@@ -10353,9 +10963,10 @@ class Engine {
     w = std::clamp(w, 1, cb_w);
     const int h = static_cast<int>(sink.size());
     if (fixed) {
-      int y = 0;
-      if (st.has_top) y = st.top;
-      else if (st.has_bottom) y = std::max(0, viewport_rows_ - st.bottom - h);
+      int y = scroll_y_;
+      if (st.has_top) y += st.top;
+      else if (st.has_bottom) y += std::max(0, viewport_rows_ - st.bottom - h);
+      y = std::max(0, y);
       int x = 0;
       if (st.has_left) x = st.left;
       else if (st.has_right) x = std::max(0, width_ - st.right - w);
@@ -10918,6 +11529,7 @@ class Engine {
   const std::map<std::string, std::string>* stylesheets_ = nullptr;
   const std::map<const Node*, std::string>* node_stylesheets_ = nullptr;
   int viewport_rows_ = 24;
+  int scroll_y_ = 0;
   MediaContext media_;
   MatchState match_state_;
   std::map<const Node*, int> node_to_control_;
@@ -10941,11 +11553,12 @@ class Engine {
 
 }  // namespace
 
-RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
+  RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
                              const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels,
                              const std::map<std::string, std::string>* stylesheets, int viewport_rows,
-                             const std::map<const Node*, std::string>* node_stylesheets) {
-  Engine e(doc, state, base_url, width, images, cell_pixels, stylesheets, viewport_rows, node_stylesheets);
+                             const std::map<const Node*, std::string>* node_stylesheets, int scroll_y) {
+  Engine e(doc, state, base_url, width, images, cell_pixels, stylesheets, viewport_rows, node_stylesheets,
+           scroll_y);
   return e.run();
 }
 
