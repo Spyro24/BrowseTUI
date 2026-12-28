@@ -95,7 +95,7 @@ int main() {
         "ok=ok && CSSRule.STYLE_RULE===1 && CSSRule.IMPORT_RULE===3 && CSSRule.MEDIA_RULE===4 && CSSRule.FONT_FACE_RULE===5 && CSSRule.PAGE_RULE===6 && CSSRule.KEYFRAMES_RULE===7 && CSSRule.KEYFRAME_RULE===8 && CSSRule.NAMESPACE_RULE===10 && CSSRule.COUNTER_STYLE_RULE===11 && CSSRule.SUPPORTS_RULE===12 && CSSRule.DOCUMENT_RULE===13;"
         "ok=ok && CSSRule.prototype.MEDIA_RULE===4 && r.STYLE_RULE===1 && r.type===CSSRule.STYLE_RULE;"
         "ok=ok && r.parentStyleSheet===sh && m.parentRule===null && m.cssRules[0].parentRule===m && m.cssRules[0].parentStyleSheet===sh;"
-        "ok=ok && im.href==='inc.css' && im.media.mediaText==='screen' && im.styleSheet===null;"
+        "ok=ok && im.href==='inc.css' && im.media.mediaText==='screen' && im.styleSheet instanceof CSSStyleSheet;"
         "ok=ok && ns.prefix==='svg' && ns.namespaceURI==='http://www.w3.org/2000/svg';"
         "ok=ok && m.media.mediaText==='screen' && m.media.length===1 && m.media.item(0)==='screen' && m.conditionText==='screen';"
         "ok=ok && c.containerName==='card' && c.containerQuery==='(min-width: 400px)' && sc.start==='.root' && sc.end==='.limit' && ly.name==='theme';"
@@ -1244,6 +1244,201 @@ int main() {
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-obsm") : nullptr;
     CHECK(v && *v == "2");
+  }
+  {
+    // Expanded CSS Typed OM values, transforms, colors, images and style-map types.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>#t { width: 12px; color: rgb(1, 2, 3); }</style></head><body>
+        <div id="t"></div><script>
+        var el = document.getElementById('t'), out = [];
+        try {
+          var s = new CSSMathSum(CSS.px(1), CSS.px(2));
+          out.push(String(s.values instanceof CSSNumericArray) + ':' + s.values.length + ':' + String(s.values[1]));
+          var sum2 = s.values.toSum(); out.push(String(sum2 instanceof CSSMathSum) + ':' + String(sum2));
+          var prod = s.values.toProduct(); out.push(String(prod instanceof CSSMathProduct) + ':' + String(prod));
+          out.push(CSS.px(2).type().length + ':' + CSS.deg(90).type().angle + ':' + String(s.type().length));
+          out.push(String(CSS.px(2).toSum() instanceof CSSMathSum) + ':' + String(CSS.number(2).toProduct() instanceof CSSMathProduct));
+          var tv = CSSStyleValue.parse('transform', 'translate(10px, 20px) rotate(45deg) scale(2)');
+          out.push(String(tv instanceof CSSTransformValue) + ':' + tv.length + ':' + String(tv[0] instanceof CSSTranslate) + ':' + String(tv[1] instanceof CSSRotate) + ':' + String(tv[2] instanceof CSSScale) + ':' + tv.is2D + ':' + String(tv));
+          var mx = tv.toMatrix(); out.push(String(mx instanceof DOMMatrixReadOnly) + ':' + Math.round(mx.e) + ':' + Math.round(mx.a) + ':' + Math.round(mx.b));
+          var pa = CSSStyleValue.parseAll('transform', 'translateX(5px) rotate(90deg)'); out.push(pa.length + ':' + String(pa[0] instanceof CSSTranslate) + ':' + String(pa[1]));
+          var col = CSSStyleValue.parse('color', 'rgb(1, 2, 3)'); out.push(String(col instanceof CSSColorValue) + ':' + String(col));
+          var img = CSSStyleValue.parse('background-image', 'url("x.png")'); out.push(String(img instanceof CSSURLImageValue) + ':' + img.url + ':' + String(img));
+          var pos = new CSSPositionValue(CSS.px(1), CSS.px(2)); out.push(String(pos) + ':' + pos.x.value + ':' + pos.y.unit);
+          el.attributeStyleMap.set('transform', tv);
+          var got = el.attributeStyleMap.get('transform'); out.push(el.style.transform + ':' + String(got instanceof CSSTransformValue) + ':' + String(got));
+          var cm = el.computedStyleMap(); var cc = cm.get('color');
+          out.push(String(cc instanceof CSSColorValue) + ':' + (cm.keys().length > 0) + ':' + String(cm.get('width') instanceof CSSUnitValue));
+          out.push(String(new CSSMathClamp(CSS.px(1), CSS.px(2), CSS.px(3)).equals(CSSNumericValue.parse('clamp(1px, 2px, 3px)'))));
+          el.setAttribute('data-typed3', out.join('|'));
+        } catch (err) { el.setAttribute('data-typed3', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "t");
+    const std::string* v = el ? el->attr("data-typed3") : nullptr;
+    CHECK(v && *v == "true:2:2px|true:calc(1px + 2px)|true:calc(1px * 2px)|1:1:1|true:true|true:3:true:true:true:true:translate(10px, 20px) rotate(45deg) scale(2, 2)|true:10:1:1|2:true:rotate(90deg)|true:rgb(1, 2, 3)|true:x.png:url(\"x.png\")|1px 2px:1:px|translate(10px, 20px) rotate(45deg) scale(2, 2):true:translate(10px, 20px) rotate(45deg) scale(2, 2)|true:true:true|true");
+  }
+  {
+    // Motion path runtime and scroll/view timelines with mocked host metrics.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+        #s { animation: fade 1000ms linear 1 both; }
+        </style></head><body>
+        <div id="m" style="offset-path: path('M 0 0 L 100 0'); offset-distance: 50%; offset-rotate: 0deg; offset-anchor: 0 0"></div>
+        <div id="m2" style="offset-path: circle(10px at 0 0); offset-distance: 25%; offset-rotate: auto; offset-anchor: auto"></div>
+        <div id="s" style="animation-timeline: scroll()"></div><div id="o"></div><script>
+        var out = [], mock = { y: 25, h: 2000 }, scrollEvents = 0;
+        var orig = __btui_host;
+        __btui_host = function (op) {
+          if (op === 'scroll_metrics') return [0, mock.y, 800, 600, mock.h];
+          if (op === 'layout_metrics') return [8, 16, 80, 32, 0, 4, 100, 200];
+          return orig.apply(null, arguments);
+        };
+        try {
+          window.addEventListener('scroll', function () { scrollEvents++; });
+          out.push('scroll:' + window.scrollY + ':' + window.scrollX + ':' + window.innerWidth + ':' + window.innerHeight);
+          var m = document.getElementById('m'), m2 = document.getElementById('m2'), s = document.getElementById('s');
+          var tl = new ScrollTimeline({ axis: 'block' });
+          var vt = new ViewTimeline({ subject: m });
+          var round = function (n) { return Math.round(n * 1000) / 1000; };
+          out.push(String(tl instanceof ScrollTimeline) + ':' + tl.currentTime + ':' + round(tl.progress));
+          out.push(String(vt instanceof ViewTimeline) + ':' + round(vt.progress));
+          setTimeout(function () {
+            out.push(String(m.style.transform));
+            out.push(String(m2.style.transform));
+            var anims = s.getAnimations();
+            out.push(String(anims.length) + ':' + String(anims[0].timeline instanceof ScrollTimeline) + ':' + (parseFloat(s.style.opacity) > 0.01 && parseFloat(s.style.opacity) < 0.03));
+            mock.y = 1400;
+          }, 90);
+          setTimeout(function () {
+            out.push(String(parseFloat(s.style.opacity) === 1));
+            out.push(String(scrollEvents > 0));
+            document.getElementById('o').setAttribute('data-motion', out.join('|'));
+          }, 230);
+        } catch (err) { document.getElementById('o').setAttribute('data-motion', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    pump(*sp, 300);
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-motion") : nullptr;
+    CHECK(v && v->find("scroll:25:0:800:600|true:25:0.018|true:0.924|") == 0);
+    CHECK(v && v->find("translate(50px, 0px)|") != std::string::npos);
+    CHECK(v && v->find("translate(-40px, -6px) rotate(177.5deg)|") != std::string::npos);
+    CHECK(v && v->find("|1:true:true|true|true") != std::string::npos);
+  }
+  {
+    // Observer geometry, Range geometry and CSS.highlights painting with mocked layout metrics.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>::highlight(mark) { background-color: rgb(255, 255, 0); }</style></head><body>
+        <div id="g"></div><p id="h">hello</p><div id="o"></div><script>
+        var out = [], orig = __btui_host;
+        __btui_host = function (op) {
+          if (op === 'layout_metrics') return [8, 16, 80, 32, 0, 0, 100, 200];
+          if (op === 'scroll_metrics') return [0, 0, 800, 600, 1000];
+          return orig.apply(null, arguments);
+        };
+        try {
+          var g = document.getElementById('g'), h = document.getElementById('h');
+          var r = g.getBoundingClientRect();
+          out.push('r:' + r.x + ':' + r.y + ':' + r.width + ':' + g.offsetWidth + ':' + g.offsetHeight + ':' + g.clientWidth + ':' + g.scrollHeight);
+          var roSeen = false, ioSeen = false;
+          var ro = new ResizeObserver(function (entries) {
+            if (roSeen) return; roSeen = true;
+            out.push('ro:' + entries[0].contentRect.width + ':' + entries[0].contentRect.height + ':' + entries[0].borderBoxSize[0].inlineSize);
+          });
+          ro.observe(g);
+          var io = new IntersectionObserver(function (entries) {
+            if (ioSeen) return; ioSeen = true;
+            out.push('io:' + entries[0].isIntersecting + ':' + entries[0].rootBounds.width + ':' + entries[0].rootBounds.height);
+          });
+          io.observe(g);
+          var range = document.createRange(); range.selectNodeContents(h);
+          out.push('range:' + range.getBoundingClientRect().width);
+          var hl = new Highlight(range);
+          CSS.highlights.set('mark', hl);
+          var span = null, kids = h.childNodes;
+          for (var i = 0; i < kids.length; i++) if (kids[i].getAttribute && kids[i].getAttribute('data-btui-highlight') === 'mark') span = kids[i];
+          out.push('hl:' + String(span !== null) + ':' + (span ? span.getAttribute('style') : '') + ':' + h.textContent);
+          CSS.highlights.clear();
+          out.push('clear:' + h.querySelectorAll('[data-btui-highlight]').length + ':' + h.textContent);
+          setTimeout(function () { document.getElementById('o').setAttribute('data-geom', out.join('|')); }, 50);
+        } catch (err) { document.getElementById('o').setAttribute('data-geom', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    pump(*sp, 100);
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-geom") : nullptr;
+    CHECK(v && v->find("r:8:16:80:80:32:80:200|") == 0);
+    CHECK(v && v->find("ro:80:32:80|") != std::string::npos && v->find("io:true:800:600") != std::string::npos);
+    CHECK(v && v->find("range:80|") != std::string::npos);
+    CHECK(v && v->find("hl:true:background-color: rgb(255, 255, 0);:hello|") != std::string::npos);
+    CHECK(v && v->find("clear:0:hello") != std::string::npos);
+  }
+  {
+    // View Transitions snapshot overlay, pseudo nodes, styles, animations and cleanup.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        .card { view-transition-name: hero; }
+        ::view-transition { background-color: rgb(1, 2, 3); }
+        ::view-transition-group(hero) { background-color: rgb(4, 5, 6); }
+        ::view-transition-old(root) { opacity: 0.25; }
+        ::view-transition-new(root) { opacity: 0.75; }
+        </style></head><body><div id="card" class="card" style="view-transition-name: hero">old</div><div id="o"></div><script>
+        var out = [], card = document.getElementById('card');
+        try {
+          var vt = document.startViewTransition(function () { card.textContent = 'new'; out.push('cb'); });
+          out.push(String(vt instanceof ViewTransition) + ':' + String(vt.ready instanceof Promise) + ':' + String(vt.updateCallbackDone instanceof Promise));
+          vt.finished.then(function () { out.push('finished'); });
+          setTimeout(function () {
+            var root = document.querySelector('[data-btui-vt-pseudo="view-transition"]');
+            var groups = document.querySelectorAll('[data-btui-vt-pseudo="group"]');
+            var pairs = document.querySelectorAll('[data-btui-vt-pseudo="image-pair"]');
+            var olds = document.querySelectorAll('[data-btui-vt-pseudo="old"]');
+            var news = document.querySelectorAll('[data-btui-vt-pseudo="new"]');
+            var hero = null;
+            for (var i = 0; i < groups.length; i++) if (groups[i].getAttribute('data-btui-vt-name') === 'hero') hero = groups[i];
+            out.push('snap:' + String(root !== null) + ':' + groups.length + ':' + pairs.length + ':' + olds.length + ':' + news.length);
+            out.push('text:' + (olds[0] ? olds[0].textContent.indexOf('old') >= 0 : false) + ':' + (news[0] ? news[0].textContent.indexOf('new') >= 0 : false));
+            out.push('style:' + (root ? String(root.getAttribute('style')).indexOf('position:fixed') >= 0 : false) + ':' + (hero ? String(hero.getAttribute('style')).indexOf('rgb(4, 5, 6)') >= 0 : false));
+            out.push('anims:' + document.getAnimations().length);
+          }, 40);
+          setTimeout(function () {
+            out.push('after:' + String(document.querySelector('[data-btui-vt-root]') === null));
+            document.getElementById('o').setAttribute('data-vt', out.join('|'));
+          }, 260);
+        } catch (err) { document.getElementById('o').setAttribute('data-vt', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    pump(*sp, 330);
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-vt") : nullptr;
+    CHECK(v && v->find("true:true:true|") == 0 && v->find("snap:true:2:2:2:2|") != std::string::npos &&
+          v->find("text:true:true|") != std::string::npos && v->find("style:true:true|") != std::string::npos &&
+          v->find("anims:2|") != std::string::npos && v->find("finished|") != std::string::npos && v->find("after:true") != std::string::npos);
+  }
+  {
+    // Dynamic @import CSSOM sheet and link load/error events.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head>
+        <link id="lk" rel="stylesheet" href="/site.css">
+        <style id="st"></style></head><body><div id="o"></div><script>
+        var out = [];
+        try {
+          var lk = document.getElementById('lk'), got = [];
+          lk.addEventListener('load', function () { got.push('load'); });
+          lk.addEventListener('error', function () { got.push('error'); });
+          lk.onload = function () { got.push('onload'); };
+          lk.onerror = function () { got.push('onerror'); };
+          window.__btui_link_loaded(lk.href, true);
+          window.__btui_link_loaded(lk.href, false);
+          out.push(got.join(','));
+          var sh = document.getElementById('st').sheet;
+          sh.insertRule('@import url("http://127.0.0.1:1/fail.css");', 0);
+          var rule = sh.cssRules[0];
+          var imp = rule.styleSheet;
+          out.push(String(rule instanceof CSSImportRule) + ':' + String(imp instanceof CSSStyleSheet) + ':' + imp.cssRules.length);
+          imp.replaceSync('#a { color: red; }'); imp.insertRule('#b { color: blue; }', 1);
+          out.push(imp.cssRules.length + ':' + imp.cssRules[0].selectorText + ':' + imp.cssRules[1].selectorText);
+          sh.deleteRule(0);
+          out.push(sh.cssRules.length);
+          document.getElementById('o').setAttribute('data-import', out.join('|'));
+        } catch (err) { document.getElementById('o').setAttribute('data-import', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-import") : nullptr;
+    CHECK(v && *v == "load,onload,error,onerror|true:true:0|2:#a:#b|0");
   }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

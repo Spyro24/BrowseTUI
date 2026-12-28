@@ -32,6 +32,40 @@ const char* bootstrap_js() {
     e.name = name;
     return e;
   }
+  function tryHost() {
+    try { return __btui_host.apply(null, arguments); } catch (e) { return null; }
+  }
+  function rectFromMetrics(m) {
+    var x = m && m[0] !== undefined ? Number(m[0]) || 0 : 0;
+    var y = m && m[1] !== undefined ? Number(m[1]) || 0 : 0;
+    var w = m && m[2] !== undefined ? Number(m[2]) || 0 : 0;
+    var h = m && m[3] !== undefined ? Number(m[3]) || 0 : 0;
+    return { x: x, y: y, top: y, left: x, right: x + w, bottom: y + h, width: w, height: h };
+  }
+  function layoutMetrics(id) {
+    var m = tryHost('layout_metrics', id);
+    if (m && typeof m.length === 'number' && m.length >= 4) return m;
+    return [0, 0, 0, 0, 0, 0, 0, 0];
+  }
+  var scrollState = { x: 0, y: 0, vw: 0, vh: 0, contentH: 0, known: false, ready: false };
+  function readScrollMetrics() {
+    var m = tryHost('scroll_metrics');
+    if (m && typeof m.length === 'number' && m.length >= 2) {
+      var x = Number(m[0]) || 0, y = Number(m[1]) || 0;
+      var vw = m.length > 2 ? Number(m[2]) || 0 : 0;
+      var vh = m.length > 3 ? Number(m[3]) || 0 : 0;
+      var ch = m.length > 4 ? Number(m[4]) || 0 : 0;
+      var changed = scrollState.ready && (x !== scrollState.x || y !== scrollState.y);
+      scrollState.x = x; scrollState.y = y; scrollState.vw = vw; scrollState.vh = vh; scrollState.contentH = ch;
+      scrollState.known = true;
+      if (!scrollState.ready) { scrollState.ready = true; }
+      else if (changed) {
+        var ev = new Event('scroll'); ev.isTrusted = true;
+        try { dispatchToId(0, ev); } catch (e) {}
+      }
+    }
+    return scrollState;
+  }
 
   // ------------------------------------------------------------ event system
   var listeners = new Map();      // target id -> Map(type -> [record])
@@ -806,6 +840,7 @@ const char* bootstrap_js() {
     return v;
   }
   var sheetMirrors = new Map();  // adopted CSSStyleSheet -> internal <style> element
+  var importSheetMirrors = new Map();  // imported CSSStyleSheet -> internal <style> element
   function sheetText(sheet) {
     if (sheet.__owner) {
       var tag = sheet.__owner.localName;
@@ -834,13 +869,86 @@ const char* bootstrap_js() {
       if (tag === 'link') {
         sheet.__linkText = text;
         H('link_css_set', sheet.__owner.__id, text);
-        return;
+      } else {
+        sheet.__owner.textContent = text;
       }
-      sheet.__owner.textContent = text;
-      return;
+    } else {
+      sheet.__text = text;
+      syncSheetMirror(sheet);
+      syncImportMirror(sheet);
     }
-    sheet.__text = text;
-    syncSheetMirror(sheet);
+    pruneImportMirrors(sheet);
+  }
+  function syncImportMirror(sheet) {
+    var m = importSheetMirrors.get(sheet);
+    if (!m) return;
+    var text = String(sheet.__text || '');
+    if (String(m.textContent || '') !== text) m.textContent = text;
+  }
+  function pruneImportMirrors(owner) {
+    var remove = [];
+    importSheetMirrors.forEach(function (m, sh) {
+      if (sh.__ownerSheet !== owner) return;
+      var src = sheetText(owner), href = String(sh.__importHref || '');
+      if (href && src.indexOf(href) < 0) remove.push(sh);
+    });
+    for (var i = 0; i < remove.length; i++) {
+      var m = importSheetMirrors.get(remove[i]);
+      if (m && m.parentNode) m.parentNode.removeChild(m);
+      importSheetMirrors.delete(remove[i]);
+      if (remove[i].__ownerSheet && remove[i].__ownerSheet.__importCache) {
+        remove[i].__ownerSheet.__importCache.delete(String(remove[i].__importHref || ''));
+      }
+    }
+  }
+  function resolveCssImportUrl(rule) {
+    var href = String(rule.href || '');
+    if (!href) return '';
+    var owner = rule.parentStyleSheet;
+    var base = owner && owner.__baseURL ? String(owner.__baseURL) : '';
+    if (base && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) && !/^\//.test(href)) {
+      if (base.charAt(base.length - 1) !== '/') base = base.slice(0, base.lastIndexOf('/') + 1);
+      href = base + href;
+    }
+    try { var r = H('resolve_url', href); if (r) return String(r); } catch (e) {}
+    return href;
+  }
+  function ensureImportSheet(rule) {
+    if (rule.__styleSheetOverride !== undefined) return rule.__styleSheetOverride;
+    if (rule.__styleSheetObj !== undefined) return rule.__styleSheetObj;
+    var owner = rule.parentStyleSheet;
+    var cacheKey = String(rule.href || '');
+    if (owner) {
+      if (!owner.__importCache) owner.__importCache = new Map();
+      if (owner.__importCache.has(cacheKey)) {
+        rule.__styleSheetObj = owner.__importCache.get(cacheKey);
+        return rule.__styleSheetObj;
+      }
+    }
+    var abs = resolveCssImportUrl(rule);
+    if (!abs) { rule.__styleSheetObj = null; return null; }
+    var imported = new CSSStyleSheet({ baseURL: abs });
+    imported.__importHref = cacheKey;
+    imported.__ownerSheet = owner || null;
+    rule.__styleSheetObj = imported;
+    if (owner) owner.__importCache.set(cacheKey, imported);
+    var text = '';
+    var res = tryHost('fetch_sync', abs, 'GET', [], null, 'same-origin', 'same-origin', 'follow');
+    if (res && !res.error && Number(res.status) >= 200 && Number(res.status) < 300) {
+      text = res.body === null || res.body === undefined ? '' : String(res.body);
+    } else {
+      imported.__loadFailed = true;
+    }
+    writeSheet(imported, text);
+    if (!importSheetMirrors.has(imported)) {
+      var m = document.createElement('style');
+      m.setAttribute('data-btui-internal', '');
+      m.setAttribute('data-btui-import', abs);
+      try { (document.head || document.documentElement).appendChild(m); } catch (e) {}
+      importSheetMirrors.set(imported, m);
+    }
+    syncImportMirror(imported);
+    return imported;
   }
   function ruleText(rule) {
     if (rule.type === 1) return rule.selectorText + ' {' + rule.style.cssText + '}';
@@ -960,7 +1068,12 @@ const char* bootstrap_js() {
           var im = /^(?:url\(\s*(?:(["'])(.*?)\1|([^)]*?))\s*\)|(["'])(.*?)\4)\s*(.*)$/.exec(rest);
           r.href = im ? (im[2] !== undefined ? im[2] : (im[3] !== undefined ? im[3].trim() : (im[5] || ''))) : rest.split(/\s/)[0];
           r.media = makeMediaList(im ? (im[6] || '') : rest.slice(r.href.length));
-          r.styleSheet = null;
+          try { delete r.styleSheet; } catch (e) {}
+          Object.defineProperty(r, 'styleSheet', {
+            configurable: true, enumerable: true,
+            get: function () { return ensureImportSheet(this); },
+            set: function (v) { this.__styleSheetOverride = v; this.__styleSheetObj = v; }
+          });
         } else if (key === 'namespace') {
           var ns = /^(?:([a-zA-Z_][\w-]*)\s+)?(?:url\(\s*(?:(["'])(.*?)\2|([^)]*?))\s*\)|(["'])(.*?)\5)$/.exec(rest);
           r.prefix = (ns && ns[1]) || '';
@@ -1501,8 +1614,32 @@ const char* bootstrap_js() {
     if (ok) H('default_click', this.__id);
   });
   defMethod(HTMLElementProto, 'getBoundingClientRect', function () {
-    return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    return rectFromMetrics(layoutMetrics(this.__id));
   });
+  defMethod(HTMLElementProto, 'getClientRects', function () {
+    var r = this.getBoundingClientRect();
+    return (r.width || r.height) ? [r] : [];
+  });
+  ['offsetWidth','offsetHeight','clientWidth','clientHeight'].forEach(function (name) {
+    defGet(HTMLElementProto, name, function () {
+      var m = layoutMetrics(this.__id);
+      return Math.max(0, Math.round(Number(m[name === 'offsetWidth' || name === 'clientWidth' ? 2 : 3]) || 0));
+    });
+  });
+  ['offsetLeft','offsetTop'].forEach(function (name) {
+    defGet(HTMLElementProto, name, function () {
+      var m = layoutMetrics(this.__id);
+      return Math.round(Number(m[name === 'offsetLeft' ? 0 : 1]) || 0);
+    });
+  });
+  defGet(HTMLElementProto, 'clientLeft', function () { return 0; });
+  defGet(HTMLElementProto, 'clientTop', function () { return 0; });
+  defGetSet(HTMLElementProto, 'scrollTop', function () { return Number(layoutMetrics(this.__id)[5]) || 0; },
+    function (v) { var n = Number(v) || 0; try { H('set_scroll_offset', this.__id, 0, n); } catch (e) {} });
+  defGetSet(HTMLElementProto, 'scrollLeft', function () { return Number(layoutMetrics(this.__id)[4]) || 0; },
+    function (v) { var n = Number(v) || 0; try { H('set_scroll_offset', this.__id, n, 0); } catch (e) {} });
+  defGet(HTMLElementProto, 'scrollWidth', function () { return Math.max(0, Number(layoutMetrics(this.__id)[6]) || 0); });
+  defGet(HTMLElementProto, 'scrollHeight', function () { return Math.max(0, Number(layoutMetrics(this.__id)[7]) || 0); });
   defGet(HTMLElementProto, 'sheet', function () {
     var tag = H('local_name', this.__id);
     if (tag === 'style') {
@@ -1711,6 +1848,20 @@ const char* bootstrap_js() {
     return new CSSUnitValue(this.__value / other.__value, this.__unit);
   });
   defMethod(CSSNumericValue.prototype, 'to', function (unit) { return CSSUnitValue.prototype.to.call(this, unit); });
+  defMethod(CSSNumericValue.prototype, 'type', function () {
+    if (this instanceof CSSUnitValue) {
+      var cat = typedUnitCategory(this.__unit);
+      if (!cat || cat === 'number') return {};
+      var t = {}; t[cat === 'other' ? 'percent' : cat] = 1; return t;
+    }
+    return {};
+  });
+  defMethod(CSSNumericValue.prototype, 'toSum', function () { return new CSSMathSum(this); });
+  defMethod(CSSNumericValue.prototype, 'toProduct', function () { return new CSSMathProduct(this); });
+  defMethod(CSSNumericValue.prototype, 'equals', function (other) {
+    if (!(other instanceof CSSNumericValue)) return false;
+    return String(this) === String(other);
+  });
   function parseTypedUnitValue(text) {
     var m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-zA-Z%]*)$/i.exec(String(text).trim());
     if (!m) return null;
@@ -1726,17 +1877,74 @@ const char* bootstrap_js() {
     if (v instanceof CSSNumericValue) return v;
     throw new TypeError('CSSMathValue arguments must be numbers or CSSNumericValue objects');
   }
+  function CSSNumericArray(values) {
+    if (!(this instanceof CSSNumericArray)) throw new TypeError("Failed to construct 'CSSNumericArray'");
+    this.__values = [];
+    if (values) {
+      for (var i = 0; i < values.length; i++) {
+        if (!(values[i] instanceof CSSNumericValue)) throw new TypeError('CSSNumericArray members must be CSSNumericValue objects');
+        this.__values.push(values[i]);
+      }
+    }
+    for (var j = 0; j < this.__values.length; j++) {
+      Object.defineProperty(this, String(j), { value: this.__values[j], enumerable: true, configurable: true });
+    }
+  }
+  defGet(CSSNumericArray.prototype, 'length', function () { return this.__values.length; });
+  defMethod(CSSNumericArray.prototype, 'toSum', function () { return new CSSMathSum(this); });
+  defMethod(CSSNumericArray.prototype, 'toProduct', function () { return new CSSMathProduct(this); });
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) CSSNumericArray.prototype[Symbol.iterator] = function () { return this.__values[Symbol.iterator](); };
   function typedMathArgs(args) {
     var list = [];
-    if (args.length === 1 && Array.isArray(args[0])) args = args[0];
+    if (args.length === 1 && (Array.isArray(args[0]) || args[0] instanceof CSSNumericArray)) args = args[0].__values || args[0];
     for (var i = 0; i < args.length; i++) list.push(typedMathOperand(args[i]));
     return list;
   }
   function typedMathValueList(values) {
-    var out = values.slice();
-    Object.defineProperty(out, 'length', { value: values.length, configurable: true });
-    return out;
+    return new CSSNumericArray(values);
   }
+  function typedMathTypeOf(node) {
+    if (node && typeof node.type === 'function') return node.type();
+    return {};
+  }
+  function typedMathCombineType(values, multiply) {
+    var out = {};
+    for (var i = 0; i < values.length; i++) {
+      var t = typedMathTypeOf(values[i]);
+      var ks = Object.keys(t);
+      for (var j = 0; j < ks.length; j++) {
+        if (multiply) out[ks[j]] = (out[ks[j]] || 0) + t[ks[j]];
+        else {
+          if (out[ks[j]] === undefined) out[ks[j]] = t[ks[j]];
+          else if (out[ks[j]] !== t[ks[j]]) return {};
+        }
+      }
+    }
+    var ok = {};
+    for (var k in out) if (out[k] !== 0) ok[k] = out[k];
+    return ok;
+  }
+  defMethod(CSSMathValue.prototype, 'type', function () {
+    var op = this.operator;
+    if (op === 'sum' || op === 'min' || op === 'max' || op === 'clamp') return typedMathCombineType(this.__values, false);
+    if (op === 'product') return typedMathCombineType(this.__values, true);
+    if (op === 'negate') return typedMathTypeOf(this.__values[0]);
+    if (op === 'invert') {
+      var t = typedMathTypeOf(this.__values[0]), out = {}, ks = Object.keys(t);
+      for (var i = 0; i < ks.length; i++) out[ks[i]] = -t[ks[i]];
+      return out;
+    }
+    return {};
+  });
+  defMethod(CSSMathValue.prototype, 'equals', function (other) {
+    if (!(other instanceof CSSMathValue)) return false;
+    if (this.constructor !== other.constructor && this.operator !== other.operator) return false;
+    if (this.operator !== other.operator || this.__values.length !== other.__values.length) return false;
+    for (var i = 0; i < this.__values.length; i++) {
+      if (!this.__values[i].equals(other.__values[i])) return false;
+    }
+    return true;
+  });
   function CSSMathSum() {
     if (!(this instanceof CSSMathSum)) throw new TypeError("Failed to construct 'CSSMathSum'");
     var vals = typedMathArgs(Array.prototype.slice.call(arguments));
@@ -2003,18 +2211,43 @@ const char* bootstrap_js() {
   CSSStyleValue.parse = function (property, cssText) {
     var s = String(cssText).trim();
     if (!s) return null;
-    if (property !== undefined && String(property).trim() === '') throw new TypeError('CSSStyleValue.parse requires a property name');
+    var prop = property === undefined ? '' : String(property).trim().toLowerCase();
+    if (property !== undefined && prop === '') throw new TypeError('CSSStyleValue.parse requires a property name');
     var num = parseTypedUnitValue(s);
     if (num) return num;
     var math = parseTypedMathValue(s);
     if (math) return math;
     var varr = parseTypedVariableValue(s);
     if (varr) return varr;
+    if (prop === 'transform' || prop === '-webkit-transform' || /^(?:translate|rotate|scale|skew|matrix|perspective|translate3d|scale3d|rotate3d|matrix3d)\s*\(/i.test(s)) {
+      var tv = parseTypedTransformValue(s);
+      if (tv) return tv;
+    }
+    var imgv = parseTypedUrlValue(s);
+    if (imgv) return imgv;
+    var colv = parseTypedColorValue(s, prop);
+    if (colv) return colv;
+    if (prop === 'position' || prop === 'object-position' || prop === 'background-position' || /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[a-zA-Z%]+)?\s+[+-]?(?:\d+\.?\d*|\.\d+)(?:[a-zA-Z%]+)?$/.test(s)) {
+      var posv = parseTypedPositionValue(s);
+      if (posv) return posv;
+    }
     if (/^-?[a-zA-Z_][\w-]*$/.test(s)) return new CSSKeywordValue(s);
     var unparsed = new CSSUnparsedValue([s]);
     return unparsed;
   };
   CSSStyleValue.parseAll = function (property, cssText) {
+    var prop = property === undefined ? '' : String(property).trim().toLowerCase();
+    if (prop === 'transform' || prop === '-webkit-transform' || prop === 'transform-origin') {
+      var fns = splitTypedTransformFunctions(String(cssText));
+      if (fns.length) {
+        var fout = [];
+        for (var fi = 0; fi < fns.length; fi++) {
+          var one = parseTypedTransformValue(fns[fi]);
+          if (one) fout.push(one instanceof CSSTransformValue && one.length === 1 ? one[0] : one);
+        }
+        if (fout.length) return fout;
+      }
+    }
     var parts = splitTypedCssList(cssText), out = [];
     for (var i = 0; i < parts.length; i++) {
       var v = CSSStyleValue.parse(property, parts[i]);
@@ -2033,7 +2266,362 @@ const char* bootstrap_js() {
   defGetSet(CSSKeywordValue.prototype, 'value', function () { return this.__text; },
     function (v) { var s = String(v); if (!s) throw new TypeError('CSSKeywordValue value must not be empty'); this.__text = s; });
   defMethod(CSSKeywordValue.prototype, 'toString', function () { return this.__text; });
-  function makeTypedStyleValue(text) {
+  function CSSColorValue(text) {
+    if (!(this instanceof CSSColorValue)) throw new TypeError("Failed to construct 'CSSColorValue'");
+    this.__text = String(text);
+  }
+  CSSColorValue.prototype = Object.create(CSSStyleValue.prototype);
+  CSSColorValue.prototype.constructor = CSSColorValue;
+  defMethod(CSSColorValue.prototype, 'toString', function () { return this.__text; });
+  function CSSImageValue(text) {
+    if (!(this instanceof CSSImageValue)) throw new TypeError("Failed to construct 'CSSImageValue'");
+    this.__text = String(text);
+  }
+  CSSImageValue.prototype = Object.create(CSSStyleValue.prototype);
+  CSSImageValue.prototype.constructor = CSSImageValue;
+  defGet(CSSImageValue.prototype, 'intrinsicWidth', function () { return null; });
+  defGet(CSSImageValue.prototype, 'intrinsicHeight', function () { return null; });
+  defGet(CSSImageValue.prototype, 'intrinsicRatio', function () { return null; });
+  defMethod(CSSImageValue.prototype, 'toString', function () { return this.__text; });
+  function CSSURLImageValue(url) {
+    if (!(this instanceof CSSURLImageValue)) throw new TypeError("Failed to construct 'CSSURLImageValue'");
+    CSSImageValue.call(this, 'url("' + String(url) + '")');
+    this.__url = String(url);
+  }
+  CSSURLImageValue.prototype = Object.create(CSSImageValue.prototype);
+  CSSURLImageValue.prototype.constructor = CSSURLImageValue;
+  defGet(CSSURLImageValue.prototype, 'url', function () { return this.__url; });
+  defGet(CSSURLImageValue.prototype, 'state', function () { return 'loaded'; });
+  function CSSPositionValue(x, y) {
+    if (!(this instanceof CSSPositionValue)) throw new TypeError("Failed to construct 'CSSPositionValue'");
+    if (!(x instanceof CSSUnitValue) || !(y instanceof CSSUnitValue)) throw new TypeError('CSSPositionValue requires CSSUnitValue coordinates');
+    this.__x = x; this.__y = y;
+  }
+  CSSPositionValue.prototype = Object.create(CSSStyleValue.prototype);
+  CSSPositionValue.prototype.constructor = CSSPositionValue;
+  defGet(CSSPositionValue.prototype, 'x', function () { return this.__x; });
+  defGet(CSSPositionValue.prototype, 'y', function () { return this.__y; });
+  defMethod(CSSPositionValue.prototype, 'toString', function () { return String(this.__x) + ' ' + String(this.__y); });
+  function typedNumberish(v) {
+    if (v instanceof CSSUnitValue) return v;
+    if (typeof v === 'number') return new CSSUnitValue(v, 'number');
+    if (v instanceof CSSNumericValue) return v;
+    throw new TypeError('Expected number or CSSUnitValue');
+  }
+  function typedLengthish(v, fallbackUnit) {
+    if (v instanceof CSSUnitValue) return v;
+    if (typeof v === 'number') return new CSSUnitValue(v, fallbackUnit || 'px');
+    throw new TypeError('Expected CSSUnitValue');
+  }
+  function typedAngleish(v) {
+    if (v instanceof CSSUnitValue) return v;
+    if (typeof v === 'number') return new CSSUnitValue(v, 'deg');
+    throw new TypeError('Expected angle CSSUnitValue');
+  }
+  function CSSTranslate(x, y, z) {
+    if (!(this instanceof CSSTranslate)) throw new TypeError("Failed to construct 'CSSTranslate'");
+    if (arguments.length < 1) throw new TypeError('CSSTranslate requires x');
+    this.__x = typedLengthish(x, 'px');
+    this.__y = y === undefined ? new CSSUnitValue(0, 'px') : typedLengthish(y, 'px');
+    this.__z = z === undefined ? null : typedLengthish(z, 'px');
+  }
+  CSSTranslate.prototype = Object.create(CSSStyleValue.prototype);
+  CSSTranslate.prototype.constructor = CSSTranslate;
+  defGet(CSSTranslate.prototype, 'x', function () { return this.__x; });
+  defGet(CSSTranslate.prototype, 'y', function () { return this.__y; });
+  defGet(CSSTranslate.prototype, 'z', function () { return this.__z; });
+  defGet(CSSTranslate.prototype, 'is2D', function () { return this.__z === null; });
+  defMethod(CSSTranslate.prototype, 'toString', function () {
+    return this.__z !== null ? 'translate3d(' + String(this.__x) + ', ' + String(this.__y) + ', ' + String(this.__z) + ')' : 'translate(' + String(this.__x) + ', ' + String(this.__y) + ')';
+  });
+  function CSSRotate(angle, x, y, z) {
+    if (!(this instanceof CSSRotate)) throw new TypeError("Failed to construct 'CSSRotate'");
+    if (arguments.length < 1) throw new TypeError('CSSRotate requires an angle');
+    this.__angle = typedAngleish(angle);
+    this.__x = x === undefined ? new CSSUnitValue(0, 'number') : typedNumberish(x);
+    this.__y = y === undefined ? new CSSUnitValue(0, 'number') : typedNumberish(y);
+    this.__z = z === undefined ? new CSSUnitValue(1, 'number') : typedNumberish(z);
+    this.__axis = !!(x !== undefined || y !== undefined || z !== undefined);
+  }
+  CSSRotate.prototype = Object.create(CSSStyleValue.prototype);
+  CSSRotate.prototype.constructor = CSSRotate;
+  defGet(CSSRotate.prototype, 'angle', function () { return this.__angle; });
+  defGet(CSSRotate.prototype, 'x', function () { return this.__x; });
+  defGet(CSSRotate.prototype, 'y', function () { return this.__y; });
+  defGet(CSSRotate.prototype, 'z', function () { return this.__z; });
+  defGet(CSSRotate.prototype, 'is2D', function () { return Number(this.__x.value) === 0 && Number(this.__y.value) === 0; });
+  defMethod(CSSRotate.prototype, 'toString', function () {
+    if (!this.__axis) return 'rotate(' + String(this.__angle) + ')';
+    if (Number(this.__x.value) === 0 && Number(this.__y.value) === 0 && Number(this.__z.value) === 1) return 'rotate(' + String(this.__angle) + ')';
+    return 'rotate3d(' + String(this.__x.value) + ', ' + String(this.__y.value) + ', ' + String(this.__z.value) + ', ' + String(this.__angle) + ')';
+  });
+  function CSSScale(x, y, z) {
+    if (!(this instanceof CSSScale)) throw new TypeError("Failed to construct 'CSSScale'");
+    if (arguments.length < 1) throw new TypeError('CSSScale requires x');
+    this.__x = typedNumberish(x);
+    this.__y = y === undefined ? this.__x : typedNumberish(y);
+    this.__z = z === undefined ? null : typedNumberish(z);
+  }
+  CSSScale.prototype = Object.create(CSSStyleValue.prototype);
+  CSSScale.prototype.constructor = CSSScale;
+  defGet(CSSScale.prototype, 'x', function () { return this.__x; });
+  defGet(CSSScale.prototype, 'y', function () { return this.__y; });
+  defGet(CSSScale.prototype, 'z', function () { return this.__z; });
+  defGet(CSSScale.prototype, 'is2D', function () { return this.__z === null; });
+  defMethod(CSSScale.prototype, 'toString', function () {
+    return this.__z !== null ? 'scale3d(' + String(this.__x) + ', ' + String(this.__y) + ', ' + String(this.__z) + ')' : 'scale(' + String(this.__x) + ', ' + String(this.__y) + ')';
+  });
+  function CSSSkew(ax, ay) {
+    if (!(this instanceof CSSSkew)) throw new TypeError("Failed to construct 'CSSSkew'");
+    if (arguments.length < 2) throw new TypeError('CSSSkew requires ax and ay');
+    this.__ax = typedAngleish(ax); this.__ay = typedAngleish(ay);
+  }
+  CSSSkew.prototype = Object.create(CSSStyleValue.prototype);
+  CSSSkew.prototype.constructor = CSSSkew;
+  defGet(CSSSkew.prototype, 'ax', function () { return this.__ax; });
+  defGet(CSSSkew.prototype, 'ay', function () { return this.__ay; });
+  defGet(CSSSkew.prototype, 'is2D', function () { return true; });
+  defMethod(CSSSkew.prototype, 'toString', function () { return 'skew(' + String(this.__ax) + ', ' + String(this.__ay) + ')'; });
+  function CSSSkewX(ax) {
+    if (!(this instanceof CSSSkewX)) throw new TypeError("Failed to construct 'CSSSkewX'");
+    if (arguments.length < 1) throw new TypeError('CSSSkewX requires ax');
+    this.__ax = typedAngleish(ax);
+  }
+  CSSSkewX.prototype = Object.create(CSSStyleValue.prototype); CSSSkewX.prototype.constructor = CSSSkewX;
+  defGet(CSSSkewX.prototype, 'ax', function () { return this.__ax; });
+  defGet(CSSSkewX.prototype, 'is2D', function () { return true; });
+  defMethod(CSSSkewX.prototype, 'toString', function () { return 'skewX(' + String(this.__ax) + ')'; });
+  function CSSSkewY(ay) {
+    if (!(this instanceof CSSSkewY)) throw new TypeError("Failed to construct 'CSSSkewY'");
+    if (arguments.length < 1) throw new TypeError('CSSSkewY requires ay');
+    this.__ay = typedAngleish(ay);
+  }
+  CSSSkewY.prototype = Object.create(CSSStyleValue.prototype); CSSSkewY.prototype.constructor = CSSSkewY;
+  defGet(CSSSkewY.prototype, 'ay', function () { return this.__ay; });
+  defGet(CSSSkewY.prototype, 'is2D', function () { return true; });
+  defMethod(CSSSkewY.prototype, 'toString', function () { return 'skewY(' + String(this.__ay) + ')'; });
+  function CSSPerspective(length) {
+    if (!(this instanceof CSSPerspective)) throw new TypeError("Failed to construct 'CSSPerspective'");
+    if (arguments.length < 1) throw new TypeError('CSSPerspective requires a length');
+    this.__length = typedLengthish(length, 'px');
+  }
+  CSSPerspective.prototype = Object.create(CSSStyleValue.prototype); CSSPerspective.prototype.constructor = CSSPerspective;
+  defGet(CSSPerspective.prototype, 'length', function () { return this.__length; });
+  defGet(CSSPerspective.prototype, 'is2D', function () { return false; });
+  defMethod(CSSPerspective.prototype, 'toString', function () { return 'perspective(' + String(this.__length) + ')'; });
+  function DOMMatrixReadOnly(init) {
+    if (!(this instanceof DOMMatrixReadOnly)) throw new TypeError("Failed to construct 'DOMMatrixReadOnly'");
+    var vals = [1, 0, 0, 1, 0, 0];
+    if (init && typeof init.length === 'number') {
+      if (init.length === 16) vals = [init[0], init[1], init[4], init[5], init[12], init[13]];
+      else if (init.length >= 6) vals = init.slice(0, 6);
+    } else if (init && typeof init === 'object') {
+      vals = [init.a !== undefined ? Number(init.a) : 1, init.b !== undefined ? Number(init.b) : 0,
+        init.c !== undefined ? Number(init.c) : 0, init.d !== undefined ? Number(init.d) : 1,
+        init.e !== undefined ? Number(init.e) : 0, init.f !== undefined ? Number(init.f) : 0];
+    }
+    this.a = vals[0]; this.b = vals[1]; this.c = vals[2]; this.d = vals[3]; this.e = vals[4]; this.f = vals[5];
+    this.m11 = this.a; this.m12 = this.b; this.m21 = this.c; this.m22 = this.d; this.m41 = this.e; this.m42 = this.f;
+  }
+  defGet(DOMMatrixReadOnly.prototype, 'is2D', function () { return true; });
+  defMethod(DOMMatrixReadOnly.prototype, 'toString', function () {
+    return 'matrix(' + [this.a, this.b, this.c, this.d, this.e, this.f].join(', ') + ')';
+  });
+  function DOMMatrix(init) {
+    if (!(this instanceof DOMMatrix)) throw new TypeError("Failed to construct 'DOMMatrix'");
+    DOMMatrixReadOnly.call(this, init);
+  }
+  DOMMatrix.prototype = Object.create(DOMMatrixReadOnly.prototype); DOMMatrix.prototype.constructor = DOMMatrix;
+  function CSSMatrixComponent(matrix, options) {
+    if (!(this instanceof CSSMatrixComponent)) throw new TypeError("Failed to construct 'CSSMatrixComponent'");
+    if (arguments.length < 1) throw new TypeError('CSSMatrixComponent requires a matrix');
+    var vals = [1, 0, 0, 1, 0, 0];
+    if (matrix && typeof matrix.length === 'number') {
+      if (matrix.length === 16) vals = [matrix[0], matrix[1], matrix[4], matrix[5], matrix[12], matrix[13]];
+      else if (matrix.length >= 6) vals = matrix.slice(0, 6);
+    } else if (matrix && typeof matrix === 'object') {
+      vals = [Number(matrix.a !== undefined ? matrix.a : 1) || 0, Number(matrix.b !== undefined ? matrix.b : 0) || 0,
+        Number(matrix.c !== undefined ? matrix.c : 0) || 0, Number(matrix.d !== undefined ? matrix.d : 1) || 0,
+        Number(matrix.e !== undefined ? matrix.e : 0) || 0, Number(matrix.f !== undefined ? matrix.f : 0) || 0];
+    }
+    this.__matrix = vals;
+    this.__is2D = !(options && options.is2D === false);
+  }
+  CSSMatrixComponent.prototype = Object.create(CSSStyleValue.prototype); CSSMatrixComponent.prototype.constructor = CSSMatrixComponent;
+  defGet(CSSMatrixComponent.prototype, 'matrix', function () { return new DOMMatrixReadOnly(this.__matrix); });
+  defGet(CSSMatrixComponent.prototype, 'is2D', function () { return this.__is2D; });
+  defMethod(CSSMatrixComponent.prototype, 'toString', function () { return 'matrix(' + this.__matrix.join(', ') + ')'; });
+  function CSSTransformValue(transforms) {
+    if (!(this instanceof CSSTransformValue)) throw new TypeError("Failed to construct 'CSSTransformValue'");
+    var src = transforms === undefined ? [] : transforms;
+    if (!src || typeof src.length !== 'number') throw new TypeError('CSSTransformValue requires a sequence');
+    this.__values = [];
+    for (var i = 0; i < src.length; i++) {
+      if (!(src[i] instanceof CSSStyleValue)) throw new TypeError('CSSTransformValue members must be CSSStyleValue objects');
+      this.__values.push(src[i]);
+      Object.defineProperty(this, String(i), { value: src[i], enumerable: true, configurable: true });
+    }
+  }
+  CSSTransformValue.prototype = Object.create(CSSStyleValue.prototype); CSSTransformValue.prototype.constructor = CSSTransformValue;
+  defGet(CSSTransformValue.prototype, 'length', function () { return this.__values.length; });
+  defGet(CSSTransformValue.prototype, 'is2D', function () { for (var i = 0; i < this.__values.length; i++) if (this.__values[i].is2D === false) return false; return true; });
+  defMethod(CSSTransformValue.prototype, 'toString', function () {
+    var out = []; for (var i = 0; i < this.__values.length; i++) out.push(String(this.__values[i])); return out.join(' ');
+  });
+  defMethod(CSSTransformValue.prototype, 'toMatrix', function () {
+    var a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
+    function mul(a2, b2, c2, d2, e2, f2) {
+      var na = a * a2 + c * b2, nb = b * a2 + d * b2, nc = a * c2 + c * d2;
+      var nd = b * c2 + d * d2, ne = a * e2 + c * f2 + e, nf = b * e2 + d * f2 + f;
+      a = na; b = nb; c = nc; d = nd; e = ne; f = nf;
+    }
+    for (var i = 0; i < this.__values.length; i++) {
+      var v = this.__values[i];
+      if (v instanceof CSSTranslate) {
+        mul(1, 0, 0, 1, Number(v.x.value) || 0, Number(v.y.value) || 0);
+      } else if (v instanceof CSSRotate) {
+        var deg = v.angle.unit === 'deg' ? v.angle.value : (v.angle.unit === 'rad' ? v.angle.value * 180 / Math.PI : (v.angle.unit === 'turn' ? v.angle.value * 360 : v.angle.value * 0.9));
+        var rad = deg * Math.PI / 180, cs = Math.cos(rad), sn = Math.sin(rad);
+        mul(cs, sn, -sn, cs, 0, 0);
+      } else if (v instanceof CSSScale) {
+        mul(Number(v.x.value) || 0, 0, 0, Number(v.y.value) || 0, 0, 0);
+      } else if (v instanceof CSSSkew) {
+        mul(1, 0, Math.tan((Number(v.ax.value) || 0) * Math.PI / 180), 1, 0, 0);
+      } else if (v instanceof CSSMatrixComponent) {
+        var m = v.__matrix; mul(m[0], m[1], m[2], m[3], m[4], m[5]);
+      }
+    }
+    return new DOMMatrixReadOnly([a, b, c, d, e, f]);
+  });
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) CSSTransformValue.prototype[Symbol.iterator] = function () { return this.__values[Symbol.iterator](); };
+  function splitTypedTransformFunctions(text) {
+    var out = [], s = String(text), i = 0;
+    while (i < s.length) {
+      while (i < s.length && /\s/.test(s.charAt(i))) i++;
+      if (i >= s.length) break;
+      var start = i, depth = 0, quote = '';
+      while (i < s.length) {
+        var c = s.charAt(i);
+        if (quote) { if (c === quote && s.charAt(i - 1) !== '\\') quote = ''; i++; continue; }
+        if (c === '"' || c === "'") { quote = c; i++; continue; }
+        if (c === '(') depth++;
+        else if (c === ')') { depth--; if (depth === 0) { i++; break; } }
+        i++;
+      }
+      var part = s.slice(start, i).trim();
+      if (part) out.push(part);
+    }
+    return out;
+  }
+  function typedAngleDeg(v) {
+    var n = Number(v.value) || 0;
+    if (v.unit === 'rad') return n * 180 / Math.PI;
+    if (v.unit === 'turn') return n * 360;
+    if (v.unit === 'grad') return n * 0.9;
+    return n;
+  }
+  function parseTypedTransformOne(part) {
+    var s = String(part).trim();
+    var m = /^([a-zA-Z0-9]+)\s*\(([\s\S]*)\)$/.exec(s);
+    if (!m) return null;
+    var fn = m[1].toLowerCase(), args = [], cur = '', depth = 0, quote = '';
+    var body = m[2];
+    for (var i = 0; i < body.length; i++) {
+      var c = body.charAt(i);
+      if (quote) { cur += c; if (c === quote && body.charAt(i - 1) !== '\\') quote = ''; continue; }
+      if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+      if (c === '(') depth++;
+      else if (c === ')') depth--;
+      if ((c === ',' || /\s/.test(c)) && depth === 0) {
+        if (cur.trim()) { args.push(cur.trim()); cur = ''; }
+        continue;
+      }
+      cur += c;
+    }
+    if (cur.trim() || args.length) args.push(cur.trim());
+    function coord(txt, fallbackUnit, fallbackVal) {
+      if (txt === undefined || txt === '') return new CSSUnitValue(fallbackVal, fallbackUnit);
+      var u = parseTypedUnitValue(txt);
+      if (u) return u;
+      if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(txt)) return new CSSUnitValue(Number(txt), fallbackUnit);
+      throw new TypeError('Invalid transform argument: ' + txt);
+    }
+    try {
+      if (fn === 'translate') return new CSSTranslate(coord(args[0], 'px', 0), coord(args[1], 'px', 0));
+      if (fn === 'translatex') return new CSSTranslate(coord(args[0], 'px', 0), new CSSUnitValue(0, 'px'));
+      if (fn === 'translatey') return new CSSTranslate(new CSSUnitValue(0, 'px'), coord(args[0], 'px', 0));
+      if (fn === 'translatez') return new CSSTranslate(new CSSUnitValue(0, 'px'), new CSSUnitValue(0, 'px'), coord(args[0], 'px', 0));
+      if (fn === 'translate3d') return new CSSTranslate(coord(args[0], 'px', 0), coord(args[1], 'px', 0), coord(args[2], 'px', 0));
+      var angle = function (txt) { var v = parseTypedUnitValue(txt || '0deg'); if (!v) v = new CSSUnitValue(Number(txt || 0), 'deg'); return v; };
+      if (fn === 'rotate') return new CSSRotate(angle(args[0]));
+      if (fn === 'rotatez') return new CSSRotate(angle(args[0]));
+      if (fn === 'rotatex') return new CSSRotate(angle(args[0]), 1, 0, 0);
+      if (fn === 'rotatey') return new CSSRotate(angle(args[0]), 0, 1, 0);
+      if (fn === 'rotate3d') return new CSSRotate(angle(args[3]), coord(args[0], 'number', 0), coord(args[1], 'number', 0), coord(args[2], 'number', 1));
+      if (fn === 'scale') { var sx = coord(args[0], 'number', 1); return new CSSScale(sx, args[1] !== undefined ? coord(args[1], 'number', 1) : sx); }
+      if (fn === 'scalex') return new CSSScale(coord(args[0], 'number', 1), new CSSUnitValue(1, 'number'));
+      if (fn === 'scaley') return new CSSScale(new CSSUnitValue(1, 'number'), coord(args[0], 'number', 1));
+      if (fn === 'scalez') return new CSSScale(new CSSUnitValue(1, 'number'), new CSSUnitValue(1, 'number'), coord(args[0], 'number', 1));
+      if (fn === 'scale3d') return new CSSScale(coord(args[0], 'number', 1), coord(args[1], 'number', 1), coord(args[2], 'number', 1));
+      if (fn === 'skew') return new CSSSkew(angle(args[0]), angle(args[1] !== undefined ? args[1] : '0deg'));
+      if (fn === 'skewx') return new CSSSkewX(angle(args[0]));
+      if (fn === 'skewy') return new CSSSkewY(angle(args[0]));
+      if (fn === 'perspective') return new CSSPerspective(coord(args[0], 'px', 0));
+      if (fn === 'matrix') {
+        if (args.length !== 6) return null;
+        var mv = []; for (var a = 0; a < 6; a++) mv.push(Number(args[a]));
+        return new CSSMatrixComponent(mv, { is2D: true });
+      }
+      if (fn === 'matrix3d') {
+        if (args.length !== 16) return null;
+        var m3 = []; for (var b = 0; b < 16; b++) m3.push(Number(args[b]));
+        return new CSSMatrixComponent(m3, { is2D: false });
+      }
+    } catch (e) { return null; }
+    return null;
+  }
+  function parseTypedTransformValue(text) {
+    var s = String(text).trim();
+    if (s.toLowerCase() === 'none') return new CSSTransformValue([]);
+    var parts = splitTypedTransformFunctions(s), vals = [];
+    for (var i = 0; i < parts.length; i++) {
+      var one = parseTypedTransformOne(parts[i]);
+      if (!one) return null;
+      vals.push(one);
+    }
+    return vals.length ? new CSSTransformValue(vals) : null;
+  }
+  function parseTypedUrlValue(text) {
+    var m = /^url\(\s*(?:(["'])([\s\S]*?)\1|([^)]*?))\s*\)$/i.exec(String(text).trim());
+    if (!m) return null;
+    var u = m[2] !== undefined ? m[2] : m[3].trim();
+    try { return new CSSURLImageValue(u); } catch (e) { return null; }
+  }
+  function parseTypedColorValue(text, prop) {
+    var s = String(text).trim();
+    var head = s.toLowerCase();
+    var isFn = /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|device-cmyk|contrast-color)\(|currentcolor$)/i.test(s);
+    if (!isFn && /^(?:color|background-color|border-color|outline-color|text-decoration-color|fill|stroke)$/.test(prop || '') && /^[a-z]+$/i.test(s) && s.toLowerCase() !== 'transparent') {
+      if (/^(?:inherit|initial|unset|revert|revert-layer|none|auto|currentcolor)$/i.test(s)) return null;
+      try { return new CSSColorValue(s); } catch (e) { return null; }
+    }
+    if (!isFn) return null;
+    try { return new CSSColorValue(s); } catch (e) { return null; }
+  }
+  function parseTypedPositionValue(text) {
+    var parts = String(text).trim().split(/\s+/);
+    if (parts.length !== 2 && parts.length !== 1) return null;
+    function coord(t) {
+      var v = parseTypedUnitValue(t);
+      if (v) return v;
+      if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(t)) return new CSSUnitValue(Number(t), 'px');
+      return null;
+    }
+    var x = coord(parts[0]), y = parts.length === 2 ? coord(parts[1]) : new CSSUnitValue(0, 'px');
+    if (!x || !y) return null;
+    try { return new CSSPositionValue(x, y); } catch (e) { return null; }
+  }
+  function makeTypedStyleValue(text, prop) {
     text = String(text).trim();
     if (!text) return undefined;
     var num = parseTypedUnitValue(text);
@@ -2042,6 +2630,18 @@ const char* bootstrap_js() {
     if (math) return math;
     var varr = parseTypedVariableValue(text);
     if (varr) return varr;
+    if (prop === 'transform' || prop === '-webkit-transform' || /^(?:translate|rotate|scale|skew|matrix|perspective|translate3d|scale3d|rotate3d|matrix3d)\s*\(/i.test(text)) {
+      var tv = parseTypedTransformValue(text);
+      if (tv) return tv;
+    }
+    var imgv = parseTypedUrlValue(text);
+    if (imgv) return imgv;
+    var colv = parseTypedColorValue(text, prop || '');
+    if (colv) return colv;
+    if (prop === 'position' || prop === 'object-position' || prop === 'background-position' || /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[a-zA-Z%]+)?\s+[+-]?(?:\d+\.?\d*|\.\d+)(?:[a-zA-Z%]+)?$/.test(text)) {
+      var posv = parseTypedPositionValue(text);
+      if (posv) return posv;
+    }
     if (/^-?[a-zA-Z_][\w-]*$/.test(text)) return new CSSKeywordValue(text);
     var v = new CSSStyleValue(); v.__text = text; return v;
   }
@@ -2072,9 +2672,10 @@ const char* bootstrap_js() {
   defMethod(StylePropertyMap.prototype, 'get', function (prop) {
     var d = styleMapDecl(this);
     if (!d) return undefined;
-    var v = d.getPropertyValue(String(prop));
+    var name = String(prop);
+    var v = d.getPropertyValue(name);
     if (v === '' || v === null || v === undefined) return undefined;
-    return makeTypedStyleValue(v);
+    return makeTypedStyleValue(v, name.toLowerCase());
   });
   defMethod(StylePropertyMap.prototype, 'getAll', function (prop) {
     var v = this.get(prop);
@@ -2159,6 +2760,119 @@ const char* bootstrap_js() {
   var animationNowMs = function () { return Number(H('now_ms')) || 0; };
   var documentTimeline = {};
   defGet(documentTimeline, 'currentTime', function () { return animationNowMs(); });
+  function viewportDims() {
+    var m = readScrollMetrics();
+    var vw = m.vw > 0 ? m.vw : (Number(H('viewport', 0)) || 0);
+    var vh = m.vh > 0 ? m.vh : (Number(H('viewport', 1)) || 0);
+    return { vw: vw, vh: vh, contentH: m.contentH, scrollX: m.x, scrollY: m.y };
+  }
+  function timelineAxisIsHorizontal(axis) {
+    var a = String(axis || 'block').toLowerCase();
+    return a === 'x' || a === 'inline';
+  }
+  function ScrollTimeline(options) {
+    if (!(this instanceof ScrollTimeline)) throw new TypeError("Failed to construct 'ScrollTimeline'");
+    options = options || {};
+    this.source = options.source !== undefined ? options.source : null;
+    this.axis = options.axis !== undefined ? String(options.axis) : 'block';
+    if (['block','inline','x','y'].indexOf(this.axis.toLowerCase()) < 0) throw new TypeError('Invalid ScrollTimeline axis');
+    this.__isScrollTimeline = true;
+    this.__isViewTimeline = false;
+  }
+  defGet(ScrollTimeline.prototype, 'currentTime', function () {
+    var g = scrollTimelineGeometry(this);
+    return g.offset;
+  });
+  defGet(ScrollTimeline.prototype, 'progress', function () {
+    return scrollTimelineProgress(this);
+  });
+  function ViewTimeline(options) {
+    if (!(this instanceof ViewTimeline)) throw new TypeError("Failed to construct 'ViewTimeline'");
+    options = options || {};
+    this.subject = options.subject !== undefined ? options.subject : null;
+    this.axis = options.axis !== undefined ? String(options.axis) : 'block';
+    if (['block','inline','x','y'].indexOf(this.axis.toLowerCase()) < 0) throw new TypeError('Invalid ViewTimeline axis');
+    this.inset = options.inset !== undefined ? String(options.inset) : 'auto';
+    this.__isScrollTimeline = true;
+    this.__isViewTimeline = true;
+  }
+  defGet(ViewTimeline.prototype, 'currentTime', function () { return viewTimelineProgress(this) * 1000; });
+  defGet(ViewTimeline.prototype, 'progress', function () { return viewTimelineProgress(this); });
+  function scrollTimelineGeometry(tl) {
+    var horiz = timelineAxisIsHorizontal(tl.axis);
+    var vp = viewportDims();
+    var src = tl.source;
+    if (src && typeof src === 'object' && typeof src.__id === 'number' && H('type', src.__id) === 1) {
+      var m = layoutMetrics(src.__id);
+      var clientW = Number(m[2]) || 0, clientH = Number(m[3]) || 0;
+      var maxX = Math.max(0, (Number(m[6]) || 0) - clientW);
+      var maxY = Math.max(0, (Number(m[7]) || 0) - clientH);
+      if (horiz) return { offset: Number(m[4]) || 0, range: maxX, viewport: vp, horizontal: true };
+      return { offset: Number(m[5]) || 0, range: maxY, viewport: vp, horizontal: false };
+    }
+    if (horiz) return { offset: vp.scrollX, range: Math.max(0, vp.contentH ? vp.contentH - vp.vw : 0), viewport: vp, horizontal: true };
+    var range = vp.contentH > 0 ? Math.max(0, vp.contentH - vp.vh) : 0;
+    return { offset: vp.scrollY, range: range, viewport: vp, horizontal: false };
+  }
+  function scrollTimelineProgress(tl) {
+    var g = scrollTimelineGeometry(tl);
+    if (!(g.range > 0)) return 0;
+    var p = g.offset / g.range;
+    if (!isFinite(p)) return 0;
+    return Math.max(0, Math.min(1, p));
+  }
+  function viewTimelineProgress(tl) {
+    var subj = tl.subject;
+    if (!subj || typeof subj.__id !== 'number') return 0;
+    var m = layoutMetrics(subj.__id);
+    var vp = viewportDims();
+    var horiz = timelineAxisIsHorizontal(tl.axis);
+    var vw = vp.vw > 0 ? vp.vw : 1, vh = vp.vh > 0 ? vp.vh : 1;
+    var p;
+    if (horiz) {
+      var x = Number(m[0]) || 0, w = Math.max(1, Number(m[2]) || 0);
+      p = (vw - x) / (vw + w);
+    } else {
+      var y = Number(m[1]) || 0, h = Math.max(1, Number(m[3]) || 0);
+      p = (vh - y) / (vh + h);
+    }
+    if (!isFinite(p)) return 0;
+    return Math.max(0, Math.min(1, p));
+  }
+  function timelineProgressOf(tl) {
+    if (!tl || !tl.__isScrollTimeline) return null;
+    return tl.__isViewTimeline ? viewTimelineProgress(tl) : scrollTimelineProgress(tl);
+  }
+  function findScrollAncestor(el) {
+    var p = el ? el.parentElement : null;
+    while (p) {
+      var ov = '';
+      try { ov = String(getComputedStyle(p).getPropertyValue('overflow') || getComputedStyle(p).getPropertyValue('overflow-y') || ''); } catch (e) {}
+      if (!ov) { try { ov = String(p.style.getPropertyValue('overflow') || p.style.getPropertyValue('overflow-y') || ''); } catch (e) {} }
+      if (/(auto|scroll|overlay)/i.test(ov)) return p;
+      p = p.parentElement;
+    }
+    return null;
+  }
+  function parseCssTimelineToken(token, el) {
+    var s = String(token || '').trim().toLowerCase();
+    if (!s || s === 'auto' || s === 'none') return null;
+    var m = /^(scroll|view)\(([^)]*)\)$/.exec(s);
+    if (!m) return null;
+    var kind = m[1], args = m[2].replace(/^\s+|\s+$/g, '').split(/\s+/);
+    var axis = 'block';
+    for (var i = 0; i < args.length; i++) {
+      var a = args[i];
+      if (a === 'x' || a === 'y' || a === 'block' || a === 'inline') axis = a;
+    }
+    if (kind === 'view') {
+      return new ViewTimeline({ subject: el, axis: axis });
+    }
+    var source = null;
+    var argsText = m[2];
+    if (argsText.indexOf('nearest') >= 0 || argsText.indexOf('self') >= 0 || argsText.trim() === '') source = findScrollAncestor(el);
+    return new ScrollTimeline({ source: source, axis: axis });
+  }
   var animNumberRe = /([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?)/g;
   function animIsFinite(v) { return typeof v === 'number' ? isFinite(v) : isFinite(Number(v)); }
   function animCubicBezier(x1, y1, x2, y2, x) {
@@ -2580,6 +3294,11 @@ const char* bootstrap_js() {
   });
   defGetSet(animationProto, 'currentTime', function () {
     if (this.__state === 'idle') return null;
+    if (this.__timeline && this.__timeline.__isScrollTimeline) {
+      var eend = this.__effect ? effectEndTime(this.__effect) : 0;
+      var tp = timelineProgressOf(this.__timeline);
+      if (tp !== null) return tp * (isFinite(eend) ? eend : 0);
+    }
     if (this.__state === 'running' && this.__startTime !== null) return (animationNowMs() - this.__startTime) * this.__playbackRate;
     return this.__holdTime === null ? 0 : this.__holdTime;
   }, function (v) {
@@ -2709,6 +3428,13 @@ const char* bootstrap_js() {
       var entry = byEl.get(id);
       if (!entry) { entry = { el: target, desired: {}, props: [] }; byEl.set(id, entry); }
       var local = anim.__state === 'running' && anim.__startTime !== null ? (now - anim.__startTime) * anim.__playbackRate : (anim.__holdTime === null ? 0 : anim.__holdTime);
+      if (anim.__timeline && anim.__timeline.__isScrollTimeline) {
+        var tprog = timelineProgressOf(anim.__timeline);
+        if (tprog !== null) {
+          var teend = effectEndTime(anim.__effect);
+          local = tprog * (isFinite(teend) ? teend : 0);
+        }
+      }
       var prog = effectProgress(anim.__effect, local);
       if (!prog) continue;
       var desired = effectDesiredStyles(anim.__effect, prog.progress);
@@ -2779,6 +3505,14 @@ const char* bootstrap_js() {
     for (var i = 0; i < animationList.length; i++) {
       var anim = animationList[i];
       if (anim.__state !== 'running' || anim.__removed) continue;
+      if (anim.__timeline && anim.__timeline.__isScrollTimeline) {
+        var stp = timelineProgressOf(anim.__timeline);
+        var send = anim.__effect ? effectEndTime(anim.__effect) : 0;
+        var sct = (stp === null ? 0 : stp) * (isFinite(send) ? send : 0);
+        anim.__currentTime = sct;
+        anim.__holdTime = sct;
+        continue;
+      }
       var ct = (now - anim.__startTime) * anim.__playbackRate;
       var end = anim.__effect ? effectEndTime(anim.__effect) : 0;
       if (anim.__playbackRate >= 0 && isFinite(end) && ct >= end) {
@@ -2920,6 +3654,10 @@ const char* bootstrap_js() {
     anim.__cssSpec = spec;
     anim.__cssOccurrence = occurrence;
     anim.__lastCssIteration = 0;
+    if (timing.timeline && timing.timeline !== 'auto' && timing.timeline !== 'none') {
+      var parsedTimeline = parseCssTimelineToken(timing.timeline, el);
+      if (parsedTimeline) anim.__timeline = parsedTimeline;
+    }
     if (timing.playState === 'paused') {
       anim.__state = 'paused';
       anim.__holdTime = timing.delay || 0;
@@ -2937,8 +3675,287 @@ const char* bootstrap_js() {
     cssTargetEvent(anim, 'animationstart', 0);
     return anim;
   }
+  function cssRuntimeRawValue(el, name) {
+    var v = '';
+    try { v = String(getComputedStyle(el).getPropertyValue(name) || ''); } catch (e) {}
+    var raw = '';
+    try { raw = String(el.style.getPropertyValue(name) || ''); } catch (e) {}
+    if ((!v || /^(none|auto|normal)$/i.test(v)) && raw) v = raw;
+    return v;
+  }
+  function parseCssLengthValue(text, base) {
+    var s = String(text || '').trim().toLowerCase();
+    if (!s) return 0;
+    var m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%|em|rem)?$/.exec(s);
+    if (!m) return 0;
+    var n = Number(m[1]) || 0, u = m[2] || 'px';
+    if (u === '%') return n * (base || 0) / 100;
+    if (u === 'em') return n * 16;
+    if (u === 'rem') return n * 16;
+    return n;
+  }
+  function parseCssAngleDeg(text) {
+    var s = String(text || '').trim().toLowerCase();
+    if (!s) return 0;
+    var m = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)?$/.exec(s);
+    if (!m) return 0;
+    var n = Number(m[1]) || 0, u = m[2] || 'deg';
+    if (u === 'rad') return n * 180 / Math.PI;
+    if (u === 'grad') return n * 0.9;
+    if (u === 'turn') return n * 360;
+    return n;
+  }
+  function motionPathNums(text) {
+    var out = [], re = /[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/ig, m;
+    while ((m = re.exec(String(text))) !== null) out.push(Number(m[0]));
+    return out;
+  }
+  function flattenPathData(data) {
+    var s = String(data || '').trim(); if (!s) return [];
+    var tokRe = /[a-zA-Z]|[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/ig, tokens = [], m;
+    while ((m = tokRe.exec(s)) !== null) tokens.push(m[0]);
+    var pts = [], i = 0, cmd = 'M', cx = 0, cy = 0, sx = 0, sy = 0;
+    function num() { return i < tokens.length ? Number(tokens[i++]) : 0; }
+    function push(x, y) { if (isFinite(x) && isFinite(y)) pts.push({ x: x, y: y }); cx = x; cy = y; }
+    function addCubic(x1,y1,x2,y2,x3,y3) {
+      for (var t = 1; t <= 16; t++) {
+        var u = t / 16, mu = 1 - u;
+        var px = mu*mu*mu*cx + 3*mu*mu*u*x1 + 3*mu*u*u*x2 + u*u*u*x3;
+        var py = mu*mu*mu*cy + 3*mu*mu*u*y1 + 3*mu*u*u*y2 + u*u*u*y3;
+        push(px, py);
+      }
+    }
+    function addQuad(x1,y1,x2,y2) {
+      var ox = cx, oy = cy;
+      for (var t = 1; t <= 12; t++) {
+        var u = t / 12, mu = 1 - u;
+        push(mu*mu*ox + 2*mu*u*x1 + u*u*x2, mu*mu*oy + 2*mu*u*y1 + u*u*y2);
+      }
+    }
+    while (i < tokens.length) {
+      if (/^[a-zA-Z]$/.test(tokens[i])) cmd = tokens[i++];
+      var rel = cmd === cmd.toLowerCase(), C = cmd.toUpperCase();
+      if (C === 'M') {
+        var mx = num(), my = num(); if (rel) { mx += cx; my += cy; }
+        push(mx, my); sx = cx; sy = cy; cmd = rel ? 'l' : 'L';
+      } else if (C === 'L') {
+        var lx = num(), ly = num(); if (rel) { lx += cx; ly += cy; }
+        push(lx, ly);
+      } else if (C === 'H') {
+        var hx = num(); if (rel) hx += cx; push(hx, cy);
+      } else if (C === 'V') {
+        var vy = num(); if (rel) vy += cy; push(cx, vy);
+      } else if (C === 'C') {
+        var c1x = num(), c1y = num(), c2x = num(), c2y = num(), cex = num(), cey = num();
+        if (rel) { c1x += cx; c1y += cy; c2x += cx; c2y += cy; cex += cx; cey += cy; }
+        addCubic(c1x, c1y, c2x, c2y, cex, cey);
+      } else if (C === 'S') {
+        var s2x = num(), s2y = num(), sex = num(), sey = num();
+        if (rel) { s2x += cx; s2y += cy; sex += cx; sey += cy; }
+        addCubic(cx, cy, s2x, s2y, sex, sey);
+      } else if (C === 'Q') {
+        var q1x = num(), q1y = num(), qex = num(), qey = num();
+        if (rel) { q1x += cx; q1y += cy; qex += cx; qey += cy; }
+        addQuad(q1x, q1y, qex, qey);
+      } else if (C === 'T') {
+        var tex = num(), tey = num(); if (rel) { tex += cx; tey += cy; }
+        addQuad(cx, cy, tex, tey);
+      } else if (C === 'A') {
+        var rx = num(), ry = num(), rot = num(), large = num(), sweep = num(), aex = num(), aey = num();
+        if (rel) { aex += cx; aey += cy; }
+        addQuad(cx, cy, aex, aey);
+      } else if (C === 'Z') {
+        push(sx, sy);
+      } else {
+        i++;
+      }
+    }
+    return pts;
+  }
+  function motionPolylineLength(pts) {
+    var total = 0;
+    for (var i = 1; i < pts.length; i++) total += Math.sqrt((pts[i].x-pts[i-1].x)*(pts[i].x-pts[i-1].x) + (pts[i].y-pts[i-1].y)*(pts[i].y-pts[i-1].y));
+    return total;
+  }
+  function motionPointOnPolyline(pts, dist) {
+    if (!pts || !pts.length) return { x: 0, y: 0, angle: 0 };
+    if (pts.length === 1) return { x: pts[0].x, y: pts[0].y, angle: 0 };
+    var total = motionPolylineLength(pts);
+    if (!(total > 0)) return { x: pts[0].x, y: pts[0].y, angle: 0 };
+    dist = Math.max(0, Math.min(total, dist));
+    var walked = 0;
+    for (var i = 1; i < pts.length; i++) {
+      var dx = pts[i].x - pts[i-1].x, dy = pts[i].y - pts[i-1].y;
+      var seg = Math.sqrt(dx*dx + dy*dy);
+      if (walked + seg >= dist && seg > 0) {
+        var t = (dist - walked) / seg;
+        return { x: pts[i-1].x + dx*t, y: pts[i-1].y + dy*t, angle: Math.atan2(dy, dx) * 180 / Math.PI };
+      }
+      walked += seg;
+    }
+    var n = pts.length;
+    return { x: pts[n-1].x, y: pts[n-1].y, angle: Math.atan2(pts[n-1].y - pts[n-2].y, pts[n-1].x - pts[n-2].x) * 180 / Math.PI };
+  }
+  function motionCirclePoints(rx, ry, cx, cy) {
+    var out = [];
+    rx = Math.abs(rx); ry = Math.abs(ry);
+    if (!(rx > 0)) rx = 1; if (!(ry > 0)) ry = 1;
+    for (var i = 0; i <= 72; i++) { var a = i / 72 * Math.PI * 2; out.push({ x: cx + rx * Math.cos(a), y: cy + ry * Math.sin(a) }); }
+    return out;
+  }
+  function parseMotionPathPolyline(text, el) {
+    var s = String(text || '').trim();
+    var low = s.toLowerCase();
+    var vp = viewportDims();
+    var vw = vp.vw > 0 ? vp.vw : 800, vh = vp.vh > 0 ? vp.vh : 600;
+    if (low.indexOf('path(') === 0) {
+      var pm = /^path\(\s*(?:(["'])([\s\S]*?)\1|([^)]*?))\s*\)/i.exec(s);
+      if (!pm) return null;
+      return flattenPathData(pm[2] !== undefined ? pm[2] : pm[3]);
+    }
+    if (low.indexOf('circle(') === 0) {
+      var cm = /\(([^)]*)\)/.exec(s); if (!cm) return null;
+      var body = cm[1], at = /\bat\b/i.exec(body), rtext = at ? body.slice(0, at.index) : body, ctext = at ? body.slice(at.index + 2) : '';
+      var rn = motionPathNums(rtext), cn = motionPathNums(ctext);
+      var r = rn.length ? rn[0] : 50, ccx = cn.length ? cn[0] : 0, ccy = cn.length > 1 ? cn[1] : 0;
+      return motionCirclePoints(r, r, ccx, ccy);
+    }
+    if (low.indexOf('ellipse(') === 0) {
+      var em = /\(([^)]*)\)/.exec(s); if (!em) return null;
+      var ebody = em[1], eat = /\bat\b/i.exec(ebody), ertext = eat ? ebody.slice(0, eat.index) : ebody, ectext = eat ? ebody.slice(eat.index + 2) : '';
+      var ern = motionPathNums(ertext), ecn = motionPathNums(ectext);
+      var erx = ern.length ? ern[0] : 50, ery = ern.length > 1 ? ern[1] : erx;
+      return motionCirclePoints(erx, ery, ecn.length ? ecn[0] : 0, ecn.length > 1 ? ecn[1] : 0);
+    }
+    if (low.indexOf('polygon(') === 0 || low.indexOf('inset(') === 0 || low.indexOf('rect(') === 0 || low.indexOf('xywh(') === 0) {
+      var gm = /\(([^)]*)\)/.exec(s); if (!gm) return null;
+      var nums = motionPathNums(gm[1]);
+      var pts = [];
+      if (low.indexOf('polygon(') === 0) {
+        if (nums.length < 4) return null;
+        for (var pi = 0; pi + 1 < nums.length; pi += 2) pts.push({ x: gm[1].indexOf('%') >= 0 ? nums[pi] * vw / 100 : nums[pi], y: gm[1].indexOf('%') >= 0 ? nums[pi+1] * vh / 100 : nums[pi+1] });
+      } else if (low.indexOf('inset(') === 0) {
+        if (nums.length < 4) return null;
+        var top = nums[0], right = nums[1], bottom = nums[2], left = nums[3];
+        pts = [{ x: left, y: top }, { x: vw - right, y: top }, { x: vw - right, y: vh - bottom }, { x: left, y: vh - bottom }, { x: left, y: top }];
+      } else if (low.indexOf('xywh(') === 0) {
+        if (nums.length < 4) return null;
+        var x0 = nums[0], y0 = nums[1], w0 = nums[2], h0 = nums[3];
+        pts = [{ x: x0, y: y0 }, { x: x0 + w0, y: y0 }, { x: x0 + w0, y: y0 + h0 }, { x: x0, y: y0 + h0 }, { x: x0, y: y0 }];
+      } else {
+        if (nums.length < 4) return null;
+        var t0 = nums[0], r0 = nums[1], b0 = nums[2], l0 = nums[3];
+        pts = [{ x: l0, y: t0 }, { x: vw - r0, y: t0 }, { x: vw - r0, y: vh - b0 }, { x: l0, y: vh - b0 }, { x: l0, y: t0 }];
+      }
+      return pts;
+    }
+    if (low.indexOf('ray(') === 0) {
+      var rm = /\(([^)]*)\)/.exec(s); if (!rm) return null;
+      var rnums = motionPathNums(rm[1]);
+      var angText = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:deg|rad|grad|turn)?)/i.exec(rm[1]);
+      var ang = angText ? parseCssAngleDeg(angText[1]) : 0;
+      var len = rnums.length > 1 ? rnums[rnums.length - 1] : Math.max(vw, vh);
+      var ar = ang * Math.PI / 180;
+      return [{ x: 0, y: 0 }, { x: len * Math.cos(ar), y: len * Math.sin(ar) }];
+    }
+    return null;
+  }
+  function parseOffsetRotateDeg(text, tangentDeg) {
+    var s = String(text || 'auto').trim().toLowerCase();
+    if (!s || s === 'auto') return tangentDeg;
+    if (s === 'reverse') return tangentDeg + 180;
+    var auto = /^auto\s+(.+)$/.exec(s);
+    if (auto) return tangentDeg + parseCssAngleDeg(auto[1]);
+    var rev = /^reverse\s+(.+)$/.exec(s);
+    if (rev) return tangentDeg + 180 + parseCssAngleDeg(rev[1]);
+    return parseCssAngleDeg(s);
+  }
+  function parseOffsetAnchorXY(text, m) {
+    var s = String(text || 'auto').trim().toLowerCase();
+    var w = Number(m[2]) || 0, h = Number(m[3]) || 0;
+    if (!s || s === 'auto') return { x: w * 0.5, y: h * 0.5 };
+    var parts = s.split(/\s+/);
+    function coord(t, base) {
+      if (t === 'left' || t === 'top') return 0;
+      if (t === 'center') return base * 0.5;
+      if (t === 'right' || t === 'bottom') return base;
+      return parseCssLengthValue(t, base);
+    }
+    var x = coord(parts[0], w), y = parts.length > 1 ? coord(parts[1], h) : h * 0.5;
+    return { x: x, y: y };
+  }
+  var motionPathEls = new Map();
+  function applyMotionPaths() {
+    var els = [];
+    try { els = document.querySelectorAll('*'); } catch (e) { return; }
+    if (els.length > 2000) els = Array.prototype.slice.call(els, 0, 2000);
+    var seen = Object.create(null);
+    for (var e = 0; e < els.length; e++) {
+      var el = els[e];
+      if (!el || typeof el.__id !== 'number') continue;
+      var path = cssRuntimeRawValue(el, 'offset-path');
+      if (!path || /^(none|normal)$/i.test(path.trim())) continue;
+      var pts = parseMotionPathPolyline(path, el);
+      if (!pts || pts.length < 2) continue;
+      var total = motionPolylineLength(pts);
+      var distText = cssRuntimeRawValue(el, 'offset-distance') || '0%';
+      var dist = parseCssLengthValue(distText, total);
+      var p = motionPointOnPolyline(pts, dist);
+      var rotText = cssRuntimeRawValue(el, 'offset-rotate') || 'auto';
+      var angle = parseOffsetRotateDeg(rotText, p.angle);
+      var m = layoutMetrics(el.__id);
+      var anchor = parseOffsetAnchorXY(cssRuntimeRawValue(el, 'offset-anchor') || 'auto', m);
+      var tx = p.x - anchor.x, ty = p.y - anchor.y;
+      var motionTransform = 'translate(' + animFormatNumber(tx) + 'px, ' + animFormatNumber(ty) + 'px)';
+      if (isFinite(angle) && Math.abs(angle) > 1e-6) motionTransform += ' rotate(' + animFormatNumber(angle) + 'deg)';
+      var rec = motionPathEls.get(el.__id);
+      if (!rec) { rec = { el: el, base: el.style.getPropertyValue('transform'), applied: null }; motionPathEls.set(el.__id, rec); }
+      var cur = el.style.getPropertyValue('transform');
+      if (cur !== rec.applied) rec.base = cur;
+      var composed = rec.base && rec.base !== 'none' ? rec.base + ' ' + motionTransform : motionTransform;
+      if (cur !== composed) {
+        suppressTransitions = true;
+        try { el.style.setProperty('transform', composed, ''); } catch (err) {}
+        suppressTransitions = false;
+      }
+      rec.applied = composed;
+      seen[el.__id] = true;
+    }
+    var dead = [];
+    motionPathEls.forEach(function (rec, id) { if (!seen[id]) dead.push(id); });
+    for (var d = 0; d < dead.length; d++) {
+      var rr = motionPathEls.get(dead[d]);
+      if (rr && rr.el) {
+        if (rr.el.style.getPropertyValue('transform') === rr.applied) {
+          suppressTransitions = true;
+          try {
+            if (rr.base && rr.base !== '' && rr.base !== 'none') rr.el.style.setProperty('transform', rr.base, '');
+            else rr.el.style.removeProperty('transform');
+          } catch (err) {}
+          suppressTransitions = false;
+        }
+      }
+      motionPathEls.delete(dead[d]);
+    }
+  }
+  function applyScrollLinkedAnimations() {
+    var any = false;
+    for (var i = 0; i < animationList.length; i++) {
+      var a = animationList[i];
+      if (!a || a.__removed || a.__state !== 'running') continue;
+      if (!a.__timeline || !a.__timeline.__isScrollTimeline) continue;
+      var p = timelineProgressOf(a.__timeline);
+      var end = a.__effect ? effectEndTime(a.__effect) : 0;
+      var ct = (p === null ? 0 : p) * (isFinite(end) ? end : 0);
+      a.__currentTime = ct; a.__holdTime = ct; any = true;
+    }
+    if (any) applyAnimationStylesNow();
+  }
   function syncCssAnimations() {
     if (typeof document === 'undefined' || !document.documentElement) return;
+    readScrollMetrics();
+    applyMotionPaths();
+    applyScrollLinkedAnimations();
     var keyframes = cssCollectKeyframes();
     var hasKeyframes = false;
     for (var kfName in keyframes) { if (Object.prototype.hasOwnProperty.call(keyframes, kfName)) { hasKeyframes = true; break; } }
@@ -2962,6 +3979,13 @@ const char* bootstrap_js() {
       var dirs = cssSplitList(cs.getPropertyValue('animation-direction'), 'normal');
       var fills = cssSplitList(cs.getPropertyValue('animation-fill-mode'), 'none');
       var states = cssSplitList(cs.getPropertyValue('animation-play-state'), 'running');
+      var timelines = cssSplitList(cs.getPropertyValue('animation-timeline'), 'auto');
+      try {
+        if (timelines.length === 1 && timelines[0] === 'auto') {
+          var rawTl = el.style.getPropertyValue('animation-timeline');
+          if (rawTl) timelines = cssSplitList(rawTl, 'auto');
+        }
+      } catch (e) {}
       var seenNames = Object.create(null);
       for (var i = 0; i < names.length; i++) {
         var name = names[i].trim();
@@ -2973,9 +3997,10 @@ const char* bootstrap_js() {
           duration: durs[i % durs.length], delay: delays[i % delays.length],
           iterations: iters[i % iters.length], direction: dirs[i % dirs.length],
           fill: fills[i % fills.length], easing: timings[i % timings.length],
-          endDelay: 0, iterationStart: 0, playState: states[i % states.length]
+          endDelay: 0, iterationStart: 0, playState: states[i % states.length],
+          timeline: timelines[i % timelines.length] || 'auto'
         };
-        var spec = [timing.duration, timing.delay, timing.iterations, timing.direction, timing.fill, timing.easing, timing.playState].join('/');
+        var spec = [timing.duration, timing.delay, timing.iterations, timing.direction, timing.fill, timing.easing, timing.playState, timing.timeline].join('/');
         var key = cssAnimationKey(el.__id, name, occ, spec);
         wanted[key] = true;
         var existing = null;
@@ -2992,6 +4017,7 @@ const char* bootstrap_js() {
       try { rec.anim.cancel(); } catch (e) {}
       unregisterAnimation(rec.anim);
     }
+    applyScrollLinkedAnimations();
   }
   G.__btui_sync_css_animations = syncCssAnimations;
 
@@ -3160,24 +4186,27 @@ const char* bootstrap_js() {
     G.setTimeout(function () {
       io.__scheduled = false;
       if (!io.__connected || !io.__targets.length) return;
-      var vw = Number(H('viewport', 0)) || 0, vh = Number(H('viewport', 1)) || 0;
+      var vpd = viewportDims();
+      var vw = vpd.vw || 0, vh = vpd.vh || 0;
       var rootBounds = { x: 0, y: 0, width: vw, height: vh, top: 0, left: 0, right: vw, bottom: vh };
+      if (io.root && typeof io.root.getBoundingClientRect === 'function') {
+        rootBounds = targetRect(io.root);
+      }
       var entries = [];
       for (var i = 0; i < io.__targets.length; i++) {
         var el = io.__targets[i];
         if (!el || !el.isConnected) continue;
         var r = targetRect(el);
-        var visible = true;
-        if (io.root && typeof io.root.getBoundingClientRect === 'function') {
-          var rr = targetRect(io.root);
-          visible = r.left < rr.right && r.right > rr.left && r.top < rr.bottom && r.bottom > rr.top;
-        }
-        // Without a layout box model in the script host, connected elements use
-        // their zero-sized box at the origin, which intersects the viewport.
+        var il = Math.max(r.left, rootBounds.left), it = Math.max(r.top, rootBounds.top);
+        var ir = Math.min(r.right, rootBounds.right), ib = Math.min(r.bottom, rootBounds.bottom);
+        var iw = Math.max(0, ir - il), ih = Math.max(0, ib - it);
+        var visible = iw > 0 && ih > 0;
+        var rectArea = r.width * r.height;
+        var interRect = { x: il, y: it, top: it, left: il, right: ir, bottom: ib, width: iw, height: ih };
         entries.push({
-          target: el, boundingClientRect: r, intersectionRect: visible ? r : targetRect(null),
+          target: el, boundingClientRect: r, intersectionRect: visible ? interRect : targetRect(null),
           rootBounds: rootBounds, time: Number(H('now_ms')) || 0,
-          isIntersecting: visible, intersectionRatio: visible ? 1 : 0, isVisible: visible
+          isIntersecting: visible, intersectionRatio: visible && rectArea > 0 ? Math.min(1, iw * ih / rectArea) : 0, isVisible: visible
         });
       }
       if (entries.length) io.__callback.call(io, entries, io);
@@ -3315,9 +4344,131 @@ const char* bootstrap_js() {
     }
     return String(H('text_content', sc.__id) || '') + String(H('text_content', ec.__id) || '');
   });
-  defMethod(Range.prototype, 'getBoundingClientRect', function () { return targetRect(null); });
-  defMethod(Range.prototype, 'getClientRects', function () { return []; });
+  defMethod(Range.prototype, 'getBoundingClientRect', function () {
+    var c = this.__startContainer || this.__endContainer;
+    if (!c) return targetRect(null);
+    var el = null;
+    if (c && typeof c.__id === 'number') {
+      if (H('type', c.__id) === 1) el = c;
+      else if (c.parentElement) el = c.parentElement;
+    }
+    if (!el) return targetRect(null);
+    var r = targetRect(el);
+    if ((this.__startContainer === this.__endContainer) && H('type', c.__id) === 3) {
+      var data = String(H('node_value', c.__id) || '');
+      var total = Math.max(1, data.length);
+      var a = Math.max(0, Math.min(total, Number(this.__startOffset) || 0));
+      var b = Math.max(a, Math.min(total, Number(this.__endOffset) || 0));
+      r.x = r.x + r.width * a / total;
+      r.width = r.width * (b - a) / total;
+      r.left = r.x; r.right = r.x + r.width;
+    }
+    return r;
+  });
+  defMethod(Range.prototype, 'getClientRects', function () {
+    var r = this.getBoundingClientRect();
+    return (r.width || r.height) ? [r] : [];
+  });
 
+  var highlightsChanging = false;
+  function highlightStyleFor(name) {
+    var text = '';
+    function scan(rules) {
+      if (!rules) return;
+      for (var i = 0; i < rules.length; i++) {
+        var r = rules[i];
+        if (!r) continue;
+        if (r.type === 1 || r.selectorText !== undefined) {
+          var sel = String(r.selectorText || '');
+          var hi = sel.indexOf('::highlight');
+          if (hi >= 0) {
+            var open = sel.indexOf('(', hi), close = open >= 0 ? sel.indexOf(')', open + 1) : -1;
+            var selName = open >= 0 && close > open ? sel.slice(open + 1, close).trim() : '';
+            selName = selName.replace(/^["']|["']$/g, '');
+            if (selName === name && r.style && r.style.cssText) {
+              text += (text ? '; ' : '') + String(r.style.cssText);
+            }
+          }
+        }
+        if (r.cssRules && r.cssRules.length !== undefined) scan(r.cssRules);
+      }
+    }
+    try { scan(document.styleSheets); } catch (e) {}
+    return text;
+  }
+  function wrapHighlightSpan(parent, node, name, styleText) {
+    if (!parent || !node) return;
+    var span = document.createElement('span');
+    try {
+      H('set_attr', span.__id, 'data-btui-highlight', name);
+      H('set_attr', span.__id, 'style', styleText);
+    } catch (e) {}
+    parent.insertBefore(span, node);
+    span.appendChild(node);
+  }
+  function cleanupHighlightSpans() {
+    var spans = [];
+    try { spans = document.querySelectorAll('[data-btui-highlight]'); } catch (e) { return false; }
+    var changed = spans.length > 0;
+    for (var i = spans.length - 1; i >= 0; i--) {
+      var sp = spans[i], p = sp.parentNode;
+      if (!p) continue;
+      while (sp.firstChild) p.insertBefore(sp.firstChild, sp);
+      p.removeChild(sp);
+    }
+    return changed;
+  }
+  function wrapHighlightRange(range, name, styleText) {
+    if (!range || typeof range !== 'object' || typeof range.__startContainer !== 'object') return;
+    var sc = range.__startContainer, ec = range.__endContainer;
+    if (!sc || !ec || typeof sc.__id !== 'number') return;
+    var st = Number(range.__startOffset) || 0, en = Number(range.__endOffset) || 0;
+    if (sc.__id === ec.__id && typeof ec.__id === 'number') {
+      var typ = H('type', sc.__id);
+      if (typ === 3) {
+        var data = String(H('node_value', sc.__id) || '');
+        st = Math.max(0, Math.min(data.length, st)); en = Math.max(st, Math.min(data.length, en));
+        if (en <= st) return;
+        var parent = sc.parentNode;
+        if (!parent) return;
+        if (st === 0 && en === data.length) { wrapHighlightSpan(parent, sc, name, styleText); return; }
+        var tail = null;
+        if (en < data.length) tail = sc.splitText(en);
+        var mid = st > 0 ? sc.splitText(st) : sc;
+        wrapHighlightSpan(parent, mid, name, styleText);
+        return;
+      }
+      if (typ === 1) {
+        var kids = sc.childNodes;
+        st = Math.max(0, Math.min(kids.length, st)); en = Math.max(st, Math.min(kids.length, en));
+        for (var i = st; i < en; i++) {
+          var k = kids[i];
+          if (k && k.parentNode === sc) wrapHighlightSpan(sc, k, name, styleText);
+        }
+      }
+    }
+  }
+  function repaintHighlights() {
+    if (highlightsChanging) return;
+    highlightsChanging = true;
+    try {
+      var didChange = cleanupHighlightSpans();
+      var reg = G.CSS && G.CSS.highlights;
+      if (!reg || !reg.__map) return;
+      var entries = [];
+      reg.__map.forEach(function (hl, name) {
+        var styleText = highlightStyleFor(name);
+        if (styleText) entries.push({ name: name, hl: hl, style: styleText });
+      });
+      for (var ei = 0; ei < entries.length; ei++) {
+        var e = entries[ei], ranges = [];
+        e.hl.__set.forEach(function (r) { ranges.push(r); });
+        for (var ri = 0; ri < ranges.length; ri++) { if (ranges[ri] && typeof ranges[ri] === 'object' && typeof ranges[ri].__startContainer === 'object') didChange = true; wrapHighlightRange(ranges[ri], e.name, e.style); }
+      }
+      if (didChange) { try { scheduleDomObservers(); } catch (err) {} }
+    } finally { highlightsChanging = false; }
+  }
+  function highlightMutated() { repaintHighlights(); }
   function Highlight() {
     if (!(this instanceof Highlight)) throw new TypeError("Failed to construct 'Highlight'");
     this.__set = new Set();
@@ -3332,13 +4483,13 @@ const char* bootstrap_js() {
   }
   var highlightProto = Highlight.prototype;
   defGetSet(highlightProto, 'priority', function () { return this.__priority; },
-    function (v) { var n = Number(v); this.__priority = isFinite(n) ? n : 0; });
+    function (v) { var n = Number(v); this.__priority = isFinite(n) ? n : 0; highlightMutated(); });
   defGetSet(highlightProto, 'type', function () { return this.__type; },
-    function (v) { this.__type = String(v); });
+    function (v) { this.__type = String(v); highlightMutated(); });
   defGet(highlightProto, 'size', function () { return this.__set.size; });
-  defMethod(highlightProto, 'add', function (v) { this.__set.add(v); return this; });
-  defMethod(highlightProto, 'delete', function (v) { return this.__set.delete(v); });
-  defMethod(highlightProto, 'clear', function () { this.__set.clear(); });
+  defMethod(highlightProto, 'add', function (v) { this.__set.add(v); highlightMutated(); return this; });
+  defMethod(highlightProto, 'delete', function (v) { var had = this.__set.delete(v); if (had) highlightMutated(); return had; });
+  defMethod(highlightProto, 'clear', function () { this.__set.clear(); highlightMutated(); });
   defMethod(highlightProto, 'has', function (v) { return this.__set.has(v); });
   defMethod(highlightProto, 'forEach', function (fn, thisArg) { var self = this; this.__set.forEach(function (v, k) { fn.call(thisArg, v, k, self); }); });
   defMethod(highlightProto, 'keys', function () { var out = []; this.__set.forEach(function (v) { out.push(v); }); return out; });
@@ -3358,10 +4509,11 @@ const char* bootstrap_js() {
     if (!/^-?[_a-zA-Z][\w-]*$/.test(key)) throw domError('SyntaxError', 'Invalid highlight name: ' + key);
     if (!(value instanceof Highlight)) throw new TypeError('CSS.highlights value must be a Highlight');
     this.__map.set(key, value);
+    highlightMutated();
     return this;
   });
-  defMethod(highlightRegistryProto, 'delete', function (name) { return this.__map.delete(String(name)); });
-  defMethod(highlightRegistryProto, 'clear', function () { this.__map.clear(); });
+  defMethod(highlightRegistryProto, 'delete', function (name) { var had = this.__map.delete(String(name)); if (had) highlightMutated(); return had; });
+  defMethod(highlightRegistryProto, 'clear', function () { this.__map.clear(); highlightMutated(); });
   defMethod(highlightRegistryProto, 'forEach', function (fn, thisArg) { var self = this; this.__map.forEach(function (v, k) { fn.call(thisArg, v, k, self); }); });
   defMethod(highlightRegistryProto, 'keys', function () { var out = []; this.__map.forEach(function (v, k) { out.push(k); }); return out; });
   defMethod(highlightRegistryProto, 'values', function () { var out = []; this.__map.forEach(function (v) { out.push(v); }); return out; });
@@ -3369,33 +4521,217 @@ const char* bootstrap_js() {
   if (typeof Symbol !== 'undefined' && Symbol.iterator) highlightRegistryProto[Symbol.iterator] = highlightRegistryProto.entries;
 
   // ----------------------------------------------------------- View Transitions
+  function vtSnapshotMarkup() {
+    var b = document.body;
+    if (!b) return '';
+    var c = b.cloneNode(true);
+    try {
+      var bad = c.querySelectorAll('script,style,noscript,[data-btui-vt-root]');
+      for (var i = bad.length - 1; i >= 0; i--) if (bad[i].parentNode) bad[i].parentNode.removeChild(bad[i]);
+    } catch (e) {}
+    try { return String(c.innerHTML || ''); } catch (e) { return String(c.textContent || ''); }
+  }
+  function vtNamedSnapshots() {
+    var out = [];
+    var els = [];
+    try { els = document.querySelectorAll('*'); } catch (e) { return out; }
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i], name = '';
+      try { name = String(getComputedStyle(el).getPropertyValue('view-transition-name') || ''); } catch (e) {}
+      if (!name) { try { name = String(el.style.getPropertyValue('view-transition-name') || ''); } catch (e) {} }
+      name = name.trim();
+      if (!name || name === 'none' || name === 'auto') continue;
+      var html = '';
+      try { html = el.outerHTML !== undefined ? String(el.outerHTML) : String(el.textContent || ''); } catch (e) { html = String(el.textContent || ''); }
+      out.push({ name: name, html: html });
+    }
+    return out;
+  }
+  function vtFindNamed(list, name) {
+    for (var i = 0; i < list.length; i++) if (list[i].name === name) return list[i].html;
+    return '';
+  }
+  function vtApplyStyles(nodes) {
+    function declFor(sel) {
+      var out = '';
+      function scan(rules) {
+        if (!rules) return;
+        for (var i = 0; i < rules.length; i++) {
+          var r = rules[i];
+          if (!r) continue;
+          if ((r.type === 1 || r.selectorText !== undefined) && r.style && r.style.cssText) {
+            var st = String(r.selectorText || '');
+            if (st.indexOf('::view-transition') >= 0) {
+              var parts = st.split(',');
+              for (var p = 0; p < parts.length; p++) {
+                if (parts[p].trim() === sel) out += (out ? '; ' : '') + String(r.style.cssText);
+              }
+            }
+          }
+          if (r.cssRules && r.cssRules.length !== undefined) scan(r.cssRules);
+        }
+      }
+      try { scan(document.styleSheets); } catch (e) {}
+      return out;
+    }
+    function apply(node, sel) {
+      if (!node) return;
+      var d = declFor(sel);
+      if (!d) return;
+      var cur = '';
+      try { cur = String(node.getAttribute('style') || ''); } catch (e) {}
+      try { H('set_attr', node.__id, 'style', (cur ? cur + '; ' : '') + d); } catch (e) {}
+    }
+    function applyForRole(role, name) {
+      var arr = nodes[role] || [];
+      var suffix = name ? '(' + name + ')' : '';
+      var sel = role === 'view-transition' ? '::view-transition' : '::view-transition-' + role + suffix;
+      for (var i = 0; i < arr.length; i++) {
+        if (!name || arr[i].name === name || arr[i].name === '*') apply(arr[i].node, sel);
+      }
+      if (name && name !== '*' && role !== 'view-transition') applyForRole(role, '*');
+    }
+    applyForRole('view-transition', '');
+    var names = ['root'];
+    for (var i = 0; i < (nodes.__names || []).length; i++) if (names.indexOf(nodes.__names[i]) < 0) names.push(nodes.__names[i]);
+    var roles = ['group', 'image-pair', 'old', 'new'];
+    for (var ri = 0; ri < roles.length; ri++) for (var ni = 0; ni < names.length; ni++) applyForRole(roles[ri], names[ni]);
+  }
+  function vtRemoveOverlay(vt) {
+    if (vt.__overlay && vt.__overlay.parentNode) {
+      try { vt.__overlay.parentNode.removeChild(vt.__overlay); } catch (e) {}
+    }
+    vt.__overlay = null;
+  }
   function ViewTransition(updateCallback) {
     this.__updateCallback = updateCallback || null;
     this.__skipped = false;
+    this.__finishedDone = false;
+    this.__overlay = null;
+    this.__animations = [];
+    this.__oldSnapshot = vtSnapshotMarkup();
+    this.__oldNamed = vtNamedSnapshots();
     var self = this;
-    this.updateCallbackDone = new Promise(function (resolve, reject) {
-      var run = function () {
-        try {
-          var ret = typeof updateCallback === 'function' ? updateCallback() : undefined;
-          Promise.resolve(ret).then(function () { resolve(self); }, function (e) { reject(e); self.__error = e; if (self.__finishReject) self.__finishReject(e); });
-        } catch (e) { reject(e); self.__error = e; if (self.__finishReject) self.__finishReject(e); }
-      };
-      if (typeof Promise.resolve === 'function') Promise.resolve().then(run); else run();
-    });
-    this.ready = this.updateCallbackDone.then(function () { return self; });
-    this.finished = new Promise(function (resolve, reject) {
-      self.__finishResolve = resolve; self.__finishReject = reject;
-      self.ready.then(function () {
-        if (self.__skipped) { reject(domError('AbortError', 'View transition was skipped')); return; }
-        resolve(self);
-      }, reject);
-    });
+    this.updateCallbackDone = new Promise(function (resolve, reject) { self.__updateResolve = resolve; self.__updateReject = reject; });
+    this.ready = new Promise(function (resolve, reject) { self.__readyResolve = resolve; self.__readyReject = reject; });
+    this.finished = new Promise(function (resolve, reject) { self.__finishResolve = resolve; self.__finishReject = reject; });
+    this.updateCallbackDone.catch(function () {});
+    this.ready.catch(function () {});
     this.finished.catch(function () {});
+    function abort(cause) {
+      var err = cause || domError('AbortError', 'View transition was skipped');
+      if (!self.__finishedDone) {
+        self.__finishedDone = true;
+        if (self.__finishReject) { var r1 = self.__finishReject; self.__finishReject = null; self.__finishResolve = null; r1(err); }
+      }
+      if (self.__readyReject) { var r2 = self.__readyReject; self.__readyReject = null; self.__readyResolve = null; r2(err); }
+      for (var i = 0; i < self.__animations.length; i++) { try { self.__animations[i].cancel(); } catch (e) {} }
+      self.__animations = [];
+      vtRemoveOverlay(self);
+    }
+    self.__abort = abort;
+    var run = function () {
+      if (self.__skipped) { abort(); return; }
+      var ret;
+      try { ret = typeof updateCallback === 'function' ? updateCallback() : undefined; }
+      catch (e) { self.__error = e; if (self.__updateReject) { var ur3 = self.__updateReject; self.__updateReject = null; self.__updateResolve = null; ur3(e); } abort(e); return; }
+      Promise.resolve(ret).then(function () {
+        if (self.__skipped) { abort(); return; }
+        if (self.__updateResolve) { var ur = self.__updateResolve; self.__updateResolve = null; self.__updateReject = null; ur(self); }
+        try { self.__finishAfterUpdate(); } catch (e) { if (self.__finishReject) { var fr = self.__finishReject; self.__finishReject = null; self.__finishResolve = null; fr(e); } }
+      }, function (e) {
+        self.__error = e;
+        if (self.__updateReject) { var ur2 = self.__updateReject; self.__updateReject = null; self.__updateResolve = null; ur2(e); }
+        abort(e);
+      });
+    };
+    if (typeof Promise.resolve === 'function') Promise.resolve().then(run); else run();
   }
+  ViewTransition.prototype.__finishAfterUpdate = function () {
+    var self = this;
+    if (this.__skipped) { this.__abort(); return; }
+    var newSnapshot = vtSnapshotMarkup();
+    var newNamed = vtNamedSnapshots();
+    var root = document.createElement('div');
+    try {
+      H('set_attr', root.__id, 'data-btui-vt-root', '');
+      H('set_attr', root.__id, 'data-btui-vt-pseudo', 'view-transition');
+      H('set_attr', root.__id, 'style', 'position:fixed;top:0;left:0;width:100%;height:100%;z-index:2147483647;pointer-events:none;overflow:hidden;');
+    } catch (e) {}
+    var nodes = { 'view-transition': [{ node: root, name: '' }], group: [], 'image-pair': [], old: [], 'new': [], __names: [] };
+    function makeNode(role, name, text, html) {
+      var n = document.createElement('div');
+      try {
+        H('set_attr', n.__id, 'data-btui-vt-pseudo', role);
+        H('set_attr', n.__id, 'data-btui-vt-name', name);
+        H('set_attr', n.__id, 'style', 'position:absolute;top:0;left:0;width:100%;height:100%;');
+      } catch (e) {}
+      if (html) { try { n.innerHTML = html; } catch (e) { try { n.textContent = html; } catch (e2) {} } }
+      else if (text) { try { n.textContent = text; } catch (e) {} }
+      nodes[role].push({ node: n, name: name });
+      return n;
+    }
+    function addGroup(name, oldHtml, newHtml) {
+      if (nodes.__names.indexOf(name) < 0) nodes.__names.push(name);
+      var g = makeNode('group', name, '', '');
+      var pair = makeNode('image-pair', name, '', '');
+      var oldN = makeNode('old', name, '', oldHtml);
+      var newN = makeNode('new', name, '', newHtml);
+      root.appendChild(g); g.appendChild(pair); pair.appendChild(oldN); pair.appendChild(newN);
+    }
+    addGroup('root', this.__oldSnapshot, newSnapshot);
+    var names = [];
+    for (var i = 0; i < this.__oldNamed.length; i++) if (names.indexOf(this.__oldNamed[i].name) < 0) names.push(this.__oldNamed[i].name);
+    for (var j = 0; j < newNamed.length; j++) if (names.indexOf(newNamed[j].name) < 0) names.push(newNamed[j].name);
+    for (var k = 0; k < names.length; k++) addGroup(names[k], vtFindNamed(this.__oldNamed, names[k]), vtFindNamed(newNamed, names[k]));
+    try { (document.body || document.documentElement).appendChild(root); } catch (e) {}
+    this.__overlay = root;
+    vtApplyStyles(nodes);
+    var oldRoot = nodes.old[0].node, newRoot = nodes['new'][0].node;
+    var self = this;
+    function animate(node, from, to) {
+      if (!node) return;
+      try {
+        var effect = new KeyframeEffect(node, [{ offset: 0, opacity: from }, { offset: 1, opacity: to }], { duration: 120, fill: 'forwards' });
+        var anim = new Animation(effect, document.timeline);
+        anim.play();
+        self.__animations.push(anim);
+      } catch (e) {}
+    }
+    animate(oldRoot, 1, 0);
+    animate(newRoot, 0, 1);
+    if (this.__readyResolve) { var rr = this.__readyResolve; this.__readyResolve = null; this.__readyReject = null; rr(this); }
+    var pending = this.__animations.length;
+    if (!pending) {
+      vtRemoveOverlay(this);
+      if (!this.__finishedDone) { this.__finishedDone = true; if (this.__finishResolve) { var fr0 = this.__finishResolve; this.__finishResolve = null; this.__finishReject = null; fr0(this); } }
+      return;
+    }
+    function oneDone() {
+      if (self.__skipped) return;
+      pending--;
+      if (pending > 0) return;
+      vtRemoveOverlay(self);
+      if (!self.__finishedDone) {
+        self.__finishedDone = true;
+        if (self.__finishResolve) { var fr = self.__finishResolve; self.__finishResolve = null; self.__finishReject = null; fr(self); }
+      }
+    }
+    for (var ai = 0; ai < this.__animations.length; ai++) {
+      try { this.__animations[ai].finished.then(oneDone, function () {}); } catch (e) { oneDone(); }
+    }
+  };
   defMethod(ViewTransition.prototype, 'skipTransition', function () {
     if (this.__skipped) return;
     this.__skipped = true;
-    if (this.__finishReject) { var rej = this.__finishReject; this.__finishReject = null; rej(domError('AbortError', 'View transition was skipped')); }
+    if (this.__abort) this.__abort();
+    else {
+      if (!this.__finishedDone) {
+        this.__finishedDone = true;
+        if (this.__finishReject) { var rej = this.__finishReject; this.__finishReject = null; rej(domError('AbortError', 'View transition was skipped')); }
+      }
+      vtRemoveOverlay(this);
+    }
   });
 
   // ---------------------------------------------------------------- Document
@@ -3562,7 +4898,12 @@ const char* bootstrap_js() {
   defGetSet(G, 'outerWidth', function () { return H('viewport', 0); }, function () {});
   defGetSet(G, 'outerHeight', function () { return H('viewport', 1); }, function () {});
   G.devicePixelRatio = 1;
-  G.scrollX = 0; G.scrollY = 0; G.pageXOffset = 0; G.pageYOffset = 0;
+  defGet(G, 'scrollX', function () { return readScrollMetrics().x; });
+  defGet(G, 'scrollY', function () { return readScrollMetrics().y; });
+  defGet(G, 'pageXOffset', function () { return readScrollMetrics().x; });
+  defGet(G, 'pageYOffset', function () { return readScrollMetrics().y; });
+  defGet(G, 'innerWidth', function () { var s = readScrollMetrics(); return s.vw || (Number(H('viewport', 0)) || 0); });
+  defGet(G, 'innerHeight', function () { var s = readScrollMetrics(); return s.vh || (Number(H('viewport', 1)) || 0); });
   G.self = G; G.top = G; G.parent = G; G.frames = G; G.window = G;
 
   // ------------------------------------------------------------------ timers
@@ -3989,9 +5330,15 @@ const char* bootstrap_js() {
   G.StylePropertyMapReadOnly = StylePropertyMap;
   G.CSSStyleValue = CSSStyleValue;
   G.CSSKeywordValue = CSSKeywordValue;
+  G.CSSColorValue = CSSColorValue;
+  G.CSSImageValue = CSSImageValue;
+  G.CSSURLImageValue = CSSURLImageValue;
+  G.CSSPositionValue = CSSPositionValue;
   G.CSSNumericValue = CSSNumericValue;
+  G.CSSNumericArray = CSSNumericArray;
   G.CSSUnitValue = CSSUnitValue;
   G.CSSMathValue = CSSMathValue;
+  G.CSSMathFunction = CSSMathValue;
   G.CSSMathSum = CSSMathSum;
   G.CSSMathProduct = CSSMathProduct;
   G.CSSMathMin = CSSMathMin;
@@ -3999,8 +5346,21 @@ const char* bootstrap_js() {
   G.CSSMathClamp = CSSMathClamp;
   G.CSSMathNegate = CSSMathNegate;
   G.CSSMathInvert = CSSMathInvert;
+  G.CSSTransformValue = CSSTransformValue;
+  G.CSSTranslate = CSSTranslate;
+  G.CSSRotate = CSSRotate;
+  G.CSSScale = CSSScale;
+  G.CSSSkew = CSSSkew;
+  G.CSSSkewX = CSSSkewX;
+  G.CSSSkewY = CSSSkewY;
+  G.CSSPerspective = CSSPerspective;
+  G.CSSMatrixComponent = CSSMatrixComponent;
+  G.DOMMatrixReadOnly = DOMMatrixReadOnly;
+  G.DOMMatrix = DOMMatrix;
   G.CSSUnparsedValue = CSSUnparsedValue;
   G.CSSVariableReferenceValue = CSSVariableReferenceValue;
+  G.ScrollTimeline = ScrollTimeline;
+  G.ViewTimeline = ViewTimeline;
   G.Animation = Animation;
   G.KeyframeEffect = KeyframeEffect;
   G.ViewTransition = ViewTransition;
@@ -4033,8 +5393,14 @@ const char* bootstrap_js() {
     px: cssUnitFactory('px'), cm: cssUnitFactory('cm'), mm: cssUnitFactory('mm'), 'in': cssUnitFactory('in'),
     pt: cssUnitFactory('pt'), pc: cssUnitFactory('pc'), q: cssUnitFactory('q'),
     em: cssUnitFactory('em'), rem: cssUnitFactory('rem'), ex: cssUnitFactory('ex'), ch: cssUnitFactory('ch'),
+    ic: cssUnitFactory('ic'), cap: cssUnitFactory('cap'), lh: cssUnitFactory('lh'), rlh: cssUnitFactory('rlh'),
+    rex: cssUnitFactory('rex'), rch: cssUnitFactory('rch'), ric: cssUnitFactory('ric'), rcap: cssUnitFactory('rcap'),
     vw: cssUnitFactory('vw'), vh: cssUnitFactory('vh'), vmin: cssUnitFactory('vmin'), vmax: cssUnitFactory('vmax'),
-    percent: cssUnitFactory('percent'), number: cssUnitFactory('number'),
+    vi: cssUnitFactory('vi'), vb: cssUnitFactory('vb'), svw: cssUnitFactory('svw'), svh: cssUnitFactory('svh'),
+    lvw: cssUnitFactory('lvw'), lvh: cssUnitFactory('lvh'), dvw: cssUnitFactory('dvw'), dvh: cssUnitFactory('dvh'),
+    cqw: cssUnitFactory('cqw'), cqh: cssUnitFactory('cqh'), cqi: cssUnitFactory('cqi'), cqb: cssUnitFactory('cqb'),
+    cqmin: cssUnitFactory('cqmin'), cqmax: cssUnitFactory('cqmax'),
+    percent: cssUnitFactory('percent'), number: cssUnitFactory('number'), fr: cssUnitFactory('fr'),
     deg: cssUnitFactory('deg'), rad: cssUnitFactory('rad'), grad: cssUnitFactory('grad'), turn: cssUnitFactory('turn'),
     s: cssUnitFactory('s'), ms: cssUnitFactory('ms'), hz: cssUnitFactory('hz'), khz: cssUnitFactory('khz'),
     dpi: cssUnitFactory('dpi'), dpcm: cssUnitFactory('dpcm'), dppx: cssUnitFactory('dppx'),
@@ -4102,6 +5468,24 @@ const char* bootstrap_js() {
     if (!G.__btui_mqls) G.__btui_mqls = [];
     G.__btui_mqls.push(mql);
     return mql;
+  };
+  G.__btui_link_loaded = function (href, ok) {
+    var target = String(href || '');
+    if (!target) return;
+    var links = [];
+    try { links = document.querySelectorAll('link'); } catch (e) { return; }
+    for (var i = 0; i < links.length; i++) {
+      var link = links[i];
+      var raw = link.getAttribute('href');
+      if (raw === null) continue;
+      var resolved = raw;
+      try { var r = H('resolve_url', raw); if (r) resolved = String(r); } catch (e) {}
+      if (resolved === target || raw === target) {
+        var ev = new Event(ok ? 'load' : 'error');
+        ev.isTrusted = true;
+        try { dispatchToId(link.__id, ev); } catch (e) {}
+      }
+    }
   };
   G.__btui_viewport_changed = function () {
     var list = G.__btui_mqls || [];
