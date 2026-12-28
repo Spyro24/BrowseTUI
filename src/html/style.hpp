@@ -675,11 +675,24 @@ struct CascadeContext {
 
 // A custom counter style defined by @counter-style. Descriptor flags record
 // which fields were explicitly set so system: extends can inherit the rest.
-enum class CounterSystem : uint8_t { Symbolic, Cyclic, Numeric, Alphabetic, Additive, Fixed, Extends };
+enum class CounterSystem : uint8_t { Symbolic, Cyclic, Numeric, Alphabetic, Additive, Fixed, Extends, Complex };
+
+// Custom algorithms for the complex predefined counter styles that cannot be
+// expressed with the regular counter style descriptors.
+enum class CounterAlgorithm : uint8_t {
+  None,
+  ChineseSimplifiedInformal,
+  ChineseSimplifiedFormal,
+  ChineseTraditionalInformal,
+  ChineseTraditionalFormal,
+  EthiopicNumeric,
+  NkoOrdinal
+};
 
 struct CounterStyle {
   std::string name;
   CounterSystem system = CounterSystem::Symbolic;
+  CounterAlgorithm algorithm = CounterAlgorithm::None;
   bool system_set = false;
   int fixed_first = 1;
   std::vector<std::string> symbols;

@@ -1884,6 +1884,7 @@ struct CssParser {
         case CounterSystem::Additive:
           defines = !cs.additive_symbols.empty();
           break;
+        case CounterSystem::Complex:
         case CounterSystem::Extends:
           defines = true;
           break;

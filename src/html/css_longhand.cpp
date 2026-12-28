@@ -1811,7 +1811,6 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else if (lo == "upper-roman") lt = ListStyleType::UpperRoman;
     else if (lo == "lower-greek") lt = ListStyleType::LowerGreek;
     else if (lo == "none") lt = ListStyleType::None;
-    else if (lo == "disclosure-open" || lo == "disclosure-closed") lt = ListStyleType::Square;
     else {
       size_t i = 0;
       std::string ident;

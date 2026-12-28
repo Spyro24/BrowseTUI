@@ -75,6 +75,28 @@ std::string bytes(std::initializer_list<int> xs) {
   return s;
 }
 
+std::string u8(std::initializer_list<char32_t> cps) {
+  std::string out;
+  for (char32_t cp : cps) {
+    if (cp <= 0x7F) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+      out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+      out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+  }
+  return out;
+}
+
 std::string text_of(std::string_view html) {
   ParseResult r = parse_html(std::string(html));
   return extract_text(r.doc);
@@ -4404,6 +4426,191 @@ void test_css_counter_style() {
   }
 }
 
+void test_css_predefined_counter_styles() {
+  const std::map<std::string, CounterStyle> no_custom;
+  auto fmt = [&](std::string_view name, int v) { return format_counter_name(name, v, no_custom); };
+  auto marker = [&](std::string_view name, int v) {
+    return format_list_marker(ListStyleType::Custom, name, v, no_custom);
+  };
+
+  // Numeric scripts and aliases.
+  CHECK(fmt("arabic-indic", 12) == u8({0x661, 0x662}));
+  CHECK(fmt("bengali", 10) == u8({0x9E7, 0x9E6}));
+  CHECK(fmt("khmer", 12) == u8({0x17E1, 0x17E2}));
+  CHECK(fmt("cambodian", 12) == fmt("khmer", 12));
+  CHECK(fmt("persian", 9) == u8({0x6F9}));
+  CHECK(fmt("cjk-decimal", 0) == u8({0x3007}));
+  CHECK(fmt("cjk-decimal", 12) == u8({0x4E00, 0x4E8C}));
+  CHECK(marker("cjk-decimal", 3) == u8({0x4E09, 0x3001}));
+
+  // Additive styles.
+  CHECK(fmt("armenian", 1) == u8({0x531}));
+  CHECK(fmt("armenian", 11) == u8({0x53A, 0x531}));
+  CHECK(fmt("upper-armenian", 11) == fmt("armenian", 11));
+  CHECK(fmt("lower-armenian", 1) == u8({0x561}));
+  CHECK(fmt("armenian", 10000) == "10000");
+  CHECK(fmt("georgian", 1) == u8({0x10D0}));
+  CHECK(fmt("georgian", 100) == u8({0x10E0}));
+  CHECK(fmt("georgian", 10000) == u8({0x10F5}));
+  CHECK(fmt("georgian", 20000) == "20000");
+  CHECK(fmt("hebrew", 1) == u8({0x5D0}));
+  CHECK(fmt("hebrew", 15) == u8({0x5D8, 0x5D5}));
+  CHECK(fmt("hebrew", 16) == u8({0x5D8, 0x5D6}));
+  CHECK(fmt("hebrew", 19) == u8({0x5D9, 0x5D8}));
+  CHECK(fmt("hebrew", 100) == u8({0x5E7}));
+  CHECK(fmt("hebrew", 1000) == u8({0x5D0, 0x5F3}));
+  CHECK(fmt("hebrew", 10000) == u8({0x5D9, 0x5F3}));
+
+  // Alphabetic styles.
+  CHECK(fmt("hiragana", 1) == u8({0x3042}));
+  CHECK(fmt("hiragana", 2) == u8({0x3044}));
+  CHECK(marker("hiragana", 1) == u8({0x3042, 0x3001}));
+  CHECK(fmt("hiragana-iroha", 1) == u8({0x3044}));
+  CHECK(fmt("hiragana-iroha", 2) == u8({0x308D}));
+  CHECK(fmt("katakana", 1) == u8({0x30A2}));
+  CHECK(fmt("katakana-iroha", 1) == u8({0x30A4}));
+  CHECK(marker("katakana-iroha", 1) == u8({0x30A4, 0x3001}));
+
+  // Disclosure glyphs and suffix.
+  CHECK(marker("disclosure-open", 1) == u8({0x25BE, 0x20}));
+  CHECK(marker("disclosure-closed", 1) == u8({0x25B8, 0x20}));
+
+  // Fixed CJK ordinals with cjk-decimal fallback.
+  CHECK(fmt("cjk-earthly-branch", 1) == u8({0x5B50}));
+  CHECK(fmt("cjk-earthly-branch", 12) == u8({0x4EA5}));
+  CHECK(fmt("cjk-earthly-branch", 13) == u8({0x4E00, 0x4E09}));
+  CHECK(marker("cjk-earthly-branch", 1) == u8({0x5B50, 0x3001}));
+  CHECK(fmt("cjk-heavenly-stem", 1) == u8({0x7532}));
+  CHECK(fmt("cjk-heavenly-stem", 10) == u8({0x7678}));
+  CHECK(fmt("cjk-heavenly-stem", 11) == u8({0x4E00, 0x4E00}));
+
+  // Japanese and Korean longhand styles.
+  CHECK(fmt("japanese", 0) == u8({0x3007}));
+  CHECK(fmt("japanese", 10) == u8({0x5341}));
+  CHECK(fmt("japanese", 11) == u8({0x5341, 0x4E00}));
+  CHECK(fmt("japanese", 20) == u8({0x4E8C, 0x5341}));
+  CHECK(fmt("japanese", 100) == u8({0x767E}));
+  CHECK(fmt("japanese", 101) == u8({0x767E, 0x4E00}));
+  CHECK(fmt("japanese", 1111) == u8({0x5343, 0x767E, 0x5341, 0x4E00}));
+  CHECK(fmt("japanese", 6001) == u8({0x516D, 0x5343, 0x4E00}));
+  CHECK(fmt("japanese", -1) == u8({0x30DE, 0x30A4, 0x30CA, 0x30B9, 0x4E00}));
+  CHECK(marker("japanese", 1) == u8({0x4E00, 0x3001}));
+  CHECK(fmt("japanese-informal", 1111) == fmt("japanese", 1111));
+  CHECK(fmt("japanese-formal", 0) == u8({0x96F6}));
+  CHECK(fmt("japanese-formal", 1111) ==
+        u8({0x58F1, 0x9621, 0x58F1, 0x767E, 0x58F1, 0x62FE, 0x58F1}));
+  CHECK(fmt("korean-hangul", 1111) ==
+        u8({0xC77C, 0xCC9C, 0xC77C, 0xBC31, 0xC77C, 0xC2ED, 0xC77C}));
+  CHECK(marker("korean-hangul", 1) == u8({0xC77C, 0x2C, 0x20}));
+  CHECK(fmt("korean-hangul-formal", 1) == fmt("korean-hangul", 1));
+  CHECK(fmt("korean-hanja", 1111) == u8({0x5343, 0x767E, 0x5341, 0x4E00}));
+  CHECK(fmt("korean-hanja-informal", 1111) == fmt("korean-hanja", 1111));
+  CHECK(fmt("korean-hanja-formal", 1111) ==
+        u8({0x58F9, 0x4EDF, 0x58F9, 0x767E, 0x58F9, 0x62FE, 0x58F9}));
+
+  // Chinese longhand styles.
+  CHECK(fmt("simp-chinese", 0) == u8({0x96F6}));
+  CHECK(fmt("simp-chinese", 1) == u8({0x4E00}));
+  CHECK(fmt("simp-chinese", 9) == u8({0x4E5D}));
+  CHECK(fmt("simp-chinese", 10) == u8({0x5341}));
+  CHECK(fmt("simp-chinese", 11) == u8({0x5341, 0x4E00}));
+  CHECK(fmt("simp-chinese", 19) == u8({0x5341, 0x4E5D}));
+  CHECK(fmt("simp-chinese", 20) == u8({0x4E8C, 0x5341}));
+  CHECK(fmt("simp-chinese", 21) == u8({0x4E8C, 0x5341, 0x4E00}));
+  CHECK(fmt("simp-chinese", 99) == u8({0x4E5D, 0x5341, 0x4E5D}));
+  CHECK(fmt("simp-chinese", 100) == u8({0x4E00, 0x767E}));
+  CHECK(fmt("simp-chinese", 101) == u8({0x4E00, 0x767E, 0x96F6, 0x4E00}));
+  CHECK(fmt("simp-chinese", 110) == u8({0x4E00, 0x767E, 0x4E00, 0x5341}));
+  CHECK(fmt("simp-chinese", 111) == u8({0x4E00, 0x767E, 0x4E00, 0x5341, 0x4E00}));
+  CHECK(fmt("simp-chinese", 1001) == u8({0x4E00, 0x5343, 0x96F6, 0x4E00}));
+  CHECK(fmt("simp-chinese", 1010) == u8({0x4E00, 0x5343, 0x96F6, 0x4E00, 0x5341}));
+  CHECK(fmt("simp-chinese", 6001) == u8({0x516D, 0x5343, 0x96F6, 0x4E00}));
+  CHECK(fmt("simp-chinese", -1) == u8({0x8D1F, 0x4E00}));
+  CHECK(fmt("simp-chinese", 10000) == u8({0x4E00, 0x3007, 0x3007, 0x3007, 0x3007}));
+  CHECK(marker("simp-chinese", 101) == u8({0x4E00, 0x767E, 0x96F6, 0x4E00, 0x3001}));
+  CHECK(fmt("simp-chinese-informal", 101) == fmt("simp-chinese", 101));
+  CHECK(fmt("simp-chinese-formal", 2) == u8({0x8D30}));
+  CHECK(fmt("simp-chinese-formal", 3) == u8({0x53C1}));
+  CHECK(fmt("simp-chinese-formal", 6) == u8({0x9646}));
+  CHECK(fmt("simp-chinese-formal", 10) == u8({0x58F9, 0x62FE}));
+  CHECK(fmt("simp-chinese-formal", 111) ==
+        u8({0x58F9, 0x4F70, 0x58F9, 0x62FE, 0x58F9}));
+  CHECK(fmt("simp-chinese-formal", -1) == u8({0x8D1F, 0x58F9}));
+  CHECK(fmt("trad-chinese", 111) == u8({0x4E00, 0x767E, 0x4E00, 0x5341, 0x4E00}));
+  CHECK(fmt("trad-chinese", -1) == u8({0x8CA0, 0x4E00}));
+  CHECK(fmt("trad-chinese-informal", 111) == fmt("trad-chinese", 111));
+  CHECK(fmt("cjk-ideographic", 111) == fmt("trad-chinese", 111));
+  CHECK(fmt("trad-chinese-formal", 236) ==
+        u8({0x8CB3, 0x4F70, 0x53C3, 0x62FE, 0x9678}));
+  CHECK(fmt("trad-chinese-formal", -1) == u8({0x8CA0, 0x58F9}));
+
+  // Ethiopic numeric.
+  CHECK(fmt("ethiopic-numeric", 1) == u8({0x1369}));
+  CHECK(marker("ethiopic-numeric", 1) == u8({0x1369, 0x2F, 0x20}));
+  CHECK(fmt("ethiopic-numeric", 100) == u8({0x137B}));
+  CHECK(fmt("ethiopic-numeric", 78010092) ==
+        u8({0x1378, 0x1370, 0x137B, 0x1369, 0x137C, 0x137A, 0x136A}));
+  CHECK(fmt("ethiopic-numeric", 0) == "0");
+  CHECK(fmt("ethiopic-numeric", -1) == "-1");
+
+  // N'Ko ordinal.
+  CHECK(fmt("nko-ordinal", 0) == u8({0x7C0, 0x323}));
+  CHECK(fmt("nko-ordinal", 1) == u8({0x7C1, 0x307}));
+  CHECK(fmt("nko-ordinal", 2) == u8({0x7C2, 0x323}));
+  CHECK(fmt("nko-ordinal", 10) == u8({0x7C1, 0x7C0, 0x323}));
+  CHECK(fmt("nko-ordinal", 11) == u8({0x7C1, 0x7C1, 0x307}));
+  CHECK(fmt("nko-ordinal", 21) == u8({0x7C2, 0x7C1, 0x307}));
+  CHECK(fmt("nko-ordinal", -1) == "-" + u8({0x7C1, 0x307}));
+  CHECK(marker("nko-ordinal", 1) == u8({0x7C1, 0x307}) + " - ");
+
+  // Custom styles can extend predefined simple and complex styles.
+  {
+    StyleSheet sheet;
+    sheet.add_css(R"CSS(
+      @counter-style myhtml { system: extends japanese-formal; suffix: ") "; }
+      @counter-style myhanja { system: extends korean-hanja; suffix: ") "; }
+      @counter-style mycn { system: extends simp-chinese; suffix: ") "; }
+      @counter-style myeth { system: extends ethiopic-numeric; suffix: ") "; }
+      @counter-style mynko { system: extends nko-ordinal; suffix: ") "; }
+    )CSS");
+    const auto& cs = sheet.counter_styles();
+    CHECK(format_counter_name("myhtml", 1111, cs) ==
+          u8({0x58F1, 0x9621, 0x58F1, 0x767E, 0x58F1, 0x62FE, 0x58F1}));
+    CHECK(format_list_marker(ListStyleType::Custom, "myhtml", 1111, cs) ==
+          u8({0x58F1, 0x9621, 0x58F1, 0x767E, 0x58F1, 0x62FE, 0x58F1, 0x29, 0x20}));
+    CHECK(format_counter_name("myhanja", 1111, cs) == u8({0x5343, 0x767E, 0x5341, 0x4E00}));
+    CHECK(format_counter_name("mycn", 101, cs) == u8({0x4E00, 0x767E, 0x96F6, 0x4E00}));
+    CHECK(format_counter_name("myeth", 100, cs) == u8({0x137B}));
+    CHECK(format_counter_name("mynko", 11, cs) == u8({0x7C1, 0x7C1, 0x307}));
+  }
+
+  // list-style-type routes predefined names through the builtin styles,
+  // including the disclosure styles that previously mapped to square.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "ul.a { list-style-type: disclosure-open; }"
+        "ol.b { list-style-type: simp-chinese; }"
+        "ol.c { list-style-type: arabic-indic; }"
+        "</style></head><body>"
+        "<ul class='a'><li>item</li></ul>"
+        "<ol class='b'><li>one</li><li>two</li></ol>"
+        "<ol class='c'><li>first</li></ol>"
+        "</body>", ps, 40);
+    auto has_line = [&](std::string_view needle) {
+      for (const PageLine& l : rp.lines) {
+        if (line_text(l).find(needle) != std::string::npos) return true;
+      }
+      return false;
+    };
+    CHECK(has_line(u8({0x25BE, 0x20}) + "item"));
+    CHECK(has_line(u8({0x4E00, 0x3001}) + "one"));
+    CHECK(has_line(u8({0x4E8C, 0x3001}) + "two"));
+    CHECK(has_line(u8({0x661, 0x2E, 0x20}) + "first"));
+  }
+}
+
 void test_css_filter_opacity() {
   // Parsing of filter and opacity.
   {
@@ -7130,6 +7337,7 @@ int main() {
   test_css_document_rule();
   test_css_symbols_function();
   test_css_counter_style();
+  test_css_predefined_counter_styles();
   test_css_filter_opacity();
   test_css_layout_flex_grid();
   test_css_boxes_text_visual();

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
@@ -214,12 +215,19 @@ int grapheme_count(std::string_view s) {
   return count;
 }
 
+std::string u8cp(std::initializer_list<char32_t> cps) {
+  std::string out;
+  for (char32_t cp : cps) append_utf8_cp(out, cp);
+  return out;
+}
+
 bool style_uses_negative_sign(const CounterStyle& style) {
   switch (style.system) {
     case CounterSystem::Symbolic:
     case CounterSystem::Alphabetic:
     case CounterSystem::Numeric:
     case CounterSystem::Additive:
+    case CounterSystem::Complex:
       return true;
     default:
       return false;
@@ -255,6 +263,8 @@ bool style_defines_representation(const CounterStyle& style) {
       return style.symbols.size() >= 2;
     case CounterSystem::Additive:
       return !style.additive_symbols.empty();
+    case CounterSystem::Complex:
+      return true;
     case CounterSystem::Extends:
       return false;
   }
@@ -265,6 +275,134 @@ bool collect_repeated(std::string& out, const std::string& symbol, long long rep
   if (reps < 0 || reps > 256) return false;
   if (symbol.size() * static_cast<size_t>(reps) > 4096) return false;
   for (long long i = 0; i < reps; ++i) out += symbol;
+  return true;
+}
+
+bool generate_chinese_longhand(const CounterStyle& style, long long v, std::string& out) {
+  static constexpr char32_t kSimpDigits[10] = {0x96F6, 0x4E00, 0x4E8C, 0x4E09, 0x56DB,
+                                               0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D};
+  static constexpr char32_t kSimpFormalDigits[10] = {0x96F6, 0x58F9, 0x8D30, 0x53C1, 0x8086,
+                                                     0x4F0D, 0x9646, 0x67D2, 0x634C, 0x7396};
+  static constexpr char32_t kTradFormalDigits[10] = {0x96F6, 0x58F9, 0x8CB3, 0x53C3, 0x8086,
+                                                     0x4F0D, 0x9678, 0x67D2, 0x634C, 0x7396};
+  const char32_t* digit_cp = nullptr;
+  char32_t markers[4] = {0, 0, 0, 0};
+  bool informal = false;
+  switch (style.algorithm) {
+    case CounterAlgorithm::ChineseSimplifiedInformal:
+      digit_cp = kSimpDigits;
+      markers[1] = 0x5341;
+      markers[2] = 0x767E;
+      markers[3] = 0x5343;
+      informal = true;
+      break;
+    case CounterAlgorithm::ChineseSimplifiedFormal:
+      digit_cp = kSimpFormalDigits;
+      markers[1] = 0x62FE;
+      markers[2] = 0x4F70;
+      markers[3] = 0x4EDF;
+      break;
+    case CounterAlgorithm::ChineseTraditionalInformal:
+      digit_cp = kSimpDigits;
+      markers[1] = 0x5341;
+      markers[2] = 0x767E;
+      markers[3] = 0x5343;
+      informal = true;
+      break;
+    case CounterAlgorithm::ChineseTraditionalFormal:
+      digit_cp = kTradFormalDigits;
+      markers[1] = 0x62FE;
+      markers[2] = 0x4F70;
+      markers[3] = 0x4EDF;
+      break;
+    default:
+      return false;
+  }
+  out.clear();
+  if (v == 0) {
+    append_utf8_cp(out, digit_cp[0]);
+    return true;
+  }
+  if (v < 0 || v > 9999) return false;
+  const std::string dec = std::to_string(v);
+  const int n = static_cast<int>(dec.size());
+  struct Token {
+    int digit;
+    char32_t marker;
+  };
+  std::vector<Token> toks;
+  toks.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    const int d = dec[static_cast<size_t>(i)] - '0';
+    const int exp = n - 1 - i;
+    char32_t mk = 0;
+    if (d != 0 && exp > 0) mk = markers[exp];
+    toks.push_back(Token{d, mk});
+  }
+  if (informal && v >= 10 && v <= 19) toks[0].digit = -1;
+  while (!toks.empty() && toks.back().digit == 0) toks.pop_back();
+  std::vector<Token> collapsed;
+  collapsed.reserve(toks.size());
+  for (const Token& t : toks) {
+    if (t.digit == 0 && !collapsed.empty() && collapsed.back().digit == 0) continue;
+    collapsed.push_back(t);
+  }
+  for (const Token& t : collapsed) {
+    if (t.digit > 0) append_utf8_cp(out, digit_cp[t.digit]);
+    else if (t.digit == 0) append_utf8_cp(out, digit_cp[0]);
+    if (t.marker != 0) append_utf8_cp(out, t.marker);
+  }
+  return !out.empty();
+}
+
+bool generate_ethiopic_numeric(long long v, std::string& out) {
+  out.clear();
+  if (v <= 0) return false;
+  if (v == 1) {
+    append_utf8_cp(out, 0x1369);
+    return true;
+  }
+  std::vector<int> groups;
+  long long n = v;
+  while (n > 0) {
+    groups.push_back(static_cast<int>(n % 100));
+    n /= 100;
+  }
+  const int most = static_cast<int>(groups.size()) - 1;
+  for (int i = most; i >= 0; --i) {
+    const int g = groups[static_cast<size_t>(i)];
+    const bool originally_zero = g == 0;
+    const bool remove = g == 0 || (i == most && g == 1) || ((i % 2 == 1) && g == 1);
+    if (!remove) {
+      const int tens = g / 10;
+      const int units = g % 10;
+      if (tens > 0) append_utf8_cp(out, static_cast<char32_t>(0x1371 + tens));
+      if (units > 0) append_utf8_cp(out, static_cast<char32_t>(0x1368 + units));
+    }
+    if (i % 2 == 1) {
+      if (!originally_zero) append_utf8_cp(out, 0x137B);
+    } else if (i != 0) {
+      append_utf8_cp(out, 0x137C);
+    }
+  }
+  return !out.empty();
+}
+
+bool generate_nko_ordinal(const CounterStyle& style, long long v, std::string& out) {
+  out.clear();
+  if (style.symbols.empty()) return false;
+  if (v == 0) {
+    out = style.symbols[0];
+  } else {
+    const long long n = static_cast<long long>(style.symbols.size());
+    long long x = v;
+    while (x > 0) {
+      out.insert(0, style.symbols[static_cast<size_t>(x % n)]);
+      if (grapheme_count(out) > 512) return false;
+      x /= n;
+    }
+  }
+  append_utf8_cp(out, (v % 10 == 1) ? char32_t{0x0307} : char32_t{0x0323});
   return true;
 }
 
@@ -338,6 +476,22 @@ bool generate_counter_representation(const CounterStyle& style, int value, std::
         if (!collect_repeated(out, tuple.second, reps)) return false;
         remaining -= weight * reps;
         if (remaining == 0) return true;
+      }
+      return false;
+    }
+    case CounterSystem::Complex: {
+      switch (style.algorithm) {
+        case CounterAlgorithm::ChineseSimplifiedInformal:
+        case CounterAlgorithm::ChineseSimplifiedFormal:
+        case CounterAlgorithm::ChineseTraditionalInformal:
+        case CounterAlgorithm::ChineseTraditionalFormal:
+          return generate_chinese_longhand(style, v, out);
+        case CounterAlgorithm::EthiopicNumeric:
+          return generate_ethiopic_numeric(v, out);
+        case CounterAlgorithm::NkoOrdinal:
+          return generate_nko_ordinal(style, v, out);
+        case CounterAlgorithm::None:
+          return false;
       }
       return false;
     }
@@ -563,6 +717,409 @@ std::optional<CounterStyle> builtin_counter_style(std::string_view name) {
     for (const char* l : kLetters) s.symbols.emplace_back(l);
     return s;
   }
+  if (lo == "arabic-indic") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0x660}), u8cp({0x661}), u8cp({0x662}), u8cp({0x663}), u8cp({0x664}), u8cp({0x665}), u8cp({0x666}), u8cp({0x667}), u8cp({0x668}), u8cp({0x669})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "armenian") {
+    s.system = CounterSystem::Additive;
+    s.additive_symbols = {{9000, u8cp({0x554})}, {8000, u8cp({0x553})}, {7000, u8cp({0x552})}, {6000, u8cp({0x551})}, {5000, u8cp({0x550})}, {4000, u8cp({0x54F})}, {3000, u8cp({0x54E})}, {2000, u8cp({0x54D})}, {1000, u8cp({0x54C})}, {900, u8cp({0x54B})}, {800, u8cp({0x54A})}, {700, u8cp({0x549})}, {600, u8cp({0x548})}, {500, u8cp({0x547})}, {400, u8cp({0x546})}, {300, u8cp({0x545})}, {200, u8cp({0x544})}, {100, u8cp({0x543})}, {90, u8cp({0x542})}, {80, u8cp({0x541})}, {70, u8cp({0x540})}, {60, u8cp({0x53F})}, {50, u8cp({0x53E})}, {40, u8cp({0x53D})}, {30, u8cp({0x53C})}, {20, u8cp({0x53B})}, {10, u8cp({0x53A})}, {9, u8cp({0x539})}, {8, u8cp({0x538})}, {7, u8cp({0x537})}, {6, u8cp({0x536})}, {5, u8cp({0x535})}, {4, u8cp({0x534})}, {3, u8cp({0x533})}, {2, u8cp({0x532})}, {1, u8cp({0x531})}};
+    s.additive_set = true;
+    s.range_auto = false;
+    s.ranges = {{1, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "upper-armenian") {
+    auto base = builtin_counter_style("armenian");
+    if (base) { s = std::move(*base); s.name = lo; return s; }
+    return s;
+  }
+  if (lo == "lower-armenian") {
+    s.system = CounterSystem::Additive;
+    s.additive_symbols = {{9000, u8cp({0x584})}, {8000, u8cp({0x583})}, {7000, u8cp({0x582})}, {6000, u8cp({0x581})}, {5000, u8cp({0x580})}, {4000, u8cp({0x57F})}, {3000, u8cp({0x57E})}, {2000, u8cp({0x57D})}, {1000, u8cp({0x57C})}, {900, u8cp({0x57B})}, {800, u8cp({0x57A})}, {700, u8cp({0x579})}, {600, u8cp({0x578})}, {500, u8cp({0x577})}, {400, u8cp({0x576})}, {300, u8cp({0x575})}, {200, u8cp({0x574})}, {100, u8cp({0x573})}, {90, u8cp({0x572})}, {80, u8cp({0x571})}, {70, u8cp({0x570})}, {60, u8cp({0x56F})}, {50, u8cp({0x56E})}, {40, u8cp({0x56D})}, {30, u8cp({0x56C})}, {20, u8cp({0x56B})}, {10, u8cp({0x56A})}, {9, u8cp({0x569})}, {8, u8cp({0x568})}, {7, u8cp({0x567})}, {6, u8cp({0x566})}, {5, u8cp({0x565})}, {4, u8cp({0x564})}, {3, u8cp({0x563})}, {2, u8cp({0x562})}, {1, u8cp({0x561})}};
+    s.additive_set = true;
+    s.range_auto = false;
+    s.ranges = {{1, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "bengali") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0x9E6}), u8cp({0x9E7}), u8cp({0x9E8}), u8cp({0x9E9}), u8cp({0x9EA}), u8cp({0x9EB}), u8cp({0x9EC}), u8cp({0x9ED}), u8cp({0x9EE}), u8cp({0x9EF})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "cambodian") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0x17E0}), u8cp({0x17E1}), u8cp({0x17E2}), u8cp({0x17E3}), u8cp({0x17E4}), u8cp({0x17E5}), u8cp({0x17E6}), u8cp({0x17E7}), u8cp({0x17E8}), u8cp({0x17E9})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "khmer") {
+    auto base = builtin_counter_style("cambodian");
+    if (base) { s = std::move(*base); s.name = lo; return s; }
+    return s;
+  }
+  if (lo == "cjk-decimal") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0x3007}), u8cp({0x4E00}), u8cp({0x4E8C}), u8cp({0x4E09}), u8cp({0x56DB}), u8cp({0x4E94}), u8cp({0x516D}), u8cp({0x4E03}), u8cp({0x516B}), u8cp({0x4E5D})};
+    s.symbols_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    s.range_auto = false;
+    s.ranges = {{0, INT_MAX}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "devanagari") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0x966}), u8cp({0x967}), u8cp({0x968}), u8cp({0x969}), u8cp({0x96A}), u8cp({0x96B}), u8cp({0x96C}), u8cp({0x96D}), u8cp({0x96E}), u8cp({0x96F})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "georgian") {
+    s.system = CounterSystem::Additive;
+    s.additive_symbols = {{10000, u8cp({0x10F5})}, {9000, u8cp({0x10F0})}, {8000, u8cp({0x10EF})}, {7000, u8cp({0x10F4})}, {6000, u8cp({0x10EE})}, {5000, u8cp({0x10ED})}, {4000, u8cp({0x10EC})}, {3000, u8cp({0x10EB})}, {2000, u8cp({0x10EA})}, {1000, u8cp({0x10E9})}, {900, u8cp({0x10E8})}, {800, u8cp({0x10E7})}, {700, u8cp({0x10E6})}, {600, u8cp({0x10E5})}, {500, u8cp({0x10E4})}, {400, u8cp({0x10F3})}, {300, u8cp({0x10E2})}, {200, u8cp({0x10E1})}, {100, u8cp({0x10E0})}, {90, u8cp({0x10DF})}, {80, u8cp({0x10DE})}, {70, u8cp({0x10DD})}, {60, u8cp({0x10F2})}, {50, u8cp({0x10DC})}, {40, u8cp({0x10DB})}, {30, u8cp({0x10DA})}, {20, u8cp({0x10D9})}, {10, u8cp({0x10D8})}, {9, u8cp({0x10D7})}, {8, u8cp({0x10F1})}, {7, u8cp({0x10D6})}, {6, u8cp({0x10D5})}, {5, u8cp({0x10D4})}, {4, u8cp({0x10D3})}, {3, u8cp({0x10D2})}, {2, u8cp({0x10D1})}, {1, u8cp({0x10D0})}};
+    s.additive_set = true;
+    s.range_auto = false;
+    s.ranges = {{1, 19999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "gujarati") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0xAE6}), u8cp({0xAE7}), u8cp({0xAE8}), u8cp({0xAE9}), u8cp({0xAEA}), u8cp({0xAEB}), u8cp({0xAEC}), u8cp({0xAED}), u8cp({0xAEE}), u8cp({0xAEF})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "gurmukhi") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0xA66}), u8cp({0xA67}), u8cp({0xA68}), u8cp({0xA69}), u8cp({0xA6A}), u8cp({0xA6B}), u8cp({0xA6C}), u8cp({0xA6D}), u8cp({0xA6E}), u8cp({0xA6F})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "hebrew") {
+    s.system = CounterSystem::Additive;
+    s.additive_symbols = {{10000, u8cp({0x5D9, 0x5F3})}, {9000, u8cp({0x5D8, 0x5F3})}, {8000, u8cp({0x5D7, 0x5F3})}, {7000, u8cp({0x5D6, 0x5F3})}, {6000, u8cp({0x5D5, 0x5F3})}, {5000, u8cp({0x5D4, 0x5F3})}, {4000, u8cp({0x5D3, 0x5F3})}, {3000, u8cp({0x5D2, 0x5F3})}, {2000, u8cp({0x5D1, 0x5F3})}, {1000, u8cp({0x5D0, 0x5F3})}, {400, u8cp({0x5EA})}, {300, u8cp({0x5E9})}, {200, u8cp({0x5E8})}, {100, u8cp({0x5E7})}, {90, u8cp({0x5E6})}, {80, u8cp({0x5E4})}, {70, u8cp({0x5E2})}, {60, u8cp({0x5E1})}, {50, u8cp({0x5E0})}, {40, u8cp({0x5DE})}, {30, u8cp({0x5DC})}, {20, u8cp({0x5DB})}, {19, u8cp({0x5D9, 0x5D8})}, {18, u8cp({0x5D9, 0x5D7})}, {17, u8cp({0x5D9, 0x5D6})}, {16, u8cp({0x5D8, 0x5D6})}, {15, u8cp({0x5D8, 0x5D5})}, {10, u8cp({0x5D9})}, {9, u8cp({0x5D8})}, {8, u8cp({0x5D7})}, {7, u8cp({0x5D6})}, {6, u8cp({0x5D5})}, {5, u8cp({0x5D4})}, {4, u8cp({0x5D3})}, {3, u8cp({0x5D2})}, {2, u8cp({0x5D1})}, {1, u8cp({0x5D0})}};
+    s.additive_set = true;
+    s.range_auto = false;
+    s.ranges = {{1, 10999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "kannada") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0xCE6}), u8cp({0xCE7}), u8cp({0xCE8}), u8cp({0xCE9}), u8cp({0xCEA}), u8cp({0xCEB}), u8cp({0xCEC}), u8cp({0xCED}), u8cp({0xCEE}), u8cp({0xCEF})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "lao") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0xED0}), u8cp({0xED1}), u8cp({0xED2}), u8cp({0xED3}), u8cp({0xED4}), u8cp({0xED5}), u8cp({0xED6}), u8cp({0xED7}), u8cp({0xED8}), u8cp({0xED9})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "malayalam") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0xD66}), u8cp({0xD67}), u8cp({0xD68}), u8cp({0xD69}), u8cp({0xD6A}), u8cp({0xD6B}), u8cp({0xD6C}), u8cp({0xD6D}), u8cp({0xD6E}), u8cp({0xD6F})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "mongolian") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0x1810}), u8cp({0x1811}), u8cp({0x1812}), u8cp({0x1813}), u8cp({0x1814}), u8cp({0x1815}), u8cp({0x1816}), u8cp({0x1817}), u8cp({0x1818}), u8cp({0x1819})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "myanmar") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0x1040}), u8cp({0x1041}), u8cp({0x1042}), u8cp({0x1043}), u8cp({0x1044}), u8cp({0x1045}), u8cp({0x1046}), u8cp({0x1047}), u8cp({0x1048}), u8cp({0x1049})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "oriya") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0xB66}), u8cp({0xB67}), u8cp({0xB68}), u8cp({0xB69}), u8cp({0xB6A}), u8cp({0xB6B}), u8cp({0xB6C}), u8cp({0xB6D}), u8cp({0xB6E}), u8cp({0xB6F})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "persian") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0x6F0}), u8cp({0x6F1}), u8cp({0x6F2}), u8cp({0x6F3}), u8cp({0x6F4}), u8cp({0x6F5}), u8cp({0x6F6}), u8cp({0x6F7}), u8cp({0x6F8}), u8cp({0x6F9})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "tamil") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0xBE6}), u8cp({0xBE7}), u8cp({0xBE8}), u8cp({0xBE9}), u8cp({0xBEA}), u8cp({0xBEB}), u8cp({0xBEC}), u8cp({0xBED}), u8cp({0xBEE}), u8cp({0xBEF})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "telugu") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0xC66}), u8cp({0xC67}), u8cp({0xC68}), u8cp({0xC69}), u8cp({0xC6A}), u8cp({0xC6B}), u8cp({0xC6C}), u8cp({0xC6D}), u8cp({0xC6E}), u8cp({0xC6F})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "thai") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0xE50}), u8cp({0xE51}), u8cp({0xE52}), u8cp({0xE53}), u8cp({0xE54}), u8cp({0xE55}), u8cp({0xE56}), u8cp({0xE57}), u8cp({0xE58}), u8cp({0xE59})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "tibetan") {
+    s.system = CounterSystem::Numeric;
+    s.symbols = {u8cp({0xF20}), u8cp({0xF21}), u8cp({0xF22}), u8cp({0xF23}), u8cp({0xF24}), u8cp({0xF25}), u8cp({0xF26}), u8cp({0xF27}), u8cp({0xF28}), u8cp({0xF29})};
+    s.symbols_set = true;
+    return s;
+  }
+  if (lo == "hiragana") {
+    s.system = CounterSystem::Alphabetic;
+    s.symbols = {u8cp({0x3042}), u8cp({0x3044}), u8cp({0x3046}), u8cp({0x3048}), u8cp({0x304A}), u8cp({0x304B}), u8cp({0x304D}), u8cp({0x304F}), u8cp({0x3051}), u8cp({0x3053}), u8cp({0x3055}), u8cp({0x3057}), u8cp({0x3059}), u8cp({0x305B}), u8cp({0x305D}), u8cp({0x305F}), u8cp({0x3061}), u8cp({0x3064}), u8cp({0x3066}), u8cp({0x3068}), u8cp({0x306A}), u8cp({0x306B}), u8cp({0x306C}), u8cp({0x306D}), u8cp({0x306E}), u8cp({0x306F}), u8cp({0x3072}), u8cp({0x3075}), u8cp({0x3078}), u8cp({0x307B}), u8cp({0x307E}), u8cp({0x307F}), u8cp({0x3080}), u8cp({0x3081}), u8cp({0x3082}), u8cp({0x3084}), u8cp({0x3086}), u8cp({0x3088}), u8cp({0x3089}), u8cp({0x308A}), u8cp({0x308B}), u8cp({0x308C}), u8cp({0x308D}), u8cp({0x308F}), u8cp({0x3090}), u8cp({0x3091}), u8cp({0x3092}), u8cp({0x3093})};
+    s.symbols_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    return s;
+  }
+  if (lo == "hiragana-iroha") {
+    s.system = CounterSystem::Alphabetic;
+    s.symbols = {u8cp({0x3044}), u8cp({0x308D}), u8cp({0x306F}), u8cp({0x306B}), u8cp({0x307B}), u8cp({0x3078}), u8cp({0x3068}), u8cp({0x3061}), u8cp({0x308A}), u8cp({0x306C}), u8cp({0x308B}), u8cp({0x3092}), u8cp({0x308F}), u8cp({0x304B}), u8cp({0x3088}), u8cp({0x305F}), u8cp({0x308C}), u8cp({0x305D}), u8cp({0x3064}), u8cp({0x306D}), u8cp({0x306A}), u8cp({0x3089}), u8cp({0x3080}), u8cp({0x3046}), u8cp({0x3090}), u8cp({0x306E}), u8cp({0x304A}), u8cp({0x304F}), u8cp({0x3084}), u8cp({0x307E}), u8cp({0x3051}), u8cp({0x3075}), u8cp({0x3053}), u8cp({0x3048}), u8cp({0x3066}), u8cp({0x3042}), u8cp({0x3055}), u8cp({0x304D}), u8cp({0x3086}), u8cp({0x3081}), u8cp({0x307F}), u8cp({0x3057}), u8cp({0x3091}), u8cp({0x3072}), u8cp({0x3082}), u8cp({0x305B}), u8cp({0x3059})};
+    s.symbols_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    return s;
+  }
+  if (lo == "katakana") {
+    s.system = CounterSystem::Alphabetic;
+    s.symbols = {u8cp({0x30A2}), u8cp({0x30A4}), u8cp({0x30A6}), u8cp({0x30A8}), u8cp({0x30AA}), u8cp({0x30AB}), u8cp({0x30AD}), u8cp({0x30AF}), u8cp({0x30B1}), u8cp({0x30B3}), u8cp({0x30B5}), u8cp({0x30B7}), u8cp({0x30B9}), u8cp({0x30BB}), u8cp({0x30BD}), u8cp({0x30BF}), u8cp({0x30C1}), u8cp({0x30C4}), u8cp({0x30C6}), u8cp({0x30C8}), u8cp({0x30CA}), u8cp({0x30CB}), u8cp({0x30CC}), u8cp({0x30CD}), u8cp({0x30CE}), u8cp({0x30CF}), u8cp({0x30D2}), u8cp({0x30D5}), u8cp({0x30D8}), u8cp({0x30DB}), u8cp({0x30DE}), u8cp({0x30DF}), u8cp({0x30E0}), u8cp({0x30E1}), u8cp({0x30E2}), u8cp({0x30E4}), u8cp({0x30E6}), u8cp({0x30E8}), u8cp({0x30E9}), u8cp({0x30EA}), u8cp({0x30EB}), u8cp({0x30EC}), u8cp({0x30ED}), u8cp({0x30EF}), u8cp({0x30F0}), u8cp({0x30F1}), u8cp({0x30F2}), u8cp({0x30F3})};
+    s.symbols_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    return s;
+  }
+  if (lo == "katakana-iroha") {
+    s.system = CounterSystem::Alphabetic;
+    s.symbols = {u8cp({0x30A4}), u8cp({0x30ED}), u8cp({0x30CF}), u8cp({0x30CB}), u8cp({0x30DB}), u8cp({0x30D8}), u8cp({0x30C8}), u8cp({0x30C1}), u8cp({0x30EA}), u8cp({0x30CC}), u8cp({0x30EB}), u8cp({0x30F2}), u8cp({0x30EF}), u8cp({0x30AB}), u8cp({0x30E8}), u8cp({0x30BF}), u8cp({0x30EC}), u8cp({0x30BD}), u8cp({0x30C4}), u8cp({0x30CD}), u8cp({0x30CA}), u8cp({0x30E9}), u8cp({0x30E0}), u8cp({0x30A6}), u8cp({0x30F0}), u8cp({0x30CE}), u8cp({0x30AA}), u8cp({0x30AF}), u8cp({0x30E4}), u8cp({0x30DE}), u8cp({0x30B1}), u8cp({0x30D5}), u8cp({0x30B3}), u8cp({0x30A8}), u8cp({0x30C6}), u8cp({0x30A2}), u8cp({0x30B5}), u8cp({0x30AD}), u8cp({0x30E6}), u8cp({0x30E1}), u8cp({0x30DF}), u8cp({0x30B7}), u8cp({0x30F1}), u8cp({0x30D2}), u8cp({0x30E2}), u8cp({0x30BB}), u8cp({0x30B9})};
+    s.symbols_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    return s;
+  }
+  if (lo == "disclosure-open") {
+    s.system = CounterSystem::Cyclic;
+    s.symbols = {u8cp({0x25BE})};
+    s.symbols_set = true;
+    s.suffix = " ";
+    s.suffix_set = true;
+    return s;
+  }
+  if (lo == "disclosure-closed") {
+    s.system = CounterSystem::Cyclic;
+    s.symbols = {u8cp({0x25B8})};
+    s.symbols_set = true;
+    s.suffix = " ";
+    s.suffix_set = true;
+    return s;
+  }
+  if (lo == "cjk-earthly-branch") {
+    s.system = CounterSystem::Fixed;
+    s.symbols = {u8cp({0x5B50}), u8cp({0x4E11}), u8cp({0x5BC5}), u8cp({0x536F}), u8cp({0x8FB0}), u8cp({0x5DF3}), u8cp({0x5348}), u8cp({0x672A}), u8cp({0x7533}), u8cp({0x9149}), u8cp({0x620C}), u8cp({0x4EA5})};
+    s.symbols_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    return s;
+  }
+  if (lo == "cjk-heavenly-stem") {
+    s.system = CounterSystem::Fixed;
+    s.symbols = {u8cp({0x7532}), u8cp({0x4E59}), u8cp({0x4E19}), u8cp({0x4E01}), u8cp({0x620A}), u8cp({0x5DF1}), u8cp({0x5E9A}), u8cp({0x8F9B}), u8cp({0x58EC}), u8cp({0x7678})};
+    s.symbols_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    return s;
+  }
+  if (lo == "japanese") {
+    s.system = CounterSystem::Additive;
+    s.additive_symbols = {{9000, u8cp({0x4E5D, 0x5343})}, {8000, u8cp({0x516B, 0x5343})}, {7000, u8cp({0x4E03, 0x5343})}, {6000, u8cp({0x516D, 0x5343})}, {5000, u8cp({0x4E94, 0x5343})}, {4000, u8cp({0x56DB, 0x5343})}, {3000, u8cp({0x4E09, 0x5343})}, {2000, u8cp({0x4E8C, 0x5343})}, {1000, u8cp({0x5343})}, {900, u8cp({0x4E5D, 0x767E})}, {800, u8cp({0x516B, 0x767E})}, {700, u8cp({0x4E03, 0x767E})}, {600, u8cp({0x516D, 0x767E})}, {500, u8cp({0x4E94, 0x767E})}, {400, u8cp({0x56DB, 0x767E})}, {300, u8cp({0x4E09, 0x767E})}, {200, u8cp({0x4E8C, 0x767E})}, {100, u8cp({0x767E})}, {90, u8cp({0x4E5D, 0x5341})}, {80, u8cp({0x516B, 0x5341})}, {70, u8cp({0x4E03, 0x5341})}, {60, u8cp({0x516D, 0x5341})}, {50, u8cp({0x4E94, 0x5341})}, {40, u8cp({0x56DB, 0x5341})}, {30, u8cp({0x4E09, 0x5341})}, {20, u8cp({0x4E8C, 0x5341})}, {10, u8cp({0x5341})}, {9, u8cp({0x4E5D})}, {8, u8cp({0x516B})}, {7, u8cp({0x4E03})}, {6, u8cp({0x516D})}, {5, u8cp({0x4E94})}, {4, u8cp({0x56DB})}, {3, u8cp({0x4E09})}, {2, u8cp({0x4E8C})}, {1, u8cp({0x4E00})}, {0, u8cp({0x3007})}};
+    s.additive_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    s.negative_prefix = u8cp({0x30DE, 0x30A4, 0x30CA, 0x30B9});
+    s.negative_suffix.clear();
+    s.negative_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    s.range_auto = false;
+    s.ranges = {{-9999, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "japanese-formal") {
+    s.system = CounterSystem::Additive;
+    s.additive_symbols = {{9000, u8cp({0x4E5D, 0x9621})}, {8000, u8cp({0x516B, 0x9621})}, {7000, u8cp({0x4E03, 0x9621})}, {6000, u8cp({0x516D, 0x9621})}, {5000, u8cp({0x4F0D, 0x9621})}, {4000, u8cp({0x56DB, 0x9621})}, {3000, u8cp({0x53C2, 0x9621})}, {2000, u8cp({0x5F10, 0x9621})}, {1000, u8cp({0x58F1, 0x9621})}, {900, u8cp({0x4E5D, 0x767E})}, {800, u8cp({0x516B, 0x767E})}, {700, u8cp({0x4E03, 0x767E})}, {600, u8cp({0x516D, 0x767E})}, {500, u8cp({0x4F0D, 0x767E})}, {400, u8cp({0x56DB, 0x767E})}, {300, u8cp({0x53C2, 0x767E})}, {200, u8cp({0x5F10, 0x767E})}, {100, u8cp({0x58F1, 0x767E})}, {90, u8cp({0x4E5D, 0x62FE})}, {80, u8cp({0x516B, 0x62FE})}, {70, u8cp({0x4E03, 0x62FE})}, {60, u8cp({0x516D, 0x62FE})}, {50, u8cp({0x4F0D, 0x62FE})}, {40, u8cp({0x56DB, 0x62FE})}, {30, u8cp({0x53C2, 0x62FE})}, {20, u8cp({0x5F10, 0x62FE})}, {10, u8cp({0x58F1, 0x62FE})}, {9, u8cp({0x4E5D})}, {8, u8cp({0x516B})}, {7, u8cp({0x4E03})}, {6, u8cp({0x516D})}, {5, u8cp({0x4F0D})}, {4, u8cp({0x56DB})}, {3, u8cp({0x53C2})}, {2, u8cp({0x5F10})}, {1, u8cp({0x58F1})}, {0, u8cp({0x96F6})}};
+    s.additive_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    s.negative_prefix = u8cp({0x30DE, 0x30A4, 0x30CA, 0x30B9});
+    s.negative_suffix.clear();
+    s.negative_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    s.range_auto = false;
+    s.ranges = {{-9999, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "korean-hangul") {
+    s.system = CounterSystem::Additive;
+    s.additive_symbols = {{9000, u8cp({0xAD6C, 0xCC9C})}, {8000, u8cp({0xD314, 0xCC9C})}, {7000, u8cp({0xCE60, 0xCC9C})}, {6000, u8cp({0xC721, 0xCC9C})}, {5000, u8cp({0xC624, 0xCC9C})}, {4000, u8cp({0xC0AC, 0xCC9C})}, {3000, u8cp({0xC0BC, 0xCC9C})}, {2000, u8cp({0xC774, 0xCC9C})}, {1000, u8cp({0xC77C, 0xCC9C})}, {900, u8cp({0xAD6C, 0xBC31})}, {800, u8cp({0xD314, 0xBC31})}, {700, u8cp({0xCE60, 0xBC31})}, {600, u8cp({0xC721, 0xBC31})}, {500, u8cp({0xC624, 0xBC31})}, {400, u8cp({0xC0AC, 0xBC31})}, {300, u8cp({0xC0BC, 0xBC31})}, {200, u8cp({0xC774, 0xBC31})}, {100, u8cp({0xC77C, 0xBC31})}, {90, u8cp({0xAD6C, 0xC2ED})}, {80, u8cp({0xD314, 0xC2ED})}, {70, u8cp({0xCE60, 0xC2ED})}, {60, u8cp({0xC721, 0xC2ED})}, {50, u8cp({0xC624, 0xC2ED})}, {40, u8cp({0xC0AC, 0xC2ED})}, {30, u8cp({0xC0BC, 0xC2ED})}, {20, u8cp({0xC774, 0xC2ED})}, {10, u8cp({0xC77C, 0xC2ED})}, {9, u8cp({0xAD6C})}, {8, u8cp({0xD314})}, {7, u8cp({0xCE60})}, {6, u8cp({0xC721})}, {5, u8cp({0xC624})}, {4, u8cp({0xC0AC})}, {3, u8cp({0xC0BC})}, {2, u8cp({0xC774})}, {1, u8cp({0xC77C})}, {0, u8cp({0xC601})}};
+    s.additive_set = true;
+    s.suffix = u8cp({0x2C, 0x20});
+    s.suffix_set = true;
+    s.negative_prefix = u8cp({0xB9C8, 0xC774, 0xB108, 0xC2A4, 0x20});
+    s.negative_suffix.clear();
+    s.negative_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    s.range_auto = false;
+    s.ranges = {{-9999, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "korean-hanja") {
+    s.system = CounterSystem::Additive;
+    s.additive_symbols = {{9000, u8cp({0x4E5D, 0x5343})}, {8000, u8cp({0x516B, 0x5343})}, {7000, u8cp({0x4E03, 0x5343})}, {6000, u8cp({0x516D, 0x5343})}, {5000, u8cp({0x4E94, 0x5343})}, {4000, u8cp({0x56DB, 0x5343})}, {3000, u8cp({0x4E09, 0x5343})}, {2000, u8cp({0x4E8C, 0x5343})}, {1000, u8cp({0x5343})}, {900, u8cp({0x4E5D, 0x767E})}, {800, u8cp({0x516B, 0x767E})}, {700, u8cp({0x4E03, 0x767E})}, {600, u8cp({0x516D, 0x767E})}, {500, u8cp({0x4E94, 0x767E})}, {400, u8cp({0x56DB, 0x767E})}, {300, u8cp({0x4E09, 0x767E})}, {200, u8cp({0x4E8C, 0x767E})}, {100, u8cp({0x767E})}, {90, u8cp({0x4E5D, 0x5341})}, {80, u8cp({0x516B, 0x5341})}, {70, u8cp({0x4E03, 0x5341})}, {60, u8cp({0x516D, 0x5341})}, {50, u8cp({0x4E94, 0x5341})}, {40, u8cp({0x56DB, 0x5341})}, {30, u8cp({0x4E09, 0x5341})}, {20, u8cp({0x4E8C, 0x5341})}, {10, u8cp({0x5341})}, {9, u8cp({0x4E5D})}, {8, u8cp({0x516B})}, {7, u8cp({0x4E03})}, {6, u8cp({0x516D})}, {5, u8cp({0x4E94})}, {4, u8cp({0x56DB})}, {3, u8cp({0x4E09})}, {2, u8cp({0x4E8C})}, {1, u8cp({0x4E00})}, {0, u8cp({0x96F6})}};
+    s.additive_set = true;
+    s.suffix = u8cp({0x2C, 0x20});
+    s.suffix_set = true;
+    s.negative_prefix = u8cp({0xB9C8, 0xC774, 0xB108, 0xC2A4, 0x20});
+    s.negative_suffix.clear();
+    s.negative_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    s.range_auto = false;
+    s.ranges = {{-9999, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "korean-hanja-formal") {
+    s.system = CounterSystem::Additive;
+    s.additive_symbols = {{9000, u8cp({0x4E5D, 0x4EDF})}, {8000, u8cp({0x516B, 0x4EDF})}, {7000, u8cp({0x4E03, 0x4EDF})}, {6000, u8cp({0x516D, 0x4EDF})}, {5000, u8cp({0x4E94, 0x4EDF})}, {4000, u8cp({0x56DB, 0x4EDF})}, {3000, u8cp({0x53C3, 0x4EDF})}, {2000, u8cp({0x8CB3, 0x4EDF})}, {1000, u8cp({0x58F9, 0x4EDF})}, {900, u8cp({0x4E5D, 0x767E})}, {800, u8cp({0x516B, 0x767E})}, {700, u8cp({0x4E03, 0x767E})}, {600, u8cp({0x516D, 0x767E})}, {500, u8cp({0x4E94, 0x767E})}, {400, u8cp({0x56DB, 0x767E})}, {300, u8cp({0x53C3, 0x767E})}, {200, u8cp({0x8CB3, 0x767E})}, {100, u8cp({0x58F9, 0x767E})}, {90, u8cp({0x4E5D, 0x62FE})}, {80, u8cp({0x516B, 0x62FE})}, {70, u8cp({0x4E03, 0x62FE})}, {60, u8cp({0x516D, 0x62FE})}, {50, u8cp({0x4E94, 0x62FE})}, {40, u8cp({0x56DB, 0x62FE})}, {30, u8cp({0x53C3, 0x62FE})}, {20, u8cp({0x8CB3, 0x62FE})}, {10, u8cp({0x58F9, 0x62FE})}, {9, u8cp({0x4E5D})}, {8, u8cp({0x516B})}, {7, u8cp({0x4E03})}, {6, u8cp({0x516D})}, {5, u8cp({0x4E94})}, {4, u8cp({0x56DB})}, {3, u8cp({0x53C3})}, {2, u8cp({0x8CB3})}, {1, u8cp({0x58F9})}, {0, u8cp({0x96F6})}};
+    s.additive_set = true;
+    s.suffix = u8cp({0x2C, 0x20});
+    s.suffix_set = true;
+    s.negative_prefix = u8cp({0xB9C8, 0xC774, 0xB108, 0xC2A4, 0x20});
+    s.negative_suffix.clear();
+    s.negative_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    s.range_auto = false;
+    s.ranges = {{-9999, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "simp-chinese") {
+    s.system = CounterSystem::Complex;
+    s.algorithm = CounterAlgorithm::ChineseSimplifiedInformal;
+    s.negative_prefix = u8cp({0x8D1F});
+    s.negative_suffix.clear();
+    s.negative_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    s.range_auto = false;
+    s.ranges = {{-9999, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "simp-chinese-formal") {
+    s.system = CounterSystem::Complex;
+    s.algorithm = CounterAlgorithm::ChineseSimplifiedFormal;
+    s.negative_prefix = u8cp({0x8D1F});
+    s.negative_suffix.clear();
+    s.negative_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    s.range_auto = false;
+    s.ranges = {{-9999, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "trad-chinese") {
+    s.system = CounterSystem::Complex;
+    s.algorithm = CounterAlgorithm::ChineseTraditionalInformal;
+    s.negative_prefix = u8cp({0x8CA0});
+    s.negative_suffix.clear();
+    s.negative_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    s.range_auto = false;
+    s.ranges = {{-9999, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "trad-chinese-formal") {
+    s.system = CounterSystem::Complex;
+    s.algorithm = CounterAlgorithm::ChineseTraditionalFormal;
+    s.negative_prefix = u8cp({0x8CA0});
+    s.negative_suffix.clear();
+    s.negative_set = true;
+    s.suffix = u8cp({0x3001});
+    s.suffix_set = true;
+    s.fallback = "cjk-decimal";
+    s.fallback_set = true;
+    s.range_auto = false;
+    s.ranges = {{-9999, 9999}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "ethiopic-numeric") {
+    s.system = CounterSystem::Complex;
+    s.algorithm = CounterAlgorithm::EthiopicNumeric;
+    s.suffix = "/ ";
+    s.suffix_set = true;
+    s.range_auto = false;
+    s.ranges = {{1, INT_MAX}};
+    s.range_set = true;
+    return s;
+  }
+  if (lo == "nko-ordinal") {
+    s.system = CounterSystem::Complex;
+    s.algorithm = CounterAlgorithm::NkoOrdinal;
+    s.symbols = {u8cp({0x7C0}), u8cp({0x7C1}), u8cp({0x7C2}), u8cp({0x7C3}), u8cp({0x7C4}),
+                 u8cp({0x7C5}), u8cp({0x7C6}), u8cp({0x7C7}), u8cp({0x7C8}), u8cp({0x7C9})};
+    s.symbols_set = true;
+    s.suffix = " - ";
+    s.suffix_set = true;
+    return s;
+  }
+  if (lo == "japanese-informal" || lo == "korean-hangul-formal" || lo == "korean-hanja-informal" ||
+      lo == "simp-chinese-informal" || lo == "trad-chinese-informal" || lo == "cjk-ideographic") {
+    const char* base = nullptr;
+    if (lo == "japanese-informal") base = "japanese";
+    else if (lo == "korean-hangul-formal") base = "korean-hangul";
+    else if (lo == "korean-hanja-informal") base = "korean-hanja";
+    else if (lo == "simp-chinese-informal") base = "simp-chinese";
+    else if (lo == "trad-chinese-informal" || lo == "cjk-ideographic") base = "trad-chinese";
+    auto alias = builtin_counter_style(base);
+    if (alias) {
+      s = std::move(*alias);
+      s.name = lo;
+      return s;
+    }
+    return s;
+  }
   return std::nullopt;
 }
 
@@ -648,6 +1205,7 @@ std::string serialize_symbols_counter_style(const CounterStyle& style) {
     case CounterSystem::Fixed: sys = "fixed"; break;
     case CounterSystem::Additive: sys = "additive"; break;
     case CounterSystem::Extends: sys = "extend"; break;
+    case CounterSystem::Complex: sys = "complex"; break;
   }
   std::string out = "symbols(";
   out += sys;
