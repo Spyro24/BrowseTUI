@@ -252,6 +252,13 @@ bool range_contains(const CounterStyle& style, int value) {
   }
 }
 
+bool all_string_symbols(const CounterStyle& style) {
+  for (const CounterSymbol& sym : style.symbols) {
+    if (sym.is_image()) return false;
+  }
+  return true;
+}
+
 bool style_defines_representation(const CounterStyle& style) {
   switch (style.system) {
     case CounterSystem::Cyclic:
@@ -260,9 +267,9 @@ bool style_defines_representation(const CounterStyle& style) {
       return !style.symbols.empty();
     case CounterSystem::Numeric:
     case CounterSystem::Alphabetic:
-      return style.symbols.size() >= 2;
+      return style.symbols.size() >= 2 && all_string_symbols(style);
     case CounterSystem::Additive:
-      return !style.additive_symbols.empty();
+      return !style.additive_symbols.empty() && all_string_symbols(style);
     case CounterSystem::Complex:
       return true;
     case CounterSystem::Extends:
@@ -391,13 +398,16 @@ bool generate_ethiopic_numeric(long long v, std::string& out) {
 bool generate_nko_ordinal(const CounterStyle& style, long long v, std::string& out) {
   out.clear();
   if (style.symbols.empty()) return false;
+  for (const CounterSymbol& sym : style.symbols) {
+    if (sym.is_image()) return false;
+  }
   if (v == 0) {
-    out = style.symbols[0];
+    out = style.symbols[0].value;
   } else {
     const long long n = static_cast<long long>(style.symbols.size());
     long long x = v;
     while (x > 0) {
-      out.insert(0, style.symbols[static_cast<size_t>(x % n)]);
+      out.insert(0, style.symbols[static_cast<size_t>(x % n)].value);
       if (grapheme_count(out) > 512) return false;
       x /= n;
     }
@@ -406,54 +416,87 @@ bool generate_nko_ordinal(const CounterStyle& style, long long v, std::string& o
   return true;
 }
 
-bool generate_counter_representation(const CounterStyle& style, int value, std::string& out) {
-  out.clear();
+using ImageAvailableFn = std::function<bool(std::string_view)>;
+
+bool counter_symbol_available(const CounterSymbol& sym, const ImageAvailableFn* avail) {
+  if (!sym.is_image()) return true;
+  return avail == nullptr || !*avail || (*avail)(sym.value);
+}
+
+const CounterSymbol* pick_available_symbol(const CounterStyle& style, size_t start,
+                                           const ImageAvailableFn* avail) {
+  const size_t n = style.symbols.size();
+  if (n == 0) return nullptr;
+  for (size_t k = 0; k < n; ++k) {
+    const CounterSymbol& sym = style.symbols[(start + k) % n];
+    if (counter_symbol_available(sym, avail)) return &sym;
+  }
+  return nullptr;
+}
+
+bool set_symbol_representation(const CounterSymbol& sym, long long repeat, CounterFormatResult& out) {
+  if (sym.is_image()) {
+    out.has_image = true;
+    out.image_url = sym.value;
+    out.image_repeat = repeat > 0 && repeat <= 256 ? static_cast<int>(repeat) : 1;
+    return true;
+  }
+  return collect_repeated(out.text, sym.value, repeat);
+}
+
+bool generate_counter_representation(const CounterStyle& style, int value, CounterFormatResult& out,
+                                     const ImageAvailableFn* avail) {
+  out = CounterFormatResult{};
   const bool signed_system = style_uses_negative_sign(style);
-  const bool prepend_failed = false;
-  (void)prepend_failed;
   long long v = signed_system && value < 0 ? -static_cast<long long>(value) : static_cast<long long>(value);
   switch (style.system) {
     case CounterSystem::Cyclic: {
+      if (style.symbols.empty()) return false;
       const long long n = static_cast<long long>(style.symbols.size());
-      long long idx = ((v - 1) % n + n) % n;
-      out = style.symbols[static_cast<size_t>(idx)];
-      return true;
+      const long long idx = ((v - 1) % n + n) % n;
+      const CounterSymbol* sym = pick_available_symbol(style, static_cast<size_t>(idx), avail);
+      if (sym == nullptr) return false;
+      return set_symbol_representation(*sym, 1, out);
     }
     case CounterSystem::Fixed: {
       const long long idx = v - style.fixed_first;
       if (idx < 0 || idx >= static_cast<long long>(style.symbols.size())) return false;
-      out = style.symbols[static_cast<size_t>(idx)];
-      return true;
+      const CounterSymbol* sym = pick_available_symbol(style, static_cast<size_t>(idx), avail);
+      if (sym == nullptr) return false;
+      return set_symbol_representation(*sym, 1, out);
     }
     case CounterSystem::Symbolic: {
-      if (v <= 0) return false;
+      if (v <= 0 || style.symbols.empty()) return false;
       const long long n = static_cast<long long>(style.symbols.size());
       const long long idx = (v - 1) % n;
       const long long reps = (v - 1) / n + 1;
-      return collect_repeated(out, style.symbols[static_cast<size_t>(idx)], reps);
+      const CounterSymbol* sym = pick_available_symbol(style, static_cast<size_t>(idx), avail);
+      if (sym == nullptr) return false;
+      return set_symbol_representation(*sym, reps, out);
     }
     case CounterSystem::Alphabetic: {
-      if (v <= 0) return false;
+      if (v <= 0 || !all_string_symbols(style)) return false;
       const long long n = static_cast<long long>(style.symbols.size());
       while (v > 0) {
         --v;
-        const std::string& sym = style.symbols[static_cast<size_t>(v % n)];
-        out.insert(0, sym);
-        if (grapheme_count(out) > 256) return false;
+        const std::string& sym = style.symbols[static_cast<size_t>(v % n)].value;
+        out.text.insert(0, sym);
+        if (grapheme_count(out.text) > 256) return false;
         v /= n;
       }
       return true;
     }
     case CounterSystem::Numeric: {
+      if (!all_string_symbols(style) || style.symbols.empty()) return false;
       if (v == 0) {
-        out = style.symbols[0];
+        out.text = style.symbols[0].value;
         return true;
       }
       const long long n = static_cast<long long>(style.symbols.size());
       while (v > 0) {
-        const std::string& sym = style.symbols[static_cast<size_t>(v % n)];
-        out.insert(0, sym);
-        if (grapheme_count(out) > 256) return false;
+        const std::string& sym = style.symbols[static_cast<size_t>(v % n)].value;
+        out.text.insert(0, sym);
+        if (grapheme_count(out.text) > 256) return false;
         v /= n;
       }
       return true;
@@ -462,7 +505,7 @@ bool generate_counter_representation(const CounterStyle& style, int value, std::
       if (v == 0) {
         for (const auto& tuple : style.additive_symbols) {
           if (tuple.first == 0) {
-            out = tuple.second;
+            out.text = tuple.second;
             return true;
           }
         }
@@ -473,7 +516,7 @@ bool generate_counter_representation(const CounterStyle& style, int value, std::
         const long long weight = tuple.first;
         if (weight <= 0 || weight > remaining) continue;
         const long long reps = remaining / weight;
-        if (!collect_repeated(out, tuple.second, reps)) return false;
+        if (!collect_repeated(out.text, tuple.second, reps)) return false;
         remaining -= weight * reps;
         if (remaining == 0) return true;
       }
@@ -485,11 +528,11 @@ bool generate_counter_representation(const CounterStyle& style, int value, std::
         case CounterAlgorithm::ChineseSimplifiedFormal:
         case CounterAlgorithm::ChineseTraditionalInformal:
         case CounterAlgorithm::ChineseTraditionalFormal:
-          return generate_chinese_longhand(style, v, out);
+          return generate_chinese_longhand(style, v, out.text);
         case CounterAlgorithm::EthiopicNumeric:
-          return generate_ethiopic_numeric(v, out);
+          return generate_ethiopic_numeric(v, out.text);
         case CounterAlgorithm::NkoOrdinal:
-          return generate_nko_ordinal(style, v, out);
+          return generate_nko_ordinal(style, v, out.text);
         case CounterAlgorithm::None:
           return false;
       }
@@ -572,39 +615,55 @@ bool resolve_counter_style_depth(std::string_view name, const std::map<std::stri
 
 std::string decimal_representation(int value) {
   std::optional<CounterStyle> dec = builtin_counter_style("decimal");
-  std::string out;
-  if (dec && generate_counter_representation(*dec, value, out)) return out;
+  CounterFormatResult out;
+  if (dec && generate_counter_representation(*dec, value, out, nullptr)) return out.text;
   return std::to_string(value);
 }
 
-std::string format_counter_name_depth(std::string_view name, const std::map<std::string, CounterStyle>& custom,
-                                      int value, int depth, std::vector<std::string>& seen);
+CounterFormatResult text_format_result(std::string text) {
+  CounterFormatResult r;
+  r.text = std::move(text);
+  return r;
+}
 
-std::string format_resolved_counter_style(const CounterStyle& style, const std::string& key, int value,
-                                          const std::map<std::string, CounterStyle>& custom, int depth,
-                                          std::vector<std::string>& seen) {
-  if (depth > 16) return decimal_representation(value);
+CounterFormatResult format_counter_name_depth(std::string_view name,
+                                              const std::map<std::string, CounterStyle>& custom, int value,
+                                              int depth, std::vector<std::string>& seen,
+                                              const ImageAvailableFn* avail);
+
+CounterFormatResult format_resolved_counter_style(const CounterStyle& style, const std::string& key, int value,
+                                                  const std::map<std::string, CounterStyle>& custom, int depth,
+                                                  std::vector<std::string>& seen,
+                                                  const ImageAvailableFn* avail) {
+  if (depth > 16) return text_format_result(decimal_representation(value));
   for (const std::string& s : seen) {
-    if (s == key) return decimal_representation(value);
+    if (s == key) return text_format_result(decimal_representation(value));
   }
-  if (!range_contains(style, value)) {
+  auto fallback = [&]() {
     seen.push_back(key);
     const std::string fb = style.fallback.empty() ? "decimal" : style.fallback;
-    return format_counter_name_depth(fb, custom, value, depth + 1, seen);
+    return format_counter_name_depth(fb, custom, value, depth + 1, seen, avail);
+  };
+  if (!range_contains(style, value)) return fallback();
+  CounterFormatResult repr;
+  if (!generate_counter_representation(style, value, repr, avail)) return fallback();
+  if (repr.has_image) {
+    const bool negative = value < 0 && style_uses_negative_sign(style);
+    if (negative) {
+      repr.image_prefix = style.negative_prefix + repr.image_prefix;
+      if (!style.negative_suffix.empty()) repr.image_suffix += style.negative_suffix;
+    }
+    return repr;
   }
-  std::string initial;
-  if (!generate_counter_representation(style, value, initial)) {
-    seen.push_back(key);
-    const std::string fb = style.fallback.empty() ? "decimal" : style.fallback;
-    return format_counter_name_depth(fb, custom, value, depth + 1, seen);
-  }
+  std::string initial = repr.text;
   const bool negative = value < 0 && style_uses_negative_sign(style);
   if (style.pad_set && style.pad_length > 0) {
     int difference = style.pad_length - grapheme_count(initial);
     if (negative) difference -= grapheme_count(style.negative_prefix) + grapheme_count(style.negative_suffix);
     if (difference > 0) {
       std::string padded;
-      if (!collect_repeated(padded, style.pad_symbol, difference)) return decimal_representation(value);
+      if (!collect_repeated(padded, style.pad_symbol, difference))
+        return text_format_result(decimal_representation(value));
       initial = padded + initial;
     }
   }
@@ -615,15 +674,23 @@ std::string format_resolved_counter_style(const CounterStyle& style, const std::
       initial = style.negative_prefix + initial + style.negative_suffix;
     }
   }
-  return initial;
+  return text_format_result(std::move(initial));
 }
 
-std::string format_counter_name_depth(std::string_view name, const std::map<std::string, CounterStyle>& custom,
-                                      int value, int depth, std::vector<std::string>& seen) {
-  if (depth > 16) return decimal_representation(value);
+CounterFormatResult format_counter_name_depth(std::string_view name,
+                                              const std::map<std::string, CounterStyle>& custom, int value,
+                                              int depth, std::vector<std::string>& seen,
+                                              const ImageAvailableFn* avail) {
+  if (depth > 16) return text_format_result(decimal_representation(value));
   CounterStyle style;
-  if (!resolve_counter_style_depth(name, custom, style, 0)) return decimal_representation(value);
-  return format_resolved_counter_style(style, std::string(name), value, custom, depth, seen);
+  if (!resolve_counter_style_depth(name, custom, style, 0))
+    return text_format_result(decimal_representation(value));
+  return format_resolved_counter_style(style, std::string(name), value, custom, depth, seen, avail);
+}
+
+std::string format_result_string(const CounterFormatResult& r) {
+  if (!r.has_image) return r.text;
+  return r.image_prefix + r.image_url + r.image_suffix;
 }
 
 }  // namespace
@@ -633,7 +700,7 @@ std::optional<CounterStyle> builtin_counter_style(std::string_view name) {
   CounterStyle s;
   s.name = lo;
   auto digits = [](const char* first) {
-    std::vector<std::string> out;
+    std::vector<CounterSymbol> out;
     for (int i = 0; i < 10; ++i) {
       std::string sym;
       sym.push_back(static_cast<char>(first[0] + i));
@@ -642,11 +709,11 @@ std::optional<CounterStyle> builtin_counter_style(std::string_view name) {
     return out;
   };
   auto letters = [](char first, bool upper) {
-    std::vector<std::string> out;
+    std::vector<CounterSymbol> out;
     for (int i = 0; i < 26; ++i) {
       char c = static_cast<char>(first + i);
       if (upper) c = static_cast<char>(c - 'a' + 'A');
-      out.emplace_back(1, c);
+      out.emplace_back(std::string(1, c));
     }
     return out;
   };
@@ -1128,12 +1195,6 @@ bool resolve_counter_style(std::string_view name, const std::map<std::string, Co
   return resolve_counter_style_depth(name, custom, out, 0);
 }
 
-std::string format_counter_name(std::string_view name, int value,
-                                const std::map<std::string, CounterStyle>& custom) {
-  std::vector<std::string> seen;
-  return format_counter_name_depth(name, custom, value, 0, seen);
-}
-
 std::optional<CounterStyle> parse_symbols_counter_style(std::string_view text) {
   const std::string_view t = trim_sv(text);
   constexpr std::string_view kPrefix = "symbols(";
@@ -1180,15 +1241,20 @@ std::optional<CounterStyle> parse_symbols_counter_style(std::string_view text) {
     idx = 1;
   }
   cs.system_set = true;
-  std::vector<std::string> syms;
+  std::vector<CounterSymbol> syms;
   for (; idx < toks.size(); ++idx) {
-    std::string sym;
-    if (!parse_css_symbol_token(toks[idx], false, sym)) return std::nullopt;
+    CounterSymbol sym;
+    if (!parse_css_counter_symbol(toks[idx], false, sym)) return std::nullopt;
     syms.push_back(std::move(sym));
   }
   if (syms.empty()) return std::nullopt;
   if ((cs.system == CounterSystem::Numeric || cs.system == CounterSystem::Alphabetic) && syms.size() < 2) {
     return std::nullopt;
+  }
+  if (cs.system == CounterSystem::Numeric || cs.system == CounterSystem::Alphabetic) {
+    for (const CounterSymbol& sym : syms) {
+      if (sym.is_image()) return std::nullopt;
+    }
   }
   cs.symbols = std::move(syms);
   cs.symbols_set = true;
@@ -1209,10 +1275,30 @@ std::string serialize_symbols_counter_style(const CounterStyle& style) {
   }
   std::string out = "symbols(";
   out += sys;
-  for (const std::string& sym : style.symbols) {
+  for (const CounterSymbol& sym : style.symbols) {
     out.push_back(' ');
+    if (sym.is_image()) {
+      out += "url(\"";
+      for (const char raw : sym.value) {
+        const unsigned char ch = static_cast<unsigned char>(raw);
+        if (ch == '"' || ch == '\\') {
+          out.push_back('\\');
+          out.push_back(static_cast<char>(ch));
+        } else if (ch == '\n' || ch == '\r' || ch == '\f') {
+          out += "\\a ";
+        } else if (ch < 0x20 || ch == 0x7F) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\%x ", static_cast<unsigned>(ch));
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+      }
+      out += "\")";
+      continue;
+    }
     out.push_back('"');
-    for (const char raw : sym) {
+    for (const char raw : sym.value) {
       const unsigned char ch = static_cast<unsigned char>(raw);
       if (ch == '"' || ch == '\\') {
         out.push_back('\\');
@@ -1233,22 +1319,50 @@ std::string serialize_symbols_counter_style(const CounterStyle& style) {
   return out;
 }
 
-std::string format_inline_counter_style(const CounterStyle& style, int value,
-                                        const std::map<std::string, CounterStyle>& custom) {
+CounterFormatResult format_counter_name_info(std::string_view name, int value,
+                                             const std::map<std::string, CounterStyle>& custom,
+                                             const std::function<bool(std::string_view)>* image_available) {
   std::vector<std::string> seen;
-  return format_resolved_counter_style(style, std::string("\x01symbols"), value, custom, 0, seen);
+  return format_counter_name_depth(name, custom, value, 0, seen, image_available);
 }
 
-std::string format_list_marker(ListStyleType type, std::string_view custom_name, int value,
-                               const std::map<std::string, CounterStyle>& custom,
-                               const CounterStyle* inline_style) {
-  if (type == ListStyleType::None) return std::string();
+std::string format_counter_name(std::string_view name, int value,
+                                const std::map<std::string, CounterStyle>& custom) {
+  return format_result_string(format_counter_name_info(name, value, custom, nullptr));
+}
+
+CounterFormatResult format_inline_counter_style_info(
+    const CounterStyle& style, int value, const std::map<std::string, CounterStyle>& custom,
+    const std::function<bool(std::string_view)>* image_available) {
+  std::vector<std::string> seen;
+  return format_resolved_counter_style(style, std::string("\x01symbols"), value, custom, 0, seen,
+                                       image_available);
+}
+
+std::string format_inline_counter_style(const CounterStyle& style, int value,
+                                        const std::map<std::string, CounterStyle>& custom) {
+  return format_result_string(format_inline_counter_style_info(style, value, custom, nullptr));
+}
+
+CounterFormatResult format_list_marker_info(
+    ListStyleType type, std::string_view custom_name, int value,
+    const std::map<std::string, CounterStyle>& custom, const CounterStyle* inline_style,
+    const std::function<bool(std::string_view)>* image_available) {
+  CounterFormatResult out;
+  if (type == ListStyleType::None) return out;
   if (inline_style != nullptr) {
-    return inline_style->prefix + format_inline_counter_style(*inline_style, value, custom) + inline_style->suffix;
+    out = format_inline_counter_style_info(*inline_style, value, custom, image_available);
+    if (out.has_image) {
+      out.image_prefix = inline_style->prefix + out.image_prefix;
+      out.image_suffix += inline_style->suffix;
+    } else {
+      out.text = inline_style->prefix + out.text + inline_style->suffix;
+    }
+    return out;
   }
   std::string name;
   switch (type) {
-    case ListStyleType::None: return std::string();
+    case ListStyleType::None: return out;
     case ListStyleType::Custom: name = std::string(custom_name); break;
     case ListStyleType::Disc: name = "disc"; break;
     case ListStyleType::Circle: name = "circle"; break;
@@ -1266,7 +1380,21 @@ std::string format_list_marker(ListStyleType type, std::string_view custom_name,
     std::optional<CounterStyle> dec = builtin_counter_style("decimal");
     if (dec) style = std::move(*dec);
   }
-  return style.prefix + format_counter_name(name, value, custom) + style.suffix;
+  std::vector<std::string> seen;
+  out = format_resolved_counter_style(style, name, value, custom, 0, seen, image_available);
+  if (out.has_image) {
+    out.image_prefix = style.prefix + out.image_prefix;
+    out.image_suffix += style.suffix;
+  } else {
+    out.text = style.prefix + out.text + style.suffix;
+  }
+  return out;
+}
+
+std::string format_list_marker(ListStyleType type, std::string_view custom_name, int value,
+                               const std::map<std::string, CounterStyle>& custom,
+                               const CounterStyle* inline_style) {
+  return format_result_string(format_list_marker_info(type, custom_name, value, custom, inline_style, nullptr));
 }
 
 bool parse_css_color(std::string_view text, term::Color& out) {
@@ -2393,6 +2521,23 @@ bool parse_css_symbol_token(std::string_view tok, bool allow_ident, std::string&
   size_t i = 0;
   if (!read_css_ident(tok, i, out)) return false;
   return i == tok.size();
+}
+
+bool parse_css_counter_symbol(std::string_view tok, bool allow_ident, CounterSymbol& out) {
+  tok = trim_sv(tok);
+  out = CounterSymbol{};
+  if (tok.empty()) return false;
+  if (tok.size() >= 5 && ieq(tok.substr(0, 4), "url(")) {
+    bool is_none = false;
+    std::string url;
+    if (!parse_css_url_or_none(tok, is_none, url) || is_none) return false;
+    out = CounterSymbol::image(std::move(url));
+    return true;
+  }
+  std::string text;
+  if (!parse_css_symbol_token(tok, allow_ident, text)) return false;
+  out = CounterSymbol(std::move(text));
+  return true;
 }
 
 

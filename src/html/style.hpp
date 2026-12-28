@@ -810,13 +810,44 @@ enum class CounterAlgorithm : uint8_t {
   NkoOrdinal
 };
 
+enum class CounterSymbolKind : uint8_t { String, Image };
+
+// A <symbol> in a counter style: either a text string or a url() image.
+struct CounterSymbol {
+  CounterSymbolKind kind = CounterSymbolKind::String;
+  std::string value;
+  CounterSymbol() = default;
+  CounterSymbol(std::string text) : value(std::move(text)) {}
+  CounterSymbol(const char* text) : value(text != nullptr ? text : "") {}
+  static CounterSymbol image(std::string url) {
+    CounterSymbol s;
+    s.kind = CounterSymbolKind::Image;
+    s.value = std::move(url);
+    return s;
+  }
+  bool is_image() const { return kind == CounterSymbolKind::Image; }
+  bool operator==(const CounterSymbol&) const = default;
+};
+
+// Formatting result for a counter representation or list marker. Image
+// symbols are reported separately so list-marker rendering can draw the
+// fetched image through the image-art pipeline.
+struct CounterFormatResult {
+  bool has_image = false;
+  std::string image_url;
+  int image_repeat = 1;
+  std::string image_prefix;  // text rendered before the image symbol
+  std::string image_suffix;  // text rendered after the image symbol
+  std::string text;          // full text representation when !has_image
+};
+
 struct CounterStyle {
   std::string name;
   CounterSystem system = CounterSystem::Symbolic;
   CounterAlgorithm algorithm = CounterAlgorithm::None;
   bool system_set = false;
   int fixed_first = 1;
-  std::vector<std::string> symbols;
+  std::vector<CounterSymbol> symbols;
   bool symbols_set = false;
   std::vector<std::pair<int, std::string>> additive_symbols;  // strictly descending weights
   bool additive_set = false;
@@ -860,6 +891,19 @@ std::string format_inline_counter_style(const CounterStyle& style, int value,
 std::string format_list_marker(ListStyleType type, std::string_view custom_name, int value,
                                const std::map<std::string, CounterStyle>& custom,
                                const CounterStyle* inline_style = nullptr);
+// Rich formatting variants that report image symbols and can consult an
+// availability predicate to fall back when an image cannot be loaded.
+CounterFormatResult format_counter_name_info(
+    std::string_view name, int value, const std::map<std::string, CounterStyle>& custom,
+    const std::function<bool(std::string_view)>* image_available = nullptr);
+CounterFormatResult format_inline_counter_style_info(
+    const CounterStyle& style, int value, const std::map<std::string, CounterStyle>& custom,
+    const std::function<bool(std::string_view)>* image_available = nullptr);
+CounterFormatResult format_list_marker_info(
+    ListStyleType type, std::string_view custom_name, int value,
+    const std::map<std::string, CounterStyle>& custom,
+    const CounterStyle* inline_style = nullptr,
+    const std::function<bool(std::string_view)>* image_available = nullptr);
 
 struct PropertyRegistration {
   std::string name;
@@ -899,6 +943,7 @@ class StyleSheet {
   // list-style-image URLs of rules whose selectors match at least one element
   // (including pseudo-element rules) in doc.
   std::vector<std::string> used_list_image_urls(const Document& doc) const;
+  std::vector<std::string> used_counter_style_image_urls(const Document& doc) const;
   // content url() URLs of rules whose selectors match at least one element
   // (or its ::before/::after/::marker) in doc.
   std::vector<std::string> used_content_urls(const Document& doc) const;
@@ -1006,6 +1051,7 @@ std::vector<std::string> collect_mask_urls(std::string_view css, std::string_vie
 std::vector<std::string> collect_background_urls(std::string_view css, std::string_view base_url);
 // Resolved absolute URLs referenced by list-style-image/list-style declarations.
 std::vector<std::string> collect_list_image_urls(std::string_view css, std::string_view base_url);
+std::vector<std::string> collect_counter_style_urls(std::string_view css, std::string_view base_url);
 // Resolved absolute URLs referenced by content url() tokens.
 std::vector<std::string> collect_content_urls(std::string_view css, std::string_view base_url);
 

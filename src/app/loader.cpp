@@ -178,10 +178,12 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
           for (std::string& u : sheet.used_background_urls(*doc)) assets.push_back(std::move(u));
           for (std::string& u : sheet.used_list_image_urls(*doc)) assets.push_back(std::move(u));
           for (std::string& u : sheet.used_content_urls(*doc)) assets.push_back(std::move(u));
+          for (std::string& u : sheet.used_counter_style_image_urls(*doc)) assets.push_back(std::move(u));
         } else {
           for (std::string& u : html::collect_background_urls(body, cur.url)) assets.push_back(std::move(u));
           for (std::string& u : html::collect_list_image_urls(body, cur.url)) assets.push_back(std::move(u));
           for (std::string& u : html::collect_content_urls(body, cur.url)) assets.push_back(std::move(u));
+          for (std::string& u : html::collect_counter_style_urls(body, cur.url)) assets.push_back(std::move(u));
         }
         if (!assets.empty()) {
           std::lock_guard<std::mutex> lock(job.mu);
@@ -239,6 +241,8 @@ void finish_job(const std::shared_ptr<LoadJob>& job, net::Result<net::Response> 
         inline_sheet.add_css(inline_css, html::MediaContext{}, base, nullptr);
         for (const std::string& u : inline_sheet.used_list_image_urls(fr.page.doc)) add_image(u);
         for (const std::string& u : inline_sheet.used_content_urls(fr.page.doc)) add_image(u);
+        for (const std::string& u : inline_sheet.used_counter_style_image_urls(fr.page.doc)) add_image(u);
+        for (const std::string& u : html::collect_counter_style_urls(inline_css, base)) add_image(u);
       }
     }
   } else {

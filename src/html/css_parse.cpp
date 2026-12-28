@@ -1675,7 +1675,19 @@ struct CssParser {
     return i == tok.size();
   }
 
-  bool parse_counter_symbols_value(std::string_view value, std::vector<std::string>& out) {
+  bool parse_counter_symbols_value(std::string_view value, std::vector<CounterSymbol>& out) {
+    out.clear();
+    const auto toks = split_top_level_ws(value);
+    if (toks.empty()) return false;
+    for (const std::string_view tok : toks) {
+      CounterSymbol sym;
+      if (!parse_css_counter_symbol(tok, true, sym)) return false;
+      out.push_back(std::move(sym));
+    }
+    return true;
+  }
+
+  bool parse_counter_string_list(std::string_view value, std::vector<std::string>& out) {
     out.clear();
     const auto toks = split_top_level_ws(value);
     if (toks.empty()) return false;
@@ -1804,8 +1816,13 @@ struct CssParser {
           cs.system_set = true;
         }
       } else if (prop == "symbols") {
-        std::vector<std::string> syms;
+        std::vector<CounterSymbol> syms;
         if (parse_counter_symbols_value(value, syms)) {
+          if (!base_url.empty()) {
+            for (CounterSymbol& sym : syms) {
+              if (sym.is_image()) sym.value = resolve_ref(base_url, sym.value);
+            }
+          }
           cs.symbols = std::move(syms);
           cs.symbols_set = true;
         }
@@ -1817,7 +1834,7 @@ struct CssParser {
         }
       } else if (prop == "negative") {
         std::vector<std::string> syms;
-        if ((value.empty() || parse_counter_symbols_value(value, syms)) && syms.size() >= 1 &&
+        if ((value.empty() || parse_counter_string_list(value, syms)) && syms.size() >= 1 &&
             syms.size() <= 2) {
           cs.negative_prefix = syms[0];
           cs.negative_suffix = syms.size() == 2 ? syms[1] : std::string();
@@ -1895,6 +1912,12 @@ struct CssParser {
           break;
       }
       if (!defines) return;
+      if (cs.system == CounterSystem::Numeric || cs.system == CounterSystem::Alphabetic ||
+          cs.system == CounterSystem::Additive) {
+        for (const CounterSymbol& sym : cs.symbols) {
+          if (sym.is_image()) return;
+        }
+      }
     }
     sheet.register_counter_style(std::move(cs));
   }
@@ -2365,7 +2388,7 @@ std::vector<std::string> StyleSheet::used_list_image_urls(const Document& doc) c
     if (rule_idx >= rules_.size()) return;
     for (const Declaration& d : rules_[rule_idx].declarations) {
       const std::string_view nm = trim_sv(d.name);
-      if (!ieq(nm, "list-style-image") && !ieq(nm, "list-style")) continue;
+      if (!ieq(nm, "list-style-image") && !ieq(nm, "list-style") && !ieq(nm, "list-style-type")) continue;
       if (d.value.find("url(") != std::string::npos) scan_value(d.value);
     }
   };
@@ -2381,6 +2404,102 @@ std::vector<std::string> StyleSheet::used_list_image_urls(const Document& doc) c
   return out;
 }
 
+std::vector<std::string> StyleSheet::used_counter_style_image_urls(const Document& doc) const {
+  std::vector<std::string> out;
+  if (doc.root == nullptr) return out;
+  auto add_url = [&](std::string_view url) {
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) return;
+    if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(std::string(url));
+  };
+  auto scan_inline_symbols = [&](std::string_view value) {
+    size_t p = 0;
+    while (p < value.size()) {
+      const size_t u = value.find("url(", p);
+      if (u == std::string_view::npos) break;
+      if (u > 0 && (is_ident_char(value[u - 1]) || value[u - 1] == '-')) { p = u + 4; continue; }
+      size_t a = u + 4;
+      while (a < value.size() && is_ws(value[a])) ++a;
+      size_t b = a;
+      if (b < value.size() && (value[b] == '"' || value[b] == '\'')) {
+        const char q = value[b++];
+        a = b;
+        while (b < value.size() && value[b] != q) ++b;
+      } else {
+        while (b < value.size() && value[b] != ')') ++b;
+      }
+      const std::string_view raw = trim_sv(value.substr(a, b - a));
+      if (!raw.empty()) add_url(raw);
+      p = b < value.size() ? b + 1 : value.size();
+    }
+  };
+  std::set<std::string> referenced;
+  const MatchState state;
+  std::vector<std::pair<uint32_t, uint32_t>> matched;
+  auto scan_rule = [&](uint32_t rule_idx) {
+    if (rule_idx >= rules_.size()) return;
+    for (const Declaration& d : rules_[rule_idx].declarations) {
+      const std::string_view nm = trim_sv(d.name);
+      const bool list_prop = ieq(nm, "list-style") || ieq(nm, "list-style-type");
+      const bool content_prop = ieq(nm, "content");
+      if (!list_prop && !content_prop) continue;
+      if (list_prop && d.value.find("url(") != std::string::npos) scan_inline_symbols(d.value);
+      if (list_prop) {
+        for (const std::string_view tok : split_top_level_ws(d.value)) {
+          size_t i = 0;
+          std::string ident;
+          if (!read_css_ident(tok, i, ident) || i != tok.size()) continue;
+          if (counter_styles_.find(ident) != counter_styles_.end()) referenced.insert(ident);
+        }
+        continue;
+      }
+      // content counter()/counters() (and target-counter()) reference a
+      // counter style by custom-ident; ignore quoted string literals.
+      size_t i = 0;
+      while (i < d.value.size()) {
+        const char c = d.value[i];
+        if (c == '"' || c == '\'') {
+          const char q = c;
+          ++i;
+          while (i < d.value.size() && d.value[i] != q) {
+            if (d.value[i] == '\\' && i + 1 < d.value.size()) ++i;
+            ++i;
+          }
+          if (i < d.value.size()) ++i;
+          continue;
+        }
+        if (is_ident_char(c) || c == '-') {
+          size_t j = i;
+          std::string ident;
+          if (read_css_ident(d.value, j, ident)) {
+            if (counter_styles_.find(ident) != counter_styles_.end()) referenced.insert(ident);
+            i = j;
+            continue;
+          }
+        }
+        ++i;
+      }
+    }
+  };
+  walk_elements(doc.root.get(), [&](const Node& el) {
+    const PseudoElement pseudos[] = {PseudoElement::None, PseudoElement::Before,
+                                     PseudoElement::After, PseudoElement::Marker};
+    for (PseudoElement pe : pseudos) {
+      if (pe != PseudoElement::None && !has_pseudo_rules(pe)) continue;
+      matched.clear();
+      matching_rules(el, state, pe, matched);
+      for (const auto& m : matched) scan_rule(m.first);
+    }
+  });
+  for (const std::string& name : referenced) {
+    CounterStyle style;
+    if (!resolve_counter_style(name, counter_styles_, style)) continue;
+    for (const CounterSymbol& sym : style.symbols) {
+      if (sym.is_image()) add_url(sym.value);
+    }
+  }
+  return out;
+}
+
 std::vector<std::string> StyleSheet::used_content_urls(const Document& doc) const {
   std::vector<std::string> out;
   if (doc.root == nullptr) return out;
@@ -2393,6 +2512,29 @@ std::vector<std::string> StyleSheet::used_content_urls(const Document& doc) cons
       if (t.kind != ContentItemKind::Url) continue;
       if (t.value.rfind("http://", 0) != 0 && t.value.rfind("https://", 0) != 0) continue;
       if (std::find(out.begin(), out.end(), t.value) == out.end()) out.push_back(t.value);
+    }
+    if (value.find("symbols(") != std::string_view::npos) {
+      size_t p = 0;
+      while (p < value.size()) {
+        const size_t u = value.find("url(", p);
+        if (u == std::string_view::npos) break;
+        if (u > 0 && (is_ident_char(value[u - 1]) || value[u - 1] == '-')) { p = u + 4; continue; }
+        size_t a = u + 4;
+        while (a < value.size() && is_ws(value[a])) ++a;
+        size_t b = a;
+        if (b < value.size() && (value[b] == '"' || value[b] == '\'')) {
+          const char q = value[b++];
+          a = b;
+          while (b < value.size() && value[b] != q) ++b;
+        } else {
+          while (b < value.size() && value[b] != ')') ++b;
+        }
+        const std::string_view raw = trim_sv(value.substr(a, b - a));
+        if (!raw.empty() && (raw.rfind("http://", 0) == 0 || raw.rfind("https://", 0) == 0)) {
+          if (std::find(out.begin(), out.end(), raw) == out.end()) out.push_back(std::string(raw));
+        }
+        p = b < value.size() ? b + 1 : value.size();
+      }
     }
   };
   const MatchState state;
@@ -2559,7 +2701,8 @@ static std::vector<std::string> collect_decl_urls(std::string_view css, std::str
                               ieq(name, "-webkit-mask") || ieq(name, "-webkit-mask-image");
     const bool is_bg_prop = ieq(name, "background") || ieq(name, "background-image") ||
                             ieq(name, "-webkit-background-image");
-    const bool is_list_prop = ieq(name, "list-style-image") || ieq(name, "list-style");
+    const bool is_list_prop = ieq(name, "list-style-image") || ieq(name, "list-style") ||
+                              ieq(name, "list-style-type");
     const bool is_content_prop = ieq(name, "content");
     const bool matched_prop = kind == UrlDeclKind::Mask       ? is_mask_prop
                               : kind == UrlDeclKind::Background ? is_bg_prop
@@ -2601,6 +2744,30 @@ static std::vector<std::string> collect_decl_urls(std::string_view css, std::str
           if (t.kind != ContentItemKind::Url) continue;
           const std::string url = resolve_ref(base_url, t.value);
           if (!url.empty() && std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
+        }
+      }
+      if (val.find("symbols(") != std::string_view::npos) {
+        size_t p = 0;
+        while (p < val.size()) {
+          const size_t u = val.find("url(", p);
+          if (u == std::string_view::npos) break;
+          if (u > 0 && (is_ident_char(val[u - 1]) || val[u - 1] == '-')) { p = u + 4; continue; }
+          size_t a = u + 4;
+          while (a < val.size() && is_ws(val[a])) ++a;
+          size_t b = a;
+          if (b < val.size() && (val[b] == '"' || val[b] == '\'')) {
+            const char q = val[b++];
+            a = b;
+            while (b < val.size() && val[b] != q) ++b;
+          } else {
+            while (b < val.size() && val[b] != ')') ++b;
+          }
+          const std::string_view raw = trim_sv(val.substr(a, b - a));
+          if (!raw.empty()) {
+            const std::string url = resolve_ref(base_url, raw);
+            if (!url.empty() && std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
+          }
+          p = b < val.size() ? b + 1 : val.size();
         }
       }
       i = end > i ? end - 1 : i;
@@ -2654,6 +2821,63 @@ std::vector<std::string> collect_list_image_urls(std::string_view css, std::stri
 
 std::vector<std::string> collect_content_urls(std::string_view css, std::string_view base_url) {
   return collect_decl_urls(css, base_url, UrlDeclKind::Content);
+}
+
+std::vector<std::string> collect_counter_style_urls(std::string_view css, std::string_view base_url) {
+  std::vector<std::string> out;
+  const std::string clean = strip_css_comments(css);
+  size_t pos = 0;
+  while (pos < clean.size()) {
+    const size_t at = clean.find("@counter-style", pos);
+    if (at == std::string::npos) break;
+    const char before = at > 0 ? clean[at - 1] : ';';
+    if (at > 0 && (is_ident_char(before) || before == '-')) { pos = at + 1; continue; }
+    size_t brace = at;
+    char q = 0;
+    while (brace < clean.size()) {
+      const char c = clean[brace];
+      if (q != 0) {
+        if (c == '\\') { ++brace; }
+        else if (c == q) q = 0;
+      } else if (c == '"' || c == '\'') {
+        q = c;
+      } else if (c == '{') {
+        break;
+      }
+      ++brace;
+    }
+    if (brace >= clean.size()) break;
+    const size_t close = find_block_end(clean, brace);
+    const std::string_view block(clean.data() + brace + 1,
+                                 close > brace + 1 ? close - brace - 1 : 0);
+    const size_t symbols_pos = block.find("symbols");
+    if (symbols_pos != std::string_view::npos) {
+      size_t p = symbols_pos;
+      while (p < block.size()) {
+        const size_t u = block.find("url(", p);
+        if (u == std::string_view::npos) break;
+        if (u > 0 && (is_ident_char(block[u - 1]) || block[u - 1] == '-')) { p = u + 4; continue; }
+        size_t a = u + 4;
+        while (a < block.size() && is_ws(block[a])) ++a;
+        size_t b = a;
+        if (b < block.size() && (block[b] == '"' || block[b] == '\'')) {
+          const char qq = block[b++];
+          a = b;
+          while (b < block.size() && block[b] != qq) ++b;
+        } else {
+          while (b < block.size() && block[b] != ')') ++b;
+        }
+        const std::string_view raw = trim_sv(block.substr(a, b - a));
+        if (!raw.empty()) {
+          const std::string url = resolve_ref(base_url, raw);
+          if (!url.empty() && std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
+        }
+        p = b < block.size() ? b + 1 : block.size();
+      }
+    }
+    pos = close < clean.size() ? close + 1 : clean.size();
+  }
+  return out;
 }
 
 }  // namespace btui::html

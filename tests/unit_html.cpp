@@ -4265,7 +4265,7 @@ void test_css_symbols_function() {
     CHECK(!parse_symbols_counter_style("symbols(symbolic a b)").has_value());
     CHECK(!parse_symbols_counter_style("symbols()").has_value());
     CHECK(!parse_symbols_counter_style("symbols(cyclic \"a\"").has_value());
-    CHECK(!parse_symbols_counter_style("symbols(cyclic url(x))").has_value());
+    CHECK(parse_symbols_counter_style("symbols(cyclic url(x))").has_value());
     CHECK(!parse_symbols_counter_style("foo(cyclic \"a\")").has_value());
     CHECK(!parse_symbols_counter_style("symbols(cyclic \"a\") extra").has_value());
   }
@@ -6894,6 +6894,231 @@ void test_css_list_style_image() {
   }
 }
 
+void test_css_counter_style_image_symbols() {
+  const std::map<std::string, CounterStyle> no_custom;
+  // symbols() accepts quoted/unquoted url() images mixed with strings and
+  // rejects spec-invalid numeric/alphabetic image symbols.
+  {
+    auto mixed = parse_symbols_counter_style(
+        "symbols(cyclic url(\"img/a.png\") \"*\" url(img/b.png))");
+    CHECK(mixed.has_value());
+    if (mixed) {
+      CHECK(mixed->symbols.size() == 3);
+      if (mixed->symbols.size() == 3) {
+        CHECK(mixed->symbols[0].is_image() && mixed->symbols[0].value == "img/a.png");
+        CHECK(!mixed->symbols[1].is_image() && mixed->symbols[1].value == "*");
+        CHECK(mixed->symbols[2].is_image() && mixed->symbols[2].value == "img/b.png");
+      }
+      CHECK(serialize_symbols_counter_style(*mixed) ==
+            "symbols(cyclic url(\"img/a.png\") \"*\" url(\"img/b.png\"))");
+      auto info = format_inline_counter_style_info(*mixed, 1, no_custom, nullptr);
+      CHECK(info.has_image && info.image_url == "img/a.png" && info.text.empty());
+      // A missing image symbol falls back to the next available symbol, then
+      // to the style's fallback (decimal by default).
+      const std::function<bool(std::string_view)> skip_a = [](std::string_view u) {
+        return u != "img/a.png";
+      };
+      auto next = format_inline_counter_style_info(*mixed, 1, no_custom, &skip_a);
+      CHECK(!next.has_image && next.text == "*");
+      const std::function<bool(std::string_view)> none = [](std::string_view) { return false; };
+      auto text_only = format_inline_counter_style_info(*mixed, 1, no_custom, &none);
+      CHECK(!text_only.has_image && text_only.text == "*");
+    }
+    auto images_only = parse_symbols_counter_style("symbols(cyclic url(a.png) url(b.png))");
+    CHECK(images_only.has_value());
+    if (images_only) {
+      const std::function<bool(std::string_view)> only_b = [](std::string_view u) {
+        return u == "b.png";
+      };
+      auto second = format_inline_counter_style_info(*images_only, 1, no_custom, &only_b);
+      CHECK(second.has_image && second.image_url == "b.png");
+      const std::function<bool(std::string_view)> none = [](std::string_view) { return false; };
+      auto decimal = format_inline_counter_style_info(*images_only, 1, no_custom, &none);
+      CHECK(!decimal.has_image && decimal.text == "1");
+    }
+    auto fixed = parse_symbols_counter_style("symbols(fixed url('x.png'))");
+    CHECK(fixed.has_value());
+    if (fixed) {
+      CHECK(fixed->system == CounterSystem::Fixed && fixed->symbols.size() == 1);
+      CHECK(fixed->symbols.size() == 1 && fixed->symbols[0].is_image() &&
+            fixed->symbols[0].value == "x.png");
+    }
+    CHECK(!parse_symbols_counter_style("symbols(numeric url(a.png) url(b.png))").has_value());
+    CHECK(!parse_symbols_counter_style("symbols(alphabetic \"a\" url(b.png))").has_value());
+    CHECK(!parse_symbols_counter_style("symbols(cyclic url())").has_value());
+    CHECK(!parse_symbols_counter_style("symbols(cyclic url(a b))").has_value());
+    CHECK(!parse_symbols_counter_style("symbols(cyclic url(\"unterminated))").has_value());
+  }
+
+  // @counter-style descriptors resolve image URLs and reject malformed values
+  // without clobbering prior valid descriptors or prior rules.
+  {
+    StyleSheet sheet;
+    sheet.add_css(R"CSS(
+      @counter-style pics { system: cyclic; symbols: url("img/a.png") "txt" url(img/b.png); suffix: " "; }
+      @counter-style pics { system: cyclic; symbols: 123; suffix: 456; }
+      @counter-style keep { system: cyclic; symbols: "ok"; }
+      @counter-style keep { system: cyclic; symbols: url(a b); }
+      @counter-style badnum { system: numeric; symbols: url(a.png) url(b.png); }
+      @counter-style badalpha { system: alphabetic; symbols: "a" url(b.png); }
+      @counter-style badadd { system: additive; symbols: url(a.png); additive-symbols: 1 "I"; }
+    )CSS",
+        MediaContext{}, "http://e/css/site.css", nullptr);
+    const auto& cs = sheet.counter_styles();
+    const auto pics = cs.find("pics");
+    CHECK(pics != cs.end());
+    if (pics != cs.end()) {
+      CHECK(pics->second.symbols.size() == 3);
+      if (pics->second.symbols.size() == 3) {
+        CHECK(pics->second.symbols[0].is_image() &&
+              pics->second.symbols[0].value == "http://e/css/img/a.png");
+        CHECK(!pics->second.symbols[1].is_image() && pics->second.symbols[1].value == "txt");
+        CHECK(pics->second.symbols[2].is_image() &&
+              pics->second.symbols[2].value == "http://e/css/img/b.png");
+      }
+      auto info = format_counter_name_info("pics", 1, cs);
+      CHECK(info.has_image && info.image_url == "http://e/css/img/a.png");
+      EXPECT_STR(format_list_marker_info(ListStyleType::Custom, "pics", 1, cs).image_prefix, "");
+    }
+    const auto keep = cs.find("keep");
+    CHECK(keep != cs.end());
+    if (keep != cs.end()) {
+      CHECK(keep->second.symbols.size() == 1 && !keep->second.symbols[0].is_image() &&
+            keep->second.symbols[0].value == "ok");
+    }
+    CHECK(cs.find("badnum") == cs.end());
+    CHECK(cs.find("badalpha") == cs.end());
+    CHECK(cs.find("badadd") == cs.end());
+  }
+
+  // Availability applies to fixed and symbolic systems as well, and symbolic
+  // images repeat according to the counter value.
+  {
+    CounterStyle fixed;
+    fixed.name = "fixed";
+    fixed.system = CounterSystem::Fixed;
+    fixed.symbols = {CounterSymbol::image("x.png"), CounterSymbol("b")};
+    fixed.suffix = " ";
+    auto fi = format_inline_counter_style_info(fixed, 1, no_custom, nullptr);
+    CHECK(fi.has_image && fi.image_url == "x.png" && fi.image_repeat == 1);
+    const std::function<bool(std::string_view)> no_image = [](std::string_view) { return false; };
+    auto ff = format_inline_counter_style_info(fixed, 1, no_custom, &no_image);
+    CHECK(!ff.has_image && ff.text == "b");
+    CounterStyle sym;
+    sym.name = "sym";
+    sym.system = CounterSystem::Symbolic;
+    sym.symbols = {CounterSymbol::image("y.png")};
+    sym.suffix = " ";
+    auto si = format_inline_counter_style_info(sym, 2, no_custom, nullptr);
+    CHECK(si.has_image && si.image_url == "y.png" && si.image_repeat == 2);
+  }
+
+  // URL collection: referenced @counter-style images and inline symbols() URLs
+  // are found, unused styles are not, and the standalone collector resolves
+  // all @counter-style symbol images against the base URL.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><body><ul class=\"a\"><li>x</li></ul>"
+        "<ol class=\"b\"><li>y</li></ol><p>z</p></body>",
+        "text/html");
+    StyleSheet sheet;
+    sheet.add_css(
+        "@counter-style used { system: cyclic; symbols: url(img/u.png); }"
+        "@counter-style unused { system: cyclic; symbols: url(img/n.png); }"
+        "@counter-style markerstyle { system: cyclic; symbols: url(img/m.png); }"
+        "@counter-style contentstyle { system: cyclic; symbols: url(img/c.png); }"
+        ".a { list-style-type: used; }"
+        ".b { list-style: symbols(cyclic url('img/i.png')) inside; }"
+        "li::marker { list-style-type: markerstyle; }"
+        "p::before { content: counter(c, contentstyle); }",
+        MediaContext{}, "http://e/css/site.css", nullptr);
+    std::vector<std::string> urls = sheet.used_counter_style_image_urls(pc.doc);
+    CHECK(std::find(urls.begin(), urls.end(), "http://e/css/img/u.png") != urls.end());
+    CHECK(std::find(urls.begin(), urls.end(), "http://e/css/img/m.png") != urls.end());
+    CHECK(std::find(urls.begin(), urls.end(), "http://e/css/img/i.png") != urls.end());
+    CHECK(std::find(urls.begin(), urls.end(), "http://e/css/img/c.png") != urls.end());
+    CHECK(std::find(urls.begin(), urls.end(), "http://e/css/img/n.png") == urls.end());
+    std::vector<std::string> inline_urls = sheet.used_list_image_urls(pc.doc);
+    CHECK(std::find(inline_urls.begin(), inline_urls.end(), "http://e/css/img/i.png") !=
+          inline_urls.end());
+    std::vector<std::string> all = collect_counter_style_urls(
+        "@counter-style a { system: cyclic; symbols: url(x.png) \"y\"; }"
+        "@counter-style b { system: fixed; symbols: url('sub/z.png'); }",
+        "http://e/css/site.css");
+    CHECK(all.size() == 2);
+    if (all.size() == 2) {
+      CHECK(all[0] == "http://e/css/x.png" && all[1] == "http://e/css/sub/z.png");
+    }
+    std::vector<std::string> inline_all = collect_list_image_urls(
+        ".x { list-style-type: symbols(cyclic url(i.png)); }", "http://e/css/site.css");
+    CHECK(inline_all.size() == 1 && inline_all[0] == "http://e/css/i.png");
+  }
+
+  // Rendering: image symbols become coloured marker art; mixed text symbols
+  // keep their text marker, failed fetches fall back, and list-style-image
+  // still takes precedence over an image-symbol list-style-type.
+  {
+    const std::string png = base64_str(kPng4x2B64);
+    auto render = [&](const std::string& css, bool with_image) {
+      PageState ps;
+      const PageContent pc = parse_page(
+          "<!doctype html><head><link rel=\"stylesheet\" href=\"/css/site.css\"></head>"
+          "<body><ul class=\"pics\"><li>item</li><li>second</li></ul></body>",
+          "text/html");
+      std::map<std::string, std::string> sheets;
+      sheets["http://e/css/site.css"] = css;
+      std::map<std::string, ImageResource> images;
+      if (with_image) images.emplace("http://e/css/img/icon.png", make_resource(png));
+      return layout_document(pc.doc, ps, "http://e/", 30, &images, ImageCellPixels{1, 2},
+                             &sheets, 10);
+    };
+    auto has_line = [](const RenderedPage& rp, std::string_view needle) {
+      for (const PageLine& l : rp.lines) {
+        if (line_text(l).find(needle) != std::string::npos) return true;
+      }
+      return false;
+    };
+    auto line_has_art = [](const RenderedPage& rp, const char* needle) {
+      for (const PageLine& l : rp.lines) {
+        if (line_text(l).find(needle) == std::string::npos) continue;
+        for (const PageRun& r : l.runs) {
+          if (r.style.fg.v != -1 || r.style.bg.v != -1) return true;
+        }
+      }
+      return false;
+    };
+    const std::string mixed_css =
+        "@counter-style pics { system: cyclic; symbols: url(img/icon.png) \"T\"; suffix: \" \"; }"
+        ".pics { margin-left: 6ch; padding: 0; list-style-type: pics; }";
+    const RenderedPage with = render(mixed_css, true);
+    CHECK(find_run(with, "item") != nullptr);
+    CHECK(line_has_art(with, "item"));
+    CHECK(has_line(with, "T second"));
+    const RenderedPage missing = render(mixed_css, false);
+    CHECK(!line_has_art(missing, "item"));
+    CHECK(has_line(missing, "T item"));
+    CHECK(has_line(missing, "T second"));
+
+    const std::string fallback_css =
+        "@counter-style pics { system: cyclic; symbols: url(img/missing.png); "
+        "fallback: lower-alpha; suffix: \" \"; }"
+        ".pics { margin-left: 6ch; padding: 0; list-style-type: pics; }";
+    const RenderedPage fallback = render(fallback_css, false);
+    CHECK(!line_has_art(fallback, "item"));
+    CHECK(has_line(fallback, "a item"));
+    CHECK(has_line(fallback, "b second"));
+
+    const std::string precedence_css =
+        "@counter-style pics { system: cyclic; symbols: url(img/missing-symbol.png); suffix: \" \"; }"
+        ".pics { margin-left: 6ch; padding: 0; list-style-image: url(img/icon.png); "
+        "list-style-type: pics; }";
+    const RenderedPage precedence = render(precedence_css, true);
+    CHECK(find_run(precedence, "item") != nullptr);
+    CHECK(line_has_art(precedence, "item"));
+    CHECK(!has_line(precedence, "1 item"));
+  }
+}
+
 void test_css_background_images_and_shorthands() {
   const std::string png = base64_str(kPng4x2B64);
   // background shorthand expands into longhands with a usable url() token,
@@ -8308,6 +8533,7 @@ int main() {
   test_style_index_correctness();
   test_wikipedia_rendering_fixes();
   test_css_list_style_image();
+  test_css_counter_style_image_symbols();
   test_css_background_images_and_shorthands();
   test_css_container_queries_and_units();
   test_css_animations_and_transitions();

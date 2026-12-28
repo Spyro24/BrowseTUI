@@ -4218,10 +4218,10 @@ class Engine {
     return it->second.image.get();
   }
 
-  const image::Image* find_list_image(const ComputedStyle& st) const {
-    if (!st.has_list_image || st.list_image_url.empty() || images_ == nullptr) return nullptr;
+  const image::Image* find_image_url(std::string_view raw_url) const {
+    if (raw_url.empty() || images_ == nullptr) return nullptr;
     std::string resolved;
-    if (const auto u = net::parse_url(trim_view(st.list_image_url), base_ok_ ? &base_obj_ : nullptr)) {
+    if (const auto u = net::parse_url(trim_view(raw_url), base_ok_ ? &base_obj_ : nullptr)) {
       resolved = u->serialize();
     }
     if (resolved.empty()) return nullptr;
@@ -4230,11 +4230,13 @@ class Engine {
     return it->second.image.get();
   }
 
-  // Renders a list-style-image as a compact one-row marker followed by a
-  // single separating space. Empty when the image is missing/unusable.
-  std::vector<PageRun> list_marker_image_runs(const ComputedStyle& st, int max_cols) const {
+  const image::Image* find_list_image(const ComputedStyle& st) const {
+    if (!st.has_list_image) return nullptr;
+    return find_image_url(st.list_image_url);
+  }
+
+  std::vector<PageRun> image_art_runs(const image::Image* img, const ComputedStyle& st, int max_cols) const {
     std::vector<PageRun> runs;
-    const image::Image* img = find_list_image(st);
     if (img == nullptr) return runs;
     image::ArtSpec spec;
     spec.max_cols = std::max(1, max_cols);
@@ -4261,10 +4263,49 @@ class Engine {
       runs.push_back(std::move(run));
       x = xe;
     }
+    return runs;
+  }
+
+  // Renders a list-style-image as a compact one-row marker followed by a
+  // single separating space. Empty when the image is missing/unusable.
+  std::vector<PageRun> list_marker_image_runs(const ComputedStyle& st, int max_cols) const {
+    std::vector<PageRun> runs = image_art_runs(find_list_image(st), st, max_cols);
+    if (runs.empty()) return runs;
     PageRun gap;
     gap.text = " ";
-    gap.style = base;
+    gap.style = run_style(st);
     runs.push_back(std::move(gap));
+    return runs;
+  }
+
+  // Renders an image symbol from a counter style, with optional counter
+  // prefix/suffix text around the image art.
+  std::vector<PageRun> list_marker_symbol_runs(const std::string& url, const ComputedStyle& st, int max_cols,
+                                               int repeat, std::string_view prefix,
+                                               std::string_view suffix) const {
+    const image::Image* img = find_image_url(url);
+    if (img == nullptr) return {};
+    const int reps = std::clamp(repeat, 1, 256);
+    const int per_cols = std::max(1, max_cols / reps);
+    std::vector<PageRun> art = image_art_runs(img, st, per_cols);
+    if (art.empty()) return {};
+    std::vector<PageRun> runs;
+    const term::Style base = run_style(st);
+    if (!prefix.empty()) {
+      PageRun pr;
+      pr.text = std::string(prefix);
+      pr.style = base;
+      runs.push_back(std::move(pr));
+    }
+    for (int k = 0; k < reps; ++k) {
+      for (const PageRun& r : art) runs.push_back(r);
+    }
+    if (!suffix.empty()) {
+      PageRun sr;
+      sr.text = std::string(suffix);
+      sr.style = base;
+      runs.push_back(std::move(sr));
+    }
     return runs;
   }
 
@@ -6675,26 +6716,43 @@ class Engine {
         }
         const int ordinal = index;
         const bool no_marker = cs.list_none || mt == ListStyleType::None;
-        std::string marker = no_marker ? std::string()
-                                       : format_list_marker(mt, mcustom, ordinal, sheet_.counter_styles(), minline);
+        const std::function<bool(std::string_view)> image_available = [this](std::string_view url) {
+          return find_image_url(url) != nullptr;
+        };
+        CounterFormatResult mres;
+        if (!no_marker) {
+          mres = format_list_marker_info(mt, mcustom, ordinal, sheet_.counter_styles(), minline,
+                                         &image_available);
+        }
+        std::string marker = no_marker ? std::string() : (mres.has_image ? std::string() : mres.text);
         // Every list item increments the list-item counter, including ul items.
         index += step;
         ComputedStyle mst = pseudo_style(*child, cs, PseudoElement::Marker);
         if (mst.has_content) {
           marker = mst.display == Display::None ? std::string() : resolve_content(*child, mst);
+          mres = CounterFormatResult{};
         } else if (mst.list_none || mst.list_type == ListStyleType::None) {
           marker.clear();
+          mres = CounterFormatResult{};
         } else if (mst.list_style_explicit) {
-          marker = format_list_marker(mst.list_type, mst.list_style_name, ordinal, sheet_.counter_styles(),
-                                      mst.list_style_inline.get());
+          mres = format_list_marker_info(mst.list_type, mst.list_style_name, ordinal, sheet_.counter_styles(),
+                                         mst.list_style_inline.get(), &image_available);
+          marker = mres.has_image ? std::string() : mres.text;
         }
         std::vector<PageRun> image_runs;
         int image_w = 0;
-        if (!mst.has_content && mst.visible && mst.has_list_image) {
+        if (!mst.has_content && mst.visible) {
           const int max_cols = std::max(1, std::min(marker_col, item_avail));
-          image_runs = list_marker_image_runs(mst, max_cols);
+          if (mst.has_list_image) image_runs = list_marker_image_runs(mst, max_cols);
+          if (image_runs.empty() && mres.has_image) {
+            image_runs = list_marker_symbol_runs(mres.image_url, mst, max_cols, mres.image_repeat,
+                                                 mres.image_prefix, mres.image_suffix);
+          }
           for (const PageRun& ir : image_runs) image_w += cells_of(ir.text);
-          if (image_w <= 0) image_runs.clear();
+          if (image_w <= 0) {
+            image_runs.clear();
+            if (mres.has_image) marker = mres.text;
+          }
         }
         if (cs.float_mode != FloatMode::None && cs.position != Position::Absolute &&
             cs.position != Position::Fixed) {
