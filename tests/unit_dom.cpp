@@ -554,6 +554,45 @@ int main() {
     CHECK(ev && *ev == "red|dotted|3px|2px|all");
   }
   {
+    // getComputedStyle exposes transform lists, individual transforms and
+    // transform-origin; the individual properties do not inherit.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "#t { transform: translate(10px, 20px) rotate(90deg) scale(2); transform-origin: left top 5px; }"
+        "#p { translate: 10px 20%; rotate: x 90deg; scale: 2 3; }"
+        "#u { transform: translateX(5px); transform: unset; }"
+        "</style></head><body><div id='t'><span id='c'>c</span></div>"
+        "<div id='p'>p</div><div id='u'>u</div><div id='d'>d</div><script>"
+        "var t=getComputedStyle(document.getElementById('t'));"
+        "document.getElementById('t').setAttribute('data-t', t.transform+'|'+t.transformOrigin+'|'+t.getPropertyValue('transform')+'|'+t.getPropertyValue('transform-origin'));"
+        "var c=getComputedStyle(document.getElementById('c'));"
+        "document.getElementById('c').setAttribute('data-c', c.transform+'|'+c.translate+'|'+c.rotate+'|'+c.scale+'|'+c.transformOrigin);"
+        "var p=getComputedStyle(document.getElementById('p'));"
+        "document.getElementById('p').setAttribute('data-p', p.translate+'|'+p.rotate+'|'+p.scale+'|'+p.getPropertyValue('translate')+'|'+p.getPropertyValue('rotate')+'|'+p.getPropertyValue('scale'));"
+        "var u=getComputedStyle(document.getElementById('u'));"
+        "document.getElementById('u').setAttribute('data-u', u.transform);"
+        "var d=document.getElementById('d'), s=d.style;"
+        "s.transform='translateX(10px)'; s.translate='10px 20px'; s.rotate='45deg'; s.scale='2'; s.transformOrigin='right bottom';"
+        "var cd=getComputedStyle(d);"
+        "d.setAttribute('data-s', s.getPropertyValue('transform')+'|'+s.getPropertyValue('translate')+'|'+s.getPropertyValue('rotate')+'|'+s.getPropertyValue('scale')+'|'+s.getPropertyValue('transform-origin')+'|'+cd.transform+'|'+cd.translate+'|'+cd.rotate+'|'+cd.scale+'|'+cd.transformOrigin);"
+        "</script></body></html>", "https://example.test/");
+    auto* t = by_id(sp->document()->root.get(), "t");
+    const std::string* tv = t ? t->attr("data-t") : nullptr;
+    CHECK(tv && *tv == "translate(10px, 20px) rotate(90deg) scale(2, 2)|0% 0% 5px|translate(10px, 20px) rotate(90deg) scale(2, 2)|0% 0% 5px");
+    auto* c = by_id(sp->document()->root.get(), "c");
+    const std::string* cv = c ? c->attr("data-c") : nullptr;
+    CHECK(cv && *cv == "none|none|none|none|50% 50%");
+    auto* p = by_id(sp->document()->root.get(), "p");
+    const std::string* pv = p ? p->attr("data-p") : nullptr;
+    CHECK(pv && *pv == "10px 20%|x 90deg|2 3|10px 20%|x 90deg|2 3");
+    auto* u = by_id(sp->document()->root.get(), "u");
+    const std::string* uv = u ? u->attr("data-u") : nullptr;
+    CHECK(uv && *uv == "none");
+    auto* d = by_id(sp->document()->root.get(), "d");
+    const std::string* dv = d ? d->attr("data-s") : nullptr;
+    CHECK(dv && *dv == "translateX(10px)|10px 20px|45deg|2|right bottom|translateX(10px)|10px 20px|45deg|2|100% 100%");
+  }
+  {
     // getComputedStyle exposes box-shadow/text-shadow, accepts inline
     // camelCase declarations, and rejects invalid shadow syntax.
     auto sp = make_session(

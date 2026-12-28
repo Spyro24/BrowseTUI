@@ -194,7 +194,7 @@ bool known_property(std::string_view name) {
       "flex-shrink", "flex-basis", "order", "row-gap", "column-gap", "grid-template-columns", "grid-template-rows",
       "grid-template-areas", "grid-auto-flow", "grid-auto-columns", "grid-auto-rows", "grid-column-start",
       "grid-column-end", "grid-row-start", "grid-row-end", "grid-area-name", "transform", "translate", "rotate",
-      "scale", "content", "string-set", "quotes", "counter-reset", "counter-increment", "counter-set", "direction", "unicode-bidi",
+      "scale", "transform-origin", "content", "string-set", "quotes", "counter-reset", "counter-increment", "counter-set", "direction", "unicode-bidi",
       "outline-width", "outline-style", "outline-color", "outline-offset", "filter", "box-shadow", "text-shadow",
       "cursor", "user-select", "pointer-events", "resize", "appearance", "accent-color", "caret-color",
       "scroll-behavior", "scrollbar-color", "scrollbar-width", "object-fit", "object-position",

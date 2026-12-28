@@ -8472,6 +8472,294 @@ void test_css_clip_path_basic_shapes() {
   }
 }
 
+void test_css_transforms() {
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kHalfPi = kPi / 2.0;
+  constexpr double kDeg = kPi / 180.0;
+  // Parsing and computed storage of transform functions, individual
+  // properties, and transform-origin.
+  {
+    const PageContent pc = parse_page("<!doctype html><div>x</div>", "text/html");
+    const Node* el = find_first(pc.doc.root.get(), "div");
+    CHECK(el != nullptr);
+    auto styled = [&](const std::string& css) {
+      ComputedStyle st = root_style();
+      StyleSheet sheet;
+      sheet.add_css(css);
+      if (el != nullptr) sheet.apply(*el, st);
+      return st;
+    };
+    auto check_fn = [&](const std::string& value, TransformFunctionKind kind,
+                        std::initializer_list<double> args) {
+      const ComputedStyle st = styled("div { transform: " + value + "; }");
+      CHECK(st.transform_functions.size() == 1);
+      if (st.transform_functions.size() != 1) return;
+      const TransformFunction& f = st.transform_functions[0];
+      CHECK(f.kind == kind);
+      CHECK(f.args.size() == args.size());
+      size_t i = 0;
+      for (double a : args) {
+        if (i < f.args.size()) CHECK(std::fabs(f.args[i] - a) < 1e-6);
+        ++i;
+      }
+    };
+
+    check_fn("translate(10px, 20px)", TransformFunctionKind::Translate, {10.0, 20.0});
+    check_fn("translate(25%, 50%)", TransformFunctionKind::Translate, {25.0, 50.0});
+    check_fn("translateX(10px)", TransformFunctionKind::TranslateX, {10.0});
+    check_fn("translateY(20%)", TransformFunctionKind::TranslateY, {20.0});
+    check_fn("translateZ(5px)", TransformFunctionKind::TranslateZ, {5.0});
+    check_fn("translate3d(10%, 20%, 0px)", TransformFunctionKind::Translate3d, {10.0, 20.0, 0.0});
+    check_fn("scale(2)", TransformFunctionKind::Scale, {2.0, 2.0});
+    check_fn("scale(50%, 2)", TransformFunctionKind::Scale, {0.5, 2.0});
+    check_fn("scaleX(0.5)", TransformFunctionKind::ScaleX, {0.5});
+    check_fn("scaleY(2)", TransformFunctionKind::ScaleY, {2.0});
+    check_fn("scaleZ(3)", TransformFunctionKind::ScaleZ, {3.0});
+    check_fn("scale3d(1, 2, 3)", TransformFunctionKind::Scale3d, {1.0, 2.0, 3.0});
+    check_fn("rotate(90deg)", TransformFunctionKind::Rotate, {kHalfPi});
+    check_fn("rotate(0)", TransformFunctionKind::Rotate, {0.0});
+    check_fn("rotateX(0.25turn)", TransformFunctionKind::RotateX, {kHalfPi});
+    check_fn("rotateY(100grad)", TransformFunctionKind::RotateY, {kHalfPi});
+    check_fn("rotateZ(180deg)", TransformFunctionKind::RotateZ, {kPi});
+    check_fn("rotate3d(1, 0, 0, 90deg)", TransformFunctionKind::Rotate3d, {1.0, 0.0, 0.0, kHalfPi});
+    check_fn("skew(10deg, 20deg)", TransformFunctionKind::Skew, {10.0 * kDeg, 20.0 * kDeg});
+    check_fn("skewX(10deg)", TransformFunctionKind::SkewX, {10.0 * kDeg});
+    check_fn("skewY(20deg)", TransformFunctionKind::SkewY, {20.0 * kDeg});
+    check_fn("matrix(1, 2, 3, 4, 5, 6)", TransformFunctionKind::Matrix, {1.0, 2.0, 3.0, 4.0, 5.0, 6.0});
+    check_fn("matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 6, 0, 1)",
+             TransformFunctionKind::Matrix3d,
+             {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 6.0, 0.0, 1.0});
+    CHECK(styled("div { transform: none; }").transform_functions.empty());
+    const ComputedStyle pct = styled("div { transform: translate(25%, 15px); }");
+    CHECK(pct.transform_functions.size() == 1);
+    if (pct.transform_functions.size() == 1) {
+      const TransformFunction& f = pct.transform_functions[0];
+      CHECK(f.percent.size() == 2 && f.percent[0] == 1 && f.percent[1] == 0);
+    }
+    const ComputedStyle list = styled("div { transform: translateX(10px) rotate(90deg) scale(2); }");
+    CHECK(list.transform_functions.size() == 3);
+    if (list.transform_functions.size() == 3) {
+      CHECK(list.transform_functions[0].kind == TransformFunctionKind::TranslateX);
+      CHECK(list.transform_functions[1].kind == TransformFunctionKind::Rotate);
+      CHECK(list.transform_functions[2].kind == TransformFunctionKind::Scale);
+    }
+    // Malformed declarations keep the previous value.
+    const ComputedStyle bad1 = styled("div { transform: translateX(10px); transform: rotate(10deg) bogus(1); }");
+    CHECK(bad1.transform_functions.size() == 1 &&
+          bad1.transform_functions[0].kind == TransformFunctionKind::TranslateX);
+    const ComputedStyle bad2 = styled("div { transform: translateX(10px); transform: translate(10px,) scale(); }");
+    CHECK(bad2.transform_functions.size() == 1 &&
+          bad2.transform_functions[0].kind == TransformFunctionKind::TranslateX);
+    const ComputedStyle bad3 = styled("div { transform: translateZ(10%); }");
+    CHECK(bad3.transform_functions.empty());
+    const ComputedStyle bad4 = styled("div { transform: scale(2, 3, 4); }");
+    CHECK(bad4.transform_functions.empty());
+    const ComputedStyle bad5 = styled("div { transform: matrix(1, 2, 3); }");
+    CHECK(bad5.transform_functions.empty());
+    const ComputedStyle bad6 = styled("div { transform: rotate(1); }");
+    CHECK(bad6.transform_functions.empty());
+    const ComputedStyle bad7 = styled("div { transform: skew(10deg, 20deg) , translateX(1px); }");
+    CHECK(bad7.transform_functions.empty());
+    const ComputedStyle bad8 = styled("div { transform: translate(10px, 20px, 30px); }");
+    CHECK(bad8.transform_functions.empty());
+
+    // Individual properties translate / rotate / scale.
+    const ComputedStyle tr = styled("div { translate: 10px 20px; }");
+    CHECK(tr.has_translate_prop && tr.translate_prop.kind == TransformFunctionKind::Translate3d);
+    CHECK(tr.translate_prop.args.size() == 3 && tr.translate_prop.args[0] == 10.0 &&
+          tr.translate_prop.args[1] == 20.0 && tr.translate_prop.args[2] == 0.0);
+    const ComputedStyle trp = styled("div { translate: 25% 15%; }");
+    CHECK(trp.has_translate_prop && trp.translate_prop.percent.size() == 3 &&
+          trp.translate_prop.percent[0] == 1 && trp.translate_prop.percent[1] == 1 &&
+          trp.translate_prop.percent[2] == 0);
+    const ComputedStyle tr3 = styled("div { translate: 10px 20px 30px; }");
+    CHECK(tr3.has_translate_prop && tr3.translate_prop.args.size() == 3 &&
+          tr3.translate_prop.args[0] == 10.0 && tr3.translate_prop.args[1] == 20.0 &&
+          tr3.translate_prop.args[2] == 30.0);
+    CHECK(!styled("div { translate: none; }").has_translate_prop);
+    const ComputedStyle bad_tr = styled("div { translate: 10px; translate: 10px, 20px; }");
+    CHECK(bad_tr.has_translate_prop && bad_tr.translate_prop.args[0] == 10.0);
+    const ComputedStyle bad_tr3 = styled("div { translate: 10px; translate: 10px 20px 30%; }");
+    CHECK(bad_tr3.has_translate_prop && bad_tr3.translate_prop.args[0] == 10.0 &&
+          bad_tr3.translate_prop.args[1] == 0.0);
+
+    const ComputedStyle rot = styled("div { rotate: 45deg; }");
+    CHECK(rot.has_rotate_prop && rot.rotate_prop.kind == TransformFunctionKind::Rotate &&
+          rot.rotate_prop.args.size() == 1 && std::fabs(rot.rotate_prop.args[0] - 45.0 * kDeg) < 1e-6);
+    const ComputedStyle rotx = styled("div { rotate: x 90deg; }");
+    CHECK(rotx.has_rotate_prop && rotx.rotate_prop.kind == TransformFunctionKind::Rotate3d &&
+          rotx.rotate_prop.args.size() == 4 && rotx.rotate_prop.args[0] == 1.0 &&
+          rotx.rotate_prop.args[1] == 0.0 && rotx.rotate_prop.args[2] == 0.0 &&
+          std::fabs(rotx.rotate_prop.args[3] - kHalfPi) < 1e-6);
+    const ComputedStyle roty = styled("div { rotate: y 0.5turn; }");
+    CHECK(roty.has_rotate_prop && roty.rotate_prop.kind == TransformFunctionKind::Rotate3d &&
+          roty.rotate_prop.args[1] == 1.0 && std::fabs(roty.rotate_prop.args[3] - kPi) < 1e-6);
+    const ComputedStyle rotz = styled("div { rotate: z 90deg; }");
+    CHECK(rotz.has_rotate_prop && rotz.rotate_prop.kind == TransformFunctionKind::Rotate3d &&
+          rotz.rotate_prop.args[2] == 1.0 && std::fabs(rotz.rotate_prop.args[3] - kHalfPi) < 1e-6);
+    const ComputedStyle rotvec = styled("div { rotate: 1 1 0 90deg; }");
+    CHECK(rotvec.has_rotate_prop && rotvec.rotate_prop.kind == TransformFunctionKind::Rotate3d &&
+          rotvec.rotate_prop.args[0] == 1.0 && rotvec.rotate_prop.args[1] == 1.0 &&
+          rotvec.rotate_prop.args[2] == 0.0 && std::fabs(rotvec.rotate_prop.args[3] - kHalfPi) < 1e-6);
+    CHECK(!styled("div { rotate: none; }").has_rotate_prop);
+    const ComputedStyle bad_rot = styled("div { rotate: 45deg; rotate: 90; }");
+    CHECK(bad_rot.has_rotate_prop && bad_rot.rotate_prop.args.size() == 1 &&
+          std::fabs(bad_rot.rotate_prop.args[0] - 45.0 * kDeg) < 1e-6);
+    const ComputedStyle bad_rot2 = styled("div { rotate: 45deg; rotate: x; }");
+    CHECK(bad_rot2.has_rotate_prop && bad_rot2.rotate_prop.args.size() == 1);
+
+    const ComputedStyle sc = styled("div { scale: 2; }");
+    CHECK(sc.has_scale_prop && sc.scale_prop.kind == TransformFunctionKind::Scale3d &&
+          sc.scale_prop.args.size() == 3 && sc.scale_prop.args[0] == 2.0 &&
+          sc.scale_prop.args[1] == 2.0 && sc.scale_prop.args[2] == 1.0);
+    const ComputedStyle sc2 = styled("div { scale: 2 3; }");
+    CHECK(sc2.has_scale_prop && sc2.scale_prop.args[0] == 2.0 && sc2.scale_prop.args[1] == 3.0 &&
+          sc2.scale_prop.args[2] == 1.0);
+    const ComputedStyle sc3 = styled("div { scale: 2 3 4; }");
+    CHECK(sc3.has_scale_prop && sc3.scale_prop.args[0] == 2.0 && sc3.scale_prop.args[1] == 3.0 &&
+          sc3.scale_prop.args[2] == 4.0);
+    const ComputedStyle scp = styled("div { scale: 50%; }");
+    CHECK(scp.has_scale_prop && scp.scale_prop.args[0] == 0.5 && scp.scale_prop.args[1] == 0.5);
+    CHECK(!styled("div { scale: none; }").has_scale_prop);
+    const ComputedStyle bad_sc = styled("div { scale: 2; scale: 2, 3; }");
+    CHECK(bad_sc.has_scale_prop && bad_sc.scale_prop.args[0] == 2.0 && bad_sc.scale_prop.args[1] == 2.0);
+
+    // transform-origin keywords, lengths, percentages and z offset.
+    auto check_origin = [&](const std::string& value, double xv, bool xp, double yv, bool yp, double zv) {
+      const ComputedStyle st = styled("div { transform-origin: " + value + "; }");
+      CHECK(st.transform_origin.x.percent == xp && std::fabs(st.transform_origin.x.value - xv) < 1e-6);
+      CHECK(st.transform_origin.y.percent == yp && std::fabs(st.transform_origin.y.value - yv) < 1e-6);
+      CHECK(!st.transform_origin.z.percent && std::fabs(st.transform_origin.z.value - zv) < 1e-6);
+    };
+    check_origin("left top", 0.0, true, 0.0, true, 0.0);
+    check_origin("right 25% 10px", 100.0, true, 25.0, true, 10.0);
+    check_origin("10px 20px", 10.0, false, 20.0, false, 0.0);
+    check_origin("bottom left", 0.0, true, 100.0, true, 0.0);
+    check_origin("center", 50.0, true, 50.0, true, 0.0);
+    check_origin("top center 5px", 50.0, true, 0.0, true, 5.0);
+    const ComputedStyle bad_origin = styled("div { transform-origin: 10px 20px; transform-origin: left right; }");
+    CHECK(!bad_origin.transform_origin.x.percent && bad_origin.transform_origin.x.value == 10.0 &&
+          bad_origin.transform_origin.y.value == 20.0);
+    const ComputedStyle bad_origin2 = styled("div { transform-origin: 10px 20px; transform-origin: 10px 20px 30%; }");
+    CHECK(bad_origin2.transform_origin.x.value == 10.0 && bad_origin2.transform_origin.y.value == 20.0 &&
+          bad_origin2.transform_origin.z.value == 0.0);
+
+    // CSS-wide keywords and the all shorthand reset transform state.
+    CHECK(styled("div { transform: translateX(10px); transform: initial; }").transform_functions.empty());
+    CHECK(styled("div { transform: translateX(10px); transform: unset; }").transform_functions.empty());
+    const ComputedStyle all_init = styled(
+        "div { translate: 10px; rotate: 45deg; scale: 2; transform-origin: 10px 20px; all: initial; }");
+    CHECK(!all_init.has_translate_prop && !all_init.has_rotate_prop && !all_init.has_scale_prop);
+    CHECK(all_init.transform_origin.x.percent && all_init.transform_origin.x.value == 50.0);
+    CHECK(all_init.transform_origin.y.percent && all_init.transform_origin.y.value == 50.0);
+  }
+
+  // Observable cell-grid rendering.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"transform: translate(2ch, 1lh)\">tr</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 2);
+    if (rp.lines.size() == 2) EXPECT_STR(line_text(rp.lines[1]), "  tr");
+  }
+  {
+    // 90 degree rotation of a balanced even box maps cells exactly.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"transform: rotate(90deg)\">ab<br>cd</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 2);
+    if (rp.lines.size() == 2) {
+      EXPECT_STR(line_text(rp.lines[0]), "ca");
+      EXPECT_STR(line_text(rp.lines[1]), "db");
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"transform: rotate(180deg)\">ab</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 1);
+    if (rp.lines.size() == 1) EXPECT_STR(line_text(rp.lines[0]), "ba");
+  }
+  {
+    // Scale with explicit origin; default origin keeps the box centred.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"transform-origin: 0 0; transform: scale(2)\">ab</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 2);
+    if (rp.lines.size() == 2) {
+      EXPECT_STR(line_text(rp.lines[0]), "aabb");
+      EXPECT_STR(line_text(rp.lines[1]), "aabb");
+    }
+  }
+  {
+    // Percentage translation resolves against the element border box.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:4ch; transform: translate(50%, 0)\">ab</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 1);
+    if (rp.lines.size() == 1) EXPECT_STR(line_text(rp.lines[0]), "  ab");
+  }
+  {
+    // Transform list order: translate(2ch) scale(2) differs from the reverse.
+    PageState ps;
+    const RenderedPage r1 = layout_css(
+        "<!doctype html><body><div style=\"transform-origin:0 0; transform: translate(2ch) scale(2)\">ab</div></body>",
+        ps, 40);
+    CHECK(r1.lines.size() == 2);
+    if (r1.lines.size() == 2) {
+      EXPECT_STR(line_text(r1.lines[0]), "  aabb");
+      EXPECT_STR(line_text(r1.lines[1]), "  aabb");
+    }
+    const RenderedPage r2 = layout_css(
+        "<!doctype html><body><div style=\"transform-origin:0 0; transform: scale(2) translate(2ch)\">ab</div></body>",
+        ps, 40);
+    CHECK(r2.lines.size() == 2);
+    if (r2.lines.size() == 2) {
+      EXPECT_STR(line_text(r2.lines[0]), "    aabb");
+      EXPECT_STR(line_text(r2.lines[1]), "    aabb");
+    }
+  }
+  {
+    // matrix() translation and shear.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"transform: matrix(1, 0, 0, 1, 16, 16)\">ab</div></body>", ps, 40);
+    CHECK(rp.lines.size() == 2);
+    if (rp.lines.size() == 2) {
+      EXPECT_STR(line_text(rp.lines[0]), "");
+      EXPECT_STR(line_text(rp.lines[1]), "  ab");
+    }
+    const RenderedPage shear = layout_css(
+        "<!doctype html><body><div style=\"transform-origin:0 0; transform: matrix(1, 0, 1, 1, 0, 0)\">a<br>b</div></body>",
+        ps, 40);
+    CHECK(shear.lines.size() == 2);
+    if (shear.lines.size() == 2) {
+      EXPECT_STR(line_text(shear.lines[0]), "a");
+      EXPECT_STR(line_text(shear.lines[1]), " b");
+    }
+  }
+  {
+    // Default transform-origin (centre) samples around the box centre; the
+    // left margin leaves room for the negative x offset.
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"margin-left: 2ch; transform: scale(2)\">ab</div></body>", ps, 40);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) {
+      EXPECT_STR(line_text(rp.lines[0]), " aabb");
+      EXPECT_STR(line_text(rp.lines[1]), " aabb");
+    }
+    // Individual rotate/scale/translate properties render as well.
+    const RenderedPage ind = layout_css(
+        "<!doctype html><body><div style=\"transform-origin:0 0; translate: 2ch 0; scale: 2\">ab</div></body>",
+        ps, 40);
+    CHECK(ind.lines.size() == 2);
+    if (ind.lines.size() == 2) {
+      EXPECT_STR(line_text(ind.lines[0]), "  aabb");
+    }
+  }
+}
+
 void test_css_box_and_text_shadows() {
   // Parsing, serialization, invalid values and CSS-wide keywords.
   {
@@ -8764,6 +9052,7 @@ int main() {
   test_css_content_target_leader_string();
   test_css_clip_path_basic_shapes();
   test_css_box_and_text_shadows();
+  test_css_transforms();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

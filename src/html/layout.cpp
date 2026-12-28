@@ -326,6 +326,327 @@ void set_line_backgrounds(PageLine& line, const std::map<int, term::Color>& chan
   glyphs_to_line(std::move(glyphs), line);
 }
 
+// ------------------------------------------------------- CSS transforms
+
+struct TransformMat {
+  double a = 1.0, b = 0.0, c = 0.0, d = 1.0, e = 0.0, f = 0.0;
+};
+
+TransformMat tf_mul(const TransformMat& m, const TransformMat& n) {
+  TransformMat r;
+  r.a = m.a * n.a + m.c * n.b;
+  r.b = m.b * n.a + m.d * n.b;
+  r.c = m.a * n.c + m.c * n.d;
+  r.d = m.b * n.c + m.d * n.d;
+  r.e = m.a * n.e + m.c * n.f + m.e;
+  r.f = m.b * n.e + m.d * n.f + m.f;
+  return r;
+}
+
+TransformMat tf_translate(double x, double y) {
+  TransformMat r;
+  r.e = x;
+  r.f = y;
+  return r;
+}
+
+TransformMat tf_rotate(double radians) {
+  double cs = std::cos(radians);
+  double sn = std::sin(radians);
+  // Snap exact right-angle rotations so grid bounds do not pick up floating
+  // point noise (e.g. sin(pi) ~ 1e-16 forcing an extra row).
+  auto snap = [](double v) {
+    if (std::fabs(v) < 1e-12) return 0.0;
+    if (std::fabs(v - 1.0) < 1e-12) return 1.0;
+    if (std::fabs(v + 1.0) < 1e-12) return -1.0;
+    return v;
+  };
+  cs = snap(cs);
+  sn = snap(sn);
+  TransformMat r;
+  r.a = cs;
+  r.b = sn;
+  r.c = -sn;
+  r.d = cs;
+  return r;
+}
+
+double tf_arg(const TransformFunction& fn, size_t i, double def) {
+  return i < fn.args.size() ? fn.args[i] : def;
+}
+
+double tf_len_x(const TransformFunction& fn, size_t i, double box_w) {
+  const double v = tf_arg(fn, i, 0.0);
+  if (i < fn.percent.size() && fn.percent[i] != 0) return v / 100.0 * box_w;
+  return v / 8.0;
+}
+
+double tf_len_y(const TransformFunction& fn, size_t i, double box_h) {
+  const double v = tf_arg(fn, i, 0.0);
+  if (i < fn.percent.size() && fn.percent[i] != 0) return v / 100.0 * box_h;
+  return v / 16.0;
+}
+
+TransformMat tf_from_function(const TransformFunction& fn, double box_w, double box_h) {
+  TransformMat r;
+  switch (fn.kind) {
+    case TransformFunctionKind::Translate:
+      return tf_translate(tf_len_x(fn, 0, box_w), tf_len_y(fn, 1, box_h));
+    case TransformFunctionKind::TranslateX:
+      return tf_translate(tf_len_x(fn, 0, box_w), 0.0);
+    case TransformFunctionKind::TranslateY:
+      return tf_translate(0.0, tf_len_y(fn, 0, box_h));
+    case TransformFunctionKind::TranslateZ:
+      return r;
+    case TransformFunctionKind::Translate3d:
+      return tf_translate(tf_len_x(fn, 0, box_w), tf_len_y(fn, 1, box_h));
+    case TransformFunctionKind::Scale: {
+      r.a = tf_arg(fn, 0, 1.0);
+      r.d = tf_arg(fn, 1, 1.0);
+      return r;
+    }
+    case TransformFunctionKind::ScaleX:
+      r.a = tf_arg(fn, 0, 1.0);
+      return r;
+    case TransformFunctionKind::ScaleY:
+      r.d = tf_arg(fn, 0, 1.0);
+      return r;
+    case TransformFunctionKind::ScaleZ:
+      return r;
+    case TransformFunctionKind::Scale3d:
+      r.a = tf_arg(fn, 0, 1.0);
+      r.d = tf_arg(fn, 1, 1.0);
+      return r;
+    case TransformFunctionKind::Rotate:
+    case TransformFunctionKind::RotateZ:
+      return tf_rotate(tf_arg(fn, 0, 0.0));
+    case TransformFunctionKind::RotateX:
+      r.d = std::cos(tf_arg(fn, 0, 0.0));
+      return r;
+    case TransformFunctionKind::RotateY:
+      r.a = std::cos(tf_arg(fn, 0, 0.0));
+      return r;
+    case TransformFunctionKind::Rotate3d: {
+      const double x = tf_arg(fn, 0, 0.0);
+      const double y = tf_arg(fn, 1, 0.0);
+      const double z = tf_arg(fn, 2, 0.0);
+      const double ang = tf_arg(fn, 3, 0.0);
+      const double len = std::sqrt(x * x + y * y + z * z);
+      if (len <= 0.0) return r;
+      const double nx = x / len;
+      const double ny = y / len;
+      const double nz = z / len;
+      const double cs = std::cos(ang);
+      const double sn = std::sin(ang);
+      const double om = 1.0 - cs;
+      r.a = cs + nx * nx * om;
+      r.b = ny * nx * om + nz * sn;
+      r.c = nx * ny * om - nz * sn;
+      r.d = cs + ny * ny * om;
+      return r;
+    }
+    case TransformFunctionKind::Skew: {
+      const double ax = tf_arg(fn, 0, 0.0);
+      const double ay = tf_arg(fn, 1, 0.0);
+      r.b = std::tan(ay);
+      r.c = std::tan(ax);
+      return r;
+    }
+    case TransformFunctionKind::SkewX:
+      r.c = std::tan(tf_arg(fn, 0, 0.0));
+      return r;
+    case TransformFunctionKind::SkewY:
+      r.b = std::tan(tf_arg(fn, 0, 0.0));
+      return r;
+    case TransformFunctionKind::Matrix:
+      r.a = tf_arg(fn, 0, 1.0);
+      r.b = tf_arg(fn, 1, 0.0);
+      r.c = tf_arg(fn, 2, 0.0);
+      r.d = tf_arg(fn, 3, 1.0);
+      r.e = tf_arg(fn, 4, 0.0) / 8.0;
+      r.f = tf_arg(fn, 5, 0.0) / 16.0;
+      return r;
+    case TransformFunctionKind::Matrix3d:
+      r.a = tf_arg(fn, 0, 1.0);
+      r.b = tf_arg(fn, 1, 0.0);
+      r.c = tf_arg(fn, 4, 0.0);
+      r.d = tf_arg(fn, 5, 1.0);
+      r.e = tf_arg(fn, 12, 0.0) / 8.0;
+      r.f = tf_arg(fn, 13, 0.0) / 16.0;
+      return r;
+  }
+  return r;
+}
+
+bool tf_is_identity(const TransformMat& m) {
+  constexpr double kEps = 1e-9;
+  return std::fabs(m.a - 1.0) < kEps && std::fabs(m.b) < kEps && std::fabs(m.c) < kEps &&
+         std::fabs(m.d - 1.0) < kEps && std::fabs(m.e) < kEps && std::fabs(m.f) < kEps;
+}
+
+bool style_has_transform(const ComputedStyle& st) {
+  return !st.transform_functions.empty() || st.has_translate_prop || st.has_rotate_prop || st.has_scale_prop;
+}
+
+int transform_total_width(const ComputedStyle& st, int content_w) {
+  return std::max(1, content_w) + std::max(0, st.padding_left) + std::max(0, st.padding_right) +
+         (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
+}
+
+struct TransformedBox {
+  std::vector<PageLine> lines;
+  int x_offset = 0;
+};
+
+TransformedBox apply_box_transform(const ComputedStyle& st, std::vector<PageLine> lines, int total_w) {
+  TransformedBox result;
+  result.lines = std::move(lines);
+  if (!style_has_transform(st) || result.lines.empty()) return result;
+  int max_line_w = 0;
+  for (const PageLine& ln : result.lines) max_line_w = std::max(max_line_w, line_cells_used(ln));
+  const bool box_sized = st.width >= 0 || st.own_bg || st.has_bg_image || st.outline.painted() ||
+                         st.padding_left > 0 || st.padding_right > 0 || st.padding_top > 0 || st.padding_bottom > 0 ||
+                         st.border_left.visible() || st.border_right.visible() || st.border_top.visible() ||
+                         st.border_bottom.visible();
+  int box_w = (box_sized && total_w > 0) ? total_w : max_line_w;
+  if (box_w <= 0) box_w = 1;
+  const int box_h = static_cast<int>(result.lines.size());
+  TransformMat m;
+  if (st.has_translate_prop) m = tf_mul(m, tf_from_function(st.translate_prop, box_w, box_h));
+  if (st.has_rotate_prop) m = tf_mul(m, tf_from_function(st.rotate_prop, box_w, box_h));
+  if (st.has_scale_prop) m = tf_mul(m, tf_from_function(st.scale_prop, box_w, box_h));
+  for (const TransformFunction& fn : st.transform_functions) {
+    m = tf_mul(m, tf_from_function(fn, box_w, box_h));
+  }
+  const TransformOrigin& org = st.transform_origin;
+  const double ox = org.x.percent ? org.x.value / 100.0 * box_w : org.x.value / 8.0;
+  const double oy = org.y.percent ? org.y.value / 100.0 * box_h : org.y.value / 16.0;
+  const TransformMat affine = tf_mul(tf_translate(ox, oy), tf_mul(m, tf_translate(-ox, -oy)));
+  if (tf_is_identity(affine)) return result;
+  const double det = affine.a * affine.d - affine.b * affine.c;
+  if (std::fabs(det) < 1e-12) {
+    result.lines.clear();
+    result.x_offset = 0;
+    return result;
+  }
+  const double inv_a = affine.d / det;
+  const double inv_b = -affine.b / det;
+  const double inv_c = -affine.c / det;
+  const double inv_d = affine.a / det;
+  const double inv_e = (affine.c * affine.f - affine.d * affine.e) / det;
+  const double inv_f = (affine.b * affine.e - affine.a * affine.f) / det;
+
+  const double ext_w = std::max(static_cast<double>(box_w), static_cast<double>(max_line_w));
+  const double ext_h = static_cast<double>(box_h);
+  double bx0 = 0.0, by0 = 0.0, bx1 = 0.0, by1 = 0.0;
+  bool first = true;
+  for (int ci = 0; ci < 2; ++ci) {
+    for (int ri = 0; ri < 2; ++ri) {
+      const double x = ci == 0 ? 0.0 : ext_w;
+      const double y = ri == 0 ? 0.0 : ext_h;
+      const double tx = affine.a * x + affine.c * y + affine.e;
+      const double ty = affine.b * x + affine.d * y + affine.f;
+      if (first) {
+        bx0 = bx1 = tx;
+        by0 = by1 = ty;
+        first = false;
+      } else {
+        bx0 = std::min(bx0, tx);
+        bx1 = std::max(bx1, tx);
+        by0 = std::min(by0, ty);
+        by1 = std::max(by1, ty);
+      }
+    }
+  }
+  int gx0 = std::min(0, static_cast<int>(std::floor(bx0)));
+  int gy0 = std::min(0, static_cast<int>(std::floor(by0)));
+  int gx1 = static_cast<int>(std::ceil(bx1));
+  int gy1 = static_cast<int>(std::ceil(by1));
+  constexpr int kMaxCols = 2048;
+  constexpr int kMaxRows = 4000;
+  if (gx1 - gx0 > kMaxCols) {
+    if (gx0 < 0 && gx1 == 0) gx0 = -kMaxCols;
+    else gx1 = gx0 + kMaxCols;
+  }
+  if (gy1 - gy0 > kMaxRows) gy1 = gy0 + kMaxRows;
+  if (gx1 <= gx0 || gy1 <= gy0) {
+    result.lines.clear();
+    return result;
+  }
+
+  const int src_cols = std::max(1, max_line_w);
+  std::vector<CellGlyph> src_glyphs;
+  std::vector<std::vector<int>> src_cells(static_cast<size_t>(box_h), std::vector<int>(static_cast<size_t>(src_cols), -1));
+  for (int r = 0; r < box_h; ++r) {
+    std::vector<CellGlyph> gl;
+    line_to_glyphs(result.lines[static_cast<size_t>(r)], gl);
+    for (CellGlyph& g : gl) {
+      if (g.col < 0 || g.col >= src_cols) continue;
+      const int col = g.col;
+      const int gw = std::max(1, cells_of(g.text));
+      const int idx = static_cast<int>(src_glyphs.size());
+      src_glyphs.push_back(std::move(g));
+      for (int k = 0; k < gw && col + k < src_cols; ++k) {
+        src_cells[static_cast<size_t>(r)][static_cast<size_t>(col + k)] = idx;
+      }
+    }
+  }
+  const int out_w = gx1 - gx0;
+  const int out_h = gy1 - gy0;
+  std::vector<std::vector<CellGlyph>> target_rows(static_cast<size_t>(out_h));
+  for (int r = gy0; r < gy1; ++r) {
+    const double ty = static_cast<double>(r) + 0.5;
+    auto& row_glyphs = target_rows[static_cast<size_t>(r - gy0)];
+    for (int c = gx0; c < gx1; ++c) {
+      const double tx = static_cast<double>(c) + 0.5;
+      const double sx = inv_a * tx + inv_c * ty + inv_e;
+      const double sy = inv_b * tx + inv_d * ty + inv_f;
+      const int sc = static_cast<int>(std::floor(sx));
+      const int sr = static_cast<int>(std::floor(sy));
+      if (sc < 0 || sc >= src_cols || sr < 0 || sr >= box_h) continue;
+      const int gi = src_cells[static_cast<size_t>(sr)][static_cast<size_t>(sc)];
+      if (gi < 0) continue;
+      CellGlyph g = src_glyphs[static_cast<size_t>(gi)];
+      g.col = c - gx0;
+      row_glyphs.push_back(std::move(g));
+    }
+  }
+  (void)out_w;
+  result.lines.clear();
+  result.lines.resize(static_cast<size_t>(out_h));
+  for (int r = 0; r < out_h; ++r) {
+    if (target_rows[static_cast<size_t>(r)].empty()) continue;
+    glyphs_to_line(std::move(target_rows[static_cast<size_t>(r)]), result.lines[static_cast<size_t>(r)]);
+  }
+  result.x_offset = gx0;
+  return result;
+}
+
+void crop_lines_left(std::vector<PageLine>& lines, int cols) {
+  if (cols <= 0) return;
+  for (PageLine& ln : lines) {
+    if (ln.runs.empty()) continue;
+    std::vector<CellGlyph> cells;
+    line_to_glyphs(ln, cells);
+    std::vector<CellGlyph> kept;
+    kept.reserve(cells.size());
+    for (CellGlyph& g : cells) {
+      const int gw = std::max(1, cells_of(g.text));
+      if (g.col + gw <= cols) continue;
+      if (g.col < cols) {
+        g.col = 0;
+        if (gw > 1 && g.col < cols) g.text = " ";
+      } else {
+        g.col -= cols;
+      }
+      kept.push_back(std::move(g));
+    }
+    PageLine out;
+    if (!kept.empty()) glyphs_to_line(std::move(kept), out);
+    ln = std::move(out);
+  }
+}
+
 // Paints content over a base line at a horizontal cell offset, replacing any
 // background glyphs under the content while keeping background visible in gaps.
 void overlay_line_content(PageLine& base, const PageLine& content, int col_shift) {
@@ -1213,6 +1534,31 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   for (double d : s.transition_delays) add_d(d);
   add(s.transition_behaviors.size());
   for (auto b : s.transition_behaviors) add(static_cast<uint64_t>(b));
+  add(s.transform_functions.size());
+  for (const TransformFunction& f : s.transform_functions) {
+    add(static_cast<uint64_t>(f.kind));
+    add(f.args.size());
+    for (double d : f.args) add_d(d);
+    add(f.percent.size());
+    for (uint8_t p : f.percent) add(p);
+  }
+  auto add_tfn = [&](bool has, const TransformFunction& f) {
+    add(has ? 1u : 0u);
+    if (!has) return;
+    add(static_cast<uint64_t>(f.kind));
+    add(f.args.size());
+    for (double d : f.args) add_d(d);
+    add(f.percent.size());
+    for (uint8_t p : f.percent) add(p);
+  };
+  add_tfn(s.has_translate_prop, s.translate_prop);
+  add_tfn(s.has_rotate_prop, s.rotate_prop);
+  add_tfn(s.has_scale_prop, s.scale_prop);
+  add_d(s.transform_origin.x.value);
+  add(s.transform_origin.x.percent ? 1u : 0u);
+  add_d(s.transform_origin.y.value);
+  add(s.transform_origin.y.percent ? 1u : 0u);
+  add_d(s.transform_origin.z.value);
   add_d(s.eff_opacity);
   add(s.eff_filters.size());
   for (const FilterFunction& f : s.eff_filters) {
@@ -4012,10 +4358,9 @@ class Engine {
       if (st.has_left) left_rel += st.left;
       else if (st.has_right) left_rel -= st.right;
     }
-    left_rel += st.translate_x;
     g.content_w = std::max(1, content_w);
     g.box_left = std::max(0, parent_flow.base + left_rel);
-    int vshift = st.translate_y;
+    int vshift = 0;
     if (st.position == Position::Relative) {
       if (st.has_top) vshift += st.top;
       else if (st.has_bottom) vshift -= st.bottom;
@@ -4285,10 +4630,20 @@ class Engine {
     }
     scopes_.pop_back();
     std::vector<PageLine> lines = frame_box(st, std::move(flow_lines), content_w, -1);
+    int box_left = g.box_left;
+    if (style_has_transform(st)) {
+      TransformedBox tb = apply_box_transform(st, std::move(lines), transform_total_width(st, content_w));
+      lines = std::move(tb.lines);
+      box_left += tb.x_offset;
+      if (box_left < 0) {
+        crop_lines_left(lines, -box_left);
+        box_left = 0;
+      }
+    }
     flush();
     space_before(st.margin_before);
     for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
-    append_shifted_lines(std::move(lines), g.box_left, true, parent_flow.bg);
+    append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
     space_after(st.margin_after);
   }
 
@@ -4310,10 +4665,20 @@ class Engine {
     scopes_.pop_back();
     if (kind == BlockContent::Normal) apply_block_pseudos(n, st, raw_content);
     std::vector<PageLine> lines = frame_box(st, std::move(raw_content), g.content_w, -1);
+    int box_left = g.box_left;
+    if (style_has_transform(st)) {
+      TransformedBox tb = apply_box_transform(st, std::move(lines), transform_total_width(st, g.content_w));
+      lines = std::move(tb.lines);
+      box_left += tb.x_offset;
+      if (box_left < 0) {
+        crop_lines_left(lines, -box_left);
+        box_left = 0;
+      }
+    }
     flush();
     space_before(st.margin_before);
     for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
-    append_shifted_lines(std::move(lines), g.box_left, true, parent_flow.bg);
+    append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
     space_after(st.margin_after);
   }
 
@@ -4346,6 +4711,18 @@ class Engine {
     pend_ = std::move(outer_pend);
     std::vector<PageLine> lines = frame_box(st, std::move(raw), content_w, -1);
     const int total_w = content_w + pad_h;
+    if (style_has_transform(st)) {
+      TransformedBox tb = apply_box_transform(st, std::move(lines), total_w);
+      lines = std::move(tb.lines);
+      int left = std::max(0, flow.base + ml) + tb.x_offset;
+      if (left < 0) {
+        crop_lines_left(lines, -left);
+        left = 0;
+      }
+      flush();
+      append_shifted_lines(std::move(lines), left, true, flow.bg);
+      return;
+    }
     if (lines.size() <= 1 && total_w + ml + mr <= flow.avail) {
       term::Style gap_style;
       gap_style.bg = flow.bg;
@@ -4461,8 +4838,14 @@ class Engine {
     s.column_width = -1;
     s.column_gap_explicit = false;
     s.column_span_all = false;
-    s.translate_x = 0;
-    s.translate_y = 0;
+    s.transform_functions.clear();
+    s.has_translate_prop = false;
+    s.translate_prop = TransformFunction{};
+    s.has_rotate_prop = false;
+    s.rotate_prop = TransformFunction{};
+    s.has_scale_prop = false;
+    s.scale_prop = TransformFunction{};
+    s.transform_origin = TransformOrigin{};
     return s;
   }
 
@@ -7569,10 +7952,20 @@ class Engine {
     cur_flow_ = saved_flow;
     const int frame_w = st.width >= 0 ? g.content_w : std::max(1, used_w);
     std::vector<PageLine> lines = frame_box(st, std::move(sink), frame_w, -1);
+    int box_left = g.box_left;
+    if (style_has_transform(st)) {
+      TransformedBox tb = apply_box_transform(st, std::move(lines), transform_total_width(st, frame_w));
+      lines = std::move(tb.lines);
+      box_left += tb.x_offset;
+      if (box_left < 0) {
+        crop_lines_left(lines, -box_left);
+        box_left = 0;
+      }
+    }
     space_before(st.margin_before);
     for (PageLine& ln : top_caps) out_->push_back(std::move(ln));
     for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
-    append_shifted_lines(std::move(lines), g.box_left, true, parent_flow.bg);
+    append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
     for (PageLine& ln : bottom_caps) out_->push_back(std::move(ln));
     space_after(st.margin_after);
   }
@@ -8259,13 +8652,15 @@ class Engine {
     out_ = saved_out;
     cur_flow_ = saved_flow;
     pend_.clear();
-    size_t first = 0;
-    while (first < sink.size() && line_blank(sink[first])) ++first;
-    size_t last = sink.size();
-    while (last > first && line_blank(sink[last - 1])) --last;
-    if (first > 0 || last < sink.size()) {
-      sink = std::vector<PageLine>(std::make_move_iterator(sink.begin() + static_cast<std::ptrdiff_t>(first)),
-                                   std::make_move_iterator(sink.begin() + static_cast<std::ptrdiff_t>(last)));
+    if (!style_has_transform(st)) {
+      size_t first = 0;
+      while (first < sink.size() && line_blank(sink[first])) ++first;
+      size_t last = sink.size();
+      while (last > first && line_blank(sink[last - 1])) --last;
+      if (first > 0 || last < sink.size()) {
+        sink = std::vector<PageLine>(std::make_move_iterator(sink.begin() + static_cast<std::ptrdiff_t>(first)),
+                                     std::make_move_iterator(sink.begin() + static_cast<std::ptrdiff_t>(last)));
+      }
     }
     return sink;
   }
@@ -8323,8 +8718,6 @@ class Engine {
       int x = 0;
       if (st.has_left) x = st.left;
       else if (st.has_right) x = std::max(0, width_ - st.right - w);
-      x += st.translate_x;
-      y += st.translate_y;
       x = std::clamp(x, 0, std::max(0, width_ - 1));
       if (y < 0) y = 0;
       FloatLayer layer;
@@ -8345,12 +8738,10 @@ class Engine {
     int y = static_y;
     if (st.has_top) y = cb_y + st.top;
     else if (st.has_bottom) y = cb_y + cb_h - st.bottom - h;
-    y += st.translate_y;
     if (y < 0) y = 0;
     int x = static_x;
     if (st.has_left) x = cb_x + st.left;
     else if (st.has_right) x = cb_x + cb_w - st.right - w;
-    x += st.translate_x;
     x = std::max(0, x);
     FloatLayer layer;
     layer.y = y;

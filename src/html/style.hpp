@@ -269,6 +269,33 @@ struct ClipShape {
   bool operator==(const ClipShape&) const = default;
 };
 
+enum class TransformFunctionKind : uint8_t {
+  Translate, TranslateX, TranslateY, TranslateZ, Translate3d,
+  Scale, ScaleX, ScaleY, ScaleZ, Scale3d,
+  Rotate, RotateX, RotateY, RotateZ, Rotate3d,
+  Skew, SkewX, SkewY, Matrix, Matrix3d,
+};
+
+// One transform function. Length/percentage arguments store CSS pixels (or the
+// percentage number when the matching percent flag is set); angles store
+// radians; scale/matrix values store plain numbers.
+struct TransformFunction {
+  TransformFunctionKind kind = TransformFunctionKind::Translate;
+  std::vector<double> args;
+  std::vector<uint8_t> percent;
+};
+
+struct TransformLength {
+  double value = 0.0;
+  bool percent = false;
+};
+
+struct TransformOrigin {
+  TransformLength x{50.0, true};
+  TransformLength y{50.0, true};
+  TransformLength z{0.0, false};
+};
+
 // One CSS filter function. Only deterministic colour-affecting functions are
 // represented; blur()/drop-shadow()/url() are accepted but have no effect.
 enum class FilterKind : uint8_t { Grayscale, Sepia, Saturate, HueRotate, Invert, Opacity, Brightness, Contrast };
@@ -468,9 +495,16 @@ struct ComputedStyle {
   bool column_span_all = false;
   BorderSide column_rule{};
 
-  // transform approximation (cell offsets)
-  int translate_x = 0;
-  int translate_y = 0;
+  // CSS transforms: individual properties apply before the transform list
+  // (translate, rotate, scale, then transform). All are non-inherited.
+  std::vector<TransformFunction> transform_functions;
+  bool has_translate_prop = false;
+  TransformFunction translate_prop;
+  bool has_rotate_prop = false;
+  TransformFunction rotate_prop;
+  bool has_scale_prop = false;
+  TransformFunction scale_prop;
+  TransformOrigin transform_origin{};
   bool rtl = false;
 
   // animations (parsed & stored; no runtime interpolation yet)

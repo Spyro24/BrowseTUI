@@ -230,7 +230,20 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "grid-row-start") dst.grid_row_start = src.grid_row_start;
   else if (n == "grid-row-end") dst.grid_row_end = src.grid_row_end;
   else if (n == "grid-area-name") dst.grid_area_name = src.grid_area_name;
-  else if (n == "transform" || n == "translate") { dst.translate_x = src.translate_x; dst.translate_y = src.translate_y; }
+  else if (n == "transform") dst.transform_functions = src.transform_functions;
+  else if (n == "translate") {
+    dst.has_translate_prop = src.has_translate_prop;
+    dst.translate_prop = src.translate_prop;
+  }
+  else if (n == "rotate") {
+    dst.has_rotate_prop = src.has_rotate_prop;
+    dst.rotate_prop = src.rotate_prop;
+  }
+  else if (n == "scale") {
+    dst.has_scale_prop = src.has_scale_prop;
+    dst.scale_prop = src.scale_prop;
+  }
+  else if (n == "transform-origin") dst.transform_origin = src.transform_origin;
   else if (n == "content") {
     dst.has_content = src.has_content;
     dst.content = src.content;
@@ -513,7 +526,7 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "order", "row-gap", "column-gap", "column-count", "column-width", "column-span", "column-rule-width",
       "column-rule-style", "column-rule-color", "grid-template-columns", "grid-template-rows", "grid-template-areas",
       "grid-auto-flow", "grid-auto-columns", "grid-auto-rows", "grid-column-start", "grid-column-end",
-      "grid-row-start", "grid-row-end", "transform", "content", "string-set", "quotes", "counter-reset", "counter-increment",
+      "grid-row-start", "grid-row-end", "transform", "translate", "rotate", "scale", "transform-origin", "content", "string-set", "quotes", "counter-reset", "counter-increment",
       "counter-set", "filter", "box-shadow", "text-shadow", "animation-name", "animation-duration", "animation-timing-function",
       "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode",
       "animation-play-state", "animation-timeline", "animation-range-start", "animation-range-end",

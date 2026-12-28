@@ -1221,6 +1221,11 @@ struct ScriptSession::Impl {
       put("filter", html::filter_functions_string(st.filters));
       put("box-shadow", html::shadow_list_string(st.box_shadows, false, st.fg));
       put("text-shadow", html::shadow_list_string(st.text_shadows, true, st.fg));
+      put("transform", html::detail::transform_functions_string(st.transform_functions));
+      put("translate", html::detail::translate_property_string(st));
+      put("rotate", html::detail::rotate_property_string(st));
+      put("scale", html::detail::scale_property_string(st));
+      put("transform-origin", html::detail::transform_origin_string(st));
       put("text-align", st.align == html::TextAlign::Center ? "center" : st.align == html::TextAlign::Right ? "right" : st.align == html::TextAlign::Justify ? "justify" : "left");
       put("white-space", st.nowrap ? "nowrap" : st.pre_space ? "pre" : st.pre_line ? "pre-line" : "normal");
       put("overflow-x", "visible"); put("overflow-y", "visible");

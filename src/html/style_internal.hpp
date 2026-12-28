@@ -135,6 +135,19 @@ bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string
 // Applies every longhand of the `all` shorthand.
 void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const ComputedStyle* parent);
 
+// ------------------------------------------------------------- transforms
+
+bool apply_transform_property(ComputedStyle& st, std::string_view value, const PropEnv& env);
+bool apply_translate_property(ComputedStyle& st, std::string_view value, const PropEnv& env);
+bool apply_rotate_property(ComputedStyle& st, std::string_view value, const PropEnv& env);
+bool apply_scale_property(ComputedStyle& st, std::string_view value, const PropEnv& env);
+bool apply_transform_origin_property(ComputedStyle& st, std::string_view value, const PropEnv& env);
+std::string transform_functions_string(const std::vector<TransformFunction>& fns);
+std::string translate_property_string(const ComputedStyle& st);
+std::string rotate_property_string(const ComputedStyle& st);
+std::string scale_property_string(const ComputedStyle& st);
+std::string transform_origin_string(const ComputedStyle& st);
+
 // Parses "An+B" (whitespace allowed). Returns false on invalid syntax.
 bool parse_an_plus_b(std::string_view text, int& a, int& b);
 

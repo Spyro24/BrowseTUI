@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -466,70 +467,587 @@ bool parse_grid_line(std::string_view value, GridLine& out) {
   return true;
 }
 
-void apply_transform(ComputedStyle& st, std::string_view value, const PropEnv& env) {
-  const std::string lo = lower_str(trim_sv(value));
-  if (lo == "none") {
-    st.translate_x = 0;
-    st.translate_y = 0;
-    return;
+namespace {
+
+struct TransformArgLength {
+  double value = 0.0;
+  bool percent = false;
+};
+
+bool parse_transform_length(std::string_view tok, bool allow_percent, const PropEnv& env, const ComputedStyle& st,
+                            TransformArgLength& out) {
+  tok = trim_sv(tok);
+  if (tok.empty()) return false;
+  if (tok.back() == '%') {
+    if (!allow_percent) return false;
+    double n = 0.0;
+    if (!parse_css_number(tok.substr(0, tok.size() - 1), n) || !std::isfinite(n)) return false;
+    out.value = n;
+    out.percent = true;
+    return true;
   }
-  size_t i = 0;
-  while (i < value.size()) {
-    while (i < value.size() && (is_ws(value[i]) || value[i] == ',')) ++i;
-    if (i >= value.size()) break;
-    std::string fn;
-    if (!read_css_ident(value, i, fn)) {
-      ++i;
-      continue;
+  const auto px = eval_length_px(tok, static_cast<double>(st.font_size_px), 0.0, env.viewport_w_px,
+                                 env.viewport_h_px, static_cast<double>(env.root_font_px),
+                                 env.container_w_px, env.container_h_px);
+  if (!px || !std::isfinite(*px)) return false;
+  out.value = *px;
+  out.percent = false;
+  return true;
+}
+
+bool parse_transform_angle(std::string_view tok, double& radians) {
+  tok = trim_sv(tok);
+  if (tok.empty()) return false;
+  const std::string lo = lower_str(tok);
+  auto with_unit = [&](std::string_view suffix, double scale) -> bool {
+    if (lo.size() <= suffix.size() || lo.compare(lo.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+    double n = 0.0;
+    if (!parse_css_number(std::string_view(lo).substr(0, lo.size() - suffix.size()), n) || !std::isfinite(n)) return false;
+    radians = n * scale;
+    return true;
+  };
+  constexpr double kPi = 3.14159265358979323846;
+  if (with_unit("deg", kPi / 180.0)) return true;
+  if (with_unit("grad", kPi / 200.0)) return true;
+  if (with_unit("rad", 1.0)) return true;
+  if (with_unit("turn", 2.0 * kPi)) return true;
+  double n = 0.0;
+  if (parse_css_number(lo, n) && std::isfinite(n) && n == 0.0) {
+    radians = 0.0;
+    return true;
+  }
+  return false;
+}
+
+bool parse_transform_number(std::string_view tok, double& out) {
+  if (!parse_css_number(trim_sv(tok), out) || !std::isfinite(out)) return false;
+  return true;
+}
+
+bool parse_transform_number_percent(std::string_view tok, double& out) {
+  tok = trim_sv(tok);
+  if (tok.empty()) return false;
+  if (tok.back() == '%') {
+    double n = 0.0;
+    if (!parse_css_number(tok.substr(0, tok.size() - 1), n) || !std::isfinite(n)) return false;
+    out = n / 100.0;
+    return true;
+  }
+  return parse_transform_number(tok, out);
+}
+
+bool split_transform_args(std::string_view inner, std::vector<std::string_view>& out) {
+  out.clear();
+  const bool has_comma = inner.find(',') != std::string_view::npos;
+  if (has_comma) {
+    const auto parts = split_top_level(inner, ',');
+    for (const std::string_view part : parts) {
+      const auto ws = split_top_level_ws(part);
+      if (ws.size() != 1) return false;
+      out.push_back(ws[0]);
     }
-    while (i < value.size() && is_ws(value[i])) ++i;
-    if (i >= value.size() || value[i] != '(') continue;
-    ++i;
-    const size_t start = i;
-    int paren = 1;
+  } else {
+    out = split_top_level_ws(inner);
+  }
+  return !out.empty();
+}
+
+bool build_transform_function(std::string_view name, const std::vector<std::string_view>& toks,
+                              const PropEnv& env, const ComputedStyle& st, TransformFunction& out) {
+  out = TransformFunction{};
+  auto length_args = [&](size_t count, bool allow_percent) -> bool {
+    if (toks.size() != count) return false;
+    for (size_t i = 0; i < count; ++i) {
+      TransformArgLength len;
+      if (!parse_transform_length(toks[i], allow_percent, env, st, len)) return false;
+      out.args.push_back(len.value);
+      out.percent.push_back(len.percent ? 1 : 0);
+    }
+    return true;
+  };
+  auto angle_one = [&]() -> bool {
+    if (toks.size() != 1) return false;
+    double a = 0.0;
+    if (!parse_transform_angle(toks[0], a)) return false;
+    out.args.push_back(a);
+    return true;
+  };
+  auto num_args = [&](size_t count) -> bool {
+    if (toks.size() != count) return false;
+    for (size_t i = 0; i < count; ++i) {
+      double n = 0.0;
+      if (!parse_transform_number(toks[i], n)) return false;
+      out.args.push_back(n);
+    }
+    return true;
+  };
+  if (name == "translate") {
+    if (toks.size() < 1 || toks.size() > 2) return false;
+    out.kind = TransformFunctionKind::Translate;
+    TransformArgLength x, y;
+    if (!parse_transform_length(toks[0], true, env, st, x)) return false;
+    if (toks.size() == 2 && !parse_transform_length(toks[1], true, env, st, y)) return false;
+    out.args = {x.value, y.value};
+    out.percent = {static_cast<uint8_t>(x.percent ? 1 : 0), static_cast<uint8_t>(y.percent ? 1 : 0)};
+    return true;
+  }
+  if (name == "translatex") { out.kind = TransformFunctionKind::TranslateX; return length_args(1, true); }
+  if (name == "translatey") { out.kind = TransformFunctionKind::TranslateY; return length_args(1, true); }
+  if (name == "translatez") { out.kind = TransformFunctionKind::TranslateZ; return length_args(1, false); }
+  if (name == "translate3d") {
+    if (toks.size() != 3) return false;
+    out.kind = TransformFunctionKind::Translate3d;
+    TransformArgLength x, y, z;
+    if (!parse_transform_length(toks[0], true, env, st, x)) return false;
+    if (!parse_transform_length(toks[1], true, env, st, y)) return false;
+    if (!parse_transform_length(toks[2], false, env, st, z)) return false;
+    out.args = {x.value, y.value, z.value};
+    out.percent = {static_cast<uint8_t>(x.percent ? 1 : 0), static_cast<uint8_t>(y.percent ? 1 : 0), 0};
+    return true;
+  }
+  if (name == "scale") {
+    if (toks.size() < 1 || toks.size() > 2) return false;
+    out.kind = TransformFunctionKind::Scale;
+    double sx = 0.0, sy = 0.0;
+    if (!parse_transform_number_percent(toks[0], sx)) return false;
+    sy = sx;
+    if (toks.size() == 2 && !parse_transform_number_percent(toks[1], sy)) return false;
+    out.args = {sx, sy};
+    return true;
+  }
+  if (name == "scalex" || name == "scaley" || name == "scalez") {
+    out.kind = name == "scalex" ? TransformFunctionKind::ScaleX
+              : name == "scaley" ? TransformFunctionKind::ScaleY : TransformFunctionKind::ScaleZ;
+    if (toks.size() != 1) return false;
+    double n = 0.0;
+    if (name == "scalez" ? !parse_transform_number(toks[0], n) : !parse_transform_number_percent(toks[0], n)) return false;
+    out.args.push_back(n);
+    return true;
+  }
+  if (name == "scale3d") {
+    out.kind = TransformFunctionKind::Scale3d;
+    if (toks.size() != 3) return false;
+    for (const std::string_view t : toks) {
+      double n = 0.0;
+      if (!parse_transform_number_percent(t, n)) return false;
+      out.args.push_back(n);
+    }
+    return true;
+  }
+  if (name == "rotate") { out.kind = TransformFunctionKind::Rotate; return angle_one(); }
+  if (name == "rotatex") { out.kind = TransformFunctionKind::RotateX; return angle_one(); }
+  if (name == "rotatey") { out.kind = TransformFunctionKind::RotateY; return angle_one(); }
+  if (name == "rotatez") { out.kind = TransformFunctionKind::RotateZ; return angle_one(); }
+  if (name == "rotate3d") {
+    out.kind = TransformFunctionKind::Rotate3d;
+    if (toks.size() != 4) return false;
+    double x = 0.0, y = 0.0, z = 0.0, a = 0.0;
+    if (!parse_transform_number(toks[0], x) || !parse_transform_number(toks[1], y) ||
+        !parse_transform_number(toks[2], z) || !parse_transform_angle(toks[3], a)) return false;
+    out.args = {x, y, z, a};
+    return true;
+  }
+  if (name == "skew") {
+    if (toks.size() < 1 || toks.size() > 2) return false;
+    out.kind = TransformFunctionKind::Skew;
+    double ax = 0.0, ay = 0.0;
+    if (!parse_transform_angle(toks[0], ax)) return false;
+    if (toks.size() == 2 && !parse_transform_angle(toks[1], ay)) return false;
+    out.args = {ax, ay};
+    return true;
+  }
+  if (name == "skewx") { out.kind = TransformFunctionKind::SkewX; return angle_one(); }
+  if (name == "skewy") { out.kind = TransformFunctionKind::SkewY; return angle_one(); }
+  if (name == "matrix") { out.kind = TransformFunctionKind::Matrix; return num_args(6); }
+  if (name == "matrix3d") { out.kind = TransformFunctionKind::Matrix3d; return num_args(16); }
+  return false;
+}
+
+bool parse_transform_functions(std::string_view value, const PropEnv& env, const ComputedStyle& st,
+                               std::vector<TransformFunction>& out) {
+  const std::string_view v = trim_sv(value);
+  if (v.empty()) return false;
+  if (ieq(v, "none")) {
+    out.clear();
+    return true;
+  }
+  std::vector<TransformFunction> parsed;
+  size_t pos = 0;
+  while (pos < v.size()) {
+    while (pos < v.size() && is_ws(v[pos])) ++pos;
+    if (pos >= v.size()) break;
+    if (v[pos] == ',') return false;
+    std::string fname;
+    if (!read_css_ident(v, pos, fname)) return false;
+    while (pos < v.size() && is_ws(v[pos])) ++pos;
+    if (pos >= v.size() || v[pos] != '(') return false;
+    ++pos;
+    const size_t inner_start = pos;
+    int depth = 1;
     char quote = 0;
-    while (i < value.size() && paren > 0) {
-      const char c = value[i];
+    while (pos < v.size() && depth > 0) {
+      const char c = v[pos];
       if (quote != 0) {
-        if (c == '\\') ++i;
+        if (c == '\\' && pos + 1 < v.size()) ++pos;
         else if (c == quote) quote = 0;
       } else if (c == '"' || c == '\'') {
         quote = c;
       } else if (c == '(') {
-        ++paren;
+        ++depth;
       } else if (c == ')') {
-        --paren;
-        if (paren == 0) break;
+        --depth;
+        if (depth == 0) break;
       }
-      ++i;
+      ++pos;
     }
-    const std::string_view inner = value.substr(start, i - start);
-    if (i < value.size()) ++i;
-    const std::string fname = lower_str(fn);
-    if (fname != "translate" && fname != "translatex" && fname != "translatey" && fname != "translate3d") continue;
-    auto args = split_top_level(inner, ',');
-    if (args.size() == 1 && fname != "translatex" && fname != "translatey") {
-      const auto wsargs = split_top_level_ws(inner);
-      if (wsargs.size() > 1) args.assign(wsargs.begin(), wsargs.end());
+    if (depth != 0) return false;
+    const std::string_view inner = v.substr(inner_start, pos - inner_start);
+    if (pos < v.size()) ++pos;
+    std::vector<std::string_view> toks;
+    if (!split_transform_args(inner, toks)) return false;
+    TransformFunction fn;
+    if (!build_transform_function(lower_str(fname), toks, env, st, fn)) return false;
+    parsed.push_back(std::move(fn));
+    while (pos < v.size() && is_ws(v[pos])) ++pos;
+    if (pos < v.size() && v[pos] == ',') return false;
+  }
+  if (parsed.empty()) return false;
+  out = std::move(parsed);
+  return true;
+}
+
+bool parse_translate_property(std::string_view value, const PropEnv& env, const ComputedStyle& st,
+                              TransformFunction& out) {
+  const std::string_view v = trim_sv(value);
+  if (v.empty() || v.find(',') != std::string_view::npos) return false;
+  const auto toks = split_top_level_ws(v);
+  if (toks.empty() || toks.size() > 3) return false;
+  TransformArgLength x, y, z;
+  if (!parse_transform_length(toks[0], true, env, st, x)) return false;
+  if (toks.size() >= 2 && !parse_transform_length(toks[1], true, env, st, y)) return false;
+  if (toks.size() == 3 && !parse_transform_length(toks[2], false, env, st, z)) return false;
+  out = TransformFunction{};
+  out.kind = TransformFunctionKind::Translate3d;
+  out.args = {x.value, y.value, z.value};
+  out.percent = {static_cast<uint8_t>(x.percent ? 1 : 0), static_cast<uint8_t>(y.percent ? 1 : 0), 0};
+  return true;
+}
+
+bool parse_rotate_property(std::string_view value, TransformFunction& out) {
+  const std::string_view v = trim_sv(value);
+  if (v.empty()) return false;
+  const auto toks = split_top_level_ws(v);
+  if (toks.empty()) return false;
+  out = TransformFunction{};
+  if (toks.size() == 1) {
+    double a = 0.0;
+    if (!parse_transform_angle(toks[0], a)) return false;
+    out.kind = TransformFunctionKind::Rotate;
+    out.args = {a};
+    return true;
+  }
+  if (toks.size() == 2) {
+    const std::string axis = lower_str(toks[0]);
+    double x = 0.0, y = 0.0, z = 0.0;
+    if (axis == "x") x = 1.0;
+    else if (axis == "y") y = 1.0;
+    else if (axis == "z") z = 1.0;
+    else return false;
+    double a = 0.0;
+    if (!parse_transform_angle(toks[1], a)) return false;
+    out.kind = TransformFunctionKind::Rotate3d;
+    out.args = {x, y, z, a};
+    return true;
+  }
+  if (toks.size() == 4) {
+    double x = 0.0, y = 0.0, z = 0.0, a = 0.0;
+    if (!parse_transform_number(toks[0], x) || !parse_transform_number(toks[1], y) ||
+        !parse_transform_number(toks[2], z) || !parse_transform_angle(toks[3], a)) return false;
+    out.kind = TransformFunctionKind::Rotate3d;
+    out.args = {x, y, z, a};
+    return true;
+  }
+  return false;
+}
+
+bool parse_scale_property(std::string_view value, TransformFunction& out) {
+  const std::string_view v = trim_sv(value);
+  if (v.empty() || v.find(',') != std::string_view::npos) return false;
+  const auto toks = split_top_level_ws(v);
+  if (toks.empty() || toks.size() > 3) return false;
+  double vals[3] = {1.0, 1.0, 1.0};
+  for (size_t i = 0; i < toks.size(); ++i) {
+    if (!parse_transform_number_percent(toks[i], vals[i])) return false;
+  }
+  if (toks.size() == 1) vals[1] = vals[0];
+  out = TransformFunction{};
+  out.kind = TransformFunctionKind::Scale3d;
+  out.args = {vals[0], vals[1], vals[2]};
+  return true;
+}
+
+struct OriginComponent {
+  enum class Axis : uint8_t { None, Horizontal, Vertical, Center };
+  Axis axis = Axis::None;
+  double percent = 50.0;
+};
+
+bool parse_origin_component(std::string_view tok, const PropEnv& env, const ComputedStyle& st,
+                            TransformLength& out, OriginComponent& comp) {
+  tok = trim_sv(tok);
+  if (tok.empty()) return false;
+  comp = OriginComponent{};
+  const std::string lo = lower_str(tok);
+  if (lo == "left") { comp.axis = OriginComponent::Axis::Horizontal; comp.percent = 0.0; out = {0.0, true}; return true; }
+  if (lo == "right") { comp.axis = OriginComponent::Axis::Horizontal; comp.percent = 100.0; out = {100.0, true}; return true; }
+  if (lo == "top") { comp.axis = OriginComponent::Axis::Vertical; comp.percent = 0.0; out = {0.0, true}; return true; }
+  if (lo == "bottom") { comp.axis = OriginComponent::Axis::Vertical; comp.percent = 100.0; out = {100.0, true}; return true; }
+  if (lo == "center") { comp.axis = OriginComponent::Axis::Center; comp.percent = 50.0; out = {50.0, true}; return true; }
+  TransformArgLength len;
+  if (!parse_transform_length(tok, true, env, st, len)) return false;
+  out = TransformLength{len.value, len.percent};
+  comp.axis = OriginComponent::Axis::None;
+  return true;
+}
+
+bool parse_transform_origin(std::string_view value, const PropEnv& env, const ComputedStyle& st,
+                            TransformOrigin& out) {
+  const std::string_view v = trim_sv(value);
+  if (v.empty() || v.find(',') != std::string_view::npos) return false;
+  const auto toks = split_top_level_ws(v);
+  if (toks.empty() || toks.size() > 3) return false;
+  TransformOrigin parsed;
+  TransformLength a, b;
+  OriginComponent ka, kb;
+  if (!parse_origin_component(toks[0], env, st, a, ka)) return false;
+  if (toks.size() == 1) {
+    if (ka.axis == OriginComponent::Axis::Vertical) {
+      parsed.x = TransformLength{50.0, true};
+      parsed.y = a;
+    } else {
+      parsed.x = a;
+      parsed.y = TransformLength{50.0, true};
     }
-    auto get_x = [&](size_t idx) {
-      if (idx >= args.size()) return;
-      const auto c = len_cells(trim_sv(args[idx]), false, env, st, true);
-      if (c) st.translate_x += *c;
-    };
-    auto get_y = [&](size_t idx) {
-      if (idx >= args.size()) return;
-      const auto c = len_cells(trim_sv(args[idx]), true, env, st, true);
-      if (c) st.translate_y += *c;
-    };
-    if (fname == "translatex") get_x(0);
-    else if (fname == "translatey") get_y(0);
-    else {
-      get_x(0);
-      if (args.size() > 1) get_y(1);
+  } else {
+    if (!parse_origin_component(toks[1], env, st, b, kb)) return false;
+    if (ka.axis == OriginComponent::Axis::Vertical) {
+      if (kb.axis == OriginComponent::Axis::Vertical) return false;
+      parsed.x = b;
+      parsed.y = a;
+    } else if (kb.axis == OriginComponent::Axis::Vertical) {
+      parsed.x = a;
+      parsed.y = b;
+    } else if (ka.axis == OriginComponent::Axis::Horizontal &&
+               kb.axis == OriginComponent::Axis::Horizontal) {
+      return false;
+    } else if (kb.axis == OriginComponent::Axis::Horizontal) {
+      if (ka.axis != OriginComponent::Axis::Center) return false;
+      parsed.x = b;
+      parsed.y = a;
+    } else {
+      parsed.x = a;
+      parsed.y = b;
+    }
+    if (toks.size() == 3) {
+      TransformArgLength z;
+      if (!parse_transform_length(toks[2], false, env, st, z)) return false;
+      parsed.z = TransformLength{z.value, false};
     }
   }
+  out = parsed;
+  return true;
 }
+
+std::string fmt_transform_number(double v) {
+  if (v == 0.0) v = 0.0;
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.6g", v);
+  return std::string(buf);
+}
+
+std::string transform_length_text(double value, bool percent) {
+  if (percent) return fmt_transform_number(value) + "%";
+  return fmt_transform_number(value) + "px";
+}
+
+std::string transform_angle_text(double radians) {
+  constexpr double kDeg = 180.0 / 3.14159265358979323846;
+  return fmt_transform_number(radians * kDeg) + "deg";
+}
+
+std::string transform_function_text(const TransformFunction& fn) {
+  auto n = [&](size_t i) { return i < fn.args.size() ? fmt_transform_number(fn.args[i]) : std::string("0"); };
+  auto len = [&](size_t i) {
+    const bool pct = i < fn.percent.size() && fn.percent[i] != 0;
+    return transform_length_text(i < fn.args.size() ? fn.args[i] : 0.0, pct);
+  };
+  switch (fn.kind) {
+    case TransformFunctionKind::Translate:
+      return "translate(" + len(0) + ", " + len(1) + ")";
+    case TransformFunctionKind::TranslateX: return "translateX(" + len(0) + ")";
+    case TransformFunctionKind::TranslateY: return "translateY(" + len(0) + ")";
+    case TransformFunctionKind::TranslateZ: return "translateZ(" + len(0) + ")";
+    case TransformFunctionKind::Translate3d:
+      return "translate3d(" + len(0) + ", " + len(1) + ", " + len(2) + ")";
+    case TransformFunctionKind::Scale: return "scale(" + n(0) + ", " + n(1) + ")";
+    case TransformFunctionKind::ScaleX: return "scaleX(" + n(0) + ")";
+    case TransformFunctionKind::ScaleY: return "scaleY(" + n(0) + ")";
+    case TransformFunctionKind::ScaleZ: return "scaleZ(" + n(0) + ")";
+    case TransformFunctionKind::Scale3d: return "scale3d(" + n(0) + ", " + n(1) + ", " + n(2) + ")";
+    case TransformFunctionKind::Rotate: return "rotate(" + transform_angle_text(fn.args.empty() ? 0.0 : fn.args[0]) + ")";
+    case TransformFunctionKind::RotateX: return "rotateX(" + transform_angle_text(fn.args.empty() ? 0.0 : fn.args[0]) + ")";
+    case TransformFunctionKind::RotateY: return "rotateY(" + transform_angle_text(fn.args.empty() ? 0.0 : fn.args[0]) + ")";
+    case TransformFunctionKind::RotateZ: return "rotateZ(" + transform_angle_text(fn.args.empty() ? 0.0 : fn.args[0]) + ")";
+    case TransformFunctionKind::Rotate3d:
+      return "rotate3d(" + n(0) + ", " + n(1) + ", " + n(2) + ", " +
+             transform_angle_text(fn.args.size() > 3 ? fn.args[3] : 0.0) + ")";
+    case TransformFunctionKind::Skew:
+      return "skew(" + transform_angle_text(fn.args.empty() ? 0.0 : fn.args[0]) + ", " +
+             transform_angle_text(fn.args.size() > 1 ? fn.args[1] : 0.0) + ")";
+    case TransformFunctionKind::SkewX: return "skewX(" + transform_angle_text(fn.args.empty() ? 0.0 : fn.args[0]) + ")";
+    case TransformFunctionKind::SkewY: return "skewY(" + transform_angle_text(fn.args.empty() ? 0.0 : fn.args[0]) + ")";
+    case TransformFunctionKind::Matrix: {
+      std::string out = "matrix(";
+      for (size_t i = 0; i < 6; ++i) {
+        if (i) out += ", ";
+        out += n(i);
+      }
+      return out + ")";
+    }
+    case TransformFunctionKind::Matrix3d: {
+      std::string out = "matrix3d(";
+      for (size_t i = 0; i < 16; ++i) {
+        if (i) out += ", ";
+        out += n(i);
+      }
+      return out + ")";
+    }
+  }
+  return "none";
+}
+
+}  // namespace
+}  // namespace
+
+bool apply_transform_property(ComputedStyle& st, std::string_view value, const PropEnv& env) {
+  std::vector<TransformFunction> parsed;
+  if (!parse_transform_functions(value, env, st, parsed)) return false;
+  st.transform_functions = std::move(parsed);
+  return true;
+}
+
+bool apply_translate_property(ComputedStyle& st, std::string_view value, const PropEnv& env) {
+  const std::string lo = lower_str(trim_sv(value));
+  if (lo == "none") {
+    st.has_translate_prop = false;
+    st.translate_prop = TransformFunction{};
+    return true;
+  }
+  TransformFunction parsed;
+  if (!parse_translate_property(value, env, st, parsed)) return false;
+  st.has_translate_prop = true;
+  st.translate_prop = std::move(parsed);
+  return true;
+}
+
+bool apply_rotate_property(ComputedStyle& st, std::string_view value, const PropEnv& env) {
+  (void)env;
+  const std::string lo = lower_str(trim_sv(value));
+  if (lo == "none") {
+    st.has_rotate_prop = false;
+    st.rotate_prop = TransformFunction{};
+    return true;
+  }
+  TransformFunction parsed;
+  if (!parse_rotate_property(value, parsed)) return false;
+  st.has_rotate_prop = true;
+  st.rotate_prop = std::move(parsed);
+  return true;
+}
+
+bool apply_scale_property(ComputedStyle& st, std::string_view value, const PropEnv& env) {
+  (void)env;
+  const std::string lo = lower_str(trim_sv(value));
+  if (lo == "none") {
+    st.has_scale_prop = false;
+    st.scale_prop = TransformFunction{};
+    return true;
+  }
+  TransformFunction parsed;
+  if (!parse_scale_property(value, parsed)) return false;
+  st.has_scale_prop = true;
+  st.scale_prop = std::move(parsed);
+  return true;
+}
+
+bool apply_transform_origin_property(ComputedStyle& st, std::string_view value, const PropEnv& env) {
+  TransformOrigin parsed;
+  if (!parse_transform_origin(value, env, st, parsed)) return false;
+  st.transform_origin = parsed;
+  return true;
+}
+
+std::string transform_functions_string(const std::vector<TransformFunction>& fns) {
+  if (fns.empty()) return "none";
+  std::string out;
+  for (size_t i = 0; i < fns.size(); ++i) {
+    if (i) out.push_back(' ');
+    out += transform_function_text(fns[i]);
+  }
+  return out;
+}
+
+std::string translate_property_string(const ComputedStyle& st) {
+  if (!st.has_translate_prop) return "none";
+  const auto& fn = st.translate_prop;
+  auto len = [&](size_t i) {
+    const bool pct = i < fn.percent.size() && fn.percent[i] != 0;
+    return transform_length_text(i < fn.args.size() ? fn.args[i] : 0.0, pct);
+  };
+  std::string out = len(0);
+  const double y = fn.args.size() > 1 ? fn.args[1] : 0.0;
+  const double z = fn.args.size() > 2 ? fn.args[2] : 0.0;
+  if (y != 0.0 || z != 0.0) out += " " + len(1);
+  if (z != 0.0) out += " " + len(2);
+  return out;
+}
+
+std::string rotate_property_string(const ComputedStyle& st) {
+  if (!st.has_rotate_prop) return "none";
+  const auto& fn = st.rotate_prop;
+  if (fn.kind == TransformFunctionKind::Rotate3d) {
+    auto n = [&](size_t i) { return i < fn.args.size() ? fmt_transform_number(fn.args[i]) : std::string("0"); };
+    const double x = fn.args.size() > 0 ? fn.args[0] : 0.0;
+    const double y = fn.args.size() > 1 ? fn.args[1] : 0.0;
+    const double z = fn.args.size() > 2 ? fn.args[2] : 0.0;
+    const double a = fn.args.size() > 3 ? fn.args[3] : 0.0;
+    if (x == 1.0 && y == 0.0 && z == 0.0) return "x " + transform_angle_text(a);
+    if (x == 0.0 && y == 1.0 && z == 0.0) return "y " + transform_angle_text(a);
+    if (x == 0.0 && y == 0.0 && z == 1.0) return "z " + transform_angle_text(a);
+    return n(0) + " " + n(1) + " " + n(2) + " " + transform_angle_text(a);
+  }
+  return transform_angle_text(fn.args.empty() ? 0.0 : fn.args[0]);
+}
+
+std::string scale_property_string(const ComputedStyle& st) {
+  if (!st.has_scale_prop) return "none";
+  const auto& fn = st.scale_prop;
+  const double sx = fn.args.size() > 0 ? fn.args[0] : 1.0;
+  const double sy = fn.args.size() > 1 ? fn.args[1] : sx;
+  const double sz = fn.args.size() > 2 ? fn.args[2] : 1.0;
+  if (sz != 1.0) return fmt_transform_number(sx) + " " + fmt_transform_number(sy) + " " + fmt_transform_number(sz);
+  if (sy != sx) return fmt_transform_number(sx) + " " + fmt_transform_number(sy);
+  return fmt_transform_number(sx);
+}
+
+std::string transform_origin_string(const ComputedStyle& st) {
+  auto len = [](const TransformLength& l) { return transform_length_text(l.value, l.percent); };
+  std::string out = len(st.transform_origin.x) + " " + len(st.transform_origin.y);
+  if (st.transform_origin.z.value != 0.0) out += " " + len(st.transform_origin.z);
+  return out;
+}
+
+namespace {
 
 bool pure_percentage(std::string_view tok, double& fraction) {
   tok = trim_sv(tok);
@@ -2147,11 +2665,11 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     st.grid_area_name = std::string(trim_sv(v));
     return true;
   }
-  if (n == "transform" || n == "translate") {
-    apply_transform(st, v, env);
-    return true;
-  }
-  if (n == "rotate" || n == "scale") return true;
+  if (n == "transform") return apply_transform_property(st, v, env);
+  if (n == "translate") return apply_translate_property(st, v, env);
+  if (n == "rotate") return apply_rotate_property(st, v, env);
+  if (n == "scale") return apply_scale_property(st, v, env);
+  if (n == "transform-origin") return apply_transform_origin_property(st, v, env);
   if (n == "content") {
     if (lo == "none" || lo == "normal") {
       st.has_content = false;
