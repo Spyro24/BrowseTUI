@@ -11,6 +11,8 @@ import base64, fcntl, http.server, os, pty, select, signal, socket, struct, sys,
 
 W, H = 80, 24
 BTUI = (sys.argv[1] if len(sys.argv) > 1 else None) or os.environ.get('BTUI_BIN') or './build/btui'
+# Sanitizer builds render much slower; give polling predicates more time.
+SLOW_FACTOR = 4 if 'asan' in BTUI.lower() else 1
 
 class Grid:
     def __init__(self, w, h):
@@ -211,7 +213,7 @@ def menu_dump(s):
     return s.g.dump(rows=range(2, 14))
 
 def wait_until(s, pred, timeout=5.0):
-    end = time.time() + timeout
+    end = time.time() + timeout * SLOW_FACTOR
     while time.time() < end:
         s.read(0.05)
         if pred():
@@ -816,7 +818,7 @@ PORT2 = srv2.server_address[1]
 BASE2 = 'http://127.0.0.1:%d' % PORT2
 
 def wait_for(s, pred, timeout=6.0):
-    end = time.time() + timeout
+    end = time.time() + timeout * SLOW_FACTOR
     while time.time() < end:
         s.read(0.1)
         if pred():
