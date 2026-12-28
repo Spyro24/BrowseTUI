@@ -27,6 +27,11 @@ const char* bootstrap_js() {
     if (arguments.length < 2) ndx = 0;
     return ndx < id.length ? id[ndx] : undefined;
   }
+  function domError(name, message) {
+    var e = new Error(message || name);
+    e.name = name;
+    return e;
+  }
 
   // ------------------------------------------------------------ event system
   var listeners = new Map();      // target id -> Map(type -> [record])
@@ -454,12 +459,38 @@ const char* bootstrap_js() {
   });
 
   // ------------------------------------------------- CSSStyleDeclaration
-  function CSSStyleDeclaration(elId) { this.__elId = elId; }
+  function defineStyleNamedAccessor(obj, name) {
+    if (!name || typeof name !== 'string') return;
+    var old = Object.getOwnPropertyDescriptor(obj, name);
+    if (old && old.configurable === false) return;
+    Object.defineProperty(obj, name, {
+      configurable: true, enumerable: true,
+      get: function () { return obj.getPropertyValue ? obj.getPropertyValue(name) : ''; },
+      set: function (v) {
+        if (obj.setProperty) obj.setProperty(name, v === null || v === undefined ? '' : String(v), '');
+      }
+    });
+  }
+  function defineExistingStyleAccessors(obj, elId) {
+    var names = H('style_names', elId);
+    for (var i = 0; i < names.length; i++) {
+      var n = String(names[i]);
+      if (n.indexOf('-') >= 0) defineStyleNamedAccessor(obj, n);
+    }
+  }
+  function CSSStyleDeclaration(elId) {
+    this.__elId = elId;
+    defineExistingStyleAccessors(this, elId);
+  }
   function buildComputedStyleDeclaration(values) {
     values = values || {};
     var names = Object.keys(values);
     var o = { cssText: '' };
-    o.getPropertyValue = function (n) { return values[String(n).toLowerCase()] || ''; };
+    o.getPropertyValue = function (n) {
+      var raw = String(n), lo = raw.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(values, raw)) return values[raw] || '';
+      return values[lo] || '';
+    };
     o.getPropertyPriority = function () { return ''; };
     o.item = function (i) { return names[i] || ''; };
     o.setProperty = o.removeProperty = function () {};
@@ -467,11 +498,16 @@ const char* bootstrap_js() {
     for (var i = 0; i < names.length; i++) (function (name) {
       var camel = name.replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
       Object.defineProperty(o, camel, { get: function () { return values[name]; }, enumerable: true });
+      if (name.indexOf('-') >= 0) defineStyleNamedAccessor(o, name);
     })(names[i]);
     o.cssText = names.map(function (n) { return n + ': ' + values[n] + ';'; }).join(' ');
     return o;
   }
   var cssProto = CSSStyleDeclaration.prototype;
+  function cssPropKey(name) {
+    var s = String(name);
+    return s.indexOf('--') === 0 ? s : s.toLowerCase();
+  }
   function camelToCss(name) {
     if (name === 'cssFloat' || name === 'styleFloat') return 'float';
     if (/^(webkit|Webkit|Moz|moz|ms|O|o)[A-Z]/.test(name)) {
@@ -490,21 +526,23 @@ const char* bootstrap_js() {
     return out;
   }
   defGetSet(cssProto, 'cssText', function () { var v = H('style_text', this.__elId); return v || ''; },
-    function (v) { H('set_style_text', this.__elId, String(v)); });
+    function (v) { H('set_style_text', this.__elId, String(v)); defineExistingStyleAccessors(this, this.__elId); });
   defMethod(cssProto, 'getPropertyValue', function (name) {
-    var v = H('style_get', this.__elId, String(name).toLowerCase());
+    var v = H('style_get', this.__elId, cssPropKey(name));
     return v === null || v === undefined ? '' : String(v);
   });
   defMethod(cssProto, 'getPropertyPriority', function (name) {
-    var v = H('style_priority', this.__elId, String(name).toLowerCase());
+    var v = H('style_priority', this.__elId, cssPropKey(name));
     return v === null || v === undefined ? '' : String(v);
   });
   defMethod(cssProto, 'setProperty', function (name, value, priority) {
-    H('style_set', this.__elId, String(name).toLowerCase(), value === null || value === undefined ? '' : String(value), priority === 'important' ? 'important' : '');
+    var lo = cssPropKey(name);
+    H('style_set', this.__elId, lo, value === null || value === undefined ? '' : String(value), String(priority).toLowerCase() === 'important' ? 'important' : '');
+    if (lo.indexOf('-') >= 0) defineStyleNamedAccessor(this, lo);
   });
   defMethod(cssProto, 'removeProperty', function (name) {
     var old = this.getPropertyValue(name);
-    H('style_set', this.__elId, String(name).toLowerCase(), '', '');
+    H('style_set', this.__elId, cssPropKey(name), '', '');
     return old;
   });
   defMethod(cssProto, 'item', function (i) { var n = H('style_names', this.__elId); return i >= 0 && i < n.length ? n[i] : ''; });
@@ -602,7 +640,8 @@ const char* bootstrap_js() {
   var ruleTypes = { style: 1, charset: 2, import: 3, media: 4, 'font-face': 5, page: 6, keyframes: 7,
     keyframe: 8, namespace: 10, 'counter-style': 11, supports: 12, document: 13,
     property: 0, layer: 0, container: 0, scope: 0 };
-  function makeMediaList(text, onSet) {
+  function makeMediaList(text, onSet, getText) {
+    var fallback = String(text || '').trim();
     var list = {
       item: function (i) {
         var parts = this.__text ? this.__text.split(',') : [];
@@ -610,10 +649,12 @@ const char* bootstrap_js() {
         return (i >= 0 && i < parts.length && Math.floor(i) === i) ? parts[i].trim() : null;
       }
     };
-    list.__text = String(text || '').trim();
+    Object.defineProperty(list, '__text', { configurable: true, enumerable: false,
+      get: function () { return getText ? String(getText() || '').trim() : fallback; },
+      set: function (v) { fallback = String(v || '').trim(); } });
     Object.defineProperty(list, 'mediaText', { configurable: true, enumerable: true,
       get: function () { return this.__text; },
-      set: function (v) { this.__text = String(v).trim(); if (onSet) onSet(this.__text); } });
+      set: function (v) { var s = String(v).trim(); this.__text = s; if (onSet) onSet(s); } });
     Object.defineProperty(list, 'length', { configurable: true, enumerable: true,
       get: function () { return this.__text ? this.__text.split(',').length : 0; } });
     return list;
@@ -650,10 +691,42 @@ const char* bootstrap_js() {
         (v.charAt(0) === "'" && v.charAt(v.length - 1) === "'"))) return v.slice(1, -1);
     return v;
   }
-  function sheetText(sheet) { return sheet.__owner ? sheet.__owner.textContent : sheet.__text; }
+  var sheetMirrors = new Map();  // adopted CSSStyleSheet -> internal <style> element
+  function sheetText(sheet) {
+    if (sheet.__owner) {
+      var tag = sheet.__owner.localName;
+      if (tag === 'link') {
+        if (sheet.__linkText !== undefined) return sheet.__linkText;
+        return H('link_css', sheet.__owner.__id) || '';
+      }
+      return sheet.__owner.textContent;
+    }
+    return sheet.__text;
+  }
+  function syncSheetMirror(sheet) {
+    var m = sheetMirrors.get(sheet);
+    if (!m) return;
+    if (String(m.textContent || '') !== String(sheet.__text || '')) m.textContent = sheet.__text || '';
+    if (sheet.__disabled) { if (!m.hasAttribute('disabled')) m.setAttribute('disabled', ''); }
+    else if (m.hasAttribute('disabled')) m.removeAttribute('disabled');
+    var media = sheet.__media || '';
+    if (media) { if (m.getAttribute('media') !== media) m.setAttribute('media', media); }
+    else if (m.hasAttribute('media')) m.removeAttribute('media');
+  }
   function writeSheet(sheet, text) {
-    if (sheet.__owner) sheet.__owner.textContent = text;
-    else sheet.__text = text;
+    text = String(text);
+    if (sheet.__owner) {
+      var tag = sheet.__owner.localName;
+      if (tag === 'link') {
+        sheet.__linkText = text;
+        H('link_css_set', sheet.__owner.__id, text);
+        return;
+      }
+      sheet.__owner.textContent = text;
+      return;
+    }
+    sheet.__text = text;
+    syncSheetMirror(sheet);
   }
   function ruleText(rule) {
     if (rule.type === 1) return rule.selectorText + ' {' + rule.style.cssText + '}';
@@ -894,10 +967,27 @@ const char* bootstrap_js() {
     Object.setPrototypeOf(out, CSSRuleList.prototype);
     return out;
   }
-  function CSSStyleSheet(owner) { this.__owner = owner || null; this.__constructed = !owner; this.__text = ''; }
+  function CSSStyleSheet(options, internalOwner) {
+    if (internalOwner) {
+      this.__owner = internalOwner;
+      this.__constructed = false;
+      this.__text = '';
+      return;
+    }
+    if (!(this instanceof CSSStyleSheet)) throw new TypeError("Failed to construct 'CSSStyleSheet'");
+    if (options === undefined || options === null) options = {};
+    if (typeof options !== 'object' && typeof options !== 'function') throw new TypeError('CSSStyleSheet options must be an object');
+    this.__owner = null;
+    this.__constructed = true;
+    this.__text = '';
+    this.__media = options.media !== undefined ? String(options.media) : '';
+    this.__baseURL = options.baseURL !== undefined ? String(options.baseURL) : '';
+    this.__disabled = !!options.disabled;
+    this.__linkText = undefined;
+  }
   var sheetProto = CSSStyleSheet.prototype;
   defGet(sheetProto, 'ownerNode', function () { return this.__owner || null; });
-  defGet(sheetProto, 'href', function () { return this.__owner ? (this.__owner.href || null) : null; });
+  defGet(sheetProto, 'href', function () { return this.__owner && this.__owner.localName === 'link' ? (this.__owner.href || null) : null; });
   defGetSet(sheetProto, 'disabled', function () {
     if (this.__owner) return this.__owner.hasAttribute('disabled');
     return !!this.__disabled;
@@ -907,37 +997,78 @@ const char* bootstrap_js() {
       else this.__owner.removeAttribute('disabled');
     } else {
       this.__disabled = !!v;
+      syncSheetMirror(this);
     }
   });
-  defGet(sheetProto, 'media', function () { return makeMediaList(this.__owner ? (this.__owner.getAttribute('media') || '') : (this.__media || '')); });
+  defGet(sheetProto, 'media', function () {
+    if (this.__mediaList) return this.__mediaList;
+    var self = this;
+    var initial = this.__owner ? (this.__owner.getAttribute('media') || '') : (this.__media || '');
+    this.__mediaList = makeMediaList(initial, function (v) {
+      if (self.__owner) self.__owner.setAttribute('media', v);
+      else { self.__media = v; syncSheetMirror(self); }
+    }, function () {
+      return self.__owner ? (self.__owner.getAttribute('media') || '') : (self.__media || '');
+    });
+    return this.__mediaList;
+  });
   defGet(sheetProto, 'title', function () { return this.__owner ? (this.__owner.getAttribute('title') || '') : ''; });
-  defGet(sheetProto, 'cssRules', function () { return parseRuleList(this.__owner ? this.__owner.textContent : this.__text, null, this); });
+  defGet(sheetProto, 'cssRules', function () { return parseRuleList(sheetText(this), null, this); });
   defGet(sheetProto, 'rules', function () { return this.cssRules; });
   defMethod(sheetProto, 'insertRule', function (rule, index) {
-    var text = this.__owner ? this.__owner.textContent : this.__text;
+    var text = sheetText(this);
     var rules = parseRuleList(text, null, this), n = index === undefined ? rules.length : Number(index);
-    if (n < 0 || n > rules.length) throw new Error('IndexSizeError');
-    Array.prototype.splice.call(rules, n, 0, parseRuleList(String(rule), null, this)[0]);
+    if (!isFinite(n) || n < 0 || n > rules.length || Math.floor(n) !== n) throw domError('IndexSizeError', 'Index out of range');
+    var parsed = parseRuleList(String(rule), null, this);
+    if (!parsed.length) throw domError('SyntaxError', 'Invalid CSS rule');
+    Array.prototype.splice.call(rules, n, 0, parsed[0]);
     var next = listMap(rules, function (r) { return r.cssText; }).join('\n');
-    if (this.__owner) this.__owner.textContent = next; else this.__text = next;
+    writeSheet(this, next);
     return n;
   });
   defMethod(sheetProto, 'deleteRule', function (index) {
-    var rules = parseRuleList(this.__owner ? this.__owner.textContent : this.__text, null, this), n = Number(index);
-    if (n < 0 || n >= rules.length) throw new Error('IndexSizeError');
-    Array.prototype.splice.call(rules, n, 1); var next = listMap(rules, function (r) { return r.cssText; }).join('\n');
-    if (this.__owner) this.__owner.textContent = next; else this.__text = next;
+    var rules = parseRuleList(sheetText(this), null, this), n = Number(index);
+    if (!isFinite(n) || n < 0 || n >= rules.length || Math.floor(n) !== n) throw domError('IndexSizeError', 'Index out of range');
+    Array.prototype.splice.call(rules, n, 1);
+    writeSheet(this, listMap(rules, function (r) { return r.cssText; }).join('\n'));
   });
-  defMethod(sheetProto, 'replaceSync', function (text) { if (this.__owner) this.__owner.textContent = String(text); else this.__text = String(text); return this; });
-  defMethod(sheetProto, 'replace', function (text) { this.replaceSync(text); return Promise.resolve(this); });
+  defMethod(sheetProto, 'replaceSync', function (text) { writeSheet(this, String(text)); return this; });
+  defMethod(sheetProto, 'replace', function (text) { writeSheet(this, String(text)); return Promise.resolve(this); });
+  function syncAdoptedMirrors(doc) {
+    var want = doc.__adoptedSheets || [];
+    var remove = [];
+    sheetMirrors.forEach(function (m, sh) { if (want.indexOf(sh) < 0) remove.push(sh); });
+    for (var r = 0; r < remove.length; r++) {
+      var old = sheetMirrors.get(remove[r]);
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+      sheetMirrors.delete(remove[r]);
+      remove[r].__mirror = null;
+      remove[r].__adopted = false;
+    }
+    var docEl = doc.documentElement;
+    for (var i = 0; i < want.length; i++) {
+      var sheet = want[i];
+      var m = sheetMirrors.get(sheet);
+      if (!m) {
+        m = doc.createElement('style');
+        m.setAttribute('data-btui-internal', '');
+        sheetMirrors.set(sheet, m);
+        sheet.__mirror = m;
+      }
+      sheet.__adopted = true;
+      syncSheetMirror(sheet);
+      if (docEl) docEl.appendChild(m);
+    }
+  }
   function collectSheets() {
     var out = [], root = document.documentElement;
     function walk(n) {
       if (!n) return;
+      if (n.hasAttribute && n.hasAttribute('data-btui-internal')) return;
       var tag = n.localName;
       if (tag === 'style' || (tag === 'link' && String(n.getAttribute('rel') || '').toLowerCase().split(/\s+/).indexOf('stylesheet') >= 0)) {
         var sh = n.__sheetObj;
-        if (!sh) { sh = new CSSStyleSheet(n); Object.defineProperty(n, '__sheetObj', { value: sh, configurable: true }); }
+        if (!sh) { sh = new CSSStyleSheet(null, n); Object.defineProperty(n, '__sheetObj', { value: sh, configurable: true }); }
         out.push(sh);
       }
       var kids = n.childNodes || [];
@@ -982,7 +1113,9 @@ const char* bootstrap_js() {
     return out;
   });
   defMethod(ElementProto, 'setAttribute', function (name, value) {
-    H('set_attr', this.__id, String(name).toLowerCase(), String(value));
+    var lo = String(name).toLowerCase();
+    H('set_attr', this.__id, lo, String(value));
+    if (lo === 'style' && this.__styleObj) defineExistingStyleAccessors(this.__styleObj, this.__id);
   });
   defMethod(ElementProto, 'removeAttribute', function (name) {
     H('remove_attr', this.__id, String(name).toLowerCase());
@@ -1287,13 +1420,1222 @@ const char* bootstrap_js() {
   defGetSet(FragmentProto, 'innerHTML', function () { return H('inner_html', this.__id) || ''; },
     function (v) { H('set_inner_html', this.__id, v === null || v === undefined ? '' : String(v)); });
 
+  // ------------------------------------------------------------ CSS Typed OM
+  var typedUnits = ['px','in','cm','mm','q','pt','pc','em','rem','ex','ch','ic','cap','lh','rlh',
+    'rex','rch','ric','rcap','vw','vh','vmin','vmax','vi','vb','svw','svh','lvw','lvh','dvw','dvh',
+    'cqw','cqh','cqi','cqb','cqmin','cqmax','percent','number','deg','grad','rad','turn','s','ms',
+    'hz','khz','dpi','dpcm','dppx','fr'];
+  var typedUnitFactors = {
+    length: { px: 1, 'in': 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 96 / 72, pc: 16 },
+    angle: { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 },
+    time: { s: 1, ms: 0.001 },
+    frequency: { hz: 1, khz: 1000 },
+    resolution: { dppx: 1, dpi: 1 / 96, dpcm: 2.54 / 96 },
+    percent: { percent: 1 },
+    number: { number: 1 }
+  };
+  function typedCanonicalUnit(u) {
+    u = String(u).toLowerCase();
+    if (u === '%') return 'percent';
+    if (u === '') return 'number';
+    return u;
+  }
+  function typedUnitCategory(u) {
+    if (u === 'percent') return 'percent';
+    if (u === 'number') return 'number';
+    if (typedUnitFactors.length[u] !== undefined) return 'length';
+    if (typedUnitFactors.angle[u] !== undefined) return 'angle';
+    if (typedUnitFactors.time[u] !== undefined) return 'time';
+    if (typedUnitFactors.frequency[u] !== undefined) return 'frequency';
+    if (typedUnitFactors.resolution[u] !== undefined) return 'resolution';
+    if (typedUnits.indexOf(u) >= 0) return 'other';
+    return '';
+  }
+  function typedFormatNumber(v) { return String(v === 0 ? 0 : v); }
+  function typedUnitText(value, unit) {
+    if (unit === 'percent') return typedFormatNumber(value) + '%';
+    if (unit === 'number') return typedFormatNumber(value);
+    return typedFormatNumber(value) + unit;
+  }
+  function typedConversionFactor(from, to) {
+    if (from === to) return 1;
+    var cat = typedUnitCategory(from);
+    if (!cat || cat !== typedUnitCategory(to)) return null;
+    var table = typedUnitFactors[cat];
+    if (!table || table[from] === undefined || table[to] === undefined) return null;
+    return table[from] / table[to];
+  }
+  function CSSNumericValue() {}
+  function CSSUnitValue(value, unit) {
+    if (!(this instanceof CSSUnitValue)) throw new TypeError("Failed to construct 'CSSUnitValue'");
+    if (arguments.length < 2) throw new TypeError('CSSUnitValue requires value and unit');
+    var v = Number(value);
+    if (!isFinite(v)) throw new TypeError('CSSUnitValue value must be finite');
+    var u = typedCanonicalUnit(unit);
+    if (typedUnits.indexOf(u) < 0) throw new TypeError('Invalid CSS unit: ' + String(unit));
+    this.__value = v;
+    this.__unit = u;
+  }
+  CSSUnitValue.prototype = Object.create(CSSNumericValue.prototype);
+  CSSUnitValue.prototype.constructor = CSSUnitValue;
+  defGetSet(CSSUnitValue.prototype, 'value', function () { return this.__value; },
+    function (v) { var n = Number(v); if (!isFinite(n)) throw new TypeError('value must be finite'); this.__value = n; });
+  defGet(CSSUnitValue.prototype, 'unit', function () { return this.__unit; });
+  defMethod(CSSUnitValue.prototype, 'toString', function () { return typedUnitText(this.__value, this.__unit); });
+  defMethod(CSSUnitValue.prototype, 'to', function (unit) {
+    var target = typedCanonicalUnit(unit);
+    if (typedUnits.indexOf(target) < 0) throw new TypeError('Unknown unit: ' + String(unit));
+    var factor = typedConversionFactor(this.__unit, target);
+    if (factor === null) throw new TypeError('Cannot convert ' + this.__unit + ' to ' + target);
+    return new CSSUnitValue(this.__value * factor, target);
+  });
+  defMethod(CSSUnitValue.prototype, 'equals', function (other) {
+    if (!(other instanceof CSSUnitValue)) return false;
+    var factor = typedConversionFactor(other.__unit, this.__unit);
+    if (factor === null) return false;
+    return Math.abs(this.__value - other.__value * factor) < 1e-9;
+  });
+  function typedOtherNumeric(other) {
+    if (other instanceof CSSUnitValue) return other;
+    if (other instanceof CSSNumericValue) return other;
+    throw new TypeError('Expected a CSSNumericValue');
+  }
+  defMethod(CSSNumericValue.prototype, 'add', function (other) {
+    other = typedOtherNumeric(other);
+    if (this.__unit === 'number' && other.__unit === 'number') return new CSSUnitValue(this.__value + other.__value, 'number');
+    var o = other.to(this.__unit);
+    return new CSSUnitValue(this.__value + o.__value, this.__unit);
+  });
+  defMethod(CSSNumericValue.prototype, 'sub', function (other) {
+    other = typedOtherNumeric(other);
+    if (this.__unit === 'number' && other.__unit === 'number') return new CSSUnitValue(this.__value - other.__value, 'number');
+    var o = other.to(this.__unit);
+    return new CSSUnitValue(this.__value - o.__value, this.__unit);
+  });
+  defMethod(CSSNumericValue.prototype, 'mul', function (other) {
+    if (typeof other === 'number') return new CSSUnitValue(this.__value * other, this.__unit);
+    other = typedOtherNumeric(other);
+    if (other.__unit !== 'number') throw new TypeError('CSSNumericValue.mul requires a number');
+    return new CSSUnitValue(this.__value * other.__value, this.__unit);
+  });
+  defMethod(CSSNumericValue.prototype, 'div', function (other) {
+    if (typeof other === 'number') {
+      if (other === 0) throw new RangeError('Division by zero');
+      return new CSSUnitValue(this.__value / other, this.__unit);
+    }
+    other = typedOtherNumeric(other);
+    if (other.__unit !== 'number') throw new TypeError('CSSNumericValue.div requires a number');
+    if (other.__value === 0) throw new RangeError('Division by zero');
+    return new CSSUnitValue(this.__value / other.__value, this.__unit);
+  });
+  defMethod(CSSNumericValue.prototype, 'to', function (unit) { return CSSUnitValue.prototype.to.call(this, unit); });
+  function parseTypedUnitValue(text) {
+    var m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-zA-Z%]*)$/i.exec(String(text).trim());
+    if (!m) return null;
+    var unit = typedCanonicalUnit(m[2]);
+    if (typedUnits.indexOf(unit) < 0) return null;
+    return new CSSUnitValue(Number(m[1]), unit);
+  }
+  CSSNumericValue.parse = function (cssText) {
+    var v = parseTypedUnitValue(cssText);
+    if (v) return v;
+    throw domError('SyntaxError', 'Invalid CSSNumericValue: ' + String(cssText));
+  };
+  function CSSStyleValue() { this.__text = ''; }
+  defMethod(CSSStyleValue.prototype, 'toString', function () { return this.__text !== undefined ? String(this.__text) : ''; });
+  CSSStyleValue.parse = function (property, cssText) {
+    var s = String(cssText).trim();
+    if (!s) return null;
+    if (property !== undefined && String(property).trim() === '') throw new TypeError('CSSStyleValue.parse requires a property name');
+    var num = parseTypedUnitValue(s);
+    if (num) return num;
+    if (/^-?[a-zA-Z_][\w-]*$/.test(s)) return new CSSKeywordValue(s);
+    var v = new CSSStyleValue(); v.__text = s; return v;
+  };
+  CSSStyleValue.parseAll = function (property, cssText) {
+    var parts = String(cssText).split(/\s*,\s*/), out = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      var v = CSSStyleValue.parse(property, parts[i]);
+      if (v) out.push(v);
+    }
+    return out;
+  };
+  function CSSKeywordValue(value) {
+    if (!(this instanceof CSSKeywordValue)) throw new TypeError("Failed to construct 'CSSKeywordValue'");
+    var s = String(value);
+    if (!s) throw new TypeError('CSSKeywordValue value must not be empty');
+    this.__text = s;
+  }
+  CSSKeywordValue.prototype = Object.create(CSSStyleValue.prototype);
+  CSSKeywordValue.prototype.constructor = CSSKeywordValue;
+  defGetSet(CSSKeywordValue.prototype, 'value', function () { return this.__text; },
+    function (v) { var s = String(v); if (!s) throw new TypeError('CSSKeywordValue value must not be empty'); this.__text = s; });
+  defMethod(CSSKeywordValue.prototype, 'toString', function () { return this.__text; });
+  function makeTypedStyleValue(text) {
+    text = String(text).trim();
+    if (!text) return undefined;
+    var num = parseTypedUnitValue(text);
+    if (num) return num;
+    if (/^-?[a-zA-Z_][\w-]*$/.test(text)) return new CSSKeywordValue(text);
+    var v = new CSSStyleValue(); v.__text = text; return v;
+  }
+  function StylePropertyMap(kind, decl, el) {
+    this.__kind = kind;
+    this.__decl = decl || null;
+    this.__el = el || null;
+  }
+  function elementStyleDecl(el) {
+    if (!el) return null;
+    if (el.style) return el.style;
+    if (!el.__styleObj) {
+      Object.defineProperty(el, '__styleObj', { value: new CSSStyleDeclaration(el.__id), writable: false, enumerable: false, configurable: false });
+    }
+    return el.__styleObj;
+  }
+  function styleMapDecl(map) {
+    if (map.__kind === 'attribute') return elementStyleDecl(map.__el) || map.__decl;
+    if (map.__el) return document.getComputedStyle(map.__el);
+    return map.__decl;
+  }
+  function styleValueText(v) {
+    return (v !== null && v !== undefined && typeof v.toString === 'function') ? String(v) : String(v);
+  }
+  function styleMapReadOnly(map) {
+    if (map.__kind !== 'attribute') throw domError('NoModificationAllowedError', 'Computed style maps are read-only');
+  }
+  defMethod(StylePropertyMap.prototype, 'get', function (prop) {
+    var d = styleMapDecl(this);
+    if (!d) return undefined;
+    var v = d.getPropertyValue(String(prop));
+    if (v === '' || v === null || v === undefined) return undefined;
+    return makeTypedStyleValue(v);
+  });
+  defMethod(StylePropertyMap.prototype, 'getAll', function (prop) {
+    var v = this.get(prop);
+    return v === undefined ? [] : [v];
+  });
+  defMethod(StylePropertyMap.prototype, 'has', function (prop) { return this.get(prop) !== undefined; });
+  defMethod(StylePropertyMap.prototype, 'set', function (prop, value) {
+    styleMapReadOnly(this);
+    var d = styleMapDecl(this);
+    if (!d) return;
+    d.setProperty(String(prop), value === null || value === undefined ? '' : styleValueText(value), '');
+  });
+  defMethod(StylePropertyMap.prototype, 'append', function (prop, value) {
+    styleMapReadOnly(this);
+    var d = styleMapDecl(this);
+    if (!d) return;
+    var name = String(prop), text = value === null || value === undefined ? '' : styleValueText(value);
+    var old = d.getPropertyValue(name);
+    d.setProperty(name, old ? old + ', ' + text : text, '');
+  });
+  defMethod(StylePropertyMap.prototype, 'delete', function (prop) {
+    styleMapReadOnly(this);
+    var d = styleMapDecl(this);
+    if (!d) return false;
+    return d.removeProperty(String(prop)) !== '';
+  });
+  defMethod(StylePropertyMap.prototype, 'clear', function () {
+    styleMapReadOnly(this);
+    var d = styleMapDecl(this);
+    if (d) d.cssText = '';
+  });
+  defGet(StylePropertyMap.prototype, 'size', function () {
+    var d = styleMapDecl(this);
+    return d ? Number(d.length) || 0 : 0;
+  });
+  function styleMapNames(map) {
+    var d = styleMapDecl(map), out = [], n = d ? Number(d.length) || 0 : 0;
+    for (var i = 0; i < n; i++) {
+      var name = d.item ? d.item(i) : '';
+      if (name) out.push(String(name));
+    }
+    return out;
+  }
+  defMethod(StylePropertyMap.prototype, 'keys', function () { return styleMapNames(this); });
+  defMethod(StylePropertyMap.prototype, 'values', function () {
+    var names = styleMapNames(this), out = [];
+    for (var i = 0; i < names.length; i++) {
+      var v = this.get(names[i]);
+      if (v !== undefined) out.push(v);
+    }
+    return out;
+  });
+  defMethod(StylePropertyMap.prototype, 'entries', function () {
+    var names = styleMapNames(this), out = [];
+    for (var i = 0; i < names.length; i++) {
+      var v = this.get(names[i]);
+      if (v !== undefined) out.push([names[i], v]);
+    }
+    return out;
+  });
+  defMethod(StylePropertyMap.prototype, 'forEach', function (fn, thisArg) {
+    var e = this.entries();
+    for (var i = 0; i < e.length; i++) fn.call(thisArg, e[i][1], e[i][0], this);
+  });
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+    StylePropertyMap.prototype[Symbol.iterator] = StylePropertyMap.prototype.entries;
+  }
+  defGet(ElementProto, 'attributeStyleMap', function () {
+    if (!this.__attrStyleMap) {
+      Object.defineProperty(this, '__attrStyleMap', { value: new StylePropertyMap('attribute', null, this), writable: false, enumerable: false, configurable: false });
+    }
+    return this.__attrStyleMap;
+  });
+  defMethod(ElementProto, 'computedStyleMap', function () {
+    return new StylePropertyMap('computed', document.getComputedStyle(this), this);
+  });
+
+  // ---------------------------------------------------------- Web Animations
+  var animationList = [];
+  var animationStyleState = new Map();
+  var animationTimerId = 0;
+  var animationNowMs = function () { return Number(H('now_ms')) || 0; };
+  var documentTimeline = {};
+  defGet(documentTimeline, 'currentTime', function () { return animationNowMs(); });
+  var animNumberRe = /([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?)/g;
+  function animIsFinite(v) { return typeof v === 'number' ? isFinite(v) : isFinite(Number(v)); }
+  function animCubicBezier(x1, y1, x2, y2, x) {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    function sample(t, a, b) {
+      var mt = 1 - t;
+      return 3 * mt * mt * t * a + 3 * mt * t * t * b + t * t * t;
+    }
+    var lo = 0, hi = 1;
+    for (var i = 0; i < 28; i++) {
+      var mid = (lo + hi) / 2;
+      if (sample(mid, x1, x2) < x) lo = mid; else hi = mid;
+    }
+    return sample((lo + hi) / 2, y1, y2);
+  }
+  function applyAnimEasing(easing, x) {
+    if (x <= 0) x = 0;
+    if (x >= 1) x = 1;
+    var e = String(easing || 'linear').trim().toLowerCase();
+    if (e === 'linear') return x;
+    if (e === 'ease') return animCubicBezier(0.25, 0.1, 0.25, 1, x);
+    if (e === 'ease-in') return animCubicBezier(0.42, 0, 1, 1, x);
+    if (e === 'ease-out') return animCubicBezier(0, 0, 0.58, 1, x);
+    if (e === 'ease-in-out') return animCubicBezier(0.42, 0, 0.58, 1, x);
+    if (e === 'step-start') return 1;
+    if (e === 'step-end') return x >= 1 ? 1 : 0;
+    var m = /^cubic-bezier\(([^)]+)\)$/.exec(e);
+    if (m) {
+      var p = m[1].split(',');
+      if (p.length === 4) return animCubicBezier(Number(p[0]), Number(p[1]), Number(p[2]), Number(p[3]), x);
+    }
+    m = /^steps\(\s*(\d+)\s*(?:,\s*([a-z-]+)\s*)?\)$/.exec(e);
+    if (m) {
+      var n = Math.max(1, parseInt(m[1], 10) || 1);
+      var pos = (m[2] || 'end').toLowerCase();
+      if (pos === 'start') pos = 'jump-start';
+      if (pos === 'end') pos = 'jump-end';
+      if (pos === 'jump-start') return Math.min(1, Math.floor(x * n) + 1) / n;
+      if (pos === 'jump-both') return Math.min(1, Math.floor(x * n) + 1) / (n + 1);
+      if (pos === 'jump-none') { if (n === 1) return x >= 1 ? 1 : 0; return Math.min(n - 1, Math.floor(x * n)) / (n - 1); }
+      return Math.floor(x * n) / n;
+    }
+    return x;
+  }
+  function parseAnimColor(text) {
+    var s = String(text).trim();
+    var m = /^#([0-9a-f]{3})$/i.exec(s);
+    if (m) return { r: parseInt(m[1].charAt(0) + m[1].charAt(0), 16), g: parseInt(m[1].charAt(1) + m[1].charAt(1), 16), b: parseInt(m[1].charAt(2) + m[1].charAt(2), 16), a: 1 };
+    m = /^#([0-9a-f]{6})$/i.exec(s);
+    if (m) return { r: parseInt(m[1].slice(0, 2), 16), g: parseInt(m[1].slice(2, 4), 16), b: parseInt(m[1].slice(4, 6), 16), a: 1 };
+    m = /^rgba?\(([^)]+)\)$/i.exec(s);
+    if (m) {
+      var parts = m[1].replace(/\//g, ' ').split(/[\s,]+/), nums = [];
+      for (var i = 0; i < parts.length; i++) {
+        if (!parts[i]) continue;
+        if (parts[i].charAt(parts[i].length - 1) === '%') nums.push(Number(parts[i].slice(0, -1)) * 255 / 100);
+        else nums.push(Number(parts[i]));
+      }
+      if (nums.length >= 3 && isFinite(nums[0]) && isFinite(nums[1]) && isFinite(nums[2])) {
+        return { r: nums[0], g: nums[1], b: nums[2], a: nums.length > 3 && isFinite(nums[3]) ? nums[3] : 1 };
+      }
+    }
+    return null;
+  }
+  function animFormatNumber(v) {
+    var r = Math.round(v * 100000) / 100000;
+    return String(r === 0 ? 0 : r);
+  }
+  function interpolateCssValue(a, b, t) {
+    a = String(a); b = String(b);
+    if (a === b) return a;
+    var ca = parseAnimColor(a), cb = parseAnimColor(b);
+    if (ca && cb) {
+      var r = ca.r + (cb.r - ca.r) * t, g = ca.g + (cb.g - ca.g) * t, bl = ca.b + (cb.b - ca.b) * t;
+      var al = ca.a + (cb.a - ca.a) * t;
+      r = Math.round(r); g = Math.round(g); bl = Math.round(bl);
+      if (al < 0.999) return 'rgba(' + r + ', ' + g + ', ' + bl + ', ' + animFormatNumber(al) + ')';
+      return 'rgb(' + r + ', ' + g + ', ' + bl + ')';
+    }
+    var pa = a.split(animNumberRe), pb = b.split(animNumberRe);
+    if (pa.length === pb.length) {
+      var same = true;
+      for (var i = 0; i < pa.length; i++) {
+        if (i % 2 === 0 && pa[i] !== pb[i]) { same = false; break; }
+      }
+      if (same) {
+        var out = '';
+        for (var j = 0; j < pa.length; j++) {
+          if (j % 2 === 1) {
+            var va = Number(pa[j]), vb = Number(pb[j]);
+            if (!isFinite(va) || !isFinite(vb)) return t < 0.5 ? a : b;
+            out += animFormatNumber(va + (vb - va) * t);
+          } else out += pa[j];
+        }
+        return out;
+      }
+    }
+    return t < 0.5 ? a : b;
+  }
+  function normalizeAnimTiming(options) {
+    var numericDuration = null;
+    if (typeof options === 'number') { numericDuration = Number(options); options = {}; }
+    else options = options || {};
+    var t = {};
+    t.delay = options.delay !== undefined ? Number(options.delay) : 0;
+    t.endDelay = options.endDelay !== undefined ? Number(options.endDelay) : 0;
+    t.iterations = options.iterations !== undefined ? Number(options.iterations) : 1;
+    t.iterationStart = options.iterationStart !== undefined ? Number(options.iterationStart) : 0;
+    t.direction = options.direction !== undefined ? String(options.direction).toLowerCase() : 'normal';
+    t.easing = options.easing !== undefined ? String(options.easing) : 'linear';
+    t.fill = options.fill !== undefined ? String(options.fill).toLowerCase() : 'auto';
+    t.duration = options.duration !== undefined && options.duration !== 'auto' ? Number(options.duration)
+      : (numericDuration !== null ? numericDuration : 0);
+    if (!isFinite(t.delay)) t.delay = 0;
+    if (!isFinite(t.endDelay)) t.endDelay = 0;
+    if (!(t.iterations >= 0)) t.iterations = 1;
+    if (!(t.iterationStart >= 0)) t.iterationStart = 0;
+    if (!(t.duration >= 0)) t.duration = 0;
+    var dirs = ['normal','reverse','alternate','alternate-reverse'];
+    if (dirs.indexOf(t.direction) < 0) t.direction = 'normal';
+    var fills = ['auto','none','forwards','backwards','both'];
+    if (fills.indexOf(t.fill) < 0) t.fill = 'auto';
+    return t;
+  }
+  function parseKeyframesList(keyframes) {
+    var frames = [];
+    if (keyframes === null || keyframes === undefined) return frames;
+    if (Array.isArray(keyframes)) {
+      var n = keyframes.length;
+      for (var i = 0; i < n; i++) {
+        var entry = keyframes[i];
+        if (!entry || typeof entry !== 'object') continue;
+        var foo = { offset: entry.offset !== undefined ? Number(entry.offset) : (n <= 1 ? 0 : i / (n - 1)),
+                    easing: entry.easing !== undefined ? String(entry.easing) : 'linear',
+                    composite: entry.composite !== undefined ? String(entry.composite) : 'auto',
+                    props: {}, keys: {} };
+        if (!isFinite(foo.offset)) foo.offset = n <= 1 ? 0 : i / (n - 1);
+        if (foo.offset < 0) foo.offset = 0; if (foo.offset > 1) foo.offset = 1;
+        var ks = Object.keys(entry);
+        for (var k = 0; k < ks.length; k++) {
+          var key = ks[k];
+          if (key === 'offset' || key === 'easing' || key === 'composite') continue;
+          var css = camelToCss(key);
+          foo.props[css] = String(entry[key]);
+          foo.keys[css] = key;
+        }
+        frames.push(foo);
+      }
+    } else if (typeof keyframes === 'object') {
+      var allKeys = Object.keys(keyframes), propKeys = [], maxLen = 0;
+      var offsets = Array.isArray(keyframes.offset) ? keyframes.offset : null;
+      var easings = Array.isArray(keyframes.easing) ? keyframes.easing : null;
+      for (var j = 0; j < allKeys.length; j++) {
+        var ky = allKeys[j];
+        if (ky === 'offset' || ky === 'easing' || ky === 'composite') continue;
+        propKeys.push(ky);
+        var val = keyframes[ky];
+        var len = Array.isArray(val) ? val.length : 1;
+        if (len > maxLen) maxLen = len;
+      }
+      for (var idx = 0; idx < maxLen; idx++) {
+        var fr = { offset: offsets && offsets[idx] !== undefined ? Number(offsets[idx]) : (maxLen <= 1 ? 0 : idx / (maxLen - 1)),
+                   easing: easings && easings[idx] !== undefined ? String(easings[idx]) : 'linear',
+                   composite: 'auto', props: {}, keys: {} };
+        if (!isFinite(fr.offset)) fr.offset = maxLen <= 1 ? 0 : idx / (maxLen - 1);
+        if (fr.offset < 0) fr.offset = 0; if (fr.offset > 1) fr.offset = 1;
+        for (var pk = 0; pk < propKeys.length; pk++) {
+          var name = propKeys[pk], list = keyframes[name];
+          var vals = Array.isArray(list) ? list : [list];
+          if (idx >= vals.length) continue;
+          var cssName = camelToCss(name);
+          fr.props[cssName] = String(vals[idx]);
+          fr.keys[cssName] = name;
+        }
+        if (Object.keys(fr.props).length) frames.push(fr);
+      }
+    }
+    // Stable sort by offset (browsers order keyframes by offset while keeping source order for ties).
+    for (var a = 1; a < frames.length; a++) {
+      var cur = frames[a], b = a - 1;
+      while (b >= 0 && frames[b].offset > cur.offset) { frames[b + 1] = frames[b]; b--; }
+      frames[b + 1] = cur;
+    }
+    return frames;
+  }
+  function KeyframeEffect(target, keyframes, options) {
+    if (!(this instanceof KeyframeEffect)) throw new TypeError("Failed to construct 'KeyframeEffect'");
+    if (target !== null && target !== undefined) {
+      if (typeof target !== 'object' || typeof target.__id !== 'number' || H('type', target.__id) !== 1)
+        throw new TypeError('KeyframeEffect target must be an Element or null');
+    }
+    this.target = target || null;
+    this.pseudoElement = null;
+    this.composite = options && options.composite ? String(options.composite) : 'replace';
+    this.__keyframes = parseKeyframesList(keyframes);
+    this.__timing = normalizeAnimTiming(options);
+    this.__animation = null;
+  }
+  function effectEndTime(effect) {
+    var t = effect.__timing;
+    if (!isFinite(t.iterations)) return Infinity;
+    var active = t.duration * t.iterations;
+    return Math.max(0, t.delay + active + t.endDelay);
+  }
+  function effectProgress(effect, localTime) {
+    var t = effect.__timing;
+    if (localTime === null || localTime === undefined) return null;
+    var activeDur = isFinite(t.iterations) ? t.duration * t.iterations : Infinity;
+    var activeTime = localTime - t.delay;
+    var phase = 'active';
+    if (localTime < t.delay) phase = 'before';
+    else if (activeDur !== Infinity && activeTime >= activeDur) phase = 'after';
+    if (phase === 'before') {
+      if (t.fill === 'backwards' || t.fill === 'both') activeTime = 0;
+      else return null;
+    } else if (phase === 'after') {
+      if (t.fill === 'forwards' || t.fill === 'both') activeTime = activeDur;
+      else return null;
+    }
+    var overall = 0;
+    if (activeDur === 0) overall = activeTime > 0 || phase === 'after' ? 1 : 0;
+    else if (activeDur === Infinity && t.duration === 0) overall = 1;
+    else {
+      var iterPos = activeTime / t.duration + t.iterationStart;
+      if (iterPos < 0) iterPos = 0;
+      var iteration = Math.floor(iterPos);
+      var frac = iterPos - iteration;
+      if (frac <= 0 && iterPos > 0) { frac = 1; iteration -= 1; }
+      if (t.direction === 'reverse') frac = 1 - frac;
+      else if (t.direction === 'alternate') { if (iteration % 2 !== 0) frac = 1 - frac; }
+      else if (t.direction === 'alternate-reverse') { if (iteration % 2 === 0) frac = 1 - frac; }
+      overall = frac;
+    }
+    return { progress: applyAnimEasing(t.easing, overall), activeTime: activeTime, phase: phase };
+  }
+  function keyframeValueAt(effect, prop, progress) {
+    var pts = [];
+    for (var i = 0; i < effect.__keyframes.length; i++) {
+      var fr = effect.__keyframes[i];
+      if (Object.prototype.hasOwnProperty.call(fr.props, prop)) pts.push(fr);
+    }
+    if (!pts.length) return undefined;
+    if (progress <= pts[0].offset) return pts[0].props[prop];
+    if (progress >= pts[pts.length - 1].offset) return pts[pts.length - 1].props[prop];
+    for (var k = 0; k < pts.length - 1; k++) {
+      var a = pts[k], b = pts[k + 1];
+      if (progress >= a.offset && progress <= b.offset) {
+        var span = b.offset - a.offset;
+        var f = span > 0 ? (progress - a.offset) / span : 1;
+        f = applyAnimEasing(a.easing || 'linear', f);
+        return interpolateCssValue(a.props[prop], b.props[prop], f);
+      }
+    }
+    return pts[pts.length - 1].props[prop];
+  }
+  function effectProperties(effect) {
+    var seen = {}, out = [];
+    for (var i = 0; i < effect.__keyframes.length; i++) {
+      var ps = Object.keys(effect.__keyframes[i].props);
+      for (var j = 0; j < ps.length; j++) {
+        if (!Object.prototype.hasOwnProperty.call(seen, ps[j])) { seen[ps[j]] = true; out.push(ps[j]); }
+      }
+    }
+    return out;
+  }
+  function effectDesiredStyles(effect, progress) {
+    var props = effectProperties(effect), out = {};
+    for (var i = 0; i < props.length; i++) {
+      var v = keyframeValueAt(effect, props[i], progress);
+      if (v !== undefined) out[props[i]] = v;
+    }
+    return out;
+  }
+  defMethod(KeyframeEffect.prototype, 'getKeyframes', function () {
+    var out = [];
+    for (var i = 0; i < this.__keyframes.length; i++) {
+      var fr = this.__keyframes[i];
+      var o = { offset: fr.offset, computedOffset: fr.offset, easing: fr.easing, composite: fr.composite };
+      var ps = Object.keys(fr.props);
+      for (var j = 0; j < ps.length; j++) {
+        var jsKey = fr.keys[ps[j]] || ps[j];
+        o[jsKey] = fr.props[ps[j]];
+      }
+      out.push(o);
+    }
+    return out;
+  });
+  defMethod(KeyframeEffect.prototype, 'setKeyframes', function (keyframes) { this.__keyframes = parseKeyframesList(keyframes); });
+  defMethod(KeyframeEffect.prototype, 'getTiming', function () {
+    var t = this.__timing;
+    return { delay: t.delay, endDelay: t.endDelay, fill: t.fill, iterationStart: t.iterationStart,
+             iterations: t.iterations, duration: t.duration, direction: t.direction, easing: t.easing };
+  });
+  defMethod(KeyframeEffect.prototype, 'updateTiming', function (options) {
+    var merged = this.getTiming();
+    options = options || {};
+    var ks = Object.keys(options);
+    for (var i = 0; i < ks.length; i++) merged[ks[i]] = options[ks[i]];
+    this.__timing = normalizeAnimTiming(merged);
+  });
+  defMethod(KeyframeEffect.prototype, 'getComputedTiming', function () {
+    var t = this.__timing, end = effectEndTime(this);
+    var local = null, prog = null, iteration = null;
+    if (this.__animation) {
+      local = this.__animation.currentTime;
+      if (local !== null) {
+        var p = effectProgress(this, local);
+        if (p) { prog = p.progress; iteration = p.activeTime >= 0 ? Math.floor(p.activeTime / (t.duration || 1)) : null; }
+      }
+    }
+    return { delay: t.delay, endDelay: t.endDelay, fill: t.fill, iterationStart: t.iterationStart,
+             iterations: t.iterations, duration: t.duration, direction: t.direction, easing: t.easing,
+             endTime: end, activeDuration: isFinite(t.iterations) ? t.duration * t.iterations : Infinity,
+             localTime: local, progress: prog, currentIteration: iteration };
+  });
+  function resetFinishedPromise(anim) {
+    anim.__finished = new Promise(function (resolve, reject) {
+      anim.__finishedResolve = resolve;
+      anim.__finishedReject = reject;
+    });
+    anim.__finished.catch(function () {});
+  }
+  function animationEvent(anim, type) {
+    var ev = new Event(type);
+    ev.target = anim; ev.currentTarget = anim; ev.isTrusted = true;
+    var handler = anim['on' + type];
+    if (typeof handler === 'function') handler.call(anim, ev);
+    var arr = anim.__listeners.get(String(type).toLowerCase());
+    if (arr) {
+      var snap = arr.slice();
+      for (var i = 0; i < snap.length; i++) snap[i].call(anim, ev);
+    }
+  }
+  function Animation(effect, timeline) {
+    if (!(this instanceof Animation)) throw new TypeError("Failed to construct 'Animation'");
+    this.__effect = effect || null;
+    if (this.__effect) this.__effect.__animation = this;
+    this.__timeline = timeline || (typeof document !== 'undefined' ? document.timeline : null);
+    this.__playbackRate = 1;
+    this.__state = 'idle';
+    this.__holdTime = null;
+    this.__startTime = null;
+    this.__currentTime = null;
+    this.__id = '';
+    this.__removed = false;
+    this.__listeners = new Map();
+    this.__finishedResolve = null;
+    this.__finishedReject = null;
+    resetFinishedPromise(this);
+    this.ready = Promise.resolve(this);
+    this.__inList = false;
+  }
+  function registerAnimation(anim) {
+    if (!anim || anim.__inList) return;
+    anim.__inList = true;
+    animationList.push(anim);
+  }
+  function unregisterAnimation(anim) {
+    if (!anim || !anim.__inList) return;
+    anim.__inList = false;
+    var i = animationList.indexOf(anim);
+    if (i >= 0) animationList.splice(i, 1);
+  }
+  var animationProto = Animation.prototype;
+  defGetSet(animationProto, 'effect', function () { return this.__effect; }, function (v) {
+    if (v !== null && !(v instanceof KeyframeEffect)) throw new TypeError('effect must be a KeyframeEffect or null');
+    if (this.__effect) this.__effect.__animation = null;
+    this.__effect = v;
+    if (v) v.__animation = this;
+    applyAnimationStylesNow();
+  });
+  defGet(animationProto, 'timeline', function () { return this.__timeline; });
+  defGetSet(animationProto, 'playbackRate', function () { return this.__playbackRate; },
+    function (v) {
+      var n = Number(v); if (!isFinite(n)) throw new TypeError('playbackRate must be finite');
+      if (this.__state === 'running') {
+        var now = animationNowMs();
+        var cur = this.currentTime;
+        this.__playbackRate = n;
+        this.__startTime = now - cur / (n || 1);
+      } else this.__playbackRate = n;
+    });
+  defGet(animationProto, 'playState', function () { return this.__state; });
+  defGet(animationProto, 'pending', function () { return false; });
+  defGet(animationProto, 'finished', function () { return this.__finished; });
+  defGetSet(animationProto, 'id', function () { return this.__id; }, function (v) { this.__id = String(v); });
+  defGetSet(animationProto, 'startTime', function () { return this.__startTime; }, function (v) {
+    if (v === null || v === undefined) { this.__startTime = null; return; }
+    this.__startTime = Number(v);
+    if (this.__state === 'idle' || this.__state === 'paused') { this.__state = 'running'; this.__holdTime = null; registerAnimation(this); scheduleAnimationTick(); }
+  });
+  defGetSet(animationProto, 'currentTime', function () {
+    if (this.__state === 'idle') return null;
+    if (this.__state === 'running' && this.__startTime !== null) return (animationNowMs() - this.__startTime) * this.__playbackRate;
+    return this.__holdTime === null ? 0 : this.__holdTime;
+  }, function (v) {
+    if (v === null || v === undefined) { this.__holdTime = null; return; }
+    var t = Number(v); if (!isFinite(t)) t = 0;
+    if (this.__state === 'idle') { this.__state = 'paused'; }
+    registerAnimation(this);
+    if (this.__state === 'running') this.__startTime = animationNowMs() - t / (this.__playbackRate || 1);
+    else this.__holdTime = t;
+    this.__currentTime = t;
+    applyAnimationStylesNow();
+    if (this.__state === 'running') scheduleAnimationTick();
+  });
+  defMethod(animationProto, 'play', function () {
+    if (this.__state === 'finished') { this.__holdTime = 0; resetFinishedPromise(this); }
+    if (this.__state === 'idle') { this.__holdTime = 0; resetFinishedPromise(this); }
+    var ct = this.__holdTime === null ? 0 : this.__holdTime;
+    this.__playbackRate = this.__playbackRate || 1;
+    this.__startTime = animationNowMs() - ct / this.__playbackRate;
+    this.__state = 'running';
+    registerAnimation(this);
+    scheduleAnimationTick();
+    applyAnimationStylesNow();
+  });
+  defMethod(animationProto, 'pause', function () {
+    if (this.__state === 'idle') { this.__holdTime = 0; this.__state = 'paused'; registerAnimation(this); return; }
+    if (this.__state === 'running') {
+      this.__holdTime = (animationNowMs() - this.__startTime) * this.__playbackRate;
+      this.__startTime = null;
+      this.__state = 'paused';
+    }
+    applyAnimationStylesNow();
+    stopAnimationTimerIfIdle();
+  });
+  defMethod(animationProto, 'finish', function () {
+    if (this.__state === 'idle') {
+      var end0 = this.__effect ? effectEndTime(this.__effect) : 0;
+      this.__holdTime = this.__playbackRate < 0 ? 0 : end0;
+    } else {
+      var end = this.__effect ? effectEndTime(this.__effect) : 0;
+      if (!isFinite(end)) throw domError('InvalidStateError', 'Cannot finish an infinite animation');
+      this.__holdTime = this.__playbackRate < 0 ? 0 : end;
+    }
+    this.__startTime = null;
+    this.__state = 'finished';
+    registerAnimation(this);
+    applyAnimationStylesNow();
+    if (this.__finishedResolve) { var res = this.__finishedResolve; this.__finishedResolve = null; this.__finishedReject = null; res(this); }
+    animationEvent(this, 'finish');
+    stopAnimationTimerIfIdle();
+    scheduleAnimationTick();
+  });
+  defMethod(animationProto, 'cancel', function () {
+    if (this.__state === 'idle') return;
+    this.__state = 'idle';
+    this.__holdTime = null;
+    this.__startTime = null;
+    this.__currentTime = null;
+    if (this.__finishedReject) {
+      var rej = this.__finishedReject;
+      this.__finishedReject = null; this.__finishedResolve = null;
+      rej(domError('AbortError', 'The animation was cancelled'));
+    }
+    resetFinishedPromise(this);
+    unregisterAnimation(this);
+    applyAnimationStylesNow();
+    stopAnimationTimerIfIdle();
+    animationEvent(this, 'cancel');
+  });
+  defMethod(animationProto, 'reverse', function () {
+    this.__playbackRate = -(this.__playbackRate || 1);
+    this.play();
+  });
+  defMethod(animationProto, 'updatePlaybackRate', function (rate) {
+    this.playbackRate = rate;
+    return Promise.resolve(this);
+  });
+  defMethod(animationProto, 'addEventListener', function (type, fn) {
+    if (typeof fn !== 'function') return;
+    var key = String(type).toLowerCase(), arr = this.__listeners.get(key);
+    if (!arr) { arr = []; this.__listeners.set(key, arr); }
+    if (arr.indexOf(fn) < 0) arr.push(fn);
+  });
+  defMethod(animationProto, 'removeEventListener', function (type, fn) {
+    var key = String(type).toLowerCase(), arr = this.__listeners.get(key);
+    if (!arr) return;
+    var i = arr.indexOf(fn);
+    if (i >= 0) arr.splice(i, 1);
+  });
+  defMethod(animationProto, 'dispatchEvent', function (ev) {
+    if (!ev || !ev.type) return true;
+    animationEvent(this, ev.type);
+    return !ev.defaultPrevented;
+  });
+  ['finish','cancel','remove'].forEach(function (type) {
+    defGetSet(animationProto, 'on' + type, function () { return this['__on' + type] || null; },
+      function (v) { this['__on' + type] = (typeof v === 'function' || (v && typeof v.handleEvent === 'function')) ? v : null; });
+  });
+  function restoreElementAnimationState(elId, state) {
+    var el = null;
+    var keys = [];
+    state.applied.forEach(function (v, k) { keys.push(k); });
+    for (var i = 0; i < keys.length; i++) {
+      var prop = keys[i], last = state.applied.get(prop), base = state.base.get(prop);
+      if (!el) el = elForAnimationId(elId);
+      if (!el) break;
+      var cur = el.style.getPropertyValue(prop);
+      if (cur === last) {
+        if (base && base.value !== '') el.style.setProperty(prop, base.value, base.priority || '');
+        else el.style.removeProperty(prop);
+      }
+      state.applied.delete(prop);
+      state.base.delete(prop);
+    }
+  }
+  var animElById = new Map();
+  function elForAnimationId(id) { return animElById.get(id) || null; }
+  function applyAnimationStylesNow() {
+    var now = animationNowMs();
+    var byEl = new Map();
+    for (var i = 0; i < animationList.length; i++) {
+      var anim = animationList[i];
+      if (anim.__state === 'idle' || anim.__removed) continue;
+      if (!anim.__effect || !anim.__effect.target) continue;
+      var target = anim.__effect.target, id = target.__id;
+      animElById.set(id, target);
+      var entry = byEl.get(id);
+      if (!entry) { entry = { el: target, desired: {}, props: [] }; byEl.set(id, entry); }
+      var local = anim.__state === 'running' && anim.__startTime !== null ? (now - anim.__startTime) * anim.__playbackRate : (anim.__holdTime === null ? 0 : anim.__holdTime);
+      var prog = effectProgress(anim.__effect, local);
+      if (!prog) continue;
+      var desired = effectDesiredStyles(anim.__effect, prog.progress);
+      var ds = Object.keys(desired);
+      for (var j = 0; j < ds.length; j++) {
+        if (!Object.prototype.hasOwnProperty.call(entry.desired, ds[j])) entry.props.push(ds[j]);
+        entry.desired[ds[j]] = desired[ds[j]];
+      }
+    }
+    byEl.forEach(function (entry, id) {
+      var state = animationStyleState.get(id);
+      if (!state) { state = { base: new Map(), applied: new Map() }; animationStyleState.set(id, state); }
+      var el = entry.el;
+      for (var k = 0; k < entry.props.length; k++) {
+        var prop = entry.props[k];
+        if (!state.base.has(prop) && !state.applied.has(prop)) {
+          state.base.set(prop, { value: el.style.getPropertyValue(prop), priority: el.style.getPropertyPriority(prop) });
+        }
+        var val = entry.desired[prop];
+        var cur = el.style.getPropertyValue(prop);
+        if (cur !== val) el.style.setProperty(prop, val, '');
+        state.applied.set(prop, val);
+      }
+      var appliedKeys = [];
+      state.applied.forEach(function (v, p) { appliedKeys.push(p); });
+      for (var m = 0; m < appliedKeys.length; m++) {
+        var p2 = appliedKeys[m];
+        if (Object.prototype.hasOwnProperty.call(entry.desired, p2)) continue;
+        var last = state.applied.get(p2), base = state.base.get(p2);
+        if (el.style.getPropertyValue(p2) === last) {
+          if (base && base.value !== '') el.style.setProperty(p2, base.value, base.priority || '');
+          else el.style.removeProperty(p2);
+        }
+        state.applied.delete(p2);
+        state.base.delete(p2);
+      }
+    });
+    var dead = [];
+    animationStyleState.forEach(function (state, id) { if (!byEl.has(id)) dead.push(id); });
+    for (var d = 0; d < dead.length; d++) {
+      var st = animationStyleState.get(dead[d]);
+      if (st) restoreElementAnimationState(dead[d], st);
+      animationStyleState.delete(dead[d]);
+      animElById.delete(dead[d]);
+    }
+  }
+  function hasRunningAnimations() {
+    for (var i = 0; i < animationList.length; i++) {
+      if (!animationList[i].__removed && animationList[i].__state === 'running') return true;
+    }
+    return false;
+  }
+  function stopAnimationTimerIfIdle() {
+    if (!hasRunningAnimations() && animationTimerId) {
+      G.clearTimeout(animationTimerId);
+      animationTimerId = 0;
+    }
+  }
+  function scheduleAnimationTick() {
+    if (animationTimerId) return;
+    if (!hasRunningAnimations()) return;
+    animationTimerId = G.setTimeout(function () { animationTimerId = 0; animationStep(); }, 16);
+  }
+  function animationStep() {
+    var now = animationNowMs(), done = [];
+    for (var i = 0; i < animationList.length; i++) {
+      var anim = animationList[i];
+      if (anim.__state !== 'running' || anim.__removed) continue;
+      var ct = (now - anim.__startTime) * anim.__playbackRate;
+      var end = anim.__effect ? effectEndTime(anim.__effect) : 0;
+      if (anim.__playbackRate >= 0 && isFinite(end) && ct >= end) {
+        anim.__holdTime = end; anim.__startTime = null; anim.__state = 'finished'; anim.__currentTime = end;
+        done.push(anim);
+      } else if (anim.__playbackRate < 0 && ct <= 0) {
+        anim.__holdTime = 0; anim.__startTime = null; anim.__state = 'finished'; anim.__currentTime = 0;
+        done.push(anim);
+      } else anim.__currentTime = ct;
+    }
+    applyAnimationStylesNow();
+    for (var j = 0; j < done.length; j++) {
+      var a = done[j];
+      if (a.__finishedResolve) { var res = a.__finishedResolve; a.__finishedResolve = null; a.__finishedReject = null; res(a); }
+      animationEvent(a, 'finish');
+    }
+    if (hasRunningAnimations()) scheduleAnimationTick();
+  }
+  defMethod(ElementProto, 'animate', function (keyframes, options) {
+    var effect = new KeyframeEffect(this, keyframes, options);
+    var anim = new Animation(effect, document.timeline);
+    anim.play();
+    return anim;
+  });
+  defMethod(ElementProto, 'getAnimations', function () {
+    var out = [];
+    for (var i = 0; i < animationList.length; i++) {
+      var a = animationList[i];
+      if (!a.__removed && a.__state !== 'idle' && a.__effect && a.__effect.target === this) out.push(a);
+    }
+    return out;
+  });
+
+  // -------------------------------------------------- observers / highlights
+  var resizeObservers = [];
+  var intersectionObservers = [];
+  function isElementTarget(t) { return t && typeof t === 'object' && typeof t.__id === 'number' && H('type', t.__id) === 1; }
+  function targetRect(el) {
+    if (el && typeof el.getBoundingClientRect === 'function') {
+      var r = el.getBoundingClientRect();
+      return { x: Number(r.x) || 0, y: Number(r.y) || 0, width: Number(r.width) || 0, height: Number(r.height) || 0,
+               top: Number(r.top) || 0, left: Number(r.left) || 0, right: Number(r.right) || 0, bottom: Number(r.bottom) || 0 };
+    }
+    return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+  }
+  function ResizeObserver(callback) {
+    if (!(this instanceof ResizeObserver)) throw new TypeError("Failed to construct 'ResizeObserver'");
+    if (typeof callback !== 'function') throw new TypeError('ResizeObserver callback must be a function');
+    this.__callback = callback;
+    this.__targets = [];
+    this.__scheduled = false;
+    this.__connected = false;
+  }
+  function scheduleResizeObserver(ro) {
+    if (!ro || ro.__scheduled || !ro.__connected) return;
+    ro.__scheduled = true;
+    G.setTimeout(function () {
+      ro.__scheduled = false;
+      if (!ro.__connected || !ro.__targets.length) return;
+      var entries = [];
+      for (var i = 0; i < ro.__targets.length; i++) {
+        var el = ro.__targets[i];
+        if (!el || !el.isConnected) continue;
+        var rect = targetRect(el);
+        entries.push({
+          target: el, contentRect: rect,
+          borderBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+          contentBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+          devicePixelContentBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }]
+        });
+      }
+      if (entries.length) ro.__callback.call(ro, entries, ro);
+    }, 0);
+  }
+  ResizeObserver.prototype.observe = function (target) {
+    if (!isElementTarget(target)) throw new TypeError('ResizeObserver.observe requires an Element');
+    this.__connected = true;
+    if (resizeObservers.indexOf(this) < 0) resizeObservers.push(this);
+    if (this.__targets.indexOf(target) < 0) this.__targets.push(target);
+    scheduleResizeObserver(this);
+  };
+  ResizeObserver.prototype.unobserve = function (target) {
+    var i = this.__targets.indexOf(target);
+    if (i >= 0) this.__targets.splice(i, 1);
+  };
+  ResizeObserver.prototype.disconnect = function () {
+    this.__targets = [];
+    this.__connected = false;
+    var i = resizeObservers.indexOf(this);
+    if (i >= 0) resizeObservers.splice(i, 1);
+  };
+  function IntersectionObserver(callback, options) {
+    if (!(this instanceof IntersectionObserver)) throw new TypeError("Failed to construct 'IntersectionObserver'");
+    if (typeof callback !== 'function') throw new TypeError('IntersectionObserver callback must be a function');
+    options = options || {};
+    this.__callback = callback;
+    this.__targets = [];
+    this.__scheduled = false;
+    this.__connected = false;
+    this.root = options.root || null;
+    this.rootMargin = options.rootMargin !== undefined ? String(options.rootMargin) : '0px 0px 0px 0px';
+    var th = options.threshold !== undefined ? (Array.isArray(options.threshold) ? options.threshold.slice() : [options.threshold]) : [0];
+    this.thresholds = [];
+    for (var i = 0; i < th.length; i++) {
+      var n = Number(th[i]);
+      if (!(n >= 0 && n <= 1)) throw new RangeError('threshold must be between 0 and 1');
+      this.thresholds.push(n);
+    }
+    if (!this.thresholds.length) this.thresholds = [0];
+    this.thresholds.sort(function (a, b) { return a - b; });
+  }
+  function scheduleIntersectionObserver(io) {
+    if (!io || io.__scheduled || !io.__connected) return;
+    io.__scheduled = true;
+    G.setTimeout(function () {
+      io.__scheduled = false;
+      if (!io.__connected || !io.__targets.length) return;
+      var vw = Number(H('viewport', 0)) || 0, vh = Number(H('viewport', 1)) || 0;
+      var rootBounds = { x: 0, y: 0, width: vw, height: vh, top: 0, left: 0, right: vw, bottom: vh };
+      var entries = [];
+      for (var i = 0; i < io.__targets.length; i++) {
+        var el = io.__targets[i];
+        if (!el || !el.isConnected) continue;
+        var r = targetRect(el);
+        var visible = true;
+        if (io.root && typeof io.root.getBoundingClientRect === 'function') {
+          var rr = targetRect(io.root);
+          visible = r.left < rr.right && r.right > rr.left && r.top < rr.bottom && r.bottom > rr.top;
+        }
+        // Without a layout box model in the script host, connected elements use
+        // their zero-sized box at the origin, which intersects the viewport.
+        entries.push({
+          target: el, boundingClientRect: r, intersectionRect: visible ? r : targetRect(null),
+          rootBounds: rootBounds, time: Number(H('now_ms')) || 0,
+          isIntersecting: visible, intersectionRatio: visible ? 1 : 0, isVisible: visible
+        });
+      }
+      if (entries.length) io.__callback.call(io, entries, io);
+    }, 0);
+  }
+  IntersectionObserver.prototype.observe = function (target) {
+    if (!isElementTarget(target)) throw new TypeError('IntersectionObserver.observe requires an Element');
+    this.__connected = true;
+    if (intersectionObservers.indexOf(this) < 0) intersectionObservers.push(this);
+    if (this.__targets.indexOf(target) < 0) this.__targets.push(target);
+    scheduleIntersectionObserver(this);
+  };
+  IntersectionObserver.prototype.unobserve = function (target) {
+    var i = this.__targets.indexOf(target);
+    if (i >= 0) this.__targets.splice(i, 1);
+  };
+  IntersectionObserver.prototype.disconnect = function () {
+    this.__targets = [];
+    this.__connected = false;
+    var i = intersectionObservers.indexOf(this);
+    if (i >= 0) intersectionObservers.splice(i, 1);
+  };
+  IntersectionObserver.prototype.takeRecords = function () { return []; };
+  G.__btui_notify_observers = function () {
+    for (var i = 0; i < resizeObservers.length; i++) scheduleResizeObserver(resizeObservers[i]);
+    for (var j = 0; j < intersectionObservers.length; j++) scheduleIntersectionObserver(intersectionObservers[j]);
+  };
+  function AbstractRange() {}
+  defGet(AbstractRange.prototype, 'startContainer', function () { return this.__startContainer || null; });
+  defGet(AbstractRange.prototype, 'startOffset', function () { return this.__startOffset || 0; });
+  defGet(AbstractRange.prototype, 'endContainer', function () { return this.__endContainer || null; });
+  defGet(AbstractRange.prototype, 'endOffset', function () { return this.__endOffset || 0; });
+  defGet(AbstractRange.prototype, 'collapsed', function () {
+    return this.__startContainer === this.__endContainer && this.__startOffset === this.__endOffset;
+  });
+  function rangeNode(n) {
+    if (!n || typeof n !== 'object' || typeof n.__id !== 'number') throw new TypeError('Range boundary requires a Node');
+    return n;
+  }
+  function rangeOffset(n, offset) {
+    var v = Number(offset);
+    if (!(v >= 0) || Math.floor(v) !== v) throw domError('IndexSizeError', 'Offset must be a non-negative integer');
+    return v;
+  }
+  function StaticRange(init) {
+    if (!(this instanceof StaticRange)) throw new TypeError("Failed to construct 'StaticRange'");
+    if (!init || typeof init !== 'object') throw new TypeError('StaticRange requires an init object');
+    this.__startContainer = rangeNode(init.startContainer);
+    this.__endContainer = rangeNode(init.endContainer);
+    this.__startOffset = rangeOffset(this.__startContainer, init.startOffset);
+    this.__endOffset = rangeOffset(this.__endContainer, init.endOffset);
+  }
+  StaticRange.prototype = Object.create(AbstractRange.prototype);
+  StaticRange.prototype.constructor = StaticRange;
+  function Range() {
+    if (!(this instanceof Range)) throw new TypeError("Failed to construct 'Range'");
+    this.__startContainer = document;
+    this.__startOffset = 0;
+    this.__endContainer = document;
+    this.__endOffset = 0;
+  }
+  Range.prototype = Object.create(AbstractRange.prototype);
+  Range.prototype.constructor = Range;
+  defMethod(Range.prototype, 'setStart', function (node, offset) {
+    rangeNode(node); this.__startContainer = node; this.__startOffset = rangeOffset(node, offset);
+  });
+  defMethod(Range.prototype, 'setEnd', function (node, offset) {
+    rangeNode(node); this.__endContainer = node; this.__endOffset = rangeOffset(node, offset);
+  });
+  defMethod(Range.prototype, 'setStartBefore', function (node) {
+    rangeNode(node); var p = node.parentNode; if (!p) throw domError('InvalidNodeTypeError', 'Node has no parent');
+    var kids = H('children', p.__id), idx = kids.indexOf(node.__id);
+    this.__startContainer = p; this.__startOffset = idx < 0 ? 0 : idx;
+  });
+  defMethod(Range.prototype, 'setStartAfter', function (node) {
+    rangeNode(node); var p = node.parentNode; if (!p) throw domError('InvalidNodeTypeError', 'Node has no parent');
+    var kids = H('children', p.__id), idx = kids.indexOf(node.__id);
+    this.__startContainer = p; this.__startOffset = idx < 0 ? 0 : idx + 1;
+  });
+  defMethod(Range.prototype, 'setEndBefore', function (node) {
+    rangeNode(node); var p = node.parentNode; if (!p) throw domError('InvalidNodeTypeError', 'Node has no parent');
+    var kids = H('children', p.__id), idx = kids.indexOf(node.__id);
+    this.__endContainer = p; this.__endOffset = idx < 0 ? 0 : idx;
+  });
+  defMethod(Range.prototype, 'setEndAfter', function (node) {
+    rangeNode(node); var p = node.parentNode; if (!p) throw domError('InvalidNodeTypeError', 'Node has no parent');
+    var kids = H('children', p.__id), idx = kids.indexOf(node.__id);
+    this.__endContainer = p; this.__endOffset = idx < 0 ? 0 : idx + 1;
+  });
+  defMethod(Range.prototype, 'selectNode', function (node) {
+    rangeNode(node); var p = node.parentNode; if (!p) throw domError('InvalidNodeTypeError', 'Node has no parent');
+    var kids = H('children', p.__id), idx = kids.indexOf(node.__id);
+    this.__startContainer = p; this.__startOffset = idx < 0 ? 0 : idx;
+    this.__endContainer = p; this.__endOffset = idx < 0 ? 0 : idx + 1;
+  });
+  defMethod(Range.prototype, 'selectNodeContents', function (node) {
+    rangeNode(node);
+    var type = H('type', node.__id);
+    var len = (type === 3 || type === 8) ? String(H('node_value', node.__id) || '').length : H('children', node.__id).length;
+    this.__startContainer = node; this.__startOffset = 0;
+    this.__endContainer = node; this.__endOffset = len;
+  });
+  defMethod(Range.prototype, 'collapse', function (toStart) {
+    if (toStart) { this.__endContainer = this.__startContainer; this.__endOffset = this.__startOffset; }
+    else { this.__startContainer = this.__endContainer; this.__startOffset = this.__endOffset; }
+  });
+  defMethod(Range.prototype, 'cloneRange', function () {
+    var r = new Range();
+    r.__startContainer = this.__startContainer; r.__startOffset = this.__startOffset;
+    r.__endContainer = this.__endContainer; r.__endOffset = this.__endOffset;
+    return r;
+  });
+  defMethod(Range.prototype, 'toString', function () {
+    var sc = this.__startContainer, ec = this.__endContainer;
+    if (!sc || !ec) return '';
+    if (sc === ec) {
+      var type = H('type', sc.__id);
+      if (type === 3 || type === 8) return String(H('node_value', sc.__id) || '').slice(this.__startOffset, this.__endOffset);
+      var kids = sc.childNodes, out = '';
+      for (var i = this.__startOffset; i < this.__endOffset && i < kids.length; i++) out += kids[i].textContent || '';
+      return out;
+    }
+    var t1 = H('type', sc.__id), t2 = H('type', ec.__id);
+    if ((t1 === 3 || t1 === 8) && (t2 === 3 || t2 === 8)) {
+      var p1 = sc.parentNode, p2 = ec.parentNode;
+      if (p1 && p1 === p2) {
+        var list = p1.childNodes, i1 = list.indexOf(sc), i2 = list.indexOf(ec), s = '';
+        if (i1 >= 0 && i2 >= i1) {
+          s += String(H('node_value', sc.__id) || '').slice(this.__startOffset);
+          for (var j = i1 + 1; j < i2; j++) s += list[j].textContent || '';
+          s += String(H('node_value', ec.__id) || '').slice(0, this.__endOffset);
+          return s;
+        }
+      }
+    }
+    return String(H('text_content', sc.__id) || '') + String(H('text_content', ec.__id) || '');
+  });
+  defMethod(Range.prototype, 'getBoundingClientRect', function () { return targetRect(null); });
+  defMethod(Range.prototype, 'getClientRects', function () { return []; });
+
+  function Highlight() {
+    if (!(this instanceof Highlight)) throw new TypeError("Failed to construct 'Highlight'");
+    this.__set = new Set();
+    this.__priority = 0;
+    this.__type = 'highlight';
+    for (var i = 0; i < arguments.length; i++) {
+      var list = arguments[i];
+      if (list && typeof list !== 'string' && typeof list.length === 'number' && typeof list !== 'function' && list !== this) {
+        for (var j = 0; j < list.length; j++) this.__set.add(list[j]);
+      } else if (list !== undefined) this.__set.add(list);
+    }
+  }
+  var highlightProto = Highlight.prototype;
+  defGetSet(highlightProto, 'priority', function () { return this.__priority; },
+    function (v) { var n = Number(v); this.__priority = isFinite(n) ? n : 0; });
+  defGetSet(highlightProto, 'type', function () { return this.__type; },
+    function (v) { this.__type = String(v); });
+  defGet(highlightProto, 'size', function () { return this.__set.size; });
+  defMethod(highlightProto, 'add', function (v) { this.__set.add(v); return this; });
+  defMethod(highlightProto, 'delete', function (v) { return this.__set.delete(v); });
+  defMethod(highlightProto, 'clear', function () { this.__set.clear(); });
+  defMethod(highlightProto, 'has', function (v) { return this.__set.has(v); });
+  defMethod(highlightProto, 'forEach', function (fn, thisArg) { var self = this; this.__set.forEach(function (v, k) { fn.call(thisArg, v, k, self); }); });
+  defMethod(highlightProto, 'keys', function () { var out = []; this.__set.forEach(function (v) { out.push(v); }); return out; });
+  defMethod(highlightProto, 'values', function () { return this.keys(); });
+  defMethod(highlightProto, 'entries', function () { var out = []; this.__set.forEach(function (v) { out.push([v, v]); }); return out; });
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) highlightProto[Symbol.iterator] = highlightProto.values;
+  function HighlightRegistry() {
+    if (!(this instanceof HighlightRegistry)) throw new TypeError("Failed to construct 'HighlightRegistry'");
+    this.__map = new Map();
+  }
+  var highlightRegistryProto = HighlightRegistry.prototype;
+  defGet(highlightRegistryProto, 'size', function () { return this.__map.size; });
+  defMethod(highlightRegistryProto, 'get', function (name) { var v = this.__map.get(String(name)); return v === undefined ? undefined : v; });
+  defMethod(highlightRegistryProto, 'has', function (name) { return this.__map.has(String(name)); });
+  defMethod(highlightRegistryProto, 'set', function (name, value) {
+    var key = String(name);
+    if (!/^-?[_a-zA-Z][\w-]*$/.test(key)) throw domError('SyntaxError', 'Invalid highlight name: ' + key);
+    if (!(value instanceof Highlight)) throw new TypeError('CSS.highlights value must be a Highlight');
+    this.__map.set(key, value);
+    return this;
+  });
+  defMethod(highlightRegistryProto, 'delete', function (name) { return this.__map.delete(String(name)); });
+  defMethod(highlightRegistryProto, 'clear', function () { this.__map.clear(); });
+  defMethod(highlightRegistryProto, 'forEach', function (fn, thisArg) { var self = this; this.__map.forEach(function (v, k) { fn.call(thisArg, v, k, self); }); });
+  defMethod(highlightRegistryProto, 'keys', function () { var out = []; this.__map.forEach(function (v, k) { out.push(k); }); return out; });
+  defMethod(highlightRegistryProto, 'values', function () { var out = []; this.__map.forEach(function (v) { out.push(v); }); return out; });
+  defMethod(highlightRegistryProto, 'entries', function () { var out = []; this.__map.forEach(function (v, k) { out.push([k, v]); }); return out; });
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) highlightRegistryProto[Symbol.iterator] = highlightRegistryProto.entries;
+
   // ---------------------------------------------------------------- Document
   function Document() {}
   Document.prototype = Object.create(Node.prototype);
   Document.prototype.constructor = Document;
   var DocumentProto = Document.prototype;
+  defGet(DocumentProto, 'timeline', function () { return documentTimeline; });
+  defMethod(DocumentProto, 'getAnimations', function () {
+    var out = [];
+    for (var i = 0; i < animationList.length; i++) {
+      var a = animationList[i];
+      if (!a.__removed && a.__state !== 'idle') out.push(a);
+    }
+    return out;
+  });
   defGet(DocumentProto, 'styleSheets', collectSheets);
-  defGetSet(DocumentProto, 'adoptedStyleSheets', function () { return this.__adoptedSheets || []; }, function (v) { this.__adoptedSheets = Array.prototype.slice.call(v || []); });
+  defGetSet(DocumentProto, 'adoptedStyleSheets', function () { return (this.__adoptedSheets || []).slice(); }, function (v) {
+    var list = Array.prototype.slice.call(v || []);
+    for (var i = 0; i < list.length; i++) {
+      var sh = list[i];
+      if (!(sh instanceof CSSStyleSheet)) throw new TypeError('adoptedStyleSheets must contain only CSSStyleSheet objects');
+      if (sh.__owner) throw domError('NotAllowedError', 'A document stylesheet cannot be adopted');
+      for (var j = 0; j < i; j++) if (list[j] === sh) throw domError('NotAllowedError', 'A stylesheet cannot be adopted more than once');
+    }
+    this.__adoptedSheets = list;
+    syncAdoptedMirrors(this);
+  });
   G.__btui_add_doc_handlers();
   delete G.__btui_add_doc_handlers;
   function firstElementChildOf(id) {
@@ -1341,6 +2683,7 @@ const char* bootstrap_js() {
   defMethod(DocumentProto, 'createTextNode', function (text) { return wrapRef(H('create_text', String(text))); });
   defMethod(DocumentProto, 'createComment', function (text) { return wrapRef(H('create_comment', String(text))); });
   defMethod(DocumentProto, 'createDocumentFragment', function () { return wrapRef(H('create_fragment')); });
+  defMethod(DocumentProto, 'createRange', function () { return new Range(); });
   defMethod(DocumentProto, 'createEvent', function (iface) {
     var i = String(iface).toLowerCase();
     if (i === 'customevent') return new CustomEvent('');
@@ -1847,6 +3190,21 @@ const char* bootstrap_js() {
   G.DOMTokenList = DOMTokenList;
   G.CSSStyleDeclaration = CSSStyleDeclaration;
   G.CSSStyleSheet = CSSStyleSheet;
+  G.StylePropertyMap = StylePropertyMap;
+  G.StylePropertyMapReadOnly = StylePropertyMap;
+  G.CSSStyleValue = CSSStyleValue;
+  G.CSSKeywordValue = CSSKeywordValue;
+  G.CSSNumericValue = CSSNumericValue;
+  G.CSSUnitValue = CSSUnitValue;
+  G.Animation = Animation;
+  G.KeyframeEffect = KeyframeEffect;
+  G.ResizeObserver = ResizeObserver;
+  G.IntersectionObserver = IntersectionObserver;
+  G.AbstractRange = AbstractRange;
+  G.Range = Range;
+  G.StaticRange = StaticRange;
+  G.Highlight = Highlight;
+  G.HighlightRegistry = HighlightRegistry;
   G.CSSRule = CSSRule;
   var ruleConsts = { UNKNOWN_RULE: 0, STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4,
     FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, MARGIN_RULE: 9,
@@ -1859,7 +3217,19 @@ const char* bootstrap_js() {
   G.CSSFontFaceRule = CSSFontFaceRule; G.CSSPageRule = CSSPageRule; G.CSSPropertyRule = CSSPropertyRule;
   G.CSSCounterStyleRule = CSSCounterStyleRule; G.CSSNamespaceRule = CSSNamespaceRule;
   G.CSSRuleList = CSSRuleList; G.StyleSheetList = StyleSheetList;
+  function cssUnitFactory(unit) {
+    return function (v) { return new CSSUnitValue(Number(v), unit); };
+  }
   G.CSS = {
+    highlights: new HighlightRegistry(),
+    px: cssUnitFactory('px'), cm: cssUnitFactory('cm'), mm: cssUnitFactory('mm'), 'in': cssUnitFactory('in'),
+    pt: cssUnitFactory('pt'), pc: cssUnitFactory('pc'), q: cssUnitFactory('q'),
+    em: cssUnitFactory('em'), rem: cssUnitFactory('rem'), ex: cssUnitFactory('ex'), ch: cssUnitFactory('ch'),
+    vw: cssUnitFactory('vw'), vh: cssUnitFactory('vh'), vmin: cssUnitFactory('vmin'), vmax: cssUnitFactory('vmax'),
+    percent: cssUnitFactory('percent'), number: cssUnitFactory('number'),
+    deg: cssUnitFactory('deg'), rad: cssUnitFactory('rad'), grad: cssUnitFactory('grad'), turn: cssUnitFactory('turn'),
+    s: cssUnitFactory('s'), ms: cssUnitFactory('ms'), hz: cssUnitFactory('hz'), khz: cssUnitFactory('khz'),
+    dpi: cssUnitFactory('dpi'), dpcm: cssUnitFactory('dpcm'), dppx: cssUnitFactory('dppx'),
     escape: function (v) {
       var s = String(v), out = '';
       for (var i = 0; i < s.length; i++) {
@@ -1937,6 +3307,7 @@ const char* bootstrap_js() {
       }
     }
     var resize = new Event('resize'); resize.isTrusted = true; G.dispatchEvent(resize);
+    if (typeof G.__btui_notify_observers === 'function') G.__btui_notify_observers();
   };
 })();
 )BTUIJS";

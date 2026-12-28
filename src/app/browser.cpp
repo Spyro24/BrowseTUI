@@ -706,6 +706,8 @@ void Browser::start_entry_load(HistoryEntry& e) {
   e.loading = false;
   e.session.reset();
   e.session_rev = 0;
+  e.scripting_checked = false;
+  e.scripting_needed = false;
   // A load starts with a fresh document state and layout; the old rendered
   // page must not be used with the new document.
   e.state.reset();
@@ -844,6 +846,50 @@ std::string link_key(const html::LinkInfo& l) {
   return s;
 }
 
+bool starts_with_js_url(const std::string& v) {
+  size_t i = 0;
+  while (i < v.size() && std::isspace(static_cast<unsigned char>(v[i])) != 0) ++i;
+  static constexpr std::string_view kPrefix = "javascript:";
+  if (v.size() - i < kPrefix.size()) return false;
+  for (size_t j = 0; j < kPrefix.size(); ++j) {
+    unsigned char c = static_cast<unsigned char>(v[i + j]);
+    if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+    if (c != static_cast<unsigned char>(kPrefix[j])) return false;
+  }
+  return true;
+}
+
+bool is_inline_handler_attr(const std::string& name) {
+  if (name.size() <= 2) return false;
+  const char a = name[0], b = name[1];
+  return (a == 'o' || a == 'O') && (b == 'n' || b == 'N');
+}
+
+bool document_needs_scripting(const html::Document& doc) {
+  if (!doc.root) return false;
+  std::vector<const html::Node*> stack;
+  stack.push_back(doc.root.get());
+  while (!stack.empty()) {
+    const html::Node* n = stack.back();
+    stack.pop_back();
+    if (n == nullptr) continue;
+    if (n->type == html::NodeType::Element) {
+      if (n->name == "script" || n->name == "SCRIPT") return true;
+      for (const html::Attr& a : n->attrs) {
+        if (is_inline_handler_attr(a.name)) return true;
+        if ((a.name == "href" || a.name == "src" || a.name == "action" || a.name == "formaction") &&
+            starts_with_js_url(a.value)) {
+          return true;
+        }
+      }
+    }
+    for (const auto& c : n->children) {
+      if (c) stack.push_back(c.get());
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
@@ -863,6 +909,8 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
     images = &e.resources->images;
     sheets = &e.resources->stylesheets;
   }
+  const std::map<const html::Node*, std::string>* node_sheets =
+      sess != nullptr && !sess->link_css_overrides().empty() ? &sess->link_css_overrides() : nullptr;
   const std::shared_ptr<const html::RenderedPage> old_render = e.rendered;
   std::vector<html::PageState::Value> old_values;
   int old_focus = -1;
@@ -876,7 +924,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   auto run_layout = [&]() {
     e.rendered = std::make_shared<html::RenderedPage>(html::layout_document(
         source_doc, *e.state, final_url, std::max(8, tw), images,
-        html::ImageCellPixels{cell_w_px_, cell_h_px_}, sheets, std::max(1, rows)));
+        html::ImageCellPixels{cell_w_px_, cell_h_px_}, sheets, std::max(1, rows), node_sheets));
     e.rendered_at = std::chrono::steady_clock::now();
   };
   run_layout();
@@ -952,10 +1000,16 @@ html::PageState* Browser::entry_state(const HistoryEntry& e) const { return e.st
 std::shared_ptr<dom::ScriptSession> Browser::ensure_session(const HistoryEntry& e) const {
   if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) return nullptr;
   if (e.session != nullptr) return e.session;
+  if (!e.scripting_checked) {
+    e.scripting_checked = true;
+    e.scripting_needed = document_needs_scripting(e.doc->page.doc);
+  }
+  if (!e.scripting_needed) return nullptr;
   const std::string url = e.doc->response.url.serialize();
   auto sess = std::make_shared<dom::ScriptSession>(e.doc->page.doc, url);
   e.session = sess;
   e.session_rev = 0;
+  sess->set_external_css(e.resources != nullptr ? e.resources->stylesheets : e.doc->page.stylesheets);
   sess->start();
   e.session_rev = sess->revision();
   e.rendered_dirty = true;
@@ -1203,7 +1257,8 @@ int Browser::poll_timeout_ms() const {
       const HistoryEntry& e = tab.entry();
       if (e.session != nullptr && e.session->has_pending_work()) {
         consider(e.session->next_timeout_ms());
-      } else if (e.session == nullptr && e.doc != nullptr && e.doc->ok && e.doc->page.is_html) {
+      } else if (e.session == nullptr && !e.scripting_checked && e.doc != nullptr && e.doc->ok &&
+                 e.doc->page.is_html) {
         consider(1);
       }
     }

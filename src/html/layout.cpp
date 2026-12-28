@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iterator>
@@ -1079,6 +1080,347 @@ void apply_rounded_clip_to_line(PageLine& line, int y, const RoundedGeom& g, int
   line = std::move(out);
 }
 
+// Flattened SVG path contours in CSS pixels. Used by clip-path: path().
+using ClipContour = std::vector<std::pair<double, double>>;
+constexpr double kPathPi = 3.14159265358979323846;
+
+static double svg_vec_angle(double ux, double uy, double vx, double vy) {
+  const double dot = ux * vx + uy * vy;
+  const double len = std::sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy));
+  if (len <= 1e-12) return 0.0;
+  double a = std::acos(std::clamp(dot / len, -1.0, 1.0));
+  if (ux * vy - uy * vx < 0.0) a = -a;
+  return a;
+}
+
+struct SvgPathReader {
+  std::string_view s;
+  size_t i = 0;
+
+  void skip() {
+    while (i < s.size() && (is_space(s[i]) || s[i] == ',')) ++i;
+  }
+  bool eof() {
+    skip();
+    return i >= s.size();
+  }
+  bool has_number() {
+    skip();
+    if (i >= s.size()) return false;
+    const char c = s[i];
+    return (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+  }
+  bool read_number(double& out) {
+    skip();
+    if (i >= s.size()) return false;
+    const size_t start = i;
+    if (s[i] == '+' || s[i] == '-') ++i;
+    bool digits = false;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+      digits = true;
+      ++i;
+    }
+    if (i < s.size() && s[i] == '.') {
+      ++i;
+      while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        digits = true;
+        ++i;
+      }
+    }
+    if (!digits) {
+      i = start;
+      return false;
+    }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+      size_t save = i++;
+      if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+      bool edigits = false;
+      while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        edigits = true;
+        ++i;
+      }
+      if (!edigits) i = save;
+    }
+    char buf[64];
+    const size_t n = i - start;
+    if (n >= sizeof(buf)) return false;
+    std::memcpy(buf, s.data() + start, n);
+    buf[n] = '\0';
+    char* end = nullptr;
+    out = std::strtod(buf, &end);
+    if (end == buf || !std::isfinite(out)) {
+      i = start;
+      return false;
+    }
+    return true;
+  }
+};
+
+static void svg_flatten_cubic(ClipContour& out, double x0, double y0, double x1, double y1,
+                              double x2, double y2, double x3, double y3) {
+  const double d = std::hypot(x1 - x0, y1 - y0) + std::hypot(x2 - x1, y2 - y1) +
+                   std::hypot(x3 - x2, y3 - y2);
+  const int n = std::clamp(static_cast<int>(std::ceil(d / 3.0)), 4, 96);
+  for (int k = 1; k <= n; ++k) {
+    const double t = static_cast<double>(k) / static_cast<double>(n);
+    const double u = 1.0 - t;
+    const double x = u * u * u * x0 + 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t * x3;
+    const double y = u * u * u * y0 + 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t * y3;
+    out.emplace_back(x, y);
+  }
+}
+
+static void svg_flatten_quad(ClipContour& out, double x0, double y0, double x1, double y1, double x2, double y2) {
+  const double d = std::hypot(x1 - x0, y1 - y0) + std::hypot(x2 - x1, y2 - y1);
+  const int n = std::clamp(static_cast<int>(std::ceil(d / 3.0)), 4, 96);
+  for (int k = 1; k <= n; ++k) {
+    const double t = static_cast<double>(k) / static_cast<double>(n);
+    const double u = 1.0 - t;
+    out.emplace_back(u * u * x0 + 2.0 * u * t * x1 + t * t * x2,
+                     u * u * y0 + 2.0 * u * t * y1 + t * t * y2);
+  }
+}
+
+static void svg_flatten_arc(ClipContour& out, double x1, double y1, double rx, double ry,
+                            double phi_deg, bool large_arc, bool sweep, double x2, double y2) {
+  rx = std::fabs(rx);
+  ry = std::fabs(ry);
+  if (rx <= 1e-9 || ry <= 1e-9 || (std::fabs(x1 - x2) <= 1e-12 && std::fabs(y1 - y2) <= 1e-12)) {
+    out.emplace_back(x2, y2);
+    return;
+  }
+  const double phi = phi_deg * kPathPi / 180.0;
+  const double cp = std::cos(phi);
+  const double sp = std::sin(phi);
+  const double dx = (x1 - x2) * 0.5;
+  const double dy = (y1 - y2) * 0.5;
+  const double xp = cp * dx + sp * dy;
+  const double yp = -sp * dx + cp * dy;
+  const double lambda = (xp * xp) / (rx * rx) + (yp * yp) / (ry * ry);
+  if (lambda > 1.0) {
+    const double s = std::sqrt(lambda);
+    rx *= s;
+    ry *= s;
+  }
+  const double rx2 = rx * rx, ry2 = ry * ry;
+  const double num = rx2 * ry2 - rx2 * yp * yp - ry2 * xp * xp;
+  const double den = rx2 * yp * yp + ry2 * xp * xp;
+  const double coef = (den > 1e-12 ? std::sqrt(std::max(0.0, num / den)) : 0.0) *
+                      ((large_arc != sweep) ? 1.0 : -1.0);
+  const double cxp = coef * (rx * yp / ry);
+  const double cyp = coef * (-ry * xp / rx);
+  const double cx = cp * cxp - sp * cyp + (x1 + x2) * 0.5;
+  const double cy = sp * cxp + cp * cyp + (y1 + y2) * 0.5;
+  const double ux = (xp - cxp) / rx;
+  const double uy = (yp - cyp) / ry;
+  const double vx = (-xp - cxp) / rx;
+  const double vy = (-yp - cyp) / ry;
+  const double theta1 = svg_vec_angle(1.0, 0.0, ux, uy);
+  double delta = svg_vec_angle(ux, uy, vx, vy);
+  if (!sweep && delta > 0.0) delta -= 2.0 * kPathPi;
+  if (sweep && delta < 0.0) delta += 2.0 * kPathPi;
+  const int n = std::clamp(static_cast<int>(std::ceil(std::fabs(delta) * std::max(rx, ry) / 2.0)), 4, 96);
+  for (int k = 1; k <= n; ++k) {
+    const double a = theta1 + delta * static_cast<double>(k) / static_cast<double>(n);
+    const double ex = rx * std::cos(a);
+    const double ey = ry * std::sin(a);
+    out.emplace_back(cp * ex - sp * ey + cx, sp * ex + cp * ey + cy);
+  }
+}
+
+// Parses SVG path data into closed-fill contours. Open subpaths are implicitly
+// closed by the fill rule when tested. Returns false on malformed data.
+static bool parse_svg_path_contours(std::string_view data, std::vector<ClipContour>& contours) {
+  contours.clear();
+  constexpr size_t kMaxClipContours = 64;
+  constexpr size_t kMaxClipPoints = 1024;
+  size_t total_points = 0;
+  SvgPathReader r{data, 0};
+  ClipContour cur;
+  double cx = 0.0, cy = 0.0, sx = 0.0, sy = 0.0;
+  double last_c2x = 0.0, last_c2y = 0.0;
+  double last_qx = 0.0, last_qy = 0.0;
+  char prev = 0;
+  char cmd = 0;
+  int commands = 0;
+  auto flush_contour = [&]() -> bool {
+    if (cur.size() >= 2) {
+      if (contours.size() >= kMaxClipContours) return false;
+      contours.push_back(std::move(cur));
+    }
+    cur.clear();
+    return true;
+  };
+  auto add_point = [&](double x, double y) -> bool {
+    if (++total_points > kMaxClipPoints) return false;
+    cur.emplace_back(x, y);
+    return true;
+  };
+  auto ensure_contour = [&]() -> bool {
+    if (cur.empty()) return add_point(cx, cy);
+    return true;
+  };
+  auto repeated = [&]() { return r.has_number(); };
+  while (!r.eof()) {
+    if (++commands > 10000 || contours.size() >= kMaxClipContours) return false;
+    r.skip();
+    if (r.eof()) break;
+    const char ch = r.s[r.i];
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+      cmd = ch;
+      ++r.i;
+    } else if (cmd == 0) {
+      return false;
+    }
+    const bool rel = cmd >= 'a' && cmd <= 'z';
+    const char up = rel ? static_cast<char>(cmd - 'a' + 'A') : cmd;
+    if (up == 'Z') {
+      if (!flush_contour()) return false;
+      cx = sx;
+      cy = sy;
+      prev = 'Z';
+      continue;
+    }
+    if (up == 'M') {
+      double x = 0.0, y = 0.0;
+      if (!r.read_number(x) || !r.read_number(y)) return false;
+      if (!flush_contour()) return false;
+      cx = rel ? cx + x : x;
+      cy = rel ? cy + y : y;
+      sx = cx;
+      sy = cy;
+      if (!add_point(cx, cy)) return false;
+      prev = up;
+      cmd = rel ? 'l' : 'L';
+      while (repeated()) {
+        double lx = 0.0, ly = 0.0;
+        if (!r.read_number(lx) || !r.read_number(ly)) return false;
+        cx = rel ? cx + lx : lx;
+        cy = rel ? cy + ly : ly;
+        if (!add_point(cx, cy)) return false;
+        prev = 'L';
+      }
+      continue;
+    }
+    if (up == 'L' || up == 'H' || up == 'V' || up == 'C' || up == 'S' || up == 'Q' || up == 'T' || up == 'A') {
+      int groups = 0;
+      do {
+        if (!ensure_contour()) return false;
+        if (up == 'L') {
+          double x = 0.0, y = 0.0;
+          if (!r.read_number(x) || !r.read_number(y)) return false;
+          cx = rel ? cx + x : x;
+          cy = rel ? cy + y : y;
+          if (!add_point(cx, cy)) return false;
+        } else if (up == 'H') {
+          double x = 0.0;
+          if (!r.read_number(x)) return false;
+          cx = rel ? cx + x : x;
+          if (!add_point(cx, cy)) return false;
+        } else if (up == 'V') {
+          double y = 0.0;
+          if (!r.read_number(y)) return false;
+          cy = rel ? cy + y : y;
+          if (!add_point(cx, cy)) return false;
+        } else if (up == 'C' || up == 'S') {
+          double c1x = 0.0, c1y = 0.0, c2x = 0.0, c2y = 0.0, x = 0.0, y = 0.0;
+          if (up == 'C') {
+            if (!r.read_number(c1x) || !r.read_number(c1y)) return false;
+            c1x = rel ? cx + c1x : c1x;
+            c1y = rel ? cy + c1y : c1y;
+          } else {
+            if (prev == 'C' || prev == 'S') {
+              c1x = 2.0 * cx - last_c2x;
+              c1y = 2.0 * cy - last_c2y;
+            } else {
+              c1x = cx;
+              c1y = cy;
+            }
+          }
+          if (!r.read_number(c2x) || !r.read_number(c2y) || !r.read_number(x) || !r.read_number(y)) return false;
+          c2x = rel ? cx + c2x : c2x;
+          c2y = rel ? cy + c2y : c2y;
+          x = rel ? cx + x : x;
+          y = rel ? cy + y : y;
+          const size_t before = cur.size();
+          svg_flatten_cubic(cur, cx, cy, c1x, c1y, c2x, c2y, x, y);
+          total_points += cur.size() - before;
+          if (total_points > kMaxClipPoints) return false;
+          last_c2x = c2x;
+          last_c2y = c2y;
+          cx = x;
+          cy = y;
+        } else if (up == 'Q' || up == 'T') {
+          double qx = 0.0, qy = 0.0, x = 0.0, y = 0.0;
+          if (up == 'Q') {
+            if (!r.read_number(qx) || !r.read_number(qy)) return false;
+            qx = rel ? cx + qx : qx;
+            qy = rel ? cy + qy : qy;
+          } else {
+            if (prev == 'Q' || prev == 'T') {
+              qx = 2.0 * cx - last_qx;
+              qy = 2.0 * cy - last_qy;
+            } else {
+              qx = cx;
+              qy = cy;
+            }
+          }
+          if (!r.read_number(x) || !r.read_number(y)) return false;
+          x = rel ? cx + x : x;
+          y = rel ? cy + y : y;
+          const size_t before = cur.size();
+          svg_flatten_quad(cur, cx, cy, qx, qy, x, y);
+          total_points += cur.size() - before;
+          if (total_points > kMaxClipPoints) return false;
+          last_qx = qx;
+          last_qy = qy;
+          cx = x;
+          cy = y;
+        } else if (up == 'A') {
+          double rx = 0.0, ry = 0.0, rot = 0.0, large = 0.0, sweep = 0.0, x = 0.0, y = 0.0;
+          if (!r.read_number(rx) || !r.read_number(ry) || !r.read_number(rot) ||
+              !r.read_number(large) || !r.read_number(sweep) ||
+              !r.read_number(x) || !r.read_number(y)) return false;
+          x = rel ? cx + x : x;
+          y = rel ? cy + y : y;
+          const size_t before = cur.size();
+          svg_flatten_arc(cur, cx, cy, rx, ry, rot, large != 0.0, sweep != 0.0, x, y);
+          total_points += cur.size() - before;
+          if (total_points > kMaxClipPoints) return false;
+          cx = x;
+          cy = y;
+        }
+        prev = up;
+        ++groups;
+      } while (repeated());
+      if (groups == 0) return false;
+      continue;
+    }
+    return false;
+  }
+  if (!flush_contour()) return false;
+  return !contours.empty();
+}
+
+static void clip_accumulate_contour(const ClipContour& pts, double px, double py, int& winding, bool& even) {
+  const size_t n = pts.size();
+  if (n < 3) return;
+  for (size_t i = 0; i < n; ++i) {
+    const auto& a = pts[i];
+    const auto& c = pts[(i + 1) % n];
+    const double cross = (c.first - a.first) * (py - a.second) - (px - a.first) * (c.second - a.second);
+    if (a.second <= py) {
+      if (c.second > py && cross > 0.0) ++winding;
+    } else {
+      if (c.second <= py && cross < 0.0) --winding;
+    }
+    if ((a.second > py) != (c.second > py)) {
+      const double xint = a.first + (py - a.second) * (c.first - a.first) / (c.second - a.second);
+      if (px < xint) even = !even;
+    }
+  }
+}
+
 struct ClipTester {
   bool enabled = false;
   ClipPathKind kind = ClipPathKind::None;
@@ -1087,6 +1429,22 @@ struct ClipTester {
   double cx = 0.0, cy = 0.0, rx = 0.0, ry = 0.0;
   ClipFillRule rule = ClipFillRule::NonZero;
   std::vector<std::pair<double, double>> pts;
+  std::vector<ClipContour> contours;
+  bool has_bounds = false;
+  double min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0;
+
+  void include_bounds(double x, double y) {
+    if (!has_bounds) {
+      has_bounds = true;
+      min_x = max_x = x;
+      min_y = max_y = y;
+      return;
+    }
+    min_x = std::min(min_x, x);
+    max_x = std::max(max_x, x);
+    min_y = std::min(min_y, y);
+    max_y = std::max(max_y, y);
+  }
 
   bool contains(double px, double py) const {
     if (!enabled) return true;
@@ -1103,28 +1461,19 @@ struct ClipTester {
         const double dy = (py - cy) / ry;
         return dx * dx + dy * dy <= 1.0;
       }
-      case ClipPathKind::Polygon: {
-        if (pts.size() < 3) return false;
+      case ClipPathKind::Polygon:
+      case ClipPathKind::Path: {
+        if (has_bounds && (px < min_x || px > max_x || py < min_y || py > max_y)) return false;
         int winding = 0;
         bool even = false;
-        const size_t n = pts.size();
-        for (size_t i = 0; i < n; ++i) {
-          const auto& a = pts[i];
-          const auto& c = pts[(i + 1) % n];
-          const double cross = (c.first - a.first) * (py - a.second) - (px - a.first) * (c.second - a.second);
-          if (a.second <= py) {
-            if (c.second > py && cross > 0.0) ++winding;
-          } else {
-            if (c.second <= py && cross < 0.0) --winding;
-          }
-          if ((a.second > py) != (c.second > py)) {
-            const double xint = a.first + (py - a.second) * (c.first - a.first) / (c.second - a.second);
-            if (px < xint) even = !even;
-          }
+        if (kind == ClipPathKind::Polygon) {
+          if (pts.size() < 3) return false;
+          clip_accumulate_contour(pts, px, py, winding, even);
+        } else {
+          for (const ClipContour& c : contours) clip_accumulate_contour(c, px, py, winding, even);
         }
         return rule == ClipFillRule::EvenOdd ? even : winding != 0;
       }
-      case ClipPathKind::Path:
       case ClipPathKind::None:
       default:
         return true;
@@ -1152,7 +1501,7 @@ double clip_axis_pos(const ClipPositionAxis& ax, double ref_extent, bool vertica
 ClipTester make_clip_tester(const ComputedStyle& st, int total_w, int box_h, int content_w, int content_rows) {
   ClipTester ct;
   const ClipShape& sh = st.clip_path;
-  if (sh.kind == ClipPathKind::None || sh.kind == ClipPathKind::Path) return ct;
+  if (sh.kind == ClipPathKind::None) return ct;
   const bool bl = st.border_left.visible();
   const bool br = st.border_right.visible();
   const bool bt = st.border_top.visible();
@@ -1273,8 +1622,32 @@ ClipTester make_clip_tester(const ComputedStyle& st, int total_w, int box_h, int
     }
     case ClipPathKind::Polygon: {
       ct.pts.reserve(sh.points.size());
-      for (const ClipPoint& p : sh.points)
-        ct.pts.emplace_back(x0 + clip_len_x(p.x, w), y0 + clip_len_y(p.y, h));
+      for (const ClipPoint& p : sh.points) {
+        const double px = x0 + clip_len_x(p.x, w), py = y0 + clip_len_y(p.y, h);
+        ct.pts.emplace_back(px, py);
+        ct.include_bounds(px, py);
+      }
+      break;
+    }
+    case ClipPathKind::Path: {
+      std::vector<ClipContour> parsed;
+      if (!parse_svg_path_contours(sh.path_data, parsed)) {
+        // Malformed path data stays conservative (no clipping), like an
+        // unsupported clip-path value.
+        ct.enabled = false;
+        return ct;
+      }
+      ct.contours.reserve(parsed.size());
+      for (ClipContour& contour : parsed) {
+        ClipContour scaled;
+        scaled.reserve(contour.size());
+        for (const auto& pt : contour) {
+          const double px = x0 + pt.first / 8.0, py = y0 + pt.second / 16.0;
+          scaled.emplace_back(px, py);
+          ct.include_bounds(px, py);
+        }
+        ct.contours.push_back(std::move(scaled));
+      }
       break;
     }
     default:
@@ -2069,9 +2442,11 @@ class Engine {
  public:
   Engine(const Document& doc, PageState& state, const std::string& base_url, int width,
          const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels,
-         const std::map<std::string, std::string>* stylesheets, int viewport_rows)
+         const std::map<std::string, std::string>* stylesheets, int viewport_rows,
+         const std::map<const Node*, std::string>* node_stylesheets)
       : doc_(doc), state_(state), base_url_(base_url), width_(std::max(8, width)), images_(images),
-        cell_px_(cell_pixels), stylesheets_(stylesheets), viewport_rows_(std::max(1, viewport_rows)) {
+        cell_px_(cell_pixels), stylesheets_(stylesheets), node_stylesheets_(node_stylesheets),
+        viewport_rows_(std::max(1, viewport_rows)) {
     if (const auto u = net::parse_url(base_url_)) {
       base_obj_ = *u;
       base_ok_ = true;
@@ -2117,7 +2492,7 @@ class Engine {
     media_.document_url = base_url_;
     apply_base_element(doc_.root.get(), 0);
     const std::string base = base_ok_ ? base_obj_.serialize(false) : base_url_;
-    collect_style_sheets(doc_, sheet_, media_, base, stylesheets_);
+    collect_style_sheets(doc_, sheet_, media_, base, stylesheets_, node_stylesheets_);
 
     match_state_ = MatchState{};
     match_state_.live_checked = [this](const Node& el) -> int {
@@ -3143,9 +3518,14 @@ class Engine {
     const bool can_rewrap = !flow.nowrap && !flow.pre_space &&
                             (flow.text_wrap == TextWrap::Balance || flow.text_wrap == TextWrap::Pretty);
     const int normal_count = static_cast<int>(wrapped.size());
-    if (can_rewrap && normal_count > 1 &&
-        ((flow.text_wrap == TextWrap::Balance && normal_count <= 10) ||
-         (flow.text_wrap == TextWrap::Pretty && count_words(wrapped.back().lb) == 1))) {
+    int max_lw = 0;
+    for (const WrappedLine& wl : wrapped) max_lw = std::max(max_lw, wl.lb.width);
+    const bool pretty_short_last = flow.text_wrap == TextWrap::Pretty && normal_count > 1 &&
+        wrapped.back().lb.width * 2 < max_lw;
+    const bool want_rewrap = can_rewrap && normal_count > 1 && normal_count <= 200 &&
+        pend_.size() <= 4000 &&
+        (flow.text_wrap == TextWrap::Balance || count_words(wrapped.back().lb) == 1 || pretty_short_last);
+    if (want_rewrap) {
       int min_w = 1;
       int cur_word_w = 0;
       for (const InlineItem& it : pend_) {
@@ -3171,23 +3551,69 @@ class Engine {
           min_w = std::max(min_w, cur_word_w);
         }
       }
-      int max_lw = 0;
-      for (const WrappedLine& wl : wrapped) max_lw = std::max(max_lw, wl.lb.width);
       const bool has_floats = !scopes_.empty() && scopes_.back().bfc != nullptr &&
                               !scopes_.back().bfc->floats.empty();
       const int max_w = std::min(std::max(1, flow.avail),
                                  has_floats ? std::max(1, flow.avail) : std::max(min_w, max_lw));
       min_w = std::clamp(min_w, 1, max_w);
 
+      auto score_wrap = [&](const std::vector<WrappedLine>& cand) -> double {
+        if (static_cast<int>(cand.size()) != normal_count || cand.empty()) return 1e30;
+        double mean = 0.0;
+        for (const WrappedLine& wl : cand) mean += static_cast<double>(wl.lb.width);
+        mean /= static_cast<double>(cand.size());
+        double score = 0.0;
+        for (const WrappedLine& wl : cand) {
+          const double d = static_cast<double>(wl.lb.width) - mean;
+          score += d * d;
+        }
+        if (flow.text_wrap == TextWrap::Pretty) {
+          const int last_words = count_words(cand.back().lb);
+          if (last_words < 2) score += 1e7;
+          const double shortfall = static_cast<double>(max_lw - cand.back().lb.width);
+          if (shortfall > 0.0) score += shortfall * shortfall * 4.0;
+          if (cand.size() >= 2 && count_words(cand[cand.size() - 2].lb) == 1) score += 2e4;
+        }
+        return score;
+      };
       std::vector<WrappedLine> cand;
       int cand_skip = 0;
-      for (int w = min_w; w < max_w; ++w) {
-        build_wrapped(w, cand, cand_skip);
-        if (static_cast<int>(cand.size()) != normal_count) continue;
-        if (flow.text_wrap == TextWrap::Pretty && count_words(cand.back().lb) < 2) continue;
-        wrapped = std::move(cand);
-        trailing_skipped = cand_skip;
-        break;
+      std::vector<WrappedLine> best;
+      int best_skip = 0;
+      double best_score = 1e30;
+      build_wrapped(max_w, cand, cand_skip);
+      if (static_cast<int>(cand.size()) == normal_count) {
+        // Greedy line count is monotonic in the usable width, so binary search
+        // the narrowest width that keeps the normal line count. That width is
+        // the balanced start; then score a bounded window of wider candidates
+        // (including pretty last-line penalties) instead of scanning every
+        // column up to the block width.
+        int lo = min_w, hi = max_w;
+        while (lo < hi) {
+          const int mid = lo + (hi - lo) / 2;
+          build_wrapped(mid, cand, cand_skip);
+          if (static_cast<int>(cand.size()) <= normal_count) hi = mid;
+          else lo = mid + 1;
+        }
+        const int start_w = lo;
+        int attempts = std::min(48, max_w - start_w + 1);
+        if (pend_.size() > 0 && attempts > 300000 / static_cast<int>(pend_.size() + 1)) {
+          attempts = std::max(1, 300000 / static_cast<int>(pend_.size() + 1));
+        }
+        for (int a = 0; a < attempts; ++a) {
+          const int w = start_w + a;
+          build_wrapped(w, cand, cand_skip);
+          const double sc = score_wrap(cand);
+          if (sc < best_score) {
+            best_score = sc;
+            best = cand;
+            best_skip = cand_skip;
+          }
+        }
+      }
+      if (!best.empty()) {
+        wrapped = std::move(best);
+        trailing_skipped = best_skip;
       }
     }
 
@@ -4288,6 +4714,56 @@ class Engine {
     return bs;
   }
 
+  struct BorderGlyphs {
+    char32_t tl = U'\u250C';
+    char32_t tr = U'\u2510';
+    char32_t bl = U'\u2514';
+    char32_t br = U'\u2518';
+    char32_t h = U'\u2500';
+    char32_t v = U'\u2502';
+  };
+
+  // Maps CSS border/outline styles to distinct cell-grid glyph sets so dashed,
+  // dotted, double and the 3D styles are visually distinguishable in a one-cell
+  // outline stroke (the terminal cannot draw true thickness or shading).
+  static BorderGlyphs border_glyphs(BorderStyle style) {
+    BorderGlyphs g;
+    switch (style) {
+      case BorderStyle::Dashed:
+        g.h = U'\u2504';
+        g.v = U'\u2506';
+        break;
+      case BorderStyle::Dotted:
+        g.h = U'\u2508';
+        g.v = U'\u250A';
+        break;
+      case BorderStyle::Double:
+        g.tl = U'\u2554'; g.tr = U'\u2557'; g.bl = U'\u255A'; g.br = U'\u255D';
+        g.h = U'\u2550'; g.v = U'\u2551';
+        break;
+      case BorderStyle::Groove:
+        g.tl = U'\u2552'; g.tr = U'\u2555'; g.bl = U'\u2558'; g.br = U'\u255B';
+        g.h = U'\u2550'; g.v = U'\u2502';
+        break;
+      case BorderStyle::Ridge:
+        g.tl = U'\u2553'; g.tr = U'\u2556'; g.bl = U'\u2559'; g.br = U'\u255C';
+        g.h = U'\u2500'; g.v = U'\u2551';
+        break;
+      case BorderStyle::Inset:
+        g.h = U'\u2501';
+        g.v = U'\u2503';
+        break;
+      case BorderStyle::Outset:
+        g.tl = U'\u250F'; g.tr = U'\u2513'; g.bl = U'\u2517'; g.br = U'\u251B';
+        break;
+      case BorderStyle::None:
+      case BorderStyle::Hidden:
+      case BorderStyle::Solid:
+        break;
+    }
+    return g;
+  }
+
   static term::Style bg_space_style(const ComputedStyle& st) {
     term::Style s;
     if (st.paint_bg.v >= 0) s.bg = st.paint_bg;
@@ -4608,7 +5084,7 @@ class Engine {
                             !own_bg && !st.has_bg_image && !st.has_bg_gradient && !st.has_mask && target_h < 0 &&
                             !clip_y && !has_radius &&
                             !st.outline.painted() && (st.box_shadows.empty() || !st.visible) &&
-                            (st.clip_path.kind == ClipPathKind::None || st.clip_path.kind == ClipPathKind::Path);
+                            st.clip_path.kind == ClipPathKind::None;
     if (simple_box) return content;
     if (st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible) {
       for (PageLine& ln : content) clip_line_cells(ln, content_w, st.text_ellipsis);
@@ -4818,89 +5294,163 @@ class Engine {
     if (st.visible && !st.box_shadows.empty()) {
       paint_box_shadows(st, out, total_w, box_h, bl, br, bt, bb, rg);
     }
-    if (st.clip_path.kind != ClipPathKind::None && st.clip_path.kind != ClipPathKind::Path) {
+    if (st.clip_path.kind != ClipPathKind::None) {
       const ClipTester ct = make_clip_tester(st, total_w, box_h, content_w, content_rows);
       for (size_t yi = 0; yi < out.size(); ++yi) apply_clip_to_line(out[yi], static_cast<int>(yi), ct);
     }
     if (st.outline.painted() && total_w > 0 && !out.empty()) {
       const term::Style os = border_style(st.outline, st);
-      const int ow = total_w + 2;
-      const int oh = box_h + 2;
-      const RoundedGeom org = rg.active ? make_expanded_rounded_geom(rg, 1.0, 1.0, ow, oh) : RoundedGeom{};
-      auto outline_row = [&](bool top) {
-        PageLine row;
-        PageRun r;
-        r.style = os;
-        std::string s;
-        int first_inside = 0;
-        int last_inside = ow - 1;
-        if (org.active) {
-          first_inside = -1;
-          last_inside = -1;
-          const double cy = top ? 0.5 : static_cast<double>(oh) - 0.5;
+      const BorderGlyphs og = border_glyphs(st.outline.style);
+      const int off = st.outline_offset;
+      if (off < 0) {
+        // Negative outline-offset moves the outline inside the box. The cell
+        // grid supports one-cell steps; the outline paints over box content.
+        const int box_rows = std::max(1, box_h);
+        int inset = -off;
+        inset = std::min(inset, std::max(0, (total_w - 1) / 2));
+        inset = std::min(inset, std::max(0, (box_rows - 1) / 2));
+        if (inset > 0) {
+          if (static_cast<int>(out.size()) < box_rows) out.resize(static_cast<size_t>(box_rows));
+          for (PageLine& ln : out) {
+            int used = 0;
+            for (const PageRun& r : ln.runs) used += cells_of(r.text);
+            if (used < total_w) {
+              PageRun pad;
+              pad.text.assign(static_cast<size_t>(total_w - used), ' ');
+              pad.style = space_style;
+              ln.runs.push_back(std::move(pad));
+            }
+          }
+          const int left = inset;
+          const int right = total_w - 1 - inset;
+          const int top = inset;
+          const int bottom = box_rows - 1 - inset;
+          auto put_text = [&](int y, int x, const std::string& text) {
+            if (y < 0 || y >= static_cast<int>(out.size()) || text.empty()) return;
+            PageRun rr;
+            rr.style = os;
+            rr.text = text;
+            place_run_at(out[static_cast<size_t>(y)], x, rr);
+          };
+          std::string top_row, bottom_row;
+          for (int x = left; x <= right; ++x) {
+            char32_t tc = x == left ? og.tl : x == right ? og.tr : og.h;
+            char32_t bc = x == left ? og.bl : x == right ? og.br : og.h;
+            term::append_utf8(top_row, tc);
+            term::append_utf8(bottom_row, bc);
+          }
+          put_text(top, left, top_row);
+          if (bottom != top) put_text(bottom, left, bottom_row);
+          std::string rv;
+          term::append_utf8(rv, og.v);
+          for (int y = top + 1; y < bottom; ++y) {
+            put_text(y, left, rv);
+            if (right != left) put_text(y, right, rv);
+          }
+        }
+      } else {
+        const int gap_x = off;
+        const int gap_y = (off + 1) / 2;
+        const int ow = total_w + 2 + 2 * gap_x;
+        const int oh = box_h + 2 + 2 * gap_y;
+        const RoundedGeom org = rg.active ? make_expanded_rounded_geom(
+                                                 rg, 1.0 + static_cast<double>(gap_x),
+                                                 1.0 + static_cast<double>(gap_y), ow, oh)
+                                           : RoundedGeom{};
+        auto outline_row = [&](bool top) {
+          PageLine row;
+          PageRun r;
+          r.style = os;
+          std::string s;
+          int first_inside = 0;
+          int last_inside = ow - 1;
+          if (org.active) {
+            first_inside = -1;
+            last_inside = -1;
+            const double cy = top ? 0.5 : static_cast<double>(oh) - 0.5;
+            for (int x = 0; x < ow; ++x) {
+              if (rounded_contains(org, x + 0.5, cy, static_cast<double>(ow), static_cast<double>(oh))) {
+                if (first_inside < 0) first_inside = x;
+                last_inside = x;
+              }
+            }
+          }
           for (int x = 0; x < ow; ++x) {
-            if (rounded_contains(org, x + 0.5, cy, static_cast<double>(ow), static_cast<double>(oh))) {
-              if (first_inside < 0) first_inside = x;
-              last_inside = x;
+            char32_t ch = og.h;
+            if (x == first_inside) {
+              if (top) {
+                ch = (org.corner_rounded(0) && x + 0.5 < org.rx[0] && 0.5 < org.ry[0]) ? U'\x256D' : og.tl;
+              } else {
+                const double cy = oh - 0.5;
+                ch = (org.corner_rounded(3) && x + 0.5 < org.rx[3] && cy > oh - org.ry[3]) ? U'\x2570' : og.bl;
+              }
+            } else if (x == last_inside) {
+              if (top) {
+                ch = (org.corner_rounded(1) && x + 0.5 > ow - org.rx[1] && 0.5 < org.ry[1]) ? U'\x256E' : og.tr;
+              } else {
+                const double cy = oh - 0.5;
+                ch = (org.corner_rounded(2) && x + 0.5 > ow - org.rx[2] && cy > oh - org.ry[2]) ? U'\x256F' : og.br;
+              }
             }
+            term::append_utf8(s, ch);
+          }
+          r.text = std::move(s);
+          row.runs.push_back(std::move(r));
+          return row;
+        };
+        auto blank_row = [&]() {
+          PageLine row;
+          PageRun r;
+          r.text.assign(static_cast<size_t>(std::max(1, ow)), ' ');
+          row.runs.push_back(std::move(r));
+          return row;
+        };
+        std::vector<PageLine> framed;
+        framed.reserve(out.size() + static_cast<size_t>(2 + 2 * gap_y));
+        framed.push_back(outline_row(true));
+        for (int g = 0; g < gap_y; ++g) framed.push_back(blank_row());
+        for (PageLine& ln : out) {
+          PageLine nl;
+          PageRun lb;
+          lb.style = os;
+          term::append_utf8(lb.text, og.v);
+          nl.runs.push_back(std::move(lb));
+          if (gap_x > 0) {
+            PageRun gap;
+            gap.text.assign(static_cast<size_t>(gap_x), ' ');
+            nl.runs.push_back(std::move(gap));
+          }
+          int used = 0;
+          for (PageRun& r : ln.runs) {
+            used += cells_of(r.text);
+            nl.runs.push_back(std::move(r));
+          }
+          if (used < total_w) {
+            PageRun pad;
+            pad.text.assign(static_cast<size_t>(total_w - used), ' ');
+            pad.style = space_style;
+            nl.runs.push_back(std::move(pad));
+          }
+          if (gap_x > 0) {
+            PageRun gap;
+            gap.text.assign(static_cast<size_t>(gap_x), ' ');
+            nl.runs.push_back(std::move(gap));
+          }
+          PageRun rb;
+          rb.style = os;
+          term::append_utf8(rb.text, og.v);
+          nl.runs.push_back(std::move(rb));
+          framed.push_back(std::move(nl));
+        }
+        for (int g = 0; g < gap_y; ++g) framed.push_back(blank_row());
+        framed.push_back(outline_row(false));
+        if (org.active) {
+          for (size_t yi = 0; yi < framed.size() && static_cast<int>(yi) < oh; ++yi) {
+            apply_rounded_clip_to_line(framed[yi], static_cast<int>(yi), org, ow, oh);
           }
         }
-        for (int x = 0; x < ow; ++x) {
-          char32_t ch = U'\x2500';
-          if (x == first_inside) {
-            if (top) {
-              ch = (org.corner_rounded(0) && x + 0.5 < org.rx[0] && 0.5 < org.ry[0]) ? U'\x256D' : U'\x250C';
-            } else {
-              const double cy = oh - 0.5;
-              ch = (org.corner_rounded(3) && x + 0.5 < org.rx[3] && cy > oh - org.ry[3]) ? U'\x2570' : U'\x2514';
-            }
-          } else if (x == last_inside) {
-            if (top) {
-              ch = (org.corner_rounded(1) && x + 0.5 > ow - org.rx[1] && 0.5 < org.ry[1]) ? U'\x256E' : U'\x2510';
-            } else {
-              const double cy = oh - 0.5;
-              ch = (org.corner_rounded(2) && x + 0.5 > ow - org.rx[2] && cy > oh - org.ry[2]) ? U'\x256F' : U'\x2518';
-            }
-          }
-          term::append_utf8(s, ch);
-        }
-        r.text = std::move(s);
-        row.runs.push_back(std::move(r));
-        return row;
-      };
-      std::vector<PageLine> framed;
-      framed.reserve(out.size() + 2);
-      framed.push_back(outline_row(true));
-      for (PageLine& ln : out) {
-        PageLine nl;
-        PageRun lb;
-        lb.style = os;
-        lb.text = "\xE2\x94\x82";
-        nl.runs.push_back(std::move(lb));
-        int used = 0;
-        for (PageRun& r : ln.runs) {
-          used += cells_of(r.text);
-          nl.runs.push_back(std::move(r));
-        }
-        if (used < total_w) {
-          PageRun pad;
-          pad.text.assign(static_cast<size_t>(total_w - used), ' ');
-          pad.style = space_style;
-          nl.runs.push_back(std::move(pad));
-        }
-        PageRun rb;
-        rb.style = os;
-        rb.text = "\xE2\x94\x82";
-        nl.runs.push_back(std::move(rb));
-        framed.push_back(std::move(nl));
+        out = std::move(framed);
       }
-      framed.push_back(outline_row(false));
-      if (org.active) {
-        for (size_t yi = 0; yi < framed.size() && static_cast<int>(yi) < oh; ++yi) {
-          apply_rounded_clip_to_line(framed[yi], static_cast<int>(yi), org, ow, oh);
-        }
-      }
-      out = std::move(framed);
     }
     return out;
   }
@@ -6394,10 +6944,43 @@ class Engine {
           natural[k] = frame_box(cs, raw[k], cws[k], -1);
           row_h = std::max(row_h, static_cast<int>(natural[k].size()));
         }
+        // Flex baseline alignment: align the first text row of baseline items
+        // to the deepest baseline in the line, then grow the line so every
+        // item still fits after its offset.
+        auto first_baseline_row = [](const std::vector<PageLine>& lines) -> int {
+          for (size_t li = 0; li < lines.size(); ++li) {
+            for (const PageRun& r : lines[li].runs) {
+              size_t i = 0;
+              while (i < r.text.size()) {
+                const char32_t cp = term::next_cp(r.text, i);
+                // Skip spaces and box-drawing border rows.
+                if (cp != U' ' && cp != U'\t' && cp != U'\n' && cp != U'\r' &&
+                    !(cp >= 0x2500 && cp <= 0x257F))
+                  return static_cast<int>(li);
+              }
+            }
+          }
+          return 0;
+        };
+        std::vector<SelfAlign> row_sa(cnt, SelfAlign::Auto);
+        std::vector<int> baselines(cnt, 0);
+        int max_baseline = 0;
+        for (size_t k = 0; k < cnt; ++k) {
+          row_sa[k] = effective_self(items[row[k]].cs, st.align_items);
+          baselines[k] = first_baseline_row(natural[k]);
+          if (row_sa[k] == SelfAlign::Baseline) max_baseline = std::max(max_baseline, baselines[k]);
+        }
+        if (max_baseline > 0) {
+          for (size_t k = 0; k < cnt; ++k) {
+            if (row_sa[k] != SelfAlign::Baseline) continue;
+            const int off = max_baseline - baselines[k];
+            row_h = std::max(row_h, off + static_cast<int>(natural[k].size()));
+          }
+        }
         std::vector<PageLine> row_lines(static_cast<size_t>(row_h));
         for (size_t k = 0; k < cnt; ++k) {
           const ComputedStyle& cs = items[row[k]].cs;
-          const SelfAlign sa = effective_self(cs, st.align_items);
+          const SelfAlign sa = row_sa[k];
           std::vector<PageLine> ln;
           if (sa == SelfAlign::Stretch && cs.height < 0 && row_h > static_cast<int>(natural[k].size())) {
             ln = frame_box(cs, raw[k], cws[k], row_h);
@@ -6405,7 +6988,8 @@ class Engine {
             ln = natural[k];
           }
           int off = 0;
-          if (sa == SelfAlign::Center) off = (row_h - static_cast<int>(ln.size())) / 2;
+          if (sa == SelfAlign::Baseline) off = max_baseline - baselines[k];
+          else if (sa == SelfAlign::Center) off = (row_h - static_cast<int>(ln.size())) / 2;
           else if (sa == SelfAlign::FlexEnd) off = row_h - static_cast<int>(ln.size());
           place_lines_at(row_lines, ln, xs[k], std::max(0, off), content_w);
         }
@@ -7122,24 +7706,243 @@ class Engine {
   }
 
   // ----------------------------------------------------------- svg & media
-  void render_svg(const Node* el, const Flow& flow) {
-    flush();
-    const int cols = std::clamp(std::min(60, flow.avail), 8, 60);
-    const std::string art = svg::render_html(*el, cols);
-    if (art.empty()) return;
+  static double svg_attr_px(const std::string* raw) {
+    if (raw == nullptr) return 0.0;
+    std::string s = to_lower(trim_view(*raw));
+    double scale = 1.0;
+    if (s.size() > 2 && s.compare(s.size() - 2, 2, "px") == 0) {
+      s.erase(s.size() - 2);
+    } else if (s.size() > 2 && s.compare(s.size() - 2, 2, "pt") == 0) {
+      s.erase(s.size() - 2);
+      scale = 96.0 / 72.0;
+    } else if (s.size() > 2 && s.compare(s.size() - 2, 2, "em") == 0) {
+      s.erase(s.size() - 2);
+      scale = 16.0;
+    } else if (!s.empty() && s.back() == '%') {
+      return 0.0;
+    }
+    double v = 0.0;
+    if (s.empty() || !detail::parse_css_number(s, v)) return 0.0;
+    return v > 0.0 ? v * scale : 0.0;
+  }
+
+  static bool svg_viewbox_ratio(const Node* el, double& ratio_w, double& ratio_h) {
+    const std::string* vb = el != nullptr ? el->attr("viewBox") : nullptr;
+    if (vb == nullptr && el != nullptr) vb = el->attr("viewbox");
+    if (vb == nullptr) return false;
+    SvgPathReader rd{*vb, 0};
+    double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+    if (!rd.read_number(x) || !rd.read_number(y) || !rd.read_number(w) || !rd.read_number(h)) return false;
+    if (!(w > 0.0) || !(h > 0.0)) return false;
+    ratio_w = w;
+    ratio_h = h;
+    return true;
+  }
+
+  static void parse_svg_art_grid(const std::string& art, std::vector<std::vector<std::string>>& grid, int& grid_w) {
+    grid.clear();
+    grid_w = 0;
     size_t i = 0;
     while (i < art.size()) {
       size_t e = i;
       while (e < art.size() && art[e] != '\n') ++e;
-      PageLine line;
-      if (e > i) {
-        PageRun r;
-        r.text = art.substr(i, e - i);
-        line.runs.push_back(std::move(r));
+      std::vector<std::string> row;
+      size_t p = i;
+      while (p < e) {
+        const size_t s0 = p;
+        const char32_t cp = term::next_cp(art, p);
+        if (p > e) p = e;
+        if (term::char_width(cp) == 0 && !row.empty()) {
+          row.back().append(art.substr(s0, p - s0));
+        } else {
+          row.push_back(art.substr(s0, p - s0));
+        }
       }
-      out_->push_back(std::move(line));
+      grid_w = std::max(grid_w, static_cast<int>(row.size()));
+      grid.push_back(std::move(row));
       if (e >= art.size()) break;
       i = e + 1;
+    }
+    for (auto& row : grid) {
+      while (static_cast<int>(row.size()) < grid_w) row.emplace_back(" ");
+    }
+  }
+
+  // Renders an inline <svg> as text-symbol art. Without an explicit CSS or
+  // attribute box it keeps the legacy max-width rendering; with a box it uses
+  // object-fit/object-position and aspect-ratio like other replaced elements.
+  void render_svg(const Node* el, const ComputedStyle& st, const Flow& flow) {
+    flush();
+    const int cell_w = std::max(1, cell_px_.w > 0 ? cell_px_.w : 8);
+    const int cell_h = std::max(1, cell_px_.h > 0 ? cell_px_.h : 18);
+    double vb_ar_w = 0.0, vb_ar_h = 0.0;
+    const bool have_vb = svg_viewbox_ratio(el, vb_ar_w, vb_ar_h);
+    const double vb_ar = have_vb ? vb_ar_w / vb_ar_h : 2.0;
+    const double attr_w = svg_attr_px(el != nullptr ? el->attr("width") : nullptr);
+    const double attr_h = svg_attr_px(el != nullptr ? el->attr("height") : nullptr);
+    double ar = vb_ar;
+    if (attr_w > 0.0 && attr_h > 0.0) ar = attr_w / attr_h;
+    else if (!have_vb && attr_w <= 0.0 && attr_h <= 0.0) ar = 2.0;
+    double nat_w = 0.0, nat_h = 0.0;
+    if (attr_w > 0.0) nat_w = attr_w;
+    if (attr_h > 0.0) nat_h = attr_h;
+    if (nat_w <= 0.0 && nat_h <= 0.0) {
+      if (have_vb) {
+        nat_w = 300.0;
+        nat_h = 300.0 / ar;
+      } else {
+        nat_w = 300.0;
+        nat_h = 150.0;
+      }
+    } else if (nat_w <= 0.0) {
+      nat_w = nat_h * ar;
+    } else if (nat_h <= 0.0) {
+      nat_h = nat_w / ar;
+    }
+    if (!(ar > 0.0) || !std::isfinite(ar)) ar = 2.0;
+
+    int box_cols = 0, box_rows = 0;
+    if (st.width >= 0) box_cols = std::max(1, st.width);
+    if (st.height >= 0) box_rows = std::max(1, st.height);
+    if (box_cols <= 0 && attr_w > 0.0) box_cols = std::max(1, static_cast<int>(std::ceil(attr_w / cell_w)));
+    if (box_rows <= 0 && attr_h > 0.0) box_rows = std::max(1, static_cast<int>(std::ceil(attr_h / cell_h)));
+    const bool boxed = box_cols > 0 || box_rows > 0;
+    if (!boxed) {
+      const int cols = std::clamp(std::min(60, flow.avail), 8, 60);
+      const std::string art = svg::render_html(*el, cols);
+      if (art.empty()) return;
+      size_t i = 0;
+      while (i < art.size()) {
+        size_t e = i;
+        while (e < art.size() && art[e] != '\n') ++e;
+        PageLine line;
+        if (e > i) {
+          PageRun r;
+          r.text = art.substr(i, e - i);
+          line.runs.push_back(std::move(r));
+        }
+        out_->push_back(std::move(line));
+        if (e >= art.size()) break;
+        i = e + 1;
+      }
+      return;
+    }
+    const double box_ar = st.aspect_w > 0 && st.aspect_h > 0
+                              ? static_cast<double>(st.aspect_w) / static_cast<double>(st.aspect_h)
+                              : ar;
+    if (box_cols > 0 && box_rows <= 0) {
+      box_rows = std::max(1, static_cast<int>(std::lround(static_cast<double>(box_cols) * cell_w / (box_ar * cell_h))));
+    } else if (box_rows > 0 && box_cols <= 0) {
+      box_cols = std::max(1, static_cast<int>(std::lround(static_cast<double>(box_rows) * cell_h * box_ar / cell_w)));
+    }
+    const int avail = std::max(1, flow.avail);
+    if (box_cols > avail) {
+      const double s = static_cast<double>(avail) / static_cast<double>(box_cols);
+      box_cols = avail;
+      box_rows = std::max(1, static_cast<int>(std::lround(static_cast<double>(box_rows) * s)));
+    }
+    box_cols = std::max(1, box_cols);
+    box_rows = std::max(1, box_rows);
+    const double nat_cols = std::max(1.0, std::ceil(nat_w / cell_w));
+    const double nat_rows = std::max(1.0, std::ceil(nat_h / cell_h));
+    double content_cols_f = box_cols;
+    double content_rows_f = box_rows;
+    switch (st.object_fit) {
+      case ObjectFit::Fill:
+        break;
+      case ObjectFit::Contain: {
+        const double s = std::min(static_cast<double>(box_cols) / nat_cols,
+                                  static_cast<double>(box_rows) / nat_rows);
+        content_cols_f = nat_cols * s;
+        content_rows_f = nat_rows * s;
+        break;
+      }
+      case ObjectFit::Cover: {
+        const double s = std::max(static_cast<double>(box_cols) / nat_cols,
+                                  static_cast<double>(box_rows) / nat_rows);
+        content_cols_f = nat_cols * s;
+        content_rows_f = nat_rows * s;
+        break;
+      }
+      case ObjectFit::None:
+        content_cols_f = nat_cols;
+        content_rows_f = nat_rows;
+        break;
+      case ObjectFit::ScaleDown: {
+        const double s = std::min(1.0, std::min(static_cast<double>(box_cols) / nat_cols,
+                                                static_cast<double>(box_rows) / nat_rows));
+        content_cols_f = nat_cols * s;
+        content_rows_f = nat_rows * s;
+        break;
+      }
+    }
+    const int content_cols = std::clamp(static_cast<int>(std::lround(content_cols_f)), 1, 2000);
+    const int content_rows = std::clamp(static_cast<int>(std::lround(content_rows_f)), 1, 2000);
+    const int render_cols = std::clamp(std::max(content_cols, box_cols), 8, 120);
+    const std::string art = svg::render_html(*el, render_cols);
+    if (art.empty()) return;
+    std::vector<std::vector<std::string>> src;
+    int src_w = 0;
+    parse_svg_art_grid(art, src, src_w);
+    const int src_h = static_cast<int>(src.size());
+    if (src_w <= 0 || src_h <= 0) return;
+    auto sample = [&](int tx, int ty) -> const std::string& {
+      static const std::string blank = " ";
+      const int sx = std::clamp(tx * src_w / content_cols, 0, src_w - 1);
+      const int sy = std::clamp(ty * src_h / content_rows, 0, src_h - 1);
+      if (sy < 0 || sy >= static_cast<int>(src.size())) return blank;
+      if (sx < 0 || sx >= static_cast<int>(src[static_cast<size_t>(sy)].size())) return blank;
+      return src[static_cast<size_t>(sy)][static_cast<size_t>(sx)];
+    };
+    const double em_px = st.font_size_px > 0 ? static_cast<double>(st.font_size_px) : 16.0;
+    const int vw_px = width_ * 8;
+    const int vh_px = viewport_rows_ * 16;
+    auto axis_offset_px = [&](const ObjectPositionAxis& ax, double box_px) {
+      double v = 0.0;
+      if (ax.has_offset && !ax.offset.empty()) {
+        if (const auto px = detail::eval_length_px(ax.offset, em_px, box_px, vw_px, vh_px)) v = *px;
+      }
+      if (ax.subtract) v = -v;
+      return v;
+    };
+    const double box_px_w = static_cast<double>(box_cols) * cell_w;
+    const double box_px_h = static_cast<double>(box_rows) * cell_h;
+    const double off_x_cells =
+        st.object_position.x.anchor * static_cast<double>(box_cols - content_cols) +
+        axis_offset_px(st.object_position.x, box_px_w) / static_cast<double>(cell_w);
+    const double off_y_cells =
+        st.object_position.y.anchor * static_cast<double>(box_rows - content_rows) +
+        axis_offset_px(st.object_position.y, box_px_h) / static_cast<double>(cell_h);
+    const int off_x = static_cast<int>(std::clamp(std::llround(off_x_cells), -1000000LL, 1000000LL));
+    const int off_y = static_cast<int>(std::clamp(std::llround(off_y_cells), -1000000LL, 1000000LL));
+    std::vector<std::string> box(static_cast<size_t>(box_rows) * static_cast<size_t>(box_cols), " ");
+    for (int ty = 0; ty < content_rows; ++ty) {
+      const int by = off_y + ty;
+      if (by < 0 || by >= box_rows) continue;
+      for (int tx = 0; tx < content_cols; ++tx) {
+        const int bx = off_x + tx;
+        if (bx < 0 || bx >= box_cols) continue;
+        box[static_cast<size_t>(by) * static_cast<size_t>(box_cols) + static_cast<size_t>(bx)] = sample(tx, ty);
+      }
+    }
+    int align_off = 0;
+    if (flow.align == TextAlign::Center) align_off = std::max(0, (flow.avail - box_cols) / 2);
+    else if (flow.align == TextAlign::Right) align_off = std::max(0, flow.avail - box_cols);
+    const int pad_cols = flow.base + align_off;
+    for (int y = 0; y < box_rows; ++y) {
+      PageLine line;
+      if (pad_cols > 0) {
+        PageRun pad;
+        pad.text.assign(static_cast<size_t>(pad_cols), ' ');
+        pad.style.bg = flow.bg;
+        line.runs.push_back(std::move(pad));
+      }
+      std::string text;
+      for (int x = 0; x < box_cols; ++x) text += box[static_cast<size_t>(y) * static_cast<size_t>(box_cols) + static_cast<size_t>(x)];
+      PageRun r;
+      r.text = std::move(text);
+      line.runs.push_back(std::move(r));
+      out_->push_back(std::move(line));
     }
   }
 
@@ -7245,7 +8048,7 @@ class Engine {
             content.at(x, y);
       }
     }
-    if (st.clip_path.kind != ClipPathKind::None && st.clip_path.kind != ClipPathKind::Path) {
+    if (st.clip_path.kind != ClipPathKind::None) {
       const ClipTester ct = make_clip_tester(st, art.cols, art.rows, art.cols, art.rows);
       for (int y = 0; y < art.rows; ++y) {
         for (int x = 0; x < art.cols; ++x) {
@@ -7354,11 +8157,15 @@ class Engine {
       dh = px_dim_attr(el, "height");
       if (st.width >= 0) dw = st.width * (cell_px_.w > 0 ? cell_px_.w : 8);
       if (st.height >= 0) dh = st.height * (cell_px_.h > 0 ? cell_px_.h : 18);
-      if (img.width <= 0 || img.height <= 0) return;
+      // Replaced elements use the CSS aspect-ratio when one dimension is auto;
+      // otherwise preserve the image's intrinsic pixel ratio.
+      const double ratio_w = st.aspect_w > 0 ? static_cast<double>(st.aspect_w) : static_cast<double>(img.width);
+      const double ratio_h = st.aspect_h > 0 ? static_cast<double>(st.aspect_h) : static_cast<double>(img.height);
+      if (!(ratio_w > 0.0) || !(ratio_h > 0.0)) return;
       if (dw > 0 && dh == 0) {
-        dh = std::max(1, static_cast<int>(std::lround(static_cast<double>(dw) * img.height / img.width)));
+        dh = std::max(1, static_cast<int>(std::lround(static_cast<double>(dw) * ratio_h / ratio_w)));
       } else if (dh > 0 && dw == 0) {
-        dw = std::max(1, static_cast<int>(std::lround(static_cast<double>(dh) * img.width / img.height)));
+        dw = std::max(1, static_cast<int>(std::lround(static_cast<double>(dh) * ratio_w / ratio_h)));
       }
     };
     if (st.visible) {
@@ -7434,9 +8241,11 @@ class Engine {
             int dh = px_dim_attr(el, "height");
             if (st.width >= 0) dw = st.width * (cell_px_.w > 0 ? cell_px_.w : 8);
             if (st.height >= 0) dh = st.height * (cell_px_.h > 0 ? cell_px_.h : 18);
-            if (img->width > 0 && img->height > 0) {
-              if (dw > 0 && dh == 0) dh = std::max(1, static_cast<int>(std::lround(static_cast<double>(dw) * img->height / img->width)));
-              else if (dh > 0 && dw == 0) dw = std::max(1, static_cast<int>(std::lround(static_cast<double>(dh) * img->width / img->height)));
+            const double ratio_w = st.aspect_w > 0 ? static_cast<double>(st.aspect_w) : static_cast<double>(img->width);
+            const double ratio_h = st.aspect_h > 0 ? static_cast<double>(st.aspect_h) : static_cast<double>(img->height);
+            if (ratio_w > 0.0 && ratio_h > 0.0) {
+              if (dw > 0 && dh == 0) dh = std::max(1, static_cast<int>(std::lround(static_cast<double>(dw) * ratio_h / ratio_w)));
+              else if (dh > 0 && dw == 0) dw = std::max(1, static_cast<int>(std::lround(static_cast<double>(dh) * ratio_w / ratio_h)));
             }
             render_image_art(*img, st, dw, dh);
             return;
@@ -9190,56 +9999,148 @@ class Engine {
       std::vector<unsigned char> hmask(total, 0);
       std::vector<unsigned char> vmask(total, 0);
       std::vector<term::Style> mstyle(total);
-      auto mark_h = [&](int col, int y, const term::Style& bs) {
-        if (col < 0 || col >= grid_w || y < 0 || y >= grid_h) return;
-        const size_t idx = static_cast<size_t>(y) * gw + static_cast<size_t>(col);
-        hmask[idx] = 1;
-        mstyle[idx] = bs;
-      };
-      auto mark_v = [&](int col, int y, const term::Style& bs) {
-        if (col < 0 || col >= grid_w || y < 0 || y >= grid_h) return;
-        const size_t idx = static_cast<size_t>(y) * gw + static_cast<size_t>(col);
-        vmask[idx] = 1;
-        mstyle[idx] = bs;
-      };
-      for (const TablePlace& p : places) {
-        const int w = span_width(p.col, p.col_span);
-        const int x = cell_x(p, w);
-        const bool bl = p.style.border_left.visible();
-        const bool br = p.style.border_right.visible();
-        const bool bt = p.style.border_top.visible();
-        const bool bb = p.style.border_bottom.visible();
-        if (!bl && !br && !bt && !bb) continue;
-        const int lx = (st.border_collapse && gap == 0 && p.col > 0) ? std::max(0, x - 1) : x;
-        const int rx = x + w - 1;
-        const int oy = cell_outer_y(p.row);
-        const int ob = cell_outer_bottom(p.row, p.row_span) - 1;
-        const int btop = boundary[static_cast<size_t>(p.row)] ? boundary_y[static_cast<size_t>(p.row)] : -1;
-        const int bbot = boundary[static_cast<size_t>(std::min(nrows, p.row + p.row_span))]
-                             ? boundary_y[static_cast<size_t>(std::min(nrows, p.row + p.row_span))]
-                             : -1;
-        if (bt && btop >= 0) {
-          term::Style bs = border_style(p.style.border_top, p.style);
-          bs.bg = p.style.paint_bg;
-          const int hx0 = std::max(0, x);
-          const int hx1 = std::min(grid_w - 1, x + w - 1);
-          for (int col = hx0; col <= hx1; ++col) mark_h(col, btop, bs);
-        }
-        if (bb && bbot >= 0) {
-          term::Style bs = border_style(p.style.border_bottom, p.style);
-          bs.bg = p.style.paint_bg;
-          const int hx0 = std::max(0, x);
-          const int hx1 = std::min(grid_w - 1, x + w - 1);
-          for (int col = hx0; col <= hx1; ++col) mark_h(col, bbot, bs);
-        }
-        auto vline = [&](int col, const BorderSide& side) {
-          if (col < 0 || col >= grid_w) return;
-          term::Style bs = border_style(side, p.style);
-          bs.bg = p.style.paint_bg;
-          for (int y = std::max(0, oy); y <= std::min(grid_h - 1, ob); ++y) mark_v(col, y, bs);
+      if (st.border_collapse) {
+        // CSS 2.1 collapsed-border conflict resolution: hidden suppresses the
+        // edge, then wider wins, then stronger style wins; earlier cells
+        // (left/top) win a complete tie.
+        struct EdgeCandidate {
+          bool valid = false;
+          bool hidden = false;
+          int width = 0;
+          int rank = 0;
+          term::Style style;
         };
-        if (bl) vline(lx, p.style.border_left);
-        if (br) vline(rx, p.style.border_right);
+        auto style_rank = [](BorderStyle s) -> int {
+          switch (s) {
+            case BorderStyle::Hidden: return 10;
+            case BorderStyle::Double: return 8;
+            case BorderStyle::Solid: return 7;
+            case BorderStyle::Dashed: return 6;
+            case BorderStyle::Dotted: return 5;
+            case BorderStyle::Ridge: return 4;
+            case BorderStyle::Outset: return 3;
+            case BorderStyle::Groove: return 2;
+            case BorderStyle::Inset: return 1;
+            case BorderStyle::None: return 0;
+          }
+          return 0;
+        };
+        auto better = [](const EdgeCandidate& cand, const EdgeCandidate& cur) -> bool {
+          if (!cur.valid) return true;
+          if (cand.hidden != cur.hidden) return cand.hidden;
+          if (cur.hidden) return false;
+          if (cand.width != cur.width) return cand.width > cur.width;
+          if (cand.rank != cur.rank) return cand.rank > cur.rank;
+          return false;
+        };
+        std::vector<EdgeCandidate> hcand(total), vcand(total);
+        auto make_cand = [&](const BorderSide& side, const ComputedStyle& cs) -> EdgeCandidate {
+          EdgeCandidate c;
+          c.hidden = side.style == BorderStyle::Hidden;
+          c.valid = c.hidden || side.visible();
+          if (!c.valid) return c;
+          c.width = std::max(0, side.width);
+          c.rank = style_rank(side.style);
+          c.style = border_style(side, cs);
+          c.style.bg = cs.paint_bg;
+          return c;
+        };
+        auto merge_h = [&](int y, int x0, int x1, const EdgeCandidate& c) {
+          if (!c.valid || y < 0 || y >= grid_h) return;
+          const int lo = std::max(0, x0);
+          const int hi = std::min(grid_w - 1, x1);
+          for (int col = lo; col <= hi; ++col) {
+            EdgeCandidate& cur = hcand[static_cast<size_t>(y) * gw + static_cast<size_t>(col)];
+            if (better(c, cur)) cur = c;
+          }
+        };
+        auto merge_v = [&](int col, int y0, int y1, const EdgeCandidate& c) {
+          if (!c.valid || col < 0 || col >= grid_w) return;
+          const int lo = std::max(0, y0);
+          const int hi = std::min(grid_h - 1, y1);
+          for (int y = lo; y <= hi; ++y) {
+            EdgeCandidate& cur = vcand[static_cast<size_t>(y) * gw + static_cast<size_t>(col)];
+            if (better(c, cur)) cur = c;
+          }
+        };
+        for (const TablePlace& p : places) {
+          const int w = span_width(p.col, p.col_span);
+          const int x = cell_x(p, w);
+          const int lx = (gap == 0 && p.col > 0) ? std::max(0, x - 1) : x;
+          const int rx = x + w - 1;
+          const int oy = cell_outer_y(p.row);
+          const int ob = cell_outer_bottom(p.row, p.row_span) - 1;
+          const int btop = boundary[static_cast<size_t>(p.row)] ? boundary_y[static_cast<size_t>(p.row)] : -1;
+          const int bbot = boundary[static_cast<size_t>(std::min(nrows, p.row + p.row_span))]
+                               ? boundary_y[static_cast<size_t>(std::min(nrows, p.row + p.row_span))]
+                               : -1;
+          if (btop >= 0) merge_h(btop, x, x + w - 1, make_cand(p.style.border_top, p.style));
+          if (bbot >= 0) merge_h(bbot, x, x + w - 1, make_cand(p.style.border_bottom, p.style));
+          merge_v(lx, oy, ob, make_cand(p.style.border_left, p.style));
+          merge_v(rx, oy, ob, make_cand(p.style.border_right, p.style));
+        }
+        for (size_t i = 0; i < total; ++i) {
+          if (hcand[i].valid && !hcand[i].hidden) {
+            hmask[i] = 1;
+            mstyle[i] = hcand[i].style;
+          }
+          if (vcand[i].valid && !vcand[i].hidden) {
+            vmask[i] = 1;
+            if (!hmask[i]) mstyle[i] = vcand[i].style;
+          }
+        }
+      } else {
+        auto mark_h = [&](int col, int y, const term::Style& bs) {
+          if (col < 0 || col >= grid_w || y < 0 || y >= grid_h) return;
+          const size_t idx = static_cast<size_t>(y) * gw + static_cast<size_t>(col);
+          hmask[idx] = 1;
+          mstyle[idx] = bs;
+        };
+        auto mark_v = [&](int col, int y, const term::Style& bs) {
+          if (col < 0 || col >= grid_w || y < 0 || y >= grid_h) return;
+          const size_t idx = static_cast<size_t>(y) * gw + static_cast<size_t>(col);
+          vmask[idx] = 1;
+          mstyle[idx] = bs;
+        };
+        for (const TablePlace& p : places) {
+          const int w = span_width(p.col, p.col_span);
+          const int x = cell_x(p, w);
+          const bool bl = p.style.border_left.visible();
+          const bool br = p.style.border_right.visible();
+          const bool bt = p.style.border_top.visible();
+          const bool bb = p.style.border_bottom.visible();
+          if (!bl && !br && !bt && !bb) continue;
+          const int lx = x;
+          const int rx = x + w - 1;
+          const int oy = cell_outer_y(p.row);
+          const int ob = cell_outer_bottom(p.row, p.row_span) - 1;
+          const int btop = boundary[static_cast<size_t>(p.row)] ? boundary_y[static_cast<size_t>(p.row)] : -1;
+          const int bbot = boundary[static_cast<size_t>(std::min(nrows, p.row + p.row_span))]
+                               ? boundary_y[static_cast<size_t>(std::min(nrows, p.row + p.row_span))]
+                               : -1;
+          if (bt && btop >= 0) {
+            term::Style bs = border_style(p.style.border_top, p.style);
+            bs.bg = p.style.paint_bg;
+            const int hx0 = std::max(0, x);
+            const int hx1 = std::min(grid_w - 1, x + w - 1);
+            for (int col = hx0; col <= hx1; ++col) mark_h(col, btop, bs);
+          }
+          if (bb && bbot >= 0) {
+            term::Style bs = border_style(p.style.border_bottom, p.style);
+            bs.bg = p.style.paint_bg;
+            const int hx0 = std::max(0, x);
+            const int hx1 = std::min(grid_w - 1, x + w - 1);
+            for (int col = hx0; col <= hx1; ++col) mark_h(col, bbot, bs);
+          }
+          auto vline = [&](int col, const BorderSide& side) {
+            if (col < 0 || col >= grid_w) return;
+            term::Style bs = border_style(side, p.style);
+            bs.bg = p.style.paint_bg;
+            for (int y = std::max(0, oy); y <= std::min(grid_h - 1, ob); ++y) mark_v(col, y, bs);
+          };
+          if (bl) vline(lx, p.style.border_left);
+          if (br) vline(rx, p.style.border_right);
+        }
       }
       auto glyph_for = [](unsigned char m) -> char32_t {
         const bool up = (m & 1) != 0, down = (m & 2) != 0, left = (m & 4) != 0, right = (m & 8) != 0;
@@ -9690,7 +10591,7 @@ class Engine {
               st.position != Position::Fixed) {
             render_float(n, st, pst, cur_flow_, depth);
           } else {
-            render_svg(n, cur_flow_);
+            render_svg(n, st, cur_flow_);
           }
         }
       }
@@ -10015,6 +10916,7 @@ class Engine {
   const std::map<std::string, ImageResource>* images_ = nullptr;
   ImageCellPixels cell_px_{};
   const std::map<std::string, std::string>* stylesheets_ = nullptr;
+  const std::map<const Node*, std::string>* node_stylesheets_ = nullptr;
   int viewport_rows_ = 24;
   MediaContext media_;
   MatchState match_state_;
@@ -10041,8 +10943,9 @@ class Engine {
 
 RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
                              const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels,
-                             const std::map<std::string, std::string>* stylesheets, int viewport_rows) {
-  Engine e(doc, state, base_url, width, images, cell_pixels, stylesheets, viewport_rows);
+                             const std::map<std::string, std::string>* stylesheets, int viewport_rows,
+                             const std::map<const Node*, std::string>* node_stylesheets) {
+  Engine e(doc, state, base_url, width, images, cell_pixels, stylesheets, viewport_rows, node_stylesheets);
   return e.run();
 }
 

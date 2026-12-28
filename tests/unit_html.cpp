@@ -8955,6 +8955,376 @@ void test_css_transforms() {
   }
 }
 
+void test_css_core_remaining_gaps() {
+  auto find_id = [](const Node* root, std::string_view id) -> const Node* {
+    auto rec = [&](auto&& self, const Node* n) -> const Node* {
+      if (n == nullptr) return nullptr;
+      if (n->is_element()) {
+        const std::string* v = n->attr("id");
+        if (v != nullptr && *v == id) return n;
+      }
+      for (const auto& c : n->children) {
+        if (const Node* r = self(self, c.get())) return r;
+      }
+      return nullptr;
+    };
+    return rec(rec, root);
+  };
+  auto match_sel = [](const Node* n, const char* sel, const MatchState& st = MatchState{}) -> bool {
+    if (n == nullptr) return false;
+    SelectorList list;
+    if (!detail::parse_selector_list(sel, false, false, list)) return false;
+    return detail::matches_selector_list(list, *n, st);
+  };
+
+  // :blank, :target-within, :nth-col()/:nth-last-col() and the column combinator.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><body><input id=b1><input id=b2 value=x><textarea id=t1></textarea>"
+        "<textarea id=t2>y</textarea><input id=cb type=checkbox><div id=outer><p id=tgt>x</p></div>"
+        "<div id=other><p id=u>y</p></div>"
+        "<table><colgroup><col id=c1><col id=c2 class=hi><col id=c3></colgroup>"
+        "<tr><td id=a>a</td><td id=b>b</td><td id=d>d</td></tr>"
+        "<tr><td id=c colspan=2>c</td><td id=e>e</td></tr></table></body>",
+        "text/html");
+    CHECK(match_sel(find_id(pc.doc.root.get(), "b1"), ":blank"));
+    CHECK(!match_sel(find_id(pc.doc.root.get(), "b2"), ":blank"));
+    CHECK(match_sel(find_id(pc.doc.root.get(), "t1"), ":blank"));
+    CHECK(!match_sel(find_id(pc.doc.root.get(), "t2"), ":blank"));
+    CHECK(!match_sel(find_id(pc.doc.root.get(), "cb"), ":blank"));
+    MatchState target;
+    target.target_id = "tgt";
+    CHECK(match_sel(find_id(pc.doc.root.get(), "outer"), ":target-within", target));
+    CHECK(match_sel(find_id(pc.doc.root.get(), "tgt"), ":target-within", target));
+    CHECK(!match_sel(find_id(pc.doc.root.get(), "other"), ":target-within", target));
+    CHECK(!match_sel(find_id(pc.doc.root.get(), "u"), ":target-within", target));
+    CHECK(match_sel(find_id(pc.doc.root.get(), "a"), "td:nth-col(1)"));
+    CHECK(match_sel(find_id(pc.doc.root.get(), "c"), "td:nth-col(2)"));
+    CHECK(!match_sel(find_id(pc.doc.root.get(), "c"), "td:nth-col(3)"));
+    CHECK(match_sel(find_id(pc.doc.root.get(), "d"), "td:nth-col(3)"));
+    CHECK(match_sel(find_id(pc.doc.root.get(), "d"), "td:nth-last-col(1)"));
+    CHECK(!match_sel(find_id(pc.doc.root.get(), "c"), "td:nth-last-col(1)"));
+    CHECK(match_sel(find_id(pc.doc.root.get(), "b"), "col.hi || td"));
+    CHECK(match_sel(find_id(pc.doc.root.get(), "c"), "col.hi || td"));
+    CHECK(!match_sel(find_id(pc.doc.root.get(), "a"), "col.hi || td"));
+    CHECK(match_sel(find_id(pc.doc.root.get(), "e"), "col#c3 || td"));
+    CHECK(!match_sel(find_id(pc.doc.root.get(), "b"), "col#c3 || td"));
+    SelectorList colsel;
+    CHECK(detail::parse_selector_list("col.hi || td", false, false, colsel));
+    CHECK(colsel.selectors.size() == 1 && detail::specificity_of(colsel.selectors[0]) == ((1u << 10) | 2u));
+    SelectorList shadow;
+    CHECK(detail::parse_selector_list(":is(.x, :host, :host-context(.a), :has-slotted), :state(open), :active-view-transition",
+                                     false, false, shadow));
+    CHECK(detail::parse_selector_list("::part(foo), ::slotted(span)", false, false, shadow));
+    const PageContent px = parse_page("<!doctype html><body><p id=x class=x>x</p></body>", "text/html");
+    CHECK(match_sel(find_id(px.doc.root.get(), "x"), ":is(.x, :host)"));
+    CHECK(!match_sel(find_id(px.doc.root.get(), "x"), ":host"));
+    CHECK(!match_sel(find_id(px.doc.root.get(), "x"), ":host-context(.x)"));
+    CHECK(!match_sel(find_id(px.doc.root.get(), "x"), ":has-slotted"));
+  }
+
+  auto p_fg = [](const std::string& css, int rows = 24) -> int {
+    PageState ps;
+    const RenderedPage r = layout_css("<!doctype html><head><style>" + css +
+                                         "</style></head><body><p>x</p></body>",
+                                     ps, 80, rows);
+    const PageRun* run = find_run(r, "x");
+    return run != nullptr ? run->style.fg.v : -99;
+  };
+
+  // @scope proximity ordering (after specificity, before source order).
+  {
+    PageState ps;
+    const RenderedPage r = layout_css(
+        "<!doctype html><head><style>@scope (.inner) { p { color: #0000ff } } @scope (.outer) { p { color: #ff0000 } }"
+        "</style></head><body><div class=outer><div class=inner><p>x</p></div></div></body>",
+        ps, 80);
+    const PageRun* run = find_run(r, "x");
+    CHECK(run && run->style.fg.v == xterm_rgb(0, 0, 255));
+  }
+  {
+    PageState ps;
+    const RenderedPage r = layout_css(
+        "<!doctype html><head><style>@scope (.outer) { p { color: #0000ff } } p { color: #ff0000 }"
+        "</style></head><body><div class=outer><p>x</p></div><p>x</p></body>",
+        ps, 80);
+    const PageRun* run = find_run(r, "x");
+    CHECK(run && run->style.fg.v == xterm_rgb(0, 0, 255));
+  }
+  {
+    PageState ps;
+    const RenderedPage r = layout_css(
+        "<!doctype html><head><style>@scope (.outer) { p { color: #0000ff } } #i { color: #ff0000 }"
+        "</style></head><body><div class=outer><p id=i>x</p></div></body>",
+        ps, 80);
+    const PageRun* run = find_run(r, "x");
+    CHECK(run && run->style.fg.v == xterm_rgb(255, 0, 0));
+  }
+
+  {
+    PageState ps;
+    const RenderedPage r = layout_css(
+        "<!doctype html><head><style>@scope (.outer) { @scope (.inner) { p { color: #0000ff } } }"
+        "</style></head><body><div class=outer><div class=inner><p>in</p></div></div>"
+        "<div class=inner><p>out</p></div></body>",
+        ps, 80);
+    const PageRun* in = find_run(r, "in");
+    const PageRun* out = find_run(r, "out");
+    CHECK(in && in->style.fg.v == xterm_rgb(0, 0, 255));
+    CHECK(out && out->style.fg.v == -1);
+    const RenderedPage lim = layout_css(
+        "<!doctype html><head><style>@scope (.outer) to (.limit) { @scope (.inner) { p { color: #0000ff } } }"
+        "</style></head><body><div class=outer><div class=inner><p>in</p></div>"
+        "<div class=limit><div class=inner><p>out</p></div></div></div></body>",
+        ps, 80);
+    const PageRun* lin = find_run(lim, "in");
+    const PageRun* lout = find_run(lim, "out");
+    CHECK(lin && lin->style.fg.v == xterm_rgb(0, 0, 255));
+    CHECK(lout && lout->style.fg.v == -1);
+  }
+
+  // @starting-style rules do not apply in the static rest state.
+  CHECK(p_fg("@starting-style { p { color: #ff0000 } }") == -1);
+  CHECK(p_fg("@starting-style { @media screen { p { color: #ff0000 } } } p { color: #0000ff }") == xterm_rgb(0, 0, 255));
+
+  // revert-layer across layers, importance, shorthands and unlayered rules.
+  CHECK(p_fg("@layer a { p { color: #00ff00 } } @layer b { p { color: #ff0000; color: revert-layer } }") == xterm_rgb(0, 255, 0));
+  CHECK(p_fg("@layer a { p { color: #ff0000 } } p { color: #00ff00 } p { color: revert-layer }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("@layer a { p { color: #00ff00 !important } } @layer b { p { color: #ff0000 !important; color: revert-layer !important } }") == xterm_rgb(0, 255, 0));
+  CHECK(p_fg("p { color: #00ff00 } p { color: #ff0000 !important; color: revert-layer !important }") == -1);
+  CHECK(p_fg("@layer a, b; @layer a { p { color: revert-layer !important } } @layer b { p { color: #0000ff !important } }") == -1);
+  CHECK(p_fg("@layer z { p { color: #00ff00 } } @layer a { p { color: revert-layer !important } } p { color: #0000ff }") == xterm_rgb(0, 255, 0));
+  CHECK(p_fg("@layer a { p { color: #00ff00 } } @layer b { p { color: #ff0000; all: revert-layer } }") == xterm_rgb(0, 255, 0));
+  {
+    PageState ps;
+    const RenderedPage r = layout_css(
+        "<!doctype html><head><style>@layer a { div { margin-left: 4ch } } @layer b { div { margin: 8ch; margin: revert-layer } }"
+        "</style></head><body><div>x</div></body>",
+        ps, 40);
+    CHECK(!r.lines.empty());
+    if (!r.lines.empty()) EXPECT_STR(trimmed(line_text(r.lines[0])), "x");
+    if (!r.lines.empty()) CHECK(line_text(r.lines[0]).find('x') == 4);
+  }
+
+  // root-relative units and real rem base from the root font-size.
+  CHECK(detail::eval_length_px("1rem", 16.0, 0.0, 640, 384, 20.0).value_or(-1) == 20.0);
+  CHECK(detail::eval_length_px("1rlh", 16.0, 0.0, 640, 384, 20.0).value_or(-1) == 20.0);
+  CHECK(detail::eval_length_px("1ric", 16.0, 0.0, 640, 384, 20.0).value_or(-1) == 20.0);
+  CHECK(std::fabs(detail::eval_length_px("1rcap", 16.0, 0.0, 640, 384, 20.0).value_or(-1) - 14.0) < 1e-6);
+  CHECK(std::fabs(detail::eval_length_px("1cap", 20.0, 0.0, 640, 384, 16.0).value_or(-1) - 14.0) < 1e-6);
+  CHECK(detail::eval_length_px("1ic", 20.0, 0.0, 640, 384, 16.0).value_or(-1) == 20.0);
+  {
+    const PageContent pc = parse_page("<!doctype html><html><body><div id=x>x</div></body></html>", "text/html");
+    StyleSheet sheet;
+    sheet.add_css(":root { font-size: 24px; } div { width: 2rem; }");
+    const Node* html = find_any(pc.doc.root.get(), "html");
+    const Node* body = find_any(pc.doc.root.get(), "body");
+    const Node* div = find_any(pc.doc.root.get(), "div");
+    ComputedStyle parent = root_style();
+    MatchState state;
+    for (const Node* el : {html, body, div}) {
+      CHECK(el != nullptr);
+      ComputedStyle st = ua_style(*el, parent);
+      apply_presentational_hints(*el, st, 80, 24);
+      CascadeContext ctx;
+      ctx.parent = &parent;
+      ctx.state = &state;
+      sheet.apply_cascade(*el, st, ctx);
+      parent = st;
+    }
+    CHECK(parent.width == 6);
+  }
+
+  // Math functions progress() and typed attr() inside custom properties.
+  CHECK(detail::eval_length_px("calc(progress(5, 0, 10) * 100px)", 16.0, 0.0, 640, 384).value_or(-1) == 50.0);
+  CHECK(detail::eval_length_px("calc(progress(no-clamp 15, 0, 10) * 100px)", 16.0, 0.0, 640, 384).value_or(-1) == 150.0);
+  CHECK(detail::eval_length_px("calc(progress(15, 0, 10) * 100px)", 16.0, 0.0, 640, 384).value_or(-1) == 100.0);
+  {
+    PageState ps;
+    const RenderedPage r = layout_css(
+        "<!doctype html><head><style>p { --c: attr(data-c type(<color>), #ff0000); color: var(--c) }</style></head>"
+        "<body><p data-c=\"#0000ff\">x</p><p>y</p></body>",
+        ps, 40);
+    const PageRun* x = find_run(r, "x");
+    const PageRun* y = find_run(r, "y");
+    CHECK(x && x->style.fg.v == xterm_rgb(0, 0, 255));
+    CHECK(y && y->style.fg.v == xterm_rgb(255, 0, 0));
+  }
+
+  // env() values and if() conditional values.
+  {
+    detail::PropEnv env;
+    env.viewport_w_px = 800;
+    env.viewport_h_px = 480;
+    std::string out;
+    CHECK(detail::substitute_attr_env("env(viewport-segment-width 0 0)", env, out, true) && out == "800px");
+    CHECK(detail::substitute_attr_env("env(viewport-segment-height 0 0)", env, out, true) && out == "480px");
+    CHECK(detail::substitute_attr_env("env(viewport-segment-left 0 0)", env, out, true) && out == "0");
+    CHECK(detail::substitute_attr_env("env(safe-area-inset-left)", env, out, true) && out == "0");
+    CHECK(detail::substitute_attr_env("env(safe-area-inset-left, 10px)", env, out, true) && out == "0");
+    CHECK(detail::substitute_attr_env("env(safe-area-inset-left, red)", env, out, true) && out == "red");
+    CHECK(detail::substitute_attr_env("env(viewport-segment-width 1 0, 100px)", env, out, true) && out == "100px");
+  }
+  CHECK(p_fg("p { color: if(media(min-width: 1px): #0000ff; else: #ff0000) }") == xterm_rgb(0, 0, 255));
+  CHECK(p_fg("p { color: if(media(max-width: 1px): #0000ff; else: #ff0000) }") == xterm_rgb(255, 0, 0));
+  CHECK(p_fg("p { color: if(supports(display: grid): #00ff00; else: #ff0000) }") == xterm_rgb(0, 255, 0));
+  CHECK(p_fg("p { --x: red; color: if(style(--x: red): #0000ff; else: #ff0000) }") == xterm_rgb(0, 0, 255));
+
+  // color-mix() spaces, hue methods, alpha premultiplication, relative channel math.
+  {
+    double r = 0, g = 0, b = 0, a = 1;
+    CHECK(detail::parse_color_rgb("color-mix(in hsl, hsl(0 100% 50%), hsl(120 100% 50%))", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1 && std::fabs(g - 255) < 1 && std::fabs(b) < 1);
+    CHECK(detail::parse_color_rgb("color-mix(in hsl longer hue, hsl(0 100% 50%), hsl(120 100% 50%))", r, g, b, a));
+    CHECK(std::fabs(r) < 1 && std::fabs(g) < 1 && std::fabs(b - 255) < 1);
+    CHECK(detail::parse_color_rgb("color-mix(in hsl, red, red)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1 && std::fabs(g) < 1 && std::fabs(b) < 1);
+    CHECK(detail::parse_color_rgb("color-mix(red, red)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1 && std::fabs(g) < 1 && std::fabs(b) < 1);
+    CHECK(detail::parse_color_rgb("color-mix(in srgb, red 60%, blue 60%)", r, g, b, a));
+    CHECK(std::fabs(a - 1.0) < 1e-6 && std::fabs(r - 127.5) < 1 && std::fabs(b - 127.5) < 1);
+    CHECK(detail::parse_color_rgb("color-mix(in oklab, white, white)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1 && std::fabs(g - 255) < 1 && std::fabs(b - 255) < 1);
+    CHECK(detail::parse_color_rgb("color-mix(in lab, red, red)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1 && std::fabs(g) < 1 && std::fabs(b) < 1);
+    CHECK(detail::parse_color_rgb("color-mix(in srgb, red 20%, blue 20%)", r, g, b, a));
+    CHECK(std::fabs(a - 0.4) < 1e-6 && std::fabs(r - 127.5) < 1 && std::fabs(b - 127.5) < 1);
+    CHECK(detail::parse_color_rgb("color-mix(in display-p3, white, white)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 2 && std::fabs(g - 255) < 2 && std::fabs(b - 255) < 2);
+    CHECK(detail::parse_color_rgb("rgb(from rgb(10 20 30) calc(r + 5) calc(g * 2) b)", r, g, b, a));
+    CHECK(std::fabs(r - 15) < 1e-6 && std::fabs(g - 40) < 1e-6 && std::fabs(b - 30) < 1e-6);
+    CHECK(detail::parse_color_rgb("rgb(from red calc(r - 100) calc(g + 50) b / calc(alpha / 2))", r, g, b, a));
+    CHECK(std::fabs(r - 155) < 1e-6 && std::fabs(g - 50) < 1e-6 && std::fabs(b) < 1e-6 && std::fabs(a - 0.5) < 1e-6);
+    CHECK(detail::parse_color_rgb("hsl(from red calc(h + 120) s l)", r, g, b, a));
+    CHECK(std::fabs(r) < 1 && std::fabs(g - 255) < 1 && std::fabs(b) < 1);
+    CHECK(detail::parse_color_rgb("hsl(from red 120deg s l)", r, g, b, a));
+    CHECK(std::fabs(r) < 1 && std::fabs(g - 255) < 1 && std::fabs(b) < 1);
+    CHECK(detail::parse_color_rgb("hwb(from red h w b)", r, g, b, a));
+    CHECK(std::fabs(r - 255) < 1 && std::fabs(g) < 1 && std::fabs(b) < 1);
+    btui::term::Color c;
+    CHECK(parse_css_color("light-dark(#00ff00, #ff0000)", c) && c.v == xterm_rgb(0, 255, 0));
+  }
+  {
+    const PageContent pc = parse_page("<!doctype html><body><p>x</p></body>", "text/html");
+    const Node* p = find_any(pc.doc.root.get(), "p");
+    StyleSheet sheet;
+    sheet.add_css("p { color: light-dark(#00ff00, #ff0000) }");
+    ComputedStyle parent = ua_style(*pc.doc.root.get(), root_style());
+    ComputedStyle st = ua_style(*p, parent);
+    CascadeContext ctx;
+    ctx.parent = &parent;
+    ctx.prefers_dark = true;
+    sheet.apply_cascade(*p, st, ctx);
+    CHECK(st.fg.v == xterm_rgb(255, 0, 0));
+  }
+
+  // image-set() picks the first URL candidate in image, mask and list properties.
+  {
+    bool is_none = false;
+    std::string url;
+    CHECK(detail::parse_css_url_or_none("image-set(url('a.png') 1x, url('b.png') 2x)", is_none, url) && url == "a.png");
+    CHECK(detail::parse_css_url_or_none("image-set(\"a.png\" 1x, \"b.png\" 2x)", is_none, url) && url == "a.png");
+    const std::string png = base64_str(kPng4x2B64);
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://e/a.png", make_resource(png));
+    PageState ps;
+    const PageContent pc = parse_page(
+        "<!doctype html><body><div style=\"width:8ch;height:4lh; background-image:image-set(url(a.png) 1x, url(b.png) 2x)\"></div></body>",
+        "text/html");
+    const RenderedPage rp = layout_document(pc.doc, ps, "http://e/", 20, &images, ImageCellPixels{1, 2});
+    bool art = false;
+    for (const PageLine& l : rp.lines)
+      for (const PageRun& run : l.runs) art = art || run.style.fg.v != -1 || run.style.bg.v != -1;
+    CHECK(art);
+  }
+
+  // @property validation and syntax checking.
+  {
+    StyleSheet sheet;
+    sheet.add_css(
+        "@property --good { syntax: '<length>+'; inherits: false; initial-value: 1px 2px; }"
+        "@property --badsyntax { syntax: '<bogus>'; inherits: true; initial-value: red; }"
+        "@property --badinit { syntax: '<color>'; inherits: true; initial-value: 4px; }"
+        "@property --missinginit { syntax: '<color>'; inherits: true; }"
+        "@property --badinherit { syntax: '<color>'; inherits: maybe; initial-value: red; }"
+        "@property --universal { syntax: '*'; inherits: true; }"
+        "@property bad-name { syntax: '<color>'; inherits: true; initial-value: red; }");
+    const auto& regs = sheet.property_registrations();
+    CHECK(regs.count("--good") == 1);
+    CHECK(regs.count("--badsyntax") == 0);
+    CHECK(regs.count("--badinit") == 0);
+    CHECK(regs.count("--missinginit") == 0);
+    CHECK(regs.count("--badinherit") == 0);
+    CHECK(regs.count("--universal") == 1);
+    CHECK(regs.count("bad-name") == 0);
+    CHECK(detail::property_value_accepts_syntax("<length>+", "1px 2px"));
+    CHECK(!detail::property_value_accepts_syntax("<length>+", "1px red"));
+    CHECK(detail::property_value_accepts_syntax("<color>#", "red, blue"));
+    CHECK(!detail::property_value_accepts_syntax("<color>#", "red blue"));
+    CHECK(detail::property_value_accepts_syntax("<length> | auto", "auto"));
+    CHECK(!detail::property_value_accepts_syntax("<bogus>", "1px"));
+    CHECK(!detail::property_value_accepts_syntax("<number>", "50%"));
+    CHECK(detail::property_value_accepts_syntax("<alpha-value>", "50%"));
+    CHECK(!detail::property_value_accepts_syntax("<integer>", "1.5"));
+    CHECK(detail::property_value_accepts_syntax("<length-percentage>", "calc(50% + 1px)"));
+    CHECK(!detail::property_value_accepts_syntax("<length>", "calc(50% + 1px)"));
+  }
+
+  // Media query context fields drive each feature instead of fixed answers.
+  {
+    MediaContext m;
+    CHECK(media_query_matches("(color-gamut: srgb)", m));
+    CHECK(!media_query_matches("(color-gamut: p3)", m));
+    m.color_gamut = "p3";
+    CHECK(media_query_matches("(color-gamut: p3)", m));
+    CHECK(media_query_matches("(color-gamut: srgb)", m));
+    m.video_color_gamut = "rec2020";
+    CHECK(media_query_matches("(video-color-gamut: p3)", m));
+    m.pointer_fine = false;
+    m.pointer_coarse = true;
+    m.any_pointer_coarse = true;
+    CHECK(media_query_matches("(pointer: coarse)", m));
+    CHECK(!media_query_matches("(pointer: fine)", m));
+    CHECK(media_query_matches("(any-pointer: coarse)", m));
+    m.hover_hover = false;
+    m.hover_none = true;
+    CHECK(media_query_matches("(hover: none)", m));
+    CHECK(!media_query_matches("(hover: hover)", m));
+    m.prefers_reduced_data = true;
+    CHECK(media_query_matches("(prefers-reduced-data: reduce)", m));
+    CHECK(!media_query_matches("(prefers-reduced-data: no-preference)", m));
+    m.prefers_reduced_transparency = true;
+    CHECK(media_query_matches("(prefers-reduced-transparency: reduce)", m));
+    m.forced_colors = true;
+    CHECK(media_query_matches("(forced-colors: active)", m));
+    m.inverted_colors = true;
+    CHECK(media_query_matches("(inverted-colors: inverted)", m));
+    m.scripting_enabled = false;
+    CHECK(media_query_matches("(scripting: none)", m));
+    CHECK(!media_query_matches("(scripting: enabled)", m));
+    m.update = "slow";
+    CHECK(media_query_matches("(update: slow)", m));
+    m.display_mode = "standalone";
+    CHECK(media_query_matches("(display-mode: standalone)", m));
+    m.overflow_block = "paged";
+    m.overflow_inline = "none";
+    CHECK(media_query_matches("(overflow-block: paged)", m));
+    CHECK(media_query_matches("(overflow-inline: none)", m));
+    CHECK(!media_query_matches("(overflow-inline: scroll)", m));
+    m.scan = "interlace";
+    CHECK(media_query_matches("(scan: interlace)", m));
+    m.light_level = "dim";
+    CHECK(media_query_matches("(light-level: dim)", m));
+    m.dynamic_range = "high";
+    CHECK(media_query_matches("(dynamic-range: high)", m));
+    m.update = "none";
+    CHECK(!media_query_matches("(update)", m));
+    m.grid = false;
+    CHECK(media_query_matches("(grid: 0)", m));
+    CHECK(!media_query_matches("(grid)", m));
+  }
+}
+
 void test_css_gradients() {
   auto parse = [](const char* css, Gradient& g) {
     detail::PropEnv env;
@@ -9557,6 +9927,7 @@ int main() {
   test_css_box_and_text_shadows();
   test_css_transforms();
   test_css_gradients();
+  test_css_core_remaining_gaps();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

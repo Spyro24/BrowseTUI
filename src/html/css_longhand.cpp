@@ -20,6 +20,28 @@ bool parse_css_url_or_none(std::string_view value, bool& is_none, std::string& u
     is_none = true;
     return true;
   }
+  if (v.size() > 11 && ieq(v.substr(0, 10), "image-set(") && v.back() == ')') {
+    const std::string_view inner = trim_sv(v.substr(10, v.size() - 11));
+    for (const std::string_view raw_cand : split_top_level(inner, ',')) {
+      const auto toks = split_top_level_ws(raw_cand);
+      if (toks.empty()) continue;
+      const std::string_view first = trim_sv(toks[0]);
+      bool dummy_none = false;
+      std::string candidate_url;
+      if (parse_css_url_or_none(first, dummy_none, candidate_url) && !dummy_none && !candidate_url.empty()) {
+        url = std::move(candidate_url);
+        return true;
+      }
+      if (!first.empty() && (first.front() == '"' || first.front() == '\'')) {
+        std::string decoded;
+        if (parse_css_symbol_token(first, false, decoded) && !decoded.empty()) {
+          url = std::move(decoded);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
   if (v.size() < 5 || !ieq(v.substr(0, 4), "url(")) return false;
   size_t i = 4;
   while (i < v.size() && is_ws(v[i])) ++i;

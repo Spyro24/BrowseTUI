@@ -94,8 +94,12 @@ struct HistoryEntry {
   mutable int rendered_h = -1;
   mutable bool rendered_dirty = true;
   // Live scripting session for HTML documents (cloned DOM, timers, fetch).
+  // Static documents (no scripts, inline handlers or javascript: URLs) skip
+  // session creation so the JS bootstrap does not delay first paint.
   mutable std::shared_ptr<dom::ScriptSession> session;
   mutable uint64_t session_rev = 0;
+  mutable bool scripting_checked = false;
+  mutable bool scripting_needed = false;
   // Index of the first laid-out HTML line in the browser's page lines (the
   // response header lines come before it).
   mutable int rendered_line0 = 0;

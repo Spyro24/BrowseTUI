@@ -222,7 +222,7 @@ struct ScriptSession::Impl {
   int viewport_width_ = 80;
   int viewport_height_ = 24;
   std::map<std::string, std::string> external_css_;
-  std::map<std::string, std::string> extra_css_;
+  std::map<const html::Node*, std::string> link_css_overrides_;
   std::map<std::string, html::PropertyRegistration> registered_props_;
   std::string ready_state_ = "loading";
   bool started_ = false;
@@ -524,6 +524,18 @@ struct ScriptSession::Impl {
     auto pu = net::parse_url(input, base_ok_ ? &base_ : nullptr);
     if (!pu) return {};
     return pu->serialize();
+  }
+
+  std::string element_url(const html::Node* n) {
+    if (n == nullptr) return {};
+    const std::string* href = n->attr("href");
+    if (href == nullptr || trim_ws(*href).empty()) return {};
+    // Resolve against the document base URL (honours <base href>).
+    const std::string base_str = html::document_base_url(*doc_, url_);
+    if (auto base = net::parse_url(base_str)) {
+      if (auto pu = net::parse_url(*href, &*base)) return pu->serialize();
+    }
+    return resolve_url_str(*href);
   }
 
   // --------------------------------------------------------------- scripts
@@ -1134,7 +1146,7 @@ struct ScriptSession::Impl {
       media.viewport_w_px = viewport_width_ * 8; media.viewport_h_px = viewport_height_ * 16;
       html::StyleSheet sheet;
       const std::string base = html::document_base_url(*doc_, url_);
-      html::collect_style_sheets(*doc_, sheet, media, base, &external_css_);
+      html::collect_style_sheets(*doc_, sheet, media, base, &external_css_, &link_css_overrides_);
       for (const auto& kv : registered_props_) sheet.register_property(kv.second);
       std::vector<html::Node*> chain;
       for (html::Node* n = target; n; n = n->parent) if (n->type == html::NodeType::Element) chain.push_back(n);
@@ -2095,6 +2107,36 @@ struct ScriptSession::Impl {
       return true;
     }
 
+    // ---- stylesheet text overrides (linked sheets and constructed helpers)
+    if (op == "link_css") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string css;
+      const auto ov = link_css_overrides_.find(n);
+      if (ov != link_css_overrides_.end()) css = ov->second;
+      else {
+        const std::string url = element_url(n);
+        const auto it = external_css_.find(url);
+        if (it != external_css_.end()) css = it->second;
+      }
+      result = js::Value::string_utf8(css);
+      return true;
+    }
+    if (op == "link_css_set") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      std::string text;
+      if (!arg_string(a, 2, text, err)) return false;
+      const std::string url = element_url(n);
+      if (url.empty()) {
+        err = "InvalidStateError: stylesheet link has no resolvable URL";
+        return false;
+      }
+      link_css_overrides_[n] = text;
+      ++revision_;
+      result = js::Value::undefined();
+      return true;
+    }
     // ---- inline styles
     if (op == "style_text") {
       html::Node* n = need_node(a, 1, err);
@@ -2118,12 +2160,15 @@ struct ScriptSession::Impl {
       if (!n) return false;
       std::string prop;
       if (!arg_string(a, 2, prop, err)) return false;
-      const std::string lo = lower_ascii(trim_ws(prop));
+      const std::string raw = trim_ws(prop);
+      const bool custom = raw.size() >= 2 && raw[0] == '-' && raw[1] == '-';
+      const std::string lo = custom ? raw : lower_ascii(raw);
       std::string value;
       std::string priority;
       if (const std::string* st = n->attr("style")) {
         for (const html::Declaration& d : html::detail::parse_declaration_list(*st)) {
-          if (lower_ascii(d.name) == lo) {
+          const std::string dn = trim_ws(d.name);
+          if (custom ? dn == lo : lower_ascii(dn) == lo) {
             value = d.value;
             priority = d.important ? "important" : "";
           }
@@ -2140,14 +2185,17 @@ struct ScriptSession::Impl {
           !arg_string(a, 4, priority, err)) {
         return false;
       }
-      const std::string lo = lower_ascii(trim_ws(prop));
+      const std::string raw = trim_ws(prop);
+      const bool custom = raw.size() >= 2 && raw[0] == '-' && raw[1] == '-';
+      const std::string lo = custom ? raw : lower_ascii(raw);
       const std::string val = trim_ws(value);
       std::vector<html::Declaration> decls;
       if (const std::string* st = n->attr("style")) decls = html::detail::parse_declaration_list(*st);
       bool found = false;
       std::vector<html::Declaration> next;
       for (html::Declaration& d : decls) {
-        if (lower_ascii(d.name) == lo) {
+        const std::string dn = trim_ws(d.name);
+        if (custom ? dn == lo : lower_ascii(dn) == lo) {
           found = true;
           if (!val.empty()) {
             d.value = val;
@@ -2479,7 +2527,9 @@ void ScriptSession::set_external_css(std::map<std::string, std::string> css) {
   ++impl_->revision_;
 }
 
-const std::map<std::string, std::string>& ScriptSession::extra_css() const { return impl_->extra_css_; }
+const std::map<const html::Node*, std::string>& ScriptSession::link_css_overrides() const {
+  return impl_->link_css_overrides_;
+}
 
 const std::map<std::string, html::PropertyRegistration>& ScriptSession::registered_properties() const {
   return impl_->registered_props_;

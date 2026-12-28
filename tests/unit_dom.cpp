@@ -733,6 +733,321 @@ int main() {
     const std::string* iv = i ? i->attr("data-i") : nullptr;
     CHECK(iv && *iv == "10px 20px|5px 15px|5px 20px 10px / 15px 20px 10px|5px 20px 10px / 15px 20px 10px|5px 15px|20px|10px|20px|5px 15px");
   }
+  {
+    // Constructable and adopted stylesheets apply to computed style and layout cascade.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head>
+        <link rel="stylesheet" href="/site.css">
+        <style>#target { color: red; }</style></head><body>
+        <div id="target">x</div><script>
+        var t = document.getElementById('target'), out = [];
+        try {
+          var cs = function () { return getComputedStyle(t).color; };
+          out.push(cs());
+          var sheet = new CSSStyleSheet();
+          out.push(String(sheet instanceof CSSStyleSheet) + ':' + String(sheet.ownerNode === null) + ':' + String(sheet.href === null) + ':' + sheet.cssRules.length);
+          sheet.replaceSync('#target { color: blue; }');
+          out.push(String(sheet.cssRules.length) + ':' + sheet.cssRules[0].selectorText);
+          document.adoptedStyleSheets = [sheet];
+          out.push(cs());
+          out.push(String(document.styleSheets.length));
+          var dup = 'ok'; try { document.adoptedStyleSheets = [sheet, sheet]; dup = 'none'; } catch (e) { dup = e.name; }
+          var doc = 'ok'; try { document.adoptedStyleSheets = [document.styleSheets[1]]; doc = 'none'; } catch (e) { doc = e.name; }
+          var typ = 'ok'; try { document.adoptedStyleSheets = [{}]; typ = 'none'; } catch (e) { typ = e.name; }
+          out.push(dup + ':' + doc + ':' + typ);
+          sheet.insertRule('#target { background-color: yellow; }', 1);
+          out.push(getComputedStyle(t).backgroundColor);
+          sheet.deleteRule(0);
+          out.push(cs());
+          sheet.replaceSync('#target { color: green; }');
+          out.push(cs());
+          sheet.disabled = true; out.push(cs());
+          sheet.disabled = false; out.push(cs());
+          var printSheet = new CSSStyleSheet({ media: 'print' });
+          printSheet.replaceSync('#target { color: black; }');
+          document.adoptedStyleSheets = [sheet, printSheet];
+          out.push(cs());
+          var offSheet = new CSSStyleSheet({ disabled: true });
+          offSheet.replaceSync('#target { color: blue; }');
+          document.adoptedStyleSheets = [offSheet];
+          out.push(cs());
+          var redSheet = new CSSStyleSheet(); redSheet.replaceSync('#target { color: red; }');
+          document.adoptedStyleSheets = [redSheet, sheet];
+          out.push(cs());
+          document.adoptedStyleSheets = [sheet, redSheet];
+          out.push(cs());
+          document.adoptedStyleSheets = [];
+          out.push(cs());
+          t.setAttribute('data-adopt', out.join('|'));
+        } catch (err) { t.setAttribute('data-adopt', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "target");
+    const std::string* v = el ? el->attr("data-adopt") : nullptr;
+    CHECK(v && *v == "rgb(128,0,0)|true:true:true:0|1:#target|rgb(0,0,128)|2|NotAllowedError:NotAllowedError:TypeError|"
+        "rgb(128,128,0)|rgb(128,0,0)|rgb(0,128,0)|rgb(128,0,0)|rgb(0,128,0)|rgb(0,128,0)|rgb(128,0,0)|rgb(0,128,0)|rgb(128,0,0)|rgb(128,0,0)");
+  }
+  {
+    // Linked stylesheet rules are readable and editable through CSSOM; edits
+    // become a stylesheet override used by computed style and browser layout.
+    auto parsed = html::parse_html(R"BTUI_HTML(<!doctype html><html><head>
+        <link rel="stylesheet" href="/site.css">
+        <style>#t { background-color: yellow; }</style></head><body>
+        <div id="t">x</div><script>
+        var t = document.getElementById('t'), out = [];
+        try {
+          var sh = document.styleSheets[0];
+          out.push(sh.href + ':' + sh.ownerNode.localName + ':' + sh.cssRules.length + ':' + sh.cssRules[0].selectorText + ':' + getComputedStyle(t).color);
+          sh.cssRules[0].style.color = 'blue';
+          out.push(sh.cssRules[0].style.color + ':' + getComputedStyle(t).color);
+          sh.deleteRule(0);
+          out.push(getComputedStyle(t).color + ':' + sh.cssRules.length);
+          sh.insertRule('#t { color: green; }', 0);
+          out.push(getComputedStyle(t).color);
+          sh.disabled = true; out.push(getComputedStyle(t).color);
+          sh.disabled = false; out.push(getComputedStyle(t).color);
+          t.setAttribute('data-link', out.join('|'));
+        } catch (err) { t.setAttribute('data-link', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", {.scripting = true});
+    dom::ScriptSession sess(parsed.doc, "https://example.test/page");
+    sess.set_external_css({{"https://example.test/site.css", "#t { color: red; }"}});
+    sess.start();
+    auto* el = by_id(sess.document()->root.get(), "t");
+    const std::string* v = el ? el->attr("data-link") : nullptr;
+    CHECK(v && *v == "https://example.test/site.css:link:1:#t:rgb(128,0,0)|blue:rgb(0,0,128)|rgb(0, 0, 0):0|rgb(0,128,0)|rgb(0, 0, 0)|rgb(0,128,0)");
+    auto* link_node = find_tag(sess.document()->root.get(), "link");
+    const auto& overrides = sess.link_css_overrides();
+    const auto it = link_node ? overrides.find(link_node) : overrides.end();
+    CHECK(link_node != nullptr && it != overrides.end());
+    if (it != overrides.end()) CHECK(it->second.find("green") != std::string::npos);
+  }
+  {
+    // Bracket access for custom properties on inline and computed style.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <div id="s" style="--tone: red"></div><script>
+        var el = document.getElementById('s'), st = el.style, out = [];
+        try {
+          out.push(st['--tone']);
+          st['--tone'] = 'blue';
+          out.push(st.getPropertyValue('--tone'));
+          st.setProperty('--other', 'green');
+          out.push(st['--other']);
+          st['--other'] = 'yellow';
+          out.push(st.getPropertyValue('--other'));
+          st['--fresh'] = 'red';
+          st.setProperty('--fresh', 'blue');
+          out.push(st['--fresh'] + ':' + st.getPropertyValue('--fresh'));
+          el.setAttribute('style', el.getAttribute('style') + '; --late: purple');
+          out.push(el.style['--late']);
+          var c = getComputedStyle(el);
+          out.push(c['--tone'] + ':' + c.getPropertyValue('--tone') + ':' + c['--late']);
+          el.setAttribute('data-b', out.join('|'));
+        } catch (err) { el.setAttribute('data-b', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "s");
+    const std::string* v = el ? el->attr("data-b") : nullptr;
+    CHECK(v && *v == "red|blue|green|yellow|blue:blue|purple|blue:blue:purple");
+  }
+  {
+    // CSS Typed OM values, unit factories, attributeStyleMap and computedStyleMap.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <div id="t"></div><script>
+        var el = document.getElementById('t'), out = [];
+        try {
+          var px = CSS.px(10);
+          out.push(String(px instanceof CSSUnitValue) + ':' + px.value + ':' + px.unit + ':' + String(px));
+          out.push(String(px.to('pt').value) + ':' + String(px.equals(new CSSUnitValue(10, 'px'))) + ':' + String(CSS.number(2).mul(3)));
+          out.push(String(CSSStyleValue.parse('width', '12px') instanceof CSSUnitValue) + ':' + String(CSSStyleValue.parse('display', 'flex') instanceof CSSKeywordValue));
+          out.push(String(CSSStyleValue.parseAll('x', '1px, 2px').length));
+          var m = el.attributeStyleMap;
+          m.set('width', CSS.px(24));
+          m.set('display', new CSSKeywordValue('block'));
+          out.push(el.style.width + ':' + el.style.display + ':' + String(m.has('width')) + ':' + m.size);
+          var w = m.get('width');
+          out.push(String(w instanceof CSSUnitValue) + ':' + w.value + ':' + w.unit);
+          out.push(String(m.get('display') instanceof CSSKeywordValue) + ':' + String(m.get('missing') === undefined));
+          var all = m.getAll('width'); out.push(String(all.length) + ':' + String(all[0]));
+          var keys = [], vals = 0;
+          m.forEach(function (v, k) { keys.push(k); vals++; });
+          out.push(String(keys.indexOf('width') >= 0) + ':' + vals + ':' + String(m.entries().length === m.size) + ':' + String(m.values().length === m.size));
+          m.delete('display'); out.push(String(el.style.display) + ':' + String(m.has('display')));
+          m.set('height', '12px'); out.push(String(m.get('height') instanceof CSSUnitValue));
+          m.clear(); out.push(String(el.style.width) + ':' + m.size);
+          el.style.width = '24px'; el.style.opacity = '0.5';
+          var cm = el.computedStyleMap();
+          var cw = cm.get('width'), co = cm.get('opacity');
+          out.push(String(cw instanceof CSSUnitValue) + ':' + cw.value + ':' + cw.unit + ':' + String(co));
+          var ro = 'ok'; try { cm.set('width', CSS.px(1)); ro = 'none'; } catch (e) { ro = e.name; }
+          var bad = 'ok'; try { new CSSUnitValue(1, 'bogus'); bad = 'none'; } catch (e) { bad = e.name; }
+          out.push(ro + ':' + bad);
+          el.setAttribute('data-typed', out.join('|'));
+        } catch (err) { el.setAttribute('data-typed', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* el = by_id(sp->document()->root.get(), "t");
+    const std::string* v = el ? el->attr("data-typed") : nullptr;
+    CHECK(v && *v == "true:10:px:10px|7.5:true:6|true:true|2|24px:block:true:2|"
+        "true:24:px|true:true|1:24px|true:2:true:true|:false|true|:0|"
+        "true:24:px:0.5|NoModificationAllowedError:TypeError");
+  }
+  {
+    // Web Animations: animation objects, keyframes, ticking, finish and cancel.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <div id="a" style="opacity: 0.25"></div><div id="b"></div><div id="out"></div><script>
+        window.res = {};
+        var a = document.getElementById('a'), b = document.getElementById('b');
+        try {
+          var anim = a.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 60000, fill: 'forwards' });
+          var kf = anim.effect.getKeyframes();
+          res.head = String(anim instanceof Animation) + ':' + String(anim.effect instanceof KeyframeEffect) + ':' +
+            a.getAnimations().length + ':' + document.getAnimations().length + ':' + kf.length + ':' + kf[0].offset + ':' + kf[1].offset + ':' + kf[1].opacity + ':' + anim.effect.getTiming().duration;
+          res.initial = anim.playState + ':' + String(getComputedStyle(a).opacity < 1);
+          res.finishFired = 0; res.finishPromise = 0;
+          anim.onfinish = function () { res.finishFired++; };
+          anim.finished.then(function () { res.finishPromise = 1; });
+          var bAnim = b.animate([{ width: '8px', backgroundColor: 'red' }, { width: '24px', backgroundColor: 'blue' }], { duration: 50000, fill: 'both' });
+          var cAnim = b.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 100 });
+          res.cancelPlay = cAnim.playState;
+          res.cancelFired = 0; cAnim.oncancel = function () { res.cancelFired++; };
+          cAnim.cancel();
+          res.afterCancel = cAnim.playState + ':' + String(cAnim.currentTime);
+          setTimeout(function () {
+            var mid = document.getElementById('a');
+            a.setAttribute('data-mid', anim.playState + ':' + getComputedStyle(mid).opacity);
+          }, 50);
+          setTimeout(function () {
+            bAnim.finish(); anim.finish();
+            setTimeout(function () {
+              var o = document.getElementById('out');
+              o.setAttribute('data-waapi', [res.head, res.initial, res.finishFired, res.finishPromise, res.cancelPlay, res.cancelFired, res.afterCancel,
+                anim.playState, getComputedStyle(a).opacity, b.style.width, getComputedStyle(b).backgroundColor, b.getAnimations().length].join('|'));
+            }, 20);
+          }, 170);
+        } catch (err) { document.getElementById('out').setAttribute('data-waapi', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    pump(*sp, 280);
+    auto* a = by_id(sp->document()->root.get(), "a");
+    const std::string* mid = a ? a->attr("data-mid") : nullptr;
+    CHECK(mid && mid->find("running:") == 0);
+    if (mid) {
+      const size_t colon = mid->find(':');
+      const double op = colon == std::string::npos ? -1 : std::stod(mid->substr(colon + 1));
+      CHECK(op > 0.0 && op < 1.0);
+    }
+    auto* out = by_id(sp->document()->root.get(), "out");
+    const std::string* v = out ? out->attr("data-waapi") : nullptr;
+    CHECK(v && *v == "true:true:1:1:2:0:1:1:60000|running:true|1|1|running|1|idle:null|finished|1|24px|rgb(0,0,128)|1");
+  }
+  {
+    // Web Animations timing controls, pause/resume, computed timing and cancel rejection.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <div id="d"></div><div id="out"></div><script>
+        window.res = {};
+        var d = document.getElementById('d');
+        try {
+          var anim = d.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 60000, delay: 10, fill: 'forwards' });
+          anim.effect.setKeyframes([{ opacity: 0.2 }, { opacity: 0.8 }]);
+          res.kf = anim.effect.getKeyframes()[0].opacity + ':' + anim.effect.getKeyframes()[1].opacity;
+          var c = d.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 100 });
+          c.finished.then(null, function (e) { window.cancelReject = e.name; });
+          c.cancel();
+          setTimeout(function () { anim.pause(); res.pausedAt = anim.currentTime; res.pauseState = anim.playState; }, 45);
+          setTimeout(function () { res.pausedSame = anim.currentTime; res.stillPaused = anim.playState; window.cancelRejectNow = window.cancelReject || 'none'; anim.play(); }, 95);
+          setTimeout(function () {
+            var ct = anim.effect.getComputedTiming();
+            anim.finish();
+            document.getElementById('out').setAttribute('data-pause', [res.kf, res.pauseState, String(Math.abs(res.pausedSame - res.pausedAt) < 3), res.stillPaused,
+              window.cancelRejectNow, anim.playState, String(ct.progress !== null)].join('|'));
+          }, 140);
+        } catch (err) { document.getElementById('out').setAttribute('data-pause', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    pump(*sp, 190);
+    auto* out = by_id(sp->document()->root.get(), "out");
+    const std::string* v = out ? out->attr("data-pause") : nullptr;
+    CHECK(v && *v == "0.2:0.8|paused|true|paused|AbortError|finished|true");
+  }
+  {
+    // ResizeObserver / IntersectionObserver / CSS.highlights surfaces.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <div id="o"></div><div id="h">hello</div><script>
+        var o = document.getElementById('o'), h = document.getElementById('h'), out = [];
+        try {
+          var roCount = 0, ioCount = 0, roDrop = 0, ioDrop = 0;
+          var ro = new ResizeObserver(function (entries) { roCount++; o.setAttribute('data-ro', String(entries.length) + ':' + String(entries[0].target === o) + ':' + entries[0].contentRect.width); });
+          var io = new IntersectionObserver(function (entries) { ioCount++; o.setAttribute('data-io', String(entries.length) + ':' + String(entries[0].isIntersecting)); });
+          ro.observe(o); io.observe(o);
+          var ro2 = new ResizeObserver(function () { roDrop++; });
+          var io2 = new IntersectionObserver(function () { ioDrop++; });
+          ro2.observe(o); ro2.disconnect();
+          io2.observe(o); io2.disconnect();
+          var r = document.createRange();
+          r.selectNodeContents(h);
+          var sr = new StaticRange({ startContainer: o, startOffset: 0, endContainer: o, endOffset: 0 });
+          out.push(String(r instanceof Range) + ':' + String(r instanceof AbstractRange) + ':' + r.toString() + ':' + String(r.collapsed) + ':' + String(sr.collapsed));
+          var hl = new Highlight(r);
+          var marker = { start: 1, end: 2 };
+          hl.add(marker); hl.add(sr);
+          CSS.highlights.set('search', hl);
+          out.push(String(ro instanceof ResizeObserver) + ':' + String(io instanceof IntersectionObserver) + ':' + String(hl instanceof Highlight) + ':' + hl.size + ':' + String(hl.has(marker)) + ':' + String(CSS.highlights.has('search')) + ':' + String(CSS.highlights.get('search') === hl) + ':' + CSS.highlights.size);
+          hl.delete(marker); out.push(String(hl.size));
+          CSS.highlights.delete('search'); out.push(String(CSS.highlights.size));
+          setTimeout(function () { h.setAttribute('data-obs', out.join('|') + '@' + roCount + ':' + ioCount + ':' + roDrop + ':' + ioDrop); }, 30);
+        } catch (err) { h.setAttribute('data-obs', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    pump(*sp, 80);
+    auto* h = by_id(sp->document()->root.get(), "h");
+    const std::string* v = h ? h->attr("data-obs") : nullptr;
+    CHECK(v && *v == "true:true:hello:false:true|true:true:true:3:true:true:true:1|2|0@1:1:0:0");
+  }
+  {
+    // Two <link> elements to one URL keep independent CSSOM overrides, and
+    // CSSStyleSheet.media stays live when the link's media attribute changes.
+    auto parsed = html::parse_html(R"BTUI_HTML(<!doctype html><html><head>
+        <link rel="stylesheet" href="/site.css" media="screen">
+        <link rel="stylesheet" href="/site.css">
+        </head><body><div id="t">x</div><script>
+        var t = document.getElementById('t'), out = [];
+        try {
+          var s0 = document.styleSheets[0], s1 = document.styleSheets[1];
+          var m = s0.media;
+          out.push(s0.cssRules.length + ':' + s1.cssRules.length + ':' + m.mediaText);
+          s0.cssRules[0].style.color = 'blue';
+          out.push(s0.cssRules[0].style.color + ':' + s1.cssRules[0].style.color + ':' + getComputedStyle(t).color);
+          s0.ownerNode.setAttribute('media', 'print');
+          out.push(m.mediaText + ':' + s0.media.mediaText);
+          m.mediaText = 'screen, print';
+          out.push(s0.ownerNode.getAttribute('media'));
+          t.setAttribute('data-reg2', out.join('|'));
+        } catch (err) { t.setAttribute('data-reg2', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", {.scripting = true});
+    dom::ScriptSession sess(parsed.doc, "https://example.test/page");
+    sess.set_external_css({{"https://example.test/site.css", "#t { color: red; }"}});
+    sess.start();
+    auto* el = by_id(sess.document()->root.get(), "t");
+    const std::string* v = el ? el->attr("data-reg2") : nullptr;
+    CHECK(v && *v == "1:1:screen|blue:red:rgb(128,0,0)|print:print|screen, print");
+  }
+  {
+    // Numeric WAAPI durations and cleanup of idle/cancelled animations.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <div id="a"></div><div id="out"></div><script>
+        var a = document.getElementById('a'), out = [];
+        try {
+          var unused = new Animation(new KeyframeEffect(a, [{ opacity: 0 }, { opacity: 1 }], 1000));
+          out.push(String(document.getAnimations().length));
+          var anim = a.animate([{ opacity: 0 }, { opacity: 1 }], 1234);
+          out.push(String(anim.effect.getTiming().duration) + ':' + String(a.getAnimations().length));
+          anim.cancel();
+          out.push(String(anim.playState) + ':' + String(document.getAnimations().length));
+          anim.play();
+          out.push(String(anim.playState) + ':' + String(a.getAnimations().length));
+          anim.cancel();
+          var eff = new KeyframeEffect(a, [{ opacity: 0 }, { opacity: 1 }], 2500);
+          out.push(String(eff.getTiming().duration));
+          document.getElementById('out').setAttribute('data-reg3', out.join('|'));
+        } catch (err) { document.getElementById('out').setAttribute('data-reg3', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* out = by_id(sp->document()->root.get(), "out");
+    const std::string* v = out ? out->attr("data-reg3") : nullptr;
+    CHECK(v && *v == "0|1234:1|idle:0|running:1|2500");
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -66,7 +66,9 @@ class ScriptSession {
   // Updates the CSS/media viewport in terminal cells.
   void set_viewport(int width, int height);
   void set_external_css(std::map<std::string, std::string> css);
-  const std::map<std::string, std::string>& extra_css() const;
+  // CSS text overrides produced by CSSOM edits to linked sheets, keyed by the
+  // owning <link> element so two links to one URL stay independent.
+  const std::map<const html::Node*, std::string>& link_css_overrides() const;
   // Custom properties registered through CSS.registerProperty in this session.
   const std::map<std::string, html::PropertyRegistration>& registered_properties() const;
 

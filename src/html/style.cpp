@@ -1760,8 +1760,11 @@ namespace {
 
 struct Candidate {
   bool important = false;
+  bool inline_style = false;
+  int layer = -1;
   long long layer_rank = 0;
   uint32_t spec = 0;
+  uint32_t scope_proximity = UINT32_MAX;  // UINT32_MAX = unscoped
   uint32_t order = 0;
   uint32_t seq = 0;
   const Declaration* decl = nullptr;
@@ -1790,6 +1793,7 @@ bool candidate_less(const Candidate& a, const Candidate& b) {
   if (a.important != b.important) return !a.important;
   if (a.layer_rank != b.layer_rank) return a.layer_rank < b.layer_rank;
   if (a.spec != b.spec) return a.spec < b.spec;
+  if (a.scope_proximity != b.scope_proximity) return a.scope_proximity > b.scope_proximity;
   if (a.order != b.order) return a.order < b.order;
   return a.seq < b.seq;
 }
@@ -1801,20 +1805,88 @@ std::string_view candidate_value(const Candidate& c) {
   return c.decl != nullptr ? std::string_view(c.decl->value) : std::string_view(c.inline_value);
 }
 
+long long normal_layer_order(const Candidate& c, const std::map<int, int>& layer_orders) {
+  if (c.inline_style) return LLONG_MAX;
+  if (c.layer < 0) return LLONG_MAX - 1;  // implicit final layer
+  const auto it = layer_orders.find(c.layer);
+  return it == layer_orders.end() ? 0 : static_cast<long long>(it->second);
+}
+
+void copy_declared_props(ComputedStyle& dst, const ComputedStyle& src, std::string_view raw_name, const PropEnv& env,
+                         const ComputedStyle& expand_style) {
+  std::string nbuf;
+  const std::string_view nm = normalize_property_sv(raw_name, nbuf);
+  if (nm == "all") {
+    apply_all(dst, 4, src, nullptr);
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> parts;
+  if (expand_shorthand(nm, "revert-layer", env, expand_style, parts) && !parts.empty()) {
+    for (const auto& part : parts) copy_property(dst, src, part.first);
+  } else {
+    copy_property(dst, src, nm);
+  }
+}
+
+// Builds the style produced by declarations in layers below current's layer
+// (normal layer order, regardless of importance), as revert-layer requires.
+ComputedStyle revert_layer_style(const std::vector<Candidate>& cands, const Candidate& current,
+                                 const std::map<int, int>& layer_orders, const PropEnv& env,
+                                 const ComputedStyle& base, const ComputedStyle* parent_style,
+                                 const ComputedStyle::CustomProps* custom_props, int depth) {
+  ComputedStyle rb = base;
+  if (depth > 32) return rb;
+  const long long limit = normal_layer_order(current, layer_orders);
+  for (const Candidate& c : cands) {
+    if (normal_layer_order(c, layer_orders) >= limit) continue;
+    const std::string_view nm = candidate_name(c);
+    if (nm.size() >= 2 && nm[0] == '-' && nm[1] == '-') continue;
+    const std::string_view val = candidate_value(c);
+    if (wide_keyword(val) == 5) {
+      const ComputedStyle earlier =
+          revert_layer_style(cands, c, layer_orders, env, base, parent_style, custom_props, depth + 1);
+      copy_declared_props(rb, earlier, nm, env, rb);
+    } else {
+      apply_declaration(rb, nm, val, env, base, parent_style, custom_props);
+    }
+  }
+  return rb;
+}
+
+uint32_t scope_proximity_of(const StyleRule& rule, const Node& element, const MatchState& state) {
+  if (!rule.scope_start || rule.scope_start->selectors.empty()) return UINT32_MAX;
+  uint32_t hops = 0;
+  for (const Node* n = &element; n != nullptr; n = n->parent) {
+    if (n->is_element()) {
+      for (const ComplexSelector& ss : rule.scope_start->selectors) {
+        if (matches_complex(ss, *n, state, n)) return hops;
+      }
+    }
+    if (n->parent == nullptr || !n->parent->is_element()) break;
+    ++hops;
+  }
+  return UINT32_MAX;
+}
+
 void collect_rule_candidates(const std::vector<StyleRule>& rules,
                              const std::vector<std::pair<uint32_t, uint32_t>>& matched, PseudoElement target,
-                             const std::map<int, int>& layer_orders, std::vector<Candidate>& out, uint32_t& seq) {
+                             const std::map<int, int>& layer_orders, const Node& element, const MatchState& state,
+                             std::vector<Candidate>& out, uint32_t& seq) {
   for (const auto& hit : matched) {
     if (hit.first >= rules.size()) continue;
     const StyleRule& rule = rules[hit.first];
-    if (rule.pseudo != target) continue;
+    if (rule.pseudo != target || rule.starting_style) continue;
     const uint32_t best_spec = hit.second;
+    const uint32_t proximity = scope_proximity_of(rule, element, state);
     for (const Declaration& d : rule.declarations) {
       if (d.important) continue;
       Candidate c;
       c.important = false;
+      c.inline_style = false;
+      c.layer = rule.layer;
       c.layer_rank = layer_rank_of(rule.layer, false, false, layer_orders);
       c.spec = best_spec;
+      c.scope_proximity = proximity;
       c.order = rule.order;
       c.seq = seq++;
       c.decl = &d;
@@ -1824,8 +1896,11 @@ void collect_rule_candidates(const std::vector<StyleRule>& rules,
       if (!d.important) continue;
       Candidate c;
       c.important = true;
+      c.inline_style = false;
+      c.layer = rule.layer;
       c.layer_rank = layer_rank_of(rule.layer, true, false, layer_orders);
       c.spec = best_spec;
+      c.scope_proximity = proximity;
       c.order = rule.order;
       c.seq = seq++;
       c.decl = &d;
@@ -1839,6 +1914,8 @@ void collect_inline_candidates(const std::vector<Declaration>& decls, const std:
   for (const Declaration& d : decls) {
     Candidate c;
     c.important = d.important;
+    c.inline_style = true;
+    c.layer = -1;
     c.layer_rank = layer_rank_of(-1, d.important, true, layer_orders);
     c.spec = 0;
     c.order = UINT32_MAX;
@@ -1850,7 +1927,8 @@ void collect_inline_candidates(const std::vector<Declaration>& decls, const std:
 
 std::map<std::string, std::string> resolve_custom_props(const std::vector<Candidate>& sorted,
                                                          const std::map<std::string, std::string>* inherited,
-                                                         const std::map<std::string, PropertyRegistration>& registrations) {
+                                                         const std::map<std::string, PropertyRegistration>& registrations,
+                                                         const PropEnv* prop_env = nullptr) {
   bool any_custom = false;
   for (const Candidate& c : sorted) {
     const std::string_view nm = candidate_name(c);
@@ -1929,7 +2007,12 @@ std::map<std::string, std::string> resolve_custom_props(const std::vector<Candid
     auto resolver = [&](std::string_view ref, std::string& repl) -> bool {
       return resolve_one(std::string(ref), repl);
     };
-    const bool ok = substitute_vars(it->second, resolver, tmp);
+    bool ok = substitute_vars(it->second, resolver, tmp);
+    if (ok && prop_env != nullptr && prop_env->element != nullptr) {
+      std::string substituted;
+      if (!substitute_attr_env(tmp, *prop_env, substituted, true)) ok = false;
+      else tmp = std::move(substituted);
+    }
     visiting.erase(name);
     if (!ok) return false;
     own_res[name] = tmp;
@@ -2082,6 +2165,7 @@ void StyleSheet::rebuild_rule_index() const {
   const SimpleSelector* tag = nullptr;
   for (size_t ri = 0; ri < rules_.size(); ++ri) {
     const StyleRule& rule = rules_[ri];
+    if (rule.starting_style) continue;
     if (!rule.container_queries.empty()) has_container_queries_ = true;
     const unsigned pe = static_cast<unsigned>(rule.pseudo);
     if (pe < 32) pseudo_mask_ |= (1u << pe);
@@ -2110,6 +2194,7 @@ void StyleSheet::rebuild_rule_index() const {
   // Second pass: put every selector into its smallest matching bucket.
   for (size_t ri = 0; ri < rules_.size(); ++ri) {
     const StyleRule& rule = rules_[ri];
+    if (rule.starting_style) continue;
     for (size_t si = 0; si < rule.selectors.size(); ++si) {
       const ComplexSelector& sel = rule.selectors[si];
       RuleIndexEntry entry{static_cast<uint32_t>(ri), static_cast<uint32_t>(si)};
@@ -2189,7 +2274,7 @@ void StyleSheet::matching_rules(const Node& element, const MatchState& state, Ps
     for (const RuleIndexEntry& entry : entries) {
       if (entry.rule >= rules_.size()) continue;
       const StyleRule& rule = rules_[entry.rule];
-      if (rule.pseudo != target || entry.sel >= rule.selectors.size()) continue;
+      if (rule.starting_style || rule.pseudo != target || entry.sel >= rule.selectors.size()) continue;
       if (!rule.container_queries.empty() && ctx != nullptr) {
         bool cq_ok = true;
         for (const std::string& q : rule.container_queries) {
@@ -2215,6 +2300,27 @@ void StyleSheet::matching_rules(const Node& element, const MatchState& state, Ps
             if (cut || n == scope_root) break;
           }
           if (cut) continue;
+        }
+        if (rule.outer_scope_start) {
+          const Node* outer_root = nullptr;
+          for (const Node* n = scope_root; n != nullptr; n = n->parent) {
+            bool root_match = false;
+            for (const ComplexSelector& ss : rule.outer_scope_start->selectors) {
+              if (matches_complex(ss, *n, state, n)) { root_match = true; break; }
+            }
+            if (root_match) { outer_root = n; break; }
+          }
+          if (outer_root == nullptr) continue;
+          if (rule.outer_scope_end) {
+            bool cut = false;
+            for (const Node* n = &element; n != nullptr; n = n->parent) {
+              if (n != outer_root) for (const ComplexSelector& ss : rule.outer_scope_end->selectors) {
+                if (matches_complex(ss, *n, state, outer_root)) { cut = true; break; }
+              }
+              if (cut || n == outer_root) break;
+            }
+            if (cut) continue;
+          }
         }
       }
       if (!matches_complex(rule.selectors[entry.sel], element, state, scope_root)) continue;
@@ -2320,7 +2426,7 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
       matching_rules(element, state, PseudoElement::None, local_matched, &ctx);
       matched = &local_matched;
     }
-    collect_rule_candidates(rules_, *matched, PseudoElement::None, layer_order_, cands, seq);
+    collect_rule_candidates(rules_, *matched, PseudoElement::None, layer_order_, element, state, cands, seq);
   }
   std::vector<Declaration> inline_decls;
   if (!inline_style.empty()) {
@@ -2342,7 +2448,9 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   env.viewport_h_px = std::max(1, ctx.viewport_rows) * 16;
   detail::resolve_container_units(ctx, env.viewport_w_px, env.viewport_h_px,
                                   env.container_w_px, env.container_h_px);
-  env.root_font_px = std::max(1, ctx.root_font_size_px);
+  int root_px = parent_style->root_font_size_px > 0 ? parent_style->root_font_size_px : ctx.root_font_size_px;
+  if (ctx.root_font_size_px != 16) root_px = ctx.root_font_size_px;
+  env.root_font_px = std::max(1, root_px);
 
   bool any_custom = false;
   any_custom = !property_registrations_.empty();
@@ -2356,47 +2464,28 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   ComputedStyle::CustomProps resolved_custom;
   const ComputedStyle::CustomProps* parent_custom = parent_style->custom_props.get();
   if (any_custom) {
-    resolved_custom = resolve_custom_props(cands, parent_custom, property_registrations_);
+    resolved_custom = resolve_custom_props(cands, parent_custom, property_registrations_, &env);
     if (resolved_custom.empty()) st.custom_props.reset();
     else st.custom_props = std::make_shared<const ComputedStyle::CustomProps>(resolved_custom);
   } else {
     st.custom_props = parent_style->custom_props;
   }
   const ComputedStyle::CustomProps* custom_props = st.custom_props.get();
-  std::optional<ComputedStyle> layer_prior;
-  bool have_layer_prior = false;
-  long long cur_rank = 0;
-  bool cur_important = false;
-  bool first_cand = true;
+  env.custom_props = custom_props;
   for (const Candidate& c : cands) {
-    if (first_cand || c.important != cur_important || c.layer_rank != cur_rank) {
-      cur_rank = c.layer_rank;
-      cur_important = c.important;
-      first_cand = false;
-      bool has_revert = false;
-      for (const Candidate& d : cands) {
-        if (d.important != c.important || d.layer_rank != c.layer_rank) continue;
-        const std::string_view dn = candidate_name(d);
-        if (dn.size() >= 2 && dn[0] == '-' && dn[1] == '-') continue;
-        if (wide_keyword(candidate_value(d)) == 5) {
-          has_revert = true;
-          break;
-        }
-      }
-      if (has_revert) {
-        layer_prior = st;
-        have_layer_prior = true;
-      } else {
-        have_layer_prior = false;
-      }
-    }
     const std::string_view nm = candidate_name(c);
     if (nm.size() >= 2 && nm[0] == '-' && nm[1] == '-') continue;
     const std::string_view val = candidate_value(c);
-    const ComputedStyle* use_base = &base;
-    if (wide_keyword(val) == 5) use_base = (have_layer_prior && layer_prior) ? &*layer_prior : &base;
-    apply_declaration(st, nm, val, env, *use_base, parent_style, custom_props);
+    if (wide_keyword(val) == 5) {
+      const ComputedStyle rb =
+          revert_layer_style(cands, c, layer_order_, env, base, parent_style, custom_props, 0);
+      copy_declared_props(st, rb, nm, env, st);
+    } else {
+      apply_declaration(st, nm, val, env, base, parent_style, custom_props);
+    }
   }
+  if (element.parent != nullptr && element.parent->type == NodeType::Document) st.root_font_size_px = std::max(1, st.font_size_px);
+  else st.root_font_size_px = std::max(1, root_px);
   recompute_indent(st);
 }
 
@@ -2425,11 +2514,13 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
   env.viewport_h_px = std::max(1, ctx.viewport_rows) * 16;
   detail::resolve_container_units(ctx, env.viewport_w_px, env.viewport_h_px,
                                   env.container_w_px, env.container_h_px);
-  env.root_font_px = std::max(1, ctx.root_font_size_px);
+  int root_px = base.root_font_size_px > 0 ? base.root_font_size_px : ctx.root_font_size_px;
+  if (ctx.root_font_size_px != 16) root_px = ctx.root_font_size_px;
+  env.root_font_px = std::max(1, root_px);
 
   std::vector<Candidate> cands;
   uint32_t seq = 0;
-  collect_rule_candidates(rules_, *matched, pe, layer_order_, cands, seq);
+  collect_rule_candidates(rules_, *matched, pe, layer_order_, element, state, cands, seq);
   std::stable_sort(cands.begin(), cands.end(), candidate_less);
   bool pseudo_custom = false;
   for (const Candidate& c : cands) {
@@ -2440,44 +2531,25 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
     }
   }
   if (pseudo_custom) {
-    const ComputedStyle::CustomProps resolved_custom = resolve_custom_props(cands, base.custom_props.get(), property_registrations_);
-    st.custom_props = std::make_shared<const ComputedStyle::CustomProps>(resolved_custom);
+    const ComputedStyle::CustomProps resolved_custom = resolve_custom_props(cands, base.custom_props.get(), property_registrations_, &env);
+    if (resolved_custom.empty()) st.custom_props.reset();
+    else st.custom_props = std::make_shared<const ComputedStyle::CustomProps>(resolved_custom);
   }
   const ComputedStyle::CustomProps* custom_props = st.custom_props.get();
-  std::optional<ComputedStyle> layer_prior;
-  bool have_layer_prior = false;
-  long long cur_rank = 0;
-  bool cur_important = false;
-  bool first_cand = true;
+  env.custom_props = custom_props;
   for (const Candidate& c : cands) {
-    if (first_cand || c.important != cur_important || c.layer_rank != cur_rank) {
-      cur_rank = c.layer_rank;
-      cur_important = c.important;
-      first_cand = false;
-      bool has_revert = false;
-      for (const Candidate& d : cands) {
-        if (d.important != c.important || d.layer_rank != c.layer_rank) continue;
-        const std::string_view dn = candidate_name(d);
-        if (dn.size() >= 2 && dn[0] == '-' && dn[1] == '-') continue;
-        if (wide_keyword(candidate_value(d)) == 5) {
-          has_revert = true;
-          break;
-        }
-      }
-      if (has_revert) {
-        layer_prior = st;
-        have_layer_prior = true;
-      } else {
-        have_layer_prior = false;
-      }
-    }
     const std::string_view nm = candidate_name(c);
     if (nm.size() >= 2 && nm[0] == '-' && nm[1] == '-') continue;
     const std::string_view val = candidate_value(c);
-    const ComputedStyle* use_base = &base;
-    if (wide_keyword(val) == 5) use_base = (have_layer_prior && layer_prior) ? &*layer_prior : &base;
-    apply_declaration(st, nm, val, env, *use_base, &base, custom_props);
+    if (wide_keyword(val) == 5) {
+      const ComputedStyle rb =
+          revert_layer_style(cands, c, layer_order_, env, base, &base, custom_props, 0);
+      copy_declared_props(st, rb, nm, env, st);
+    } else {
+      apply_declaration(st, nm, val, env, base, &base, custom_props);
+    }
   }
+  st.root_font_size_px = std::max(1, root_px);
   recompute_indent(st);
 }
 
@@ -2963,6 +3035,7 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   st.transform = parent.transform;
   st.small_caps = parent.small_caps;
   st.font_size_px = parent.font_size_px;
+  st.root_font_size_px = parent.root_font_size_px;
   st.font_level = parent.font_level;
   st.line_height = parent.line_height;
   st.letter_spacing = parent.letter_spacing;

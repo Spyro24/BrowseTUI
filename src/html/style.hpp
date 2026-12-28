@@ -459,6 +459,7 @@ struct ComputedStyle {
   TextTransform transform = TextTransform::None;
   bool small_caps = false;
   int font_size_px = 16;
+  int root_font_size_px = 16;  // computed font-size of the root element (rem base)
   int font_level = 0;  // 0 normal, 1 small, 2 large (1.25em), 3 display (1.75em)
   int line_height = 1;     // extra line spacing level (1 normal, 2 when ratio >= 1.75)
   int letter_spacing = 0;  // extra cells between characters (approximation)
@@ -841,9 +842,13 @@ enum class PseudoClassKind {
   Hover,
   Active,
   Target,
+  TargetWithin,
   Lang,
   Dir,
   Scope,
+  Blank,
+  NthCol,
+  NthLastCol,
   Unknown,
 };
 
@@ -905,6 +910,7 @@ struct StyleRule {
   std::vector<ComplexSelector> selectors;
   std::vector<uint32_t> specificity;  // (ids << 20) | (classes << 10) | tags
   std::vector<Declaration> declarations;
+  bool starting_style = false;  // parsed inside @starting-style (pre-transition state only)
   uint32_t order = 0;
   int layer = -1;  // -1 = unlayered
   PseudoElement pseudo = PseudoElement::None;
@@ -923,7 +929,36 @@ struct MediaContext {
   bool prefers_dark = false;
   bool prefers_reduced_motion = false;
   bool prefers_contrast_more = false;
+  bool prefers_reduced_transparency = false;
+  bool prefers_reduced_data = false;
+  bool forced_colors = false;
+  bool inverted_colors = false;
   bool monochrome = false;
+  bool grid = true;  // terminal screens are character-cell grids
+  bool scripting_enabled = true;
+  bool pointer_fine = true;
+  bool pointer_coarse = false;
+  bool pointer_none = false;
+  bool any_pointer_fine = true;
+  bool any_pointer_coarse = false;
+  bool any_pointer_none = false;
+  bool hover_hover = true;
+  bool hover_none = false;
+  bool any_hover_hover = true;
+  bool any_hover_none = false;
+  std::string color_gamut = "srgb";  // srgb, p3, rec2020
+  std::string video_color_gamut = "srgb";
+  std::string dynamic_range = "standard";  // standard, high
+  std::string video_dynamic_range = "standard";
+  std::string scan = "progressive";  // progressive, interlace
+  std::string light_level = "normal";  // dim, normal, washed
+  std::string update = "fast";  // none, slow, fast
+  std::string display_mode = "browser";  // browser, standalone, minimal-ui, fullscreen, picture-in-picture
+  std::string overflow_block = "scroll";  // none, scroll, optional-paged, paged
+  std::string overflow_inline = "none";
+  std::string environment_blending = "opaque";
+  std::string nav_controls = "none";
+  std::string device_posture = "continuous";
   int color_bits = 8;
   // URL of the document being styled (used by @document predicates); when
   // empty, parsers fall back to the stylesheet base URL.
@@ -1197,7 +1232,8 @@ void collect_style_sheets(const Document& doc, StyleSheet& sheet);
 // Full collection in document order: <link rel=stylesheet> (from external)
 // and <style> elements, including @import resolution.
 void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaContext& media, const std::string& base_url,
-                          const std::map<std::string, std::string>* external = nullptr);
+                          const std::map<std::string, std::string>* external = nullptr,
+                          const std::map<const Node*, std::string>* node_external = nullptr);
 
 // Absolute http(s) URLs of <link rel=stylesheet> elements in tree order,
 // resolved against the document base URL (<base href> honoured).

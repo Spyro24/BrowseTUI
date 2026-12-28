@@ -25,6 +25,7 @@ struct PropEnv {
   int container_w_px = 640;
   int container_h_px = 384;
   int root_font_px = 16;
+  const ComputedStyle::CustomProps* custom_props = nullptr;
 };
 
 // ---------------------------------------------------------------- utilities
@@ -81,6 +82,8 @@ std::optional<int> len_cells(std::string_view text, bool vertical, const PropEnv
 
 // --------------------------------------------------------------- properties
 
+// Validates a registered custom-property syntax string itself.
+bool property_syntax_valid(std::string_view syntax);
 // Validates a value against a registered custom-property syntax string
 // (alternatives separated by "|", e.g. "<color> | <length>").
 bool property_value_accepts_syntax(std::string_view syntax, std::string_view value);

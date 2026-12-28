@@ -4,6 +4,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <limits>
+#include <map>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -572,6 +575,373 @@ static bool gradient_avg_color(std::string_view inner, double& r, double& g, dou
   return true;
 }
 
+static double norm_hue(double h) {
+  h = std::fmod(h, 360.0);
+  if (h < 0.0) h += 360.0;
+  return h;
+}
+
+static double srgb_dec_unit(double v) {
+  v = std::clamp(v, 0.0, 255.0) / 255.0;
+  return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+}
+
+static double srgb_enc_unit(double v) {
+  v = std::clamp(v, 0.0, 1.0);
+  const double e = v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1.0 / 2.4) - 0.055;
+  return std::clamp(e, 0.0, 1.0) * 255.0;
+}
+
+struct MixColor {
+  double x = 0.0;
+  double y = 0.0;
+  double z = 0.0;
+};
+
+static MixColor rgb_to_oklab(double r, double g, double b) {
+  const double lr = srgb_dec_unit(r), lg = srgb_dec_unit(g), lb = srgb_dec_unit(b);
+  const double l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+  const double m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+  const double s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+  const double l_ = std::cbrt(l), m_ = std::cbrt(m), s_ = std::cbrt(s);
+  return MixColor{0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+                  1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+                  0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_};
+}
+
+static void oklab_to_rgb(const MixColor& c, double& r, double& g, double& b) {
+  const double l_ = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;
+  const double m_ = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;
+  const double s_ = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;
+  const double l3 = l_ * l_ * l_, m3 = m_ * m_ * m_, s3 = s_ * s_ * s_;
+  r = srgb_encode(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3);
+  g = srgb_encode(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3);
+  b = srgb_encode(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3);
+}
+
+static MixColor rgb_to_lab(double r, double g, double b) {
+  const double lr = srgb_dec_unit(r), lg = srgb_dec_unit(g), lb = srgb_dec_unit(b);
+  const double X = 0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb;
+  const double Y = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb;
+  const double Z = 0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb;
+  const double X2 = 1.0478112 * X + 0.0228866 * Y - 0.0501270 * Z;
+  const double Y2 = 0.0295424 * X + 0.9904844 * Y - 0.0170491 * Z;
+  const double Z2 = -0.0092345 * X + 0.0150436 * Y + 0.7521316 * Z;
+  auto f = [](double t) { return t > 0.008856 ? std::cbrt(t) : 7.787 * t + 16.0 / 116.0; };
+  const double fx = f(X2 / 0.96422), fy = f(Y2), fz = f(Z2 / 0.82521);
+  return MixColor{116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)};
+}
+
+static void lab_to_rgb(const MixColor& c, double& r, double& g, double& b) {
+  const double fy = (c.x + 16.0) / 116.0;
+  const double fx = fy + c.y / 500.0;
+  const double fz = fy - c.z / 200.0;
+  auto finv = [](double t) {
+    const double t3 = t * t * t;
+    return t3 > 0.008856 ? t3 : (t - 16.0 / 116.0) / 7.787;
+  };
+  const double X = 0.96422 * finv(fx), Y = 1.0 * finv(fy), Z = 0.82521 * finv(fz);
+  const double X2 = 0.9555766 * X - 0.0230393 * Y + 0.0631636 * Z;
+  const double Y2 = -0.0282895 * X + 1.0099416 * Y + 0.0210077 * Z;
+  const double Z2 = 0.0122982 * X - 0.0204830 * Y + 1.3299098 * Z;
+  r = srgb_encode(3.2404542 * X2 - 1.5371385 * Y2 - 0.4985314 * Z2);
+  g = srgb_encode(-0.9692660 * X2 + 1.8760108 * Y2 + 0.0415560 * Z2);
+  b = srgb_encode(0.0556434 * X2 - 0.2040259 * Y2 + 1.0572252 * Z2);
+}
+
+static void rgb_to_hsl(double r, double g, double b, double& h, double& s, double& l) {
+  r /= 255.0; g /= 255.0; b /= 255.0;
+  const double mx = std::max({r, g, b}), mn = std::min({r, g, b});
+  const double d = mx - mn;
+  l = (mx + mn) / 2.0;
+  s = d == 0.0 ? 0.0 : d / (1.0 - std::fabs(2.0 * l - 1.0));
+  if (d == 0.0) h = 0.0;
+  else if (mx == r) h = 60.0 * std::fmod((g - b) / d, 6.0);
+  else if (mx == g) h = 60.0 * ((b - r) / d + 2.0);
+  else h = 60.0 * ((r - g) / d + 4.0);
+  h = norm_hue(h);
+}
+
+static void rgb_to_hwb(double r, double g, double b, double& h, double& w, double& bl) {
+  double s = 0.0, l = 0.0;
+  rgb_to_hsl(r, g, b, h, s, l);
+  w = std::min({r, g, b}) / 255.0;
+  bl = 1.0 - std::max({r, g, b}) / 255.0;
+}
+
+static void hwb_to_rgb(double h, double w, double bl, double& r, double& g, double& b) {
+  w = std::clamp(w, 0.0, 1.0);
+  bl = std::clamp(bl, 0.0, 1.0);
+  if (w + bl >= 1.0) {
+    const double gray = w / (w + bl) * 255.0;
+    r = g = b = gray;
+    return;
+  }
+  hsl_to_rgb(h, 1.0, 0.5, r, g, b);
+  r = r * (1.0 - w - bl) + w * 255.0;
+  g = g * (1.0 - w - bl) + w * 255.0;
+  b = b * (1.0 - w - bl) + w * 255.0;
+}
+
+enum class HueMethod { Shorter, Longer, Increasing, Decreasing };
+
+static double adjust_hue_for_method(double h1, double h2, HueMethod m) {
+  h1 = norm_hue(h1);
+  h2 = norm_hue(h2);
+  const double diff = h2 - h1;
+  if (m == HueMethod::Shorter) {
+    if (diff > 180.0) h2 -= 360.0;
+    else if (diff < -180.0) h2 += 360.0;
+  } else if (m == HueMethod::Longer) {
+    if (diff > 0.0 && diff < 180.0) h2 -= 360.0;
+    else if (diff > -180.0 && diff <= 0.0) h2 += 360.0;
+  } else if (m == HueMethod::Increasing) {
+    if (h2 < h1) h2 += 360.0;
+  } else {
+    if (h2 > h1) h2 -= 360.0;
+  }
+  return h2;
+}
+
+static double mix_hue(double h1, double h2, double w1, double w2, HueMethod m, bool powerless1, bool powerless2) {
+  if (powerless1 && powerless2) return 0.0;
+  if (powerless1) return norm_hue(h2);
+  if (powerless2) return norm_hue(h1);
+  const double h2adj = adjust_hue_for_method(h1, h2, m);
+  return norm_hue(norm_hue(h1) * w1 + h2adj * w2);
+}
+
+enum class MixSpace { Srgb, SrgbLinear, DisplayP3, Lab, Lch, Oklab, Oklch, Hsl, Hwb, XyzD65, XyzD50, A98Rgb, ProphotoRgb, Rec2020 };
+
+static bool parse_mix_space(std::string_view s, MixSpace& out) {
+  if (s == "srgb") out = MixSpace::Srgb;
+  else if (s == "srgb-linear") out = MixSpace::SrgbLinear;
+  else if (s == "display-p3") out = MixSpace::DisplayP3;
+  else if (s == "lab") out = MixSpace::Lab;
+  else if (s == "lch") out = MixSpace::Lch;
+  else if (s == "oklab") out = MixSpace::Oklab;
+  else if (s == "oklch") out = MixSpace::Oklch;
+  else if (s == "hsl") out = MixSpace::Hsl;
+  else if (s == "hwb") out = MixSpace::Hwb;
+  else if (s == "xyz" || s == "xyz-d65") out = MixSpace::XyzD65;
+  else if (s == "xyz-d50") out = MixSpace::XyzD50;
+  else if (s == "a98-rgb") out = MixSpace::A98Rgb;
+  else if (s == "prophoto-rgb") out = MixSpace::ProphotoRgb;
+  else if (s == "rec2020") out = MixSpace::Rec2020;
+  else return false;
+  return true;
+}
+
+static bool mix_space_polar(MixSpace sp) {
+  return sp == MixSpace::Lch || sp == MixSpace::Oklch || sp == MixSpace::Hsl || sp == MixSpace::Hwb;
+}
+
+static void linear_to_xyz(double lr, double lg, double lb, double& X, double& Y, double& Z) {
+  X = 0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb;
+  Y = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb;
+  Z = 0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb;
+}
+
+static void xyz_to_linear(double X, double Y, double Z, double& lr, double& lg, double& lb) {
+  lr = 3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z;
+  lg = -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z;
+  lb = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
+}
+
+static void rgb_to_mix_space(MixSpace sp, double r, double g, double b, double out[3], bool& powerless) {
+  powerless = false;
+  switch (sp) {
+    case MixSpace::Srgb:
+      out[0] = r; out[1] = g; out[2] = b; return;
+    case MixSpace::SrgbLinear: {
+      out[0] = srgb_dec_unit(r); out[1] = srgb_dec_unit(g); out[2] = srgb_dec_unit(b); return;
+    }
+    case MixSpace::DisplayP3: {
+      const double lr = srgb_dec_unit(r), lg = srgb_dec_unit(g), lb = srgb_dec_unit(b);
+      double X, Y, Z; linear_to_xyz(lr, lg, lb, X, Y, Z);
+      const double pr = 2.4934969 * X - 0.9313836 * Y - 0.4027108 * Z;
+      const double pg = -0.8294890 * X + 1.7626641 * Y + 0.0236247 * Z;
+      const double pb = 0.0358458 * X - 0.0761724 * Y + 0.9568845 * Z;
+      out[0] = srgb_enc_unit(pr); out[1] = srgb_enc_unit(pg); out[2] = srgb_enc_unit(pb); return;
+    }
+    case MixSpace::Lab: {
+      const MixColor c = rgb_to_lab(r, g, b); out[0] = c.x; out[1] = c.y; out[2] = c.z; return;
+    }
+    case MixSpace::Oklab: {
+      const MixColor c = rgb_to_oklab(r, g, b); out[0] = c.x; out[1] = c.y; out[2] = c.z; return;
+    }
+    case MixSpace::Lch: {
+      const MixColor c = rgb_to_lab(r, g, b);
+      out[0] = c.x; out[1] = std::hypot(c.y, c.z); out[2] = norm_hue(std::atan2(c.z, c.y) * 180.0 / 3.14159265358979323846);
+      powerless = out[1] < 1e-6;
+      return;
+    }
+    case MixSpace::Oklch: {
+      const MixColor c = rgb_to_oklab(r, g, b);
+      out[0] = c.x; out[1] = std::hypot(c.y, c.z); out[2] = norm_hue(std::atan2(c.z, c.y) * 180.0 / 3.14159265358979323846);
+      powerless = out[1] < 1e-6;
+      return;
+    }
+    case MixSpace::Hsl: {
+      double s = 0, l = 0;
+      rgb_to_hsl(r, g, b, out[0], s, l);
+      out[1] = s; out[2] = l; powerless = s < 1e-6;
+      return;
+    }
+    case MixSpace::Hwb: {
+      double w = 0, bl = 0;
+      rgb_to_hwb(r, g, b, out[0], w, bl);
+      out[1] = w; out[2] = bl; powerless = (w + bl) > 1.0 - 1e-6;
+      return;
+    }
+    case MixSpace::XyzD65: {
+      double X, Y, Z; linear_to_xyz(srgb_dec_unit(r), srgb_dec_unit(g), srgb_dec_unit(b), X, Y, Z);
+      out[0] = X; out[1] = Y; out[2] = Z; return;
+    }
+    case MixSpace::XyzD50: {
+      double X, Y, Z; linear_to_xyz(srgb_dec_unit(r), srgb_dec_unit(g), srgb_dec_unit(b), X, Y, Z);
+      out[0] = 1.0478112 * X + 0.0228866 * Y - 0.0501270 * Z;
+      out[1] = 0.0295424 * X + 0.9904844 * Y - 0.0170491 * Z;
+      out[2] = -0.0092345 * X + 0.0150436 * Y + 0.7521316 * Z;
+      return;
+    }
+    default: {  // wide-gamut RGB spaces: interpolate in linear sRGB approximation.
+      out[0] = srgb_dec_unit(r); out[1] = srgb_dec_unit(g); out[2] = srgb_dec_unit(b); return;
+    }
+  }
+}
+
+static void mix_space_to_rgb(MixSpace sp, const double in[3], double& r, double& g, double& b) {
+  switch (sp) {
+    case MixSpace::Srgb: r = in[0]; g = in[1]; b = in[2]; break;
+    case MixSpace::SrgbLinear: r = srgb_enc_unit(in[0]); g = srgb_enc_unit(in[1]); b = srgb_enc_unit(in[2]); break;
+    case MixSpace::DisplayP3: {
+      const double pr = srgb_dec_unit(in[0]), pg = srgb_dec_unit(in[1]), pb = srgb_dec_unit(in[2]);
+      const double X = 0.4865709 * pr + 0.2656677 * pg + 0.1982173 * pb;
+      const double Y = 0.2289746 * pr + 0.6917385 * pg + 0.0792869 * pb;
+      const double Z = 0.0 * pr + 0.0451134 * pg + 1.0439444 * pb;
+      double lr, lg, lb; xyz_to_linear(X, Y, Z, lr, lg, lb);
+      r = srgb_enc_unit(lr); g = srgb_enc_unit(lg); b = srgb_enc_unit(lb); break;
+    }
+    case MixSpace::Lab: lab_to_rgb(MixColor{in[0], in[1], in[2]}, r, g, b); break;
+    case MixSpace::Lch: {
+      const double rad = in[2] * 3.14159265358979323846 / 180.0;
+      lab_to_rgb(MixColor{in[0], in[1] * std::cos(rad), in[1] * std::sin(rad)}, r, g, b); break;
+    }
+    case MixSpace::Oklab: oklab_to_rgb(MixColor{in[0], in[1], in[2]}, r, g, b); break;
+    case MixSpace::Oklch: {
+      const double rad = in[2] * 3.14159265358979323846 / 180.0;
+      oklab_to_rgb(MixColor{in[0], in[1] * std::cos(rad), in[1] * std::sin(rad)}, r, g, b); break;
+    }
+    case MixSpace::Hsl: hsl_to_rgb(in[0], in[1], in[2], r, g, b); break;
+    case MixSpace::Hwb: hwb_to_rgb(in[0], in[1], in[2], r, g, b); break;
+    case MixSpace::XyzD65: {
+      double lr, lg, lb; xyz_to_linear(in[0], in[1], in[2], lr, lg, lb);
+      r = srgb_enc_unit(lr); g = srgb_enc_unit(lg); b = srgb_enc_unit(lb); break;
+    }
+    case MixSpace::XyzD50: {
+      const double X = 0.9555766 * in[0] - 0.0230393 * in[1] + 0.0631636 * in[2];
+      const double Y = -0.0282895 * in[0] + 1.0099416 * in[1] + 0.0210077 * in[2];
+      const double Z = 0.0122982 * in[0] - 0.0204830 * in[1] + 1.3299098 * in[2];
+      double lr, lg, lb; xyz_to_linear(X, Y, Z, lr, lg, lb);
+      r = srgb_enc_unit(lr); g = srgb_enc_unit(lg); b = srgb_enc_unit(lb); break;
+    }
+    default: r = srgb_enc_unit(in[0]); g = srgb_enc_unit(in[1]); b = srgb_enc_unit(in[2]); break;
+  }
+  clamp_rgb(r, g, b);
+}
+
+static bool split_first_top_token(std::string_view s, std::string_view& first, std::string_view& rest) {
+  s = trim_sv(s);
+  int paren = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (c == '(') ++paren;
+    else if (c == ')' && paren > 0) --paren;
+    else if (paren == 0 && is_ws(c)) {
+      first = s.substr(0, i);
+      rest = trim_sv(s.substr(i));
+      return !first.empty();
+    }
+  }
+  first = s;
+  rest = {};
+  return !first.empty();
+}
+
+static std::string format_rel_num(double v) {
+  char buf[64];
+  std::snprintf(buf, sizeof buf, "%.10g", v);
+  return std::string(buf);
+}
+
+static bool eval_rel_value(std::string_view expr, const std::map<std::string, double>& vars, double pct_scale,
+                           double& out, bool allow_angle = false) {
+  const std::string_view t = trim_sv(expr);
+  if (t.empty()) return false;
+  const std::string lo = lower_str(t);
+  if (lo == "none") { out = 0.0; return true; }
+  const auto vit = vars.find(lo);
+  if (vit != vars.end()) { out = vit->second; return true; }
+  if (allow_angle) {
+    struct AngleUnit { const char* suffix; double scale; };
+    static const AngleUnit kUnits[] = {{"deg", 1.0}, {"grad", 0.9}, {"rad", 57.2957795130823208768}, {"turn", 360.0}};
+    for (const AngleUnit& u : kUnits) {
+      const size_t len = std::char_traits<char>::length(u.suffix);
+      if (lo.size() > len && lo.compare(lo.size() - len, len, u.suffix) == 0) {
+        double n = 0.0;
+        if (parse_number(t.substr(0, t.size() - len), n)) { out = n * u.scale; return true; }
+      }
+    }
+  }
+  double num = 0.0;
+  if (t.back() == '%' && parse_number(t.substr(0, t.size() - 1), num)) {
+    out = num * pct_scale / 100.0;
+    return true;
+  }
+  if (parse_number(t, num)) { out = num; return true; }
+  if (t.find('(') != std::string_view::npos) {
+    std::string sub;
+    sub.reserve(t.size() + 16);
+    for (size_t i = 0; i < t.size();) {
+      const char c = t[i];
+      const bool ident_start = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+      if (ident_start) {
+        size_t j = i + 1;
+        while (j < t.size()) {
+          const char d = t[j];
+          const bool id = (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || (d >= '0' && d <= '9') || d == '_' || d == '-';
+          if (!id) break;
+          ++j;
+        }
+        const std::string id = lower_str(t.substr(i, j - i));
+        const bool followed_open = j < t.size() && t[j] == '(';
+        static const char* const kMathFns[] = {"calc", "min", "max", "clamp", "abs", "sign", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "mod", "rem", "hypot", "log", "exp", "round", "progress"};
+        bool is_math_fn = false;
+        if (followed_open) {
+          for (const char* fn : kMathFns) if (id == fn) { is_math_fn = true; break; }
+        }
+        if (is_math_fn) {
+          sub.append(t.substr(i, j - i));
+          i = j;
+          continue;
+        }
+        const auto it = vars.find(id);
+        if (it == vars.end()) return false;
+        sub += format_rel_num(it->second);
+        i = j;
+        continue;
+      }
+      sub.push_back(c);
+      ++i;
+    }
+    if (!eval_calc_number(sub, num)) return false;
+    out = num;
+    return true;
+  }
+  return false;
+}
+
 static bool color_function(std::string_view name, std::string_view inner, double& r, double& g, double& b, double& a) {
   if (name == "contrast-color") {
     const auto parts = split_top_level(inner, ',');
@@ -603,21 +973,41 @@ static bool color_function(std::string_view name, std::string_view inner, double
   }
   if (name == "color-mix") {
     const auto parts = split_top_level(inner, ',');
-    if (parts.size() < 3) return false;
-    std::string space = "srgb";
+    if (parts.size() < 2) return false;
     const auto head = split_top_level_ws(parts[0]);
-    if (head.size() >= 2 && ieq(head[0], "in")) space = lower_str(head[1]);
+    const bool has_method = !head.empty() && ieq(head[0], "in");
+    if (has_method && parts.size() != 3) return false;
+    if (!has_method && parts.size() != 2) return false;
+    MixSpace space = MixSpace::Oklab;
+    HueMethod hue_method = HueMethod::Shorter;
+    bool has_hue = false;
+    if (has_method) {
+      if (head.size() < 2 || !parse_mix_space(lower_str(head[1]), space)) return false;
+      if (head.size() > 2) {
+        if (head.size() != 4 || !ieq(head[3], "hue")) return false;
+        const std::string hm = lower_str(head[2]);
+        if (hm == "shorter") hue_method = HueMethod::Shorter;
+        else if (hm == "longer") hue_method = HueMethod::Longer;
+        else if (hm == "increasing") hue_method = HueMethod::Increasing;
+        else if (hm == "decreasing") hue_method = HueMethod::Decreasing;
+        else return false;
+        has_hue = true;
+      }
+    }
+    if (has_hue && !mix_space_polar(space)) return false;
     auto parse_part = [](std::string_view p, double& cr, double& cg, double& cb, double& ca, double& weight, bool& has_w) {
+      p = trim_sv(p);
       const auto toks = split_top_level_ws(p);
       has_w = false;
       weight = 0;
       if (toks.empty()) return false;
       if (toks.size() >= 2) {
         double w = 0;
-        if (toks.back().back() == '%' && parse_number(toks.back().substr(0, toks.back().size() - 1), w)) {
+        const std::string_view last = trim_sv(toks.back());
+        if (last.size() > 1 && last.back() == '%' && parse_number(last.substr(0, last.size() - 1), w)) {
           has_w = true;
           weight = std::clamp(w / 100.0, 0.0, 1.0);
-          p = trim_sv(p.substr(0, p.size() - toks.back().size()));
+          p = trim_sv(p.substr(0, p.size() - last.size()));
         }
       }
       return parse_color_rgb(p, cr, cg, cb, ca);
@@ -625,22 +1015,39 @@ static bool color_function(std::string_view name, std::string_view inner, double
     double r1 = 0, g1 = 0, b1 = 0, a1 = 1, w1 = 0;
     double r2 = 0, g2 = 0, b2 = 0, a2 = 1, w2 = 0;
     bool h1 = false, h2 = false;
-    if (!parse_part(parts[1], r1, g1, b1, a1, w1, h1)) return false;
-    if (!parse_part(parts[2], r2, g2, b2, a2, w2, h2)) return false;
+    const std::string_view color1 = has_method ? parts[1] : parts[0];
+    const std::string_view color2 = has_method ? parts[2] : parts[1];
+    if (!parse_part(color1, r1, g1, b1, a1, w1, h1)) return false;
+    if (!parse_part(color2, r2, g2, b2, a2, w2, h2)) return false;
     if (!h1 && !h2) { w1 = 0.5; w2 = 0.5; }
     else if (!h1) w1 = 1.0 - w2;
     else if (!h2) w2 = 1.0 - w1;
     const double sum = w1 + w2;
     if (sum <= 0) return false;
+    const double alpha_mult = sum < 1.0 ? sum : 1.0;
     w1 /= sum;
     w2 /= sum;
-    if (space == "srgb-linear") {
-      auto dec = [](double x) { x /= 255.0; return x <= .04045 ? x / 12.92 : std::pow((x + .055) / 1.055, 2.4); };
-      auto enc = [](double x) { return (x <= .0031308 ? 12.92*x : 1.055*std::pow(x, 1/2.4)-.055) * 255; };
-      r = enc(dec(r1)*w1 + dec(r2)*w2); g = enc(dec(g1)*w1 + dec(g2)*w2); b = enc(dec(b1)*w1 + dec(b2)*w2);
-    } else { r = r1 * w1 + r2 * w2; g = g1 * w1 + g2 * w2; b = b1 * w1 + b2 * w2; }
-    a = a1 * w1 + a2 * w2;
-    clamp_rgb(r, g, b);
+    double c1[3] = {0, 0, 0}, c2[3] = {0, 0, 0};
+    bool p1 = false, p2 = false;
+    rgb_to_mix_space(space, r1, g1, b1, c1, p1);
+    rgb_to_mix_space(space, r2, g2, b2, c2, p2);
+    double out[3] = {0, 0, 0};
+    const double out_alpha = a1 * w1 + a2 * w2;
+    const bool polar = mix_space_polar(space);
+    const int hue_idx = (space == MixSpace::Hsl || space == MixSpace::Hwb) ? 0 : 2;
+    for (int j = 0; j < 3; ++j) {
+      if (polar && j == hue_idx) {
+        double ww1 = w1, ww2 = w2;
+        if (a1 <= 0.0 && a2 > 0.0) { ww1 = 0.0; ww2 = 1.0; }
+        else if (a2 <= 0.0 && a1 > 0.0) { ww1 = 1.0; ww2 = 0.0; }
+        out[j] = mix_hue(c1[hue_idx], c2[hue_idx], ww1, ww2, hue_method, p1 || a1 <= 0.0, p2 || a2 <= 0.0);
+      } else {
+        const double prem = c1[j] * (a1 * w1) + c2[j] * (a2 * w2);
+        out[j] = out_alpha > 0.0 ? prem / out_alpha : 0.0;
+      }
+    }
+    mix_space_to_rgb(space, out, r, g, b);
+    a = std::clamp(out_alpha * alpha_mult, 0.0, 1.0);
     return true;
   }
   if (name == "linear-gradient" || name == "radial-gradient" || name == "conic-gradient" ||
@@ -648,39 +1055,53 @@ static bool color_function(std::string_view name, std::string_view inner, double
       name == "repeating-conic-gradient") {
     return gradient_avg_color(inner, r, g, b, a);
   }
-  if (inner.size() > 5 && lower_str(inner.substr(0, 5)) == "from ") {
-    size_t split = inner.find_first_of(" \t", 5);
-    if (split == std::string_view::npos) return false;
+  if (inner.size() > 5 && ieq(inner.substr(0, 5), "from ")) {
+    std::string_view origin_sv, tail;
+    if (!split_first_top_token(inner.substr(5), origin_sv, tail)) return false;
     double or_ = 0, og = 0, ob = 0, oa = 1;
-    if (!parse_color_rgb(trim_sv(inner.substr(5, split - 5)), or_, og, ob, oa)) return false;
-    const std::string_view tail = trim_sv(inner.substr(split));
+    if (!parse_color_rgb(origin_sv, or_, og, ob, oa)) return false;
     std::vector<std::string_view> ch; std::string_view av;
     if (!split_color_args(tail, ch, av) || ch.size() != 3) return false;
-    if (!av.empty()) { if (av == "a") a = oa; else if (!parse_alpha(av, a)) return false; } else a = oa;
+    std::map<std::string, double> vars;
+    vars["alpha"] = oa;
+    vars["a"] = oa;
+    double vals[3] = {0, 0, 0};
     if (name == "rgb" || name == "rgba") {
-      double vals[3] = {or_, og, ob};
+      vars["r"] = or_;
+      vars["g"] = og;
+      vars["b"] = ob;
       for (size_t j = 0; j < 3; ++j) {
-        std::string_view v = ch[j];
-        if (v == "r") vals[j] = or_; else if (v == "g") vals[j] = og; else if (v == "b") vals[j] = ob;
-        else if (!parse_pct_or_num(v, 255.0, vals[j])) return false;
+        if (!eval_rel_value(ch[j], vars, 255.0, vals[j])) return false;
       }
-      r = vals[0]; g = vals[1]; b = vals[2]; clamp_rgb(r, g, b); return true;
-    }
-    if (name == "hsl" || name == "hsla" || name == "hwb") {
-      double oh = 0, os = 0, ol = 0;
-      // Convert origin to HSL; channel references use source-space values.
-      double mx = std::max({or_, og, ob}) / 255.0, mn = std::min({or_, og, ob}) / 255.0, d = mx - mn;
-      ol = (mx + mn) / 2.0;
-      if (d != 0) { os = d / (1 - std::fabs(2 * ol - 1)); if (mx == or_ / 255.0) oh = 60 * std::fmod((og - ob) / 255.0 / d, 6.0); else if (mx == og / 255.0) oh = 60 * ((ob - or_) / 255.0 / d + 2); else oh = 60 * ((or_ - og) / 255.0 / d + 4); }
-      double vals[3] = {oh, os * 100, ol * 100};
-      for (size_t j = 0; j < 3; ++j) {
-        if (ch[j] == "h") vals[j] = oh; else if (ch[j] == "s") vals[j] = os * 100; else if (ch[j] == "l") vals[j] = ol * 100;
-        else if (!parse_pct_or_num(ch[j], j == 0 ? 360 : 100, vals[j])) return false;
+      r = vals[0]; g = vals[1]; b = vals[2];
+      clamp_rgb(r, g, b);
+    } else if (name == "hsl" || name == "hsla" || name == "hwb") {
+      double oh = 0, os = 0, ol = 0, ow = 0, obl = 0;
+      rgb_to_hsl(or_, og, ob, oh, os, ol);
+      rgb_to_hwb(or_, og, ob, oh, ow, obl);
+      if (name == "hwb") {
+        vars["h"] = oh; vars["w"] = ow * 100.0; vars["b"] = obl * 100.0;
+        if (!eval_rel_value(ch[0], vars, 360.0, vals[0], true) ||
+            !eval_rel_value(ch[1], vars, 100.0, vals[1]) ||
+            !eval_rel_value(ch[2], vars, 100.0, vals[2])) return false;
+        hwb_to_rgb(vals[0], vals[1] / 100.0, vals[2] / 100.0, r, g, b);
+      } else {
+        vars["h"] = oh; vars["s"] = os * 100.0; vars["l"] = ol * 100.0;
+        if (!eval_rel_value(ch[0], vars, 360.0, vals[0], true) ||
+            !eval_rel_value(ch[1], vars, 100.0, vals[1]) ||
+            !eval_rel_value(ch[2], vars, 100.0, vals[2])) return false;
+        hsl_to_rgb(vals[0], vals[1] / 100.0, vals[2] / 100.0, r, g, b);
       }
-      if (name == "hwb") { hsl_to_rgb(vals[0], 1, .5, r, g, b); double w = vals[1] / 100, bk = vals[2] / 100; r = r * (1-w-bk) + w*255; g = g * (1-w-bk) + w*255; b = b * (1-w-bk) + w*255; }
-      else hsl_to_rgb(vals[0], vals[1] / 100, vals[2] / 100, r, g, b);
-      return true;
+      clamp_rgb(r, g, b);
+    } else {
+      return false;
     }
+    if (av.empty()) a = oa;
+    else {
+      if (!eval_rel_value(av, vars, 1.0, a)) return false;
+      a = std::clamp(a, 0.0, 1.0);
+    }
+    return true;
   }
   std::vector<std::string_view> comps;
   std::string_view alpha_sv;
@@ -1013,6 +1434,33 @@ struct CalcParser {
           while (i < s.size() && depth != 0) { if (s[i] == '(') ++depth; else if (s[i] == ')') --depth; ++i; }
           CalcVal zero; zero.num = true; zero.v = 0.0; return zero;
         }
+        if (fn == "progress") {
+          bool no_clamp = false;
+          skip_ws();
+          if (i + 8 <= s.size() && ieq(s.substr(i, 8), "no-clamp") &&
+              (i + 8 == s.size() || is_ws(s[i + 8]))) {
+            i += 8;
+            no_clamp = true;
+          }
+          std::vector<CalcVal> args;
+          if (!parse_args(args) || args.size() != 3 || !unify(args)) { ok = false; return {}; }
+          const double value = args[0].v;
+          const double start = args[1].v;
+          const double end = args[2].v;
+          double ratio = 0.0;
+          if (end == start) {
+            if (value == start) ratio = 0.0;
+            else ratio = value < start ? -std::numeric_limits<double>::infinity()
+                                       : std::numeric_limits<double>::infinity();
+          } else {
+            ratio = (value - start) / (end - start);
+          }
+          if (!no_clamp) ratio = std::clamp(ratio, 0.0, 1.0);
+          CalcVal out;
+          out.num = true;
+          out.v = ratio;
+          return out;
+        }
         std::vector<CalcVal> args;
         if (!parse_args(args)) { ok = false; return {}; }
         if (args.empty() || !unify(args)) { ok = false; return {}; }
@@ -1102,10 +1550,15 @@ struct CalcParser {
     }
     out.num = false;
     if (unit == "px") out.v = num;
-    else if (unit == "em" || unit == "lh" || unit == "rlh") out.v = num * em_px;
+    else if (unit == "em" || unit == "lh") out.v = num * em_px;
+    else if (unit == "rlh") out.v = num * root_px;
     else if (unit == "rem") out.v = num * root_px;
-    else if (unit == "rex" || unit == "rch" || unit == "ric" || unit == "rcap") out.v = num * root_px * 0.5;
-    else if (unit == "ch" || unit == "ex" || unit == "ic" || unit == "cap") out.v = num * 8.0;
+    else if (unit == "rex" || unit == "rch") out.v = num * root_px * 0.5;
+    else if (unit == "ric") out.v = num * root_px;
+    else if (unit == "rcap") out.v = num * root_px * 0.7;
+    else if (unit == "ch" || unit == "ex") out.v = num * em_px * 0.5;
+    else if (unit == "ic") out.v = num * em_px;
+    else if (unit == "cap") out.v = num * em_px * 0.7;
     else if (unit == "pt") out.v = num * (4.0 / 3.0);
     else if (unit == "pc") out.v = num * 16.0;
     else if (unit == "in") out.v = num * 96.0;
@@ -1700,29 +2153,238 @@ bool parse_content_declaration(std::string_view text, ContentDecl& out) {
   return !out.tokens.empty();
 }
 
+namespace {
+
+bool syntax_type_supported(std::string_view t) {
+  static const char* const kTypes[] = {
+      "<color>", "<number>", "<integer>", "<percentage>", "<length>", "<length-percentage>",
+      "<angle>", "<time>", "<frequency>", "<resolution>", "<url>", "<string>", "<custom-ident>",
+      "<image>", "<transform-function>", "<transform-list>", "<alpha-value>",
+  };
+  for (const char* k : kTypes) if (t == k) return true;
+  return false;
+}
+
+bool syntax_ident_token(std::string_view t) {
+  if (t.empty()) return false;
+  const unsigned char f = static_cast<unsigned char>(t[0]);
+  if ((f >= '0' && f <= '9') || t == "-") return false;
+  for (char c : t) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (!((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || c == '-' || c == '_' ||
+          u >= 0x80)) return false;
+  }
+  return true;
+}
+
+struct SyntaxComponent {
+  std::string type;
+  char mult = 0;  // 0, '+', '#', '?'
+};
+
+bool parse_syntax_alternative(std::string_view alt, std::vector<SyntaxComponent>& out) {
+  out.clear();
+  for (const std::string_view raw : split_top_level_ws(alt)) {
+    std::string_view tok = trim_sv(raw);
+    if (tok.empty()) continue;
+    char mult = 0;
+    if (tok.size() > 1 && (tok.back() == '+' || tok.back() == '#' || tok.back() == '?')) {
+      mult = tok.back();
+      tok.remove_suffix(1);
+    }
+    if (tok.empty() || tok == "*") return false;
+    if (tok.front() == '<') {
+      if (tok.back() != '>' || !syntax_type_supported(tok)) return false;
+    } else if (!syntax_ident_token(tok)) {
+      return false;
+    }
+    out.push_back(SyntaxComponent{std::string(tok), mult});
+  }
+  return !out.empty();
+}
+
+bool syntax_angle_value(std::string_view t) {
+  t = trim_sv(t);
+  if (t.empty()) return false;
+  if (t.find('(') != std::string_view::npos) {
+    return t.find("deg") != std::string_view::npos || t.find("rad") != std::string_view::npos ||
+           t.find("grad") != std::string_view::npos || t.find("turn") != std::string_view::npos;
+  }
+  for (const std::string_view unit : {"deg", "rad", "grad", "turn"}) {
+    if (t.size() > unit.size() && ieq(t.substr(t.size() - unit.size()), unit)) {
+      double n = 0.0;
+      return parse_number(t.substr(0, t.size() - unit.size()), n);
+    }
+  }
+  return false;
+}
+
+bool syntax_quoted_string(std::string_view t) {
+  t = trim_sv(t);
+  if (t.size() < 2 || (t.front() != '"' && t.front() != '\'') || t.back() != t.front()) return false;
+  for (size_t i = 1; i + 1 < t.size(); ++i) {
+    if (t[i] == '\\') { ++i; continue; }
+    if (t[i] == t.front()) return false;
+  }
+  return true;
+}
+
+bool syntax_match_atom(std::string_view type, std::string_view raw) {
+  const std::string_view value = trim_sv(raw);
+  if (value.empty()) return false;
+  if (type == "<color>") {
+    if (ieq(value, "currentcolor")) return true;
+    double r = 0, g = 0, b = 0, a = 1;
+    return parse_color_rgb(value, r, g, b, a);
+  }
+  if (type == "<number>" || type == "<alpha-value>") {
+    double d = 0;
+    if (parse_number(value, d)) return true;
+    if (value.find('(') != std::string_view::npos && eval_calc_number(value, d)) return true;
+    if (type == "<alpha-value>" && value.find('%') != std::string_view::npos) return parse_pct_or_num(value, 1.0, d);
+    return false;
+  }
+  if (type == "<integer>") {
+    double d = 0;
+    if (parse_number(value, d)) return std::floor(d) == d;
+    if (value.find('(') != std::string_view::npos && eval_calc_number(value, d)) return std::floor(d) == d;
+    return false;
+  }
+  if (type == "<percentage>") {
+    if (value.find('%') == std::string_view::npos) return false;
+    return eval_length_px(value, 16.0, 100.0, 640, 384, 16.0, 640, 384).has_value();
+  }
+  if (type == "<length>" || type == "<length-percentage>") {
+    if (type == "<length>" && value.find('%') != std::string_view::npos) return false;
+    return eval_length_px(value, 16.0, type == "<length>" ? 0.0 : 100.0, 640, 384, 16.0, 640, 384).has_value();
+  }
+  if (type == "<angle>") return syntax_angle_value(value);
+  if (type == "<time>") {
+    if (value.find('(') != std::string_view::npos) return value.find("ms") != std::string_view::npos || value.find('s') != std::string_view::npos;
+    if (value.size() > 2 && ieq(value.substr(value.size() - 2), "ms")) {
+      double n = 0;
+      return parse_number(value.substr(0, value.size() - 2), n);
+    }
+    if (value.size() > 1 && (value.back() == 's' || value.back() == 'S')) {
+      double n = 0;
+      return parse_number(value.substr(0, value.size() - 1), n);
+    }
+    return false;
+  }
+  if (type == "<frequency>") {
+    for (const std::string_view unit : {"hz", "khz"}) {
+      if (value.size() > unit.size() && ieq(value.substr(value.size() - unit.size()), unit)) {
+        double n = 0;
+        return parse_number(value.substr(0, value.size() - unit.size()), n);
+      }
+    }
+    return false;
+  }
+  if (type == "<resolution>") {
+    for (const std::string_view unit : {"dpi", "dpcm", "dppx", "x"}) {
+      if (value.size() > unit.size() && ieq(value.substr(value.size() - unit.size()), unit)) {
+        double n = 0;
+        return parse_number(value.substr(0, value.size() - unit.size()), n);
+      }
+    }
+    return false;
+  }
+  if (type == "<url>") return value.size() > 5 && ieq(value.substr(0, 4), "url(") && value.back() == ')';
+  if (type == "<string>") return syntax_quoted_string(value);
+  if (type == "<custom-ident>") {
+    if (!syntax_ident_token(value)) return false;
+    return !ieq(value, "initial") && !ieq(value, "inherit") && !ieq(value, "unset") &&
+           !ieq(value, "revert") && !ieq(value, "revert-layer") && !ieq(value, "default");
+  }
+  if (type == "<image>") {
+    const std::string lo = lower_str(value);
+    return (value.size() > 5 && lo.rfind("url(", 0) == 0 && value.back() == ')') ||
+           lo.find("-gradient(") != std::string::npos || lo.rfind("image-set(", 0) == 0;
+  }
+  if (type == "<transform-function>") {
+    const std::string lo = lower_str(value);
+    if (lo.empty() || value.back() != ')') return false;
+    static const char* const kFns[] = {"matrix", "translate", "scale", "rotate", "skew", "perspective"};
+    for (const char* fn : kFns) if (lo.rfind(std::string(fn) + "(", 0) == 0) return true;
+    if (lo.rfind("translate3d(", 0) == 0 || lo.rfind("scale3d(", 0) == 0 ||
+        lo.rfind("rotate3d(", 0) == 0 || lo.rfind("matrix3d(", 0) == 0) return true;
+    return false;
+  }
+  if (type == "<transform-list>") {
+    return value.find('(') != std::string_view::npos && value.find(')') != std::string_view::npos;
+  }
+  // Literal keyword.
+  return value.find_first_of(" \t\r\n\f") == std::string_view::npos && ieq(type, value);
+}
+
+bool syntax_match_alternative(const std::vector<SyntaxComponent>& comps, std::string_view value) {
+  if (comps.size() == 1) {
+    const SyntaxComponent& c = comps[0];
+    if (c.mult == '#') {
+      const auto parts = split_top_level(value, ',');
+      if (parts.empty()) return false;
+      for (const std::string_view p : parts) if (!syntax_match_atom(c.type, p)) return false;
+      return true;
+    }
+    if (c.mult == '+') {
+      const auto parts = split_top_level_ws(value);
+      if (parts.empty()) return false;
+      for (const std::string_view p : parts) if (!syntax_match_atom(c.type, p)) return false;
+      return true;
+    }
+    if (c.mult == '?' && trim_sv(value).empty()) return true;
+    return syntax_match_atom(c.type, value);
+  }
+  const auto tokens = split_top_level_ws(value);
+  if (tokens.empty()) return false;
+  std::function<bool(size_t, size_t)> rec = [&](size_t ci, size_t ti) -> bool {
+    if (ci == comps.size()) return ti == tokens.size();
+    const SyntaxComponent& c = comps[ci];
+    if (c.mult == '?') {
+      if (rec(ci + 1, ti)) return true;
+      return ti < tokens.size() && syntax_match_atom(c.type, tokens[ti]) && rec(ci + 1, ti + 1);
+    }
+    if (c.mult == '+') {
+      size_t t = ti;
+      while (t < tokens.size() && syntax_match_atom(c.type, tokens[t])) {
+        ++t;
+        if (rec(ci + 1, t)) return true;
+      }
+      return t > ti && rec(ci + 1, t);
+    }
+    if (c.mult == '#') {
+      // Consume one comma-split group represented by the remaining string.
+      return ti < tokens.size() && syntax_match_atom(c.type, tokens[ti]) && rec(ci + 1, ti + 1);
+    }
+    return ti < tokens.size() && syntax_match_atom(c.type, tokens[ti]) && rec(ci + 1, ti + 1);
+  };
+  return rec(0, 0);
+}
+
+}  // namespace
+
+bool property_syntax_valid(std::string_view syntax) {
+  syntax = trim_sv(syntax);
+  if (syntax.empty()) return false;
+  if (syntax == "*") return true;
+  const auto alternatives = split_top_level(syntax, '|');
+  for (const std::string_view raw_alt : alternatives) {
+    const std::string_view alt = trim_sv(raw_alt);
+    if (alt.empty()) return false;
+    std::vector<SyntaxComponent> comps;
+    if (!parse_syntax_alternative(alt, comps)) return false;
+  }
+  return !alternatives.empty();
+}
+
 bool property_value_accepts_syntax(std::string_view syntax, std::string_view value) {
   syntax = trim_sv(syntax);
   if (syntax == "*") return true;
-  const auto alternatives = split_top_level(syntax, '|');
-  for (auto alt : alternatives) {
-    alt = trim_sv(alt);
-    const auto list = split_top_level_ws(alt);
-    bool good = !list.empty();
-    for (auto type : list) {
-      const std::string t(trim_sv(type));
-      double d = 0;
-      if (t == "<color>") { double r=0,g=0,b=0,a=1; good = good && parse_color_rgb(value,r,g,b,a); }
-      else if (t == "<number>" || t == "<integer>") { const std::string number(trim_sv(value)); char* end=nullptr; d = std::strtod(number.c_str(), &end); good = good && end != number.c_str() && *end == '\0' && (t != "<integer>" || std::floor(d)==d); }
-      else if (t == "<length>" || t == "<length-percentage>") { good = good && (value.find("px") != std::string_view::npos || value.find("em") != std::string_view::npos || value.find('%') != std::string_view::npos || trim_sv(value) == "0"); }
-      else if (t == "<percentage>") good = good && value.find('%') != std::string_view::npos;
-      else if (t == "<angle>") good = good && (value.find("deg") != std::string_view::npos || value.find("rad") != std::string_view::npos || value.find("turn") != std::string_view::npos);
-      else if (t == "<time>") good = good && (value.find("ms") != std::string_view::npos || value.find('s') != std::string_view::npos);
-      else if (t == "<url>") good = good && value.find("url(") != std::string_view::npos;
-      else if (t == "<string>") good = good && value.size() >= 2 && (value.front()=='\'' || value.front()=='"');
-      else if (t == "<custom-ident>") good = good && !value.empty() && value.find_first_of(" \t") == std::string_view::npos;
-      else good = false;
-    }
-    if (good) return true;
+  if (!property_syntax_valid(syntax)) return false;
+  for (const std::string_view raw_alt : split_top_level(syntax, '|')) {
+    std::vector<SyntaxComponent> comps;
+    if (!parse_syntax_alternative(trim_sv(raw_alt), comps)) continue;
+    if (syntax_match_alternative(comps, value)) return true;
   }
   return false;
 }

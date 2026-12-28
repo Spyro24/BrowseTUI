@@ -1037,12 +1037,132 @@ bool substitute_attr_env_impl(std::string_view value, const PropEnv& env, std::s
 bool resolve_env_call(std::string_view inside, const PropEnv& env, std::string& repl, int depth,
                       bool allow_attr) {
   const auto args = split_top_level(inside, ',');
+  if (args.empty()) return false;
+  const std::string_view first = trim_sv(args[0]);
+  size_t sp = 0;
+  while (sp < first.size() && !is_ws(first[sp])) ++sp;
+  const std::string name = lower_str(first.substr(0, sp));
+  const std::string_view extra = trim_sv(first.substr(sp));
+  bool known = false;
+  if (name == "safe-area-inset-top" || name == "safe-area-inset-right" || name == "safe-area-inset-bottom" ||
+      name == "safe-area-inset-left" || name == "keyboard-inset-top" || name == "keyboard-inset-right" ||
+      name == "keyboard-inset-bottom" || name == "keyboard-inset-left" || name == "keyboard-inset-width" ||
+      name == "keyboard-inset-height") {
+    if (args.size() == 1) {
+      repl = "0";
+      known = true;
+    } else {
+      const std::string_view fb = trim_sv(args.back());
+      if (fb == "0" || eval_length_px(fb, 16.0, 0.0, env.viewport_w_px, env.viewport_h_px,
+                                      static_cast<double>(env.root_font_px), env.container_w_px,
+                                      env.container_h_px).has_value()) {
+        repl = "0";
+        known = true;
+      }
+    }
+  } else if (name == "viewport-segment-width" || name == "viewport-segment-height" ||
+             name == "viewport-segment-left" || name == "viewport-segment-right" ||
+             name == "viewport-segment-top" || name == "viewport-segment-bottom") {
+    if (extra == "0 0") {
+      if (name == "viewport-segment-width") repl = std::to_string(std::max(0, env.viewport_w_px)) + "px";
+      else if (name == "viewport-segment-height") repl = std::to_string(std::max(0, env.viewport_h_px)) + "px";
+      else repl = "0";
+      known = true;
+    }
+  } else if (name == "titlebar-area-x" || name == "titlebar-area-y") {
+    repl = "0";
+    known = true;
+  } else if (name == "titlebar-area-width") {
+    repl = std::to_string(std::max(0, env.viewport_w_px)) + "px";
+    known = true;
+  } else if (name == "titlebar-area-height") {
+    repl = std::to_string(std::max(0, env.viewport_h_px)) + "px";
+    known = true;
+  }
+  if (known) return true;
   if (args.size() > 1) {
     const std::string_view fb = trim_sv(args.back());
     return substitute_attr_env_impl(fb, env, repl, depth + 1, allow_attr);
   }
   repl = "0";
   return true;
+}
+
+size_t find_top_level_colon(std::string_view s) {
+  int paren = 0;
+  char quote = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (quote != 0) {
+      if (c == '\\') ++i;
+      else if (c == quote) quote = 0;
+      continue;
+    }
+    if (c == '"' || c == '\'') quote = c;
+    else if (c == '(') ++paren;
+    else if (c == ')' && paren > 0) --paren;
+    else if (c == ':' && paren == 0) return i;
+  }
+  return std::string_view::npos;
+}
+
+bool eval_if_condition(std::string_view raw, const PropEnv& env, int depth = 0) {
+  if (depth > 16) return false;
+  std::string_view cond = trim_sv(raw);
+  if (cond.empty()) return false;
+  const std::string lo = lower_str(cond);
+  if (lo == "else") return true;
+  if (lo.rfind("not ", 0) == 0) return !eval_if_condition(cond.substr(4), env, depth + 1);
+  MediaContext media;
+  media.viewport_w_px = env.viewport_w_px;
+  media.viewport_h_px = env.viewport_h_px;
+  media.prefers_dark = env.prefers_dark;
+  if (cond.back() == ')' && lo.rfind("media(", 0) == 0) {
+    const std::string_view inner = trim_sv(cond.substr(6, cond.size() - 7));
+    std::string q(inner);
+    if (!inner.empty() && inner.front() != '(' && !ieq(trim_sv(inner.substr(0, std::min<size_t>(3, inner.size()))), "not")) {
+      if (inner.find(':') != std::string_view::npos) q = "(" + q + ")";
+    }
+    return media_query_matches(q, media);
+  }
+  if (cond.back() == ')' && lo.rfind("supports(", 0) == 0) {
+    const std::string_view inner = trim_sv(cond.substr(9, cond.size() - 10));
+    std::string q(inner);
+    if (!inner.empty() && inner.front() != '(' && inner.size() < 8) q = "(" + q + ")";
+    else if (!inner.empty() && inner.front() != '(' && inner.find(':') != std::string_view::npos) q = "(" + q + ")";
+    return supports_condition_matches(q, media);
+  }
+  if (cond.back() == ')' && lo.rfind("style(", 0) == 0) {
+    const std::string_view inner = trim_sv(cond.substr(6, cond.size() - 7));
+    const size_t colon = find_top_level_colon(inner);
+    const std::string_view name = trim_sv(colon == std::string_view::npos ? inner : inner.substr(0, colon));
+    if (name.size() < 3 || name[0] != '-' || name[1] != '-' || env.custom_props == nullptr) return false;
+    const auto it = env.custom_props->find(std::string(name));
+    if (it == env.custom_props->end()) return false;
+    if (colon == std::string_view::npos) return true;
+    const std::string_view want = trim_sv(inner.substr(colon + 1));
+    return trim_sv(it->second) == want;
+  }
+  return false;
+}
+
+bool resolve_if_call(std::string_view inside, const PropEnv& env, std::string& repl, int depth, bool allow_attr) {
+  for (const std::string_view raw_branch : split_top_level(inside, ';')) {
+    const std::string_view branch = trim_sv(raw_branch);
+    if (branch.empty()) continue;
+    const size_t colon = find_top_level_colon(branch);
+    if (colon == std::string_view::npos) return false;
+    const std::string_view cond = trim_sv(branch.substr(0, colon));
+    if (!eval_if_condition(cond, env)) continue;
+    const std::string_view value = trim_sv(branch.substr(colon + 1));
+    if (value.empty()) return false;
+    std::string chosen;
+    if (!substitute_attr_env_impl(value, env, chosen, depth + 1, allow_attr)) return false;
+    if (trim_sv(chosen).empty()) return false;
+    repl = std::move(chosen);
+    return true;
+  }
+  return false;
 }
 
 bool resolve_attr_call(std::string_view inside, const PropEnv& env, std::string& repl, int depth,
@@ -1104,6 +1224,16 @@ bool substitute_attr_env_impl(std::string_view value, const PropEnv& env, std::s
       i = close + 1;
       continue;
     }
+    if (boundary && i + 3 <= value.size() && ieq(value.substr(i, 3), "if(")) {
+      size_t close = 0;
+      if (!find_matching_paren(value, i + 2, close)) return false;
+      const std::string_view inside = value.substr(i + 3, close - i - 3);
+      std::string repl;
+      if (!resolve_if_call(inside, env, repl, depth, allow_attr)) return false;
+      result += repl;
+      i = close + 1;
+      continue;
+    }
     result.push_back(c);
     ++i;
   }
@@ -1116,6 +1246,7 @@ bool has_attr_env_function(std::string_view value) {
     if (i > 0 && is_ident_char(value[i - 1])) continue;
     if (i + 5 <= value.size() && ieq(value.substr(i, 5), "attr(")) return true;
     if (i + 4 <= value.size() && ieq(value.substr(i, 4), "env(")) return true;
+    if (i + 3 <= value.size() && ieq(value.substr(i, 3), "if(")) return true;
   }
   return false;
 }

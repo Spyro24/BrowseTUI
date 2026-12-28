@@ -233,6 +233,43 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
   endif()
   add_test(NAME unit_html COMMAND btui_html_test)
 
+  add_executable(btui_css_layout_test tests/unit_css_layout.cpp
+    src/html/dom.cpp
+    src/html/entities.cpp
+    src/html/charset.cpp
+    src/html/tokenizer.cpp
+    src/html/parser.cpp
+    src/html/text.cpp
+    src/html/style.cpp
+    src/html/css_base.cpp
+    src/html/css_shorthand.cpp
+    src/html/css_longhand.cpp
+    src/html/css_props.cpp
+    src/html/css_selectors.cpp
+    src/html/css_parse.cpp
+    src/html/layout.cpp
+    src/html/page.cpp
+    src/term/screen.cpp
+    src/net/url.cpp
+    src/xml/xml.cpp
+    src/svg/svg.cpp
+    src/image/png.cpp
+    src/image/gif.cpp
+    src/image/jpeg.cpp
+    src/image/decode.cpp
+    src/image/art.cpp
+  )
+  target_link_libraries(btui_css_layout_test PRIVATE ZLIB::ZLIB)
+  target_include_directories(btui_css_layout_test PRIVATE src)
+  target_compile_options(btui_css_layout_test PRIVATE
+    -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+  )
+  if(BTUI_SANITIZE)
+    target_compile_options(btui_css_layout_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(btui_css_layout_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME unit_css_layout COMMAND btui_css_layout_test)
+
   add_executable(btui_html5lib_test tests/html5lib_runner.cpp
     src/html/dom.cpp
     src/html/entities.cpp

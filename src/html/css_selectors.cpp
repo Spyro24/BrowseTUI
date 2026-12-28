@@ -1,6 +1,8 @@
 #include "html/style_internal.hpp"
 
 #include <algorithm>
+#include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -258,9 +260,13 @@ PseudoClassKind pseudo_class_from_name(std::string_view lo) {
   if (lo == "hover") return PseudoClassKind::Hover;
   if (lo == "active") return PseudoClassKind::Active;
   if (lo == "target") return PseudoClassKind::Target;
+  if (lo == "target-within") return PseudoClassKind::TargetWithin;
   if (lo == "lang") return PseudoClassKind::Lang;
   if (lo == "dir") return PseudoClassKind::Dir;
   if (lo == "scope") return PseudoClassKind::Scope;
+  if (lo == "blank") return PseudoClassKind::Blank;
+  if (lo == "nth-col") return PseudoClassKind::NthCol;
+  if (lo == "nth-last-col") return PseudoClassKind::NthLastCol;
   return PseudoClassKind::Unknown;
 }
 
@@ -340,7 +346,12 @@ bool parse_complex(std::string_view text, bool allow_relative, ComplexSelector& 
     while (i < text.size() && is_ws(text[i])) ++i;
     if (i >= text.size()) break;
     const char c = text[i];
-    if (c == '>' || c == '+' || c == '~') {
+    if (c == '|' && i + 1 < text.size() && text[i + 1] == '|') {
+      out.combinators.push_back('|');
+      i += 2;
+      while (i < text.size() && is_ws(text[i])) ++i;
+      if (i >= text.size()) return false;
+    } else if (c == '>' || c == '+' || c == '~') {
       out.combinators.push_back(c);
       ++i;
       while (i < text.size() && is_ws(text[i])) ++i;
@@ -542,6 +553,12 @@ bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& 
             }
           }
           if (!parse_an_plus_b(anb, sel.nth_a, sel.nth_b)) return false;
+          break;
+        }
+        case PseudoClassKind::NthCol:
+        case PseudoClassKind::NthLastCol: {
+          if (!has_arg) return false;
+          if (!parse_an_plus_b(arg, sel.nth_a, sel.nth_b)) return false;
           break;
         }
         case PseudoClassKind::Lang:
@@ -746,6 +763,136 @@ std::string_view namespace_uri_of(const Node& el) {
   return {};
 }
 
+int span_attr(const Node& el, const char* name, int def) {
+  const std::string* v = el.attr(name);
+  if (v == nullptr) return def;
+  std::string_view s = trim_sv(*v);
+  if (s.empty()) return def;
+  long n = 0;
+  for (char c : s) {
+    if (!is_digit(c)) return def;
+    if (n < 100000) n = n * 10 + (c - '0');
+  }
+  if (n < 1) return def;
+  return static_cast<int>(std::min<long>(n, 1000));
+}
+
+const Node* nearest_table(const Node& el) {
+  for (const Node* p = el.parent; p != nullptr; p = p->parent) {
+    if (p->is_element() && lower_name(*p) == "table") return p;
+  }
+  return nullptr;
+}
+
+bool is_table_cell(const Node& el) {
+  if (!el.is_element()) return false;
+  const std::string tag = lower_name(el);
+  return (tag == "td" || tag == "th") && nearest_table(el) != nullptr;
+}
+
+struct TableGridInfo {
+  std::map<const Node*, std::pair<int, int>> cell_pos;  // start column (1-based), colspan
+  int total_cols = 0;
+};
+
+TableGridInfo build_table_grid(const Node& table) {
+  TableGridInfo info;
+  std::vector<const Node*> rows;
+  std::function<void(const Node*)> collect_rows = [&](const Node* parent) {
+    for (const auto& ch : parent->children) {
+      if (!ch || !ch->is_element()) continue;
+      const std::string tag = lower_name(*ch);
+      if (tag == "table") continue;
+      if (tag == "tr") {
+        rows.push_back(ch.get());
+      } else if (tag == "thead" || tag == "tbody" || tag == "tfoot") {
+        collect_rows(ch.get());
+      }
+    }
+  };
+  collect_rows(&table);
+  std::vector<std::map<int, const Node*>> occupied(rows.size());
+  for (size_t r = 0; r < rows.size(); ++r) {
+    int col = 0;
+    for (const auto& ch : rows[r]->children) {
+      if (!ch || !ch->is_element()) continue;
+      const std::string tag = lower_name(*ch);
+      if (tag != "td" && tag != "th") continue;
+      while (occupied[r].find(col) != occupied[r].end()) ++col;
+      const int colspan = span_attr(*ch, "colspan", 1);
+      const int rowspan = span_attr(*ch, "rowspan", 1);
+      info.cell_pos[ch.get()] = {col + 1, colspan};
+      const size_t end_row = std::min(rows.size(), r + static_cast<size_t>(rowspan));
+      for (size_t rr = r; rr < end_row; ++rr) {
+        for (int c = col; c < col + colspan; ++c) occupied[rr].emplace(c, ch.get());
+      }
+      col += colspan;
+      while (occupied[r].find(col) != occupied[r].end()) ++col;
+    }
+  }
+  for (const auto& row : occupied) {
+    for (const auto& kv : row) info.total_cols = std::max(info.total_cols, kv.first + 1);
+  }
+  return info;
+}
+
+struct TableColRange {
+  const Node* node = nullptr;
+  int start = 1;
+  int span = 1;
+};
+
+std::vector<TableColRange> table_column_elements(const Node& table) {
+  std::vector<TableColRange> out;
+  int cursor = 0;
+  for (const auto& ch : table.children) {
+    if (!ch || !ch->is_element()) continue;
+    const std::string tag = lower_name(*ch);
+    if (tag == "colgroup") {
+      bool has_cols = false;
+      for (const auto& gc : ch->children) {
+        if (gc && gc->is_element() && lower_name(*gc) == "col") {
+          has_cols = true;
+          break;
+        }
+      }
+      const int group_start = cursor + 1;
+      int group_span = 0;
+      if (has_cols) {
+        for (const auto& gc : ch->children) {
+          if (!gc || !gc->is_element() || lower_name(*gc) != "col") continue;
+          const int sp = span_attr(*gc, "span", 1);
+          out.push_back(TableColRange{gc.get(), cursor + 1, sp});
+          cursor += sp;
+          group_span += sp;
+        }
+      } else {
+        const int sp = span_attr(*ch, "span", 1);
+        cursor += sp;
+        group_span += sp;
+      }
+      if (group_span > 0) out.push_back(TableColRange{ch.get(), group_start, group_span});
+    } else if (tag == "col") {
+      const int sp = span_attr(*ch, "span", 1);
+      out.push_back(TableColRange{ch.get(), cursor + 1, sp});
+      cursor += sp;
+    }
+  }
+  return out;
+}
+
+bool has_descendant_id(const Node& el, std::string_view id) {
+  for (const auto& ch : el.children) {
+    if (!ch) continue;
+    if (ch->is_element()) {
+      const std::string* cid = ch->attr("id");
+      if (cid != nullptr && *cid == id) return true;
+      if (has_descendant_id(*ch, id)) return true;
+    }
+  }
+  return false;
+}
+
 bool matches_complex_impl(const ComplexSelector& sel, const Node& el, const MatchState& state, const Node* scope,
                           const Node* anchor);
 
@@ -849,6 +996,43 @@ bool matches_compound(const CompoundSelector& comp, const Node& el, const MatchS
           case PseudoClassKind::OnlyOfType:
             if (child_count(el, true) != 1) return false;
             break;
+          case PseudoClassKind::NthCol:
+          case PseudoClassKind::NthLastCol: {
+            if (!is_table_cell(el)) return false;
+            const Node* table = nearest_table(el);
+            if (table == nullptr) return false;
+            const TableGridInfo grid = build_table_grid(*table);
+            const auto it = grid.cell_pos.find(&el);
+            if (it == grid.cell_pos.end() || grid.total_cols <= 0) return false;
+            const bool from_end = pk == PseudoClassKind::NthLastCol;
+            bool any = false;
+            for (int c = it->second.first; c < it->second.first + it->second.second; ++c) {
+              const int idx = from_end ? grid.total_cols - c + 1 : c;
+              if (idx >= 1 && nth_matches(ss.nth_a, ss.nth_b, idx)) {
+                any = true;
+                break;
+              }
+            }
+            if (!any) return false;
+            break;
+          }
+          case PseudoClassKind::Blank: {
+            const std::string tag = lower_name(el);
+            bool input_like = tag == "textarea";
+            if (tag == "input") {
+              const std::string type = lower_str(attr_value(el, "type"));
+              input_like = type.empty() || type == "text" || type == "search" || type == "url" ||
+                           type == "tel" || type == "email" || type == "password" || type == "number";
+            }
+            if (!input_like || !value_empty(el, state)) return false;
+            break;
+          }
+          case PseudoClassKind::TargetWithin: {
+            if (state.target_id.empty()) return false;
+            const std::string* id = el.attr("id");
+            if ((id == nullptr || *id != state.target_id) && !has_descendant_id(el, state.target_id)) return false;
+            break;
+          }
           case PseudoClassKind::NthChild:
           case PseudoClassKind::NthLastChild:
           case PseudoClassKind::NthOfType:
@@ -1137,6 +1321,21 @@ bool match_complex_rec(const ComplexSelector& sel, const Node& node, size_t idx,
   if (comb == '~') {
     for (const Node* p = prev_element(node); p != nullptr; p = prev_element(*p)) {
       if (match_complex_rec(sel, *p, idx - 1, state, scope, anchor)) return true;
+    }
+    return false;
+  }
+  if (comb == '|') {
+    if (!is_table_cell(node)) return false;
+    const Node* table = nearest_table(node);
+    if (table == nullptr) return false;
+    const TableGridInfo grid = build_table_grid(*table);
+    const auto it = grid.cell_pos.find(&node);
+    if (it == grid.cell_pos.end()) return false;
+    const int cell_start = it->second.first;
+    const int cell_end = cell_start + it->second.second - 1;
+    for (const TableColRange& cr : table_column_elements(*table)) {
+      if (cr.start > cell_end || cr.start + cr.span - 1 < cell_start) continue;
+      if (match_complex_rec(sel, *cr.node, idx - 1, state, scope, anchor)) return true;
     }
     return false;
   }

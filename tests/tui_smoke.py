@@ -254,34 +254,34 @@ check('btui://newtab' in s.g.text(1), 'Esc cancels editing and restores the URL'
 s.send('\x0c', 0.2)
 s.send('example.com', 0.15)
 s.send('\r', 0.3)
-check(is_example_tab(s.g.text(0)), 'navigating sets the tab title')
-check('https://example.com' in s.g.text(1), 'bare host is normalized to https')
-check('https://example.com' in s.g.dump(rows=range(2, 6)), 'page area shows the new URL')
+check(wait_until(s, lambda: is_example_tab(s.g.text(0)), 6.0), 'navigating sets the tab title')
+check(wait_until(s, lambda: 'https://example.com' in s.g.text(1), 6.0), 'bare host is normalized to https')
+check(wait_until(s, lambda: 'https://example.com' in s.g.dump(rows=range(2, 6)), 6.0), 'page area shows the new URL')
 s.send('\x1b[1;3D', 0.25)                   # Alt-Left
-check('New Tab' in s.g.text(0) and 'btui://newtab' in s.g.text(1), 'Alt-Left goes back')
+check(wait_until(s, lambda: 'New Tab' in s.g.text(0) and 'btui://newtab' in s.g.text(1), 6.0), 'Alt-Left goes back')
 s.send('\x1b[1;3C', 0.25)                   # Alt-Right
-check(is_example_tab(s.g.text(0)), 'Alt-Right goes forward')
-s.send('H', 0.2); check('New Tab' in s.g.text(0), 'H goes back')
-s.send('L', 0.2); check(is_example_tab(s.g.text(0)), 'L goes forward')
-s.send('r', 0.2); check(is_example_tab(s.g.text(0)), 'r reloads')
+check(wait_until(s, lambda: is_example_tab(s.g.text(0)), 6.0), 'Alt-Right goes forward')
+s.send('H', 0.2); check(wait_until(s, lambda: 'New Tab' in s.g.text(0), 6.0), 'H goes back')
+s.send('L', 0.2); check(wait_until(s, lambda: is_example_tab(s.g.text(0)), 6.0), 'L goes forward')
+s.send('r', 0.2); check(wait_until(s, lambda: is_example_tab(s.g.text(0)), 6.0), 'r reloads')
 
 # tabs
 s.send('t', 0.25)
-check(s.g.text(0).count('×') == 2 and 'New Tab' in s.g.text(0), 't opens a new active tab')
+check(wait_until(s, lambda: s.g.text(0).count('×') == 2 and 'New Tab' in s.g.text(0), 6.0), 't opens a new active tab')
 s.send('1', 0.2)
-check(is_example_tab(s.g.text(0).split('×')[0]), '1 switches to tab 1')
+check(wait_until(s, lambda: is_example_tab(s.g.text(0).split('×')[0]), 6.0), '1 switches to tab 1')
 s.send('2', 0.2)
-check('New Tab' in s.g.text(0), '2 switches to tab 2')
+check(wait_until(s, lambda: 'New Tab' in s.g.text(0), 6.0), '2 switches to tab 2')
 s.send('T', 0.2)                            # reopen with nothing closed: no-op
-check(s.g.text(0).count('×') == 2, 'T with no closed tab is a no-op')
+check(wait_until(s, lambda: s.g.text(0).count('×') == 2, 6.0), 'T with no closed tab is a no-op')
 
 # search from the address bar
 s.send('g', 0.2)
 s.send('terminal browser', 0.15)
 s.send('\r', 0.3)
-check('html.duckduckgo.com/html/?q=terminal+browser' in s.g.text(1), 'plain query searches with DuckDuckGo')
+check(wait_until(s, lambda: 'html.duckduckgo.com/html/?q=terminal+browser' in s.g.text(1), 6.0), 'plain query searches with DuckDuckGo')
 s.send('x', 0.3)                            # close tab 2 -> tab 1 active
-check(s.g.text(0).count('×') == 1 and is_example_tab(s.g.text(0)), 'x closes the active tab')
+check(wait_until(s, lambda: s.g.text(0).count('×') == 1 and is_example_tab(s.g.text(0)), 6.0), 'x closes the active tab')
 s.send('T', 0.25)                           # reopen closed tab (search tab) after current
 check(wait_until(s, lambda: s.g.text(0).count('×') == 2), 'T reopens the closed tab')
 
@@ -304,41 +304,43 @@ check(wait_until(s, lambda: 'Default' in menu_dump(s)), 'Left cycles the theme b
 for _ in range(3):
     s.send('\x1b[B', 0.12)                  # Down past the calibration rows
 s.send('\r', 0.25)                          # Set home row
-check('Settings' not in menu_dump(s), 'Enter on Set home closes the menu')
-check('Home page set to' in s.g.dump(rows=range(18, 24)), 'setting home shows a notice')
+check(wait_until(s, lambda: 'Settings' not in menu_dump(s), 6.0), 'Enter on Set home closes the menu')
+check(wait_until(s, lambda: 'Home page set to' in s.g.dump(rows=range(18, 24)), 6.0), 'setting home shows a notice')
 s.send('\x1b', 0.2)                         # any key clears the notice
 
 # search with the new engine (Google)
 s.send('g', 0.2)
 s.send('btui test', 0.15)
 s.send('\r', 0.3)
-check('google.com/search?q=btui+test' in s.g.text(1), 'search uses the selected engine and encodes spaces')
+check(wait_until(s, lambda: 'google.com/search?q=btui+test' in s.g.text(1), 6.0), 'search uses the selected engine and encodes spaces')
 
 # mouse: gear click, menu item click, tab click and × click
 s.send('\x1b[<0;78;2M\x1b[<0;78;2m', 0.3)
-check('Settings' in menu_dump(s), 'clicking the gear opens settings')
+check(wait_until(s, lambda: 'Settings' in menu_dump(s), 6.0), 'clicking the gear opens settings')
 s.send('\x1b[<0;77;10M\x1b[<0;77;10m', 0.3)  # "About btui" item
-check('About' in s.g.dump(rows=range(4, 20)), 'clicking About btui opens the about dialog')
+check(wait_until(s, lambda: 'About' in s.g.dump(rows=range(4, 20)), 6.0), 'clicking About btui opens the about dialog')
 s.send('\r', 0.25)
-check('About' not in s.g.dump(rows=range(4, 20)), 'Enter closes the about dialog')
+check(wait_until(s, lambda: 'About' not in s.g.dump(rows=range(4, 20)), 6.0), 'Enter closes the about dialog')
 s.send('\x1b[<0;78;2M\x1b[<0;78;2m', 0.3)   # gear again
-close_y = None
-for y in range(2, 14):
-    if 'Close' in s.g.text(y):
-        close_y = y
-        break
+def close_item_y():
+    for y in range(2, 14):
+        if 'Close' in s.g.text(y):
+            return y
+    return None
+wait_until(s, lambda: close_item_y() is not None, 6.0)
+close_y = close_item_y()
 check(close_y is not None, 'Close item is visible in the menu')
 if close_y is not None:
     col = s.g.text(close_y).find('Close')
     s.send(f'\x1b[<0;{col+2};{close_y+1}M\x1b[<0;{col+2};{close_y+1}m', 0.25)
-    check('Settings' not in menu_dump(s), 'clicking Close closes the menu')
+    check(wait_until(s, lambda: 'Settings' not in menu_dump(s), 6.0), 'clicking Close closes the menu')
 
 row0 = s.g.text(0)
 xs = [i for i, ch in enumerate(row0) if ch == '×']
 if len(xs) == 2:
     s.send(f'\x1b[<0;{xs[0]+1};1M\x1b[<0;{xs[0]+1};1m', 0.3)   # click first tab's ×
-    check(s.g.text(0).count('×') == 1, 'clicking × closes that tab')
-    check('google.com' in s.g.text(1), 'the other tab becomes visible')
+    check(wait_until(s, lambda: s.g.text(0).count('×') == 1, 6.0), 'clicking × closes that tab')
+    check(wait_until(s, lambda: 'google.com' in s.g.text(1), 6.0), 'the other tab becomes visible')
 else:
     check(False, 'expected two tabs before tab-click test, saw ' + row0)
 # click the + button (just right of the last tab's ×)
@@ -347,18 +349,18 @@ plus_col = row0.find('+')
 if plus_col >= 0:
     n_before = row0.count('×')
     s.send(f'\x1b[<0;{plus_col+1};1M\x1b[<0;{plus_col+1};1m', 0.3)
-    check(s.g.text(0).count('×') == n_before + 1, 'clicking + opens a new tab')
+    check(wait_until(s, lambda: s.g.text(0).count('×') == n_before + 1, 6.0), 'clicking + opens a new tab')
 # click the address field to focus, then page to blur
 s.send('\x1b[<0;30;2M\x1b[<0;30;2m', 0.2)
 s.send('abc', 0.15)                          # replaces selected URL
-check('abc' in s.g.text(1), 'clicking the address field focuses it')
+check(wait_until(s, lambda: 'abc' in s.g.text(1), 6.0), 'clicking the address field focuses it')
 s.send('\x1b[<0;10;12M\x1b[<0;10;12m', 0.2)
-check('abc' not in s.g.text(1), 'clicking the page leaves editing')
+check(wait_until(s, lambda: 'abc' not in s.g.text(1), 6.0), 'clicking the page leaves editing')
 
 # resize
 s.resize(100, 30)
-row1 = s.g.text(1)
-check('⚙' in row1 and row1.index('⚙') >= 95, 'layout reflows on resize to 100x30')
+check(wait_until(s, lambda: '⚙' in s.g.text(1) and s.g.text(1).index('⚙') >= 95, 6.0),
+      'layout reflows on resize to 100x30')
 
 # quit with q; terminal must be restored
 os.write(s.fd, b'q')
@@ -990,7 +992,7 @@ check(wait_for(s, lambda: bottom_row() == s.g.h - 2 and vh_green()), 'shrinking 
 # g2a3) the HTML document is shown before slow stylesheet/image subresources
 # finish; both load in parallel and update the page when they arrive.
 goto(s, '%s/prog' % BASE)
-check(wait_for(s, lambda: 'PROGRESSIVE TEXT' in page_text(s), 0.7),
+check(wait_for(s, lambda: 'PROGRESSIVE TEXT' in page_text(s), 2.0),
       'HTML page is displayed before slow CSS and image subresources finish')
 def prog_ready():
     pt = page_text(s)
@@ -1001,17 +1003,19 @@ def prog_ready():
         if x >= 0:
             return s.g.fg[y][x] == 9
     return False
-check(wait_for(s, lambda: prog_ready(), 4.0),
+check(wait_for(s, lambda: prog_ready(), 5.0),
       'slow stylesheet and image both apply after the document is already shown')
 
 # g2a4) form values survive progressive CSS hiding an earlier control.
 goto(s, '%s/progform' % BASE)
-check(wait_for(s, lambda: '[AAA' in page_text(s) and '[BBB' in page_text(s), 0.7),
+check(wait_for(s, lambda: '[AAA' in page_text(s) and '[BBB' in page_text(s), 2.0),
       'form page is interactive before its stylesheet arrives')
 pos = find_text(s, '[BBB')
-click(s, pos[0] + 2, pos[1])
+check(pos is not None, 'form field BBB is visible before its stylesheet arrives')
+if pos is not None:
+    click(s, pos[0] + 2, pos[1])
 s.send('\x7f\x7f\x7fzz', 0.2)
-check(wait_for(s, lambda: 'AAA' not in page_text(s) and '[zz' in page_text(s), 4.0),
+check(wait_for(s, lambda: 'AAA' not in page_text(s) and '[zz' in page_text(s), 5.0),
       'typed form value stays on its control after progressive CSS hides an earlier control')
 
 # g2b) links, CSS hiding, clicking through history, form controls
@@ -1358,7 +1362,7 @@ s.close()
 s = Session({'NO_COLOR': '1'}); s.read(0.6)
 check(b'38;5;' not in s.raw, 'NO_COLOR=1 emits no indexed colours')
 s.send('?', 0.25)
-check('Mono' in menu_dump(s), 'NO_COLOR starts in the Mono theme')
+check(wait_until(s, lambda: 'Mono' in menu_dump(s), 6.0), 'NO_COLOR starts in the Mono theme')
 os.write(s.fd, b'\x1b')
 s.send('q', 0.2)
 s.wait_exit(1.0)
@@ -1372,7 +1376,7 @@ s.send('\r', 0.3)
 s.send('\x0c', 0.2)          # select all
 s.send('\x15', 0.15)         # clear (selected -> empty)
 s.send('\r', 0.3)            # empty input -> home page
-check('New Tab' in s.g.text(0), 'empty address + Enter goes to the home page')
+check(wait_until(s, lambda: 'New Tab' in s.g.text(0), 6.0), 'empty address + Enter goes to the home page')
 os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
 
 print()

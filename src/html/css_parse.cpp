@@ -345,22 +345,30 @@ bool eval_media_feature(std::string_view inner, const MediaContext& m) {
     const std::string name = t;
     if (name == "color") return m.color_bits > 0;
     if (name == "monochrome") return m.monochrome;
-    if (name == "grid") return true;
-    if (name == "hover" || name == "any-hover") return true;
-    if (name == "pointer" || name == "any-pointer") return true;
+    if (name == "grid") return m.grid;
+    if (name == "hover") return m.hover_hover || m.hover_none;
+    if (name == "any-hover") return m.any_hover_hover || m.any_hover_none;
+    if (name == "pointer") return m.pointer_fine || m.pointer_coarse || m.pointer_none;
+    if (name == "any-pointer") return m.any_pointer_fine || m.any_pointer_coarse || m.any_pointer_none;
     if (name == "prefers-reduced-motion") return m.prefers_reduced_motion;
     if (name == "prefers-contrast") return m.prefers_contrast_more;
     if (name == "prefers-color-scheme") return true;
-    if (name == "prefers-reduced-transparency") return true;
-    if (name == "forced-colors") return false;
-    if (name == "inverted-colors") return false;
-    if (name == "scripting") return true;
-    if (name == "update") return true;
-    if (name == "overflow-block" || name == "overflow-inline") return true;
+    if (name == "prefers-reduced-transparency") return m.prefers_reduced_transparency;
+    if (name == "prefers-reduced-data") return m.prefers_reduced_data;
+    if (name == "forced-colors") return m.forced_colors;
+    if (name == "inverted-colors") return m.inverted_colors;
+    if (name == "scripting") return m.scripting_enabled;
+    if (name == "update") return m.update != "none";
+    if (name == "overflow-block") return m.overflow_block != "none";
+    if (name == "overflow-inline") return m.overflow_inline != "none";
     if (name == "dynamic-range" || name == "video-dynamic-range") return true;
-    if (name == "color-gamut") return true;
+    if (name == "color-gamut" || name == "video-color-gamut") return true;
+    if (name == "scan") return m.scan == "progressive" || m.scan == "interlace";
+    if (name == "light-level") return m.light_level == "dim" || m.light_level == "normal" || m.light_level == "washed";
+    if (name == "display-mode") return !m.display_mode.empty();
     if (name == "environment-blending") return true;
     if (name == "nav-controls") return true;
+    if (name == "device-posture") return true;
     return false;
   }
   const std::string_view tv(t);
@@ -437,13 +445,44 @@ bool eval_media_feature(std::string_view inner, const MediaContext& m) {
     return cur == mo;
   }
   if (name == "grid") {
-    double g = 0;
-    if (parse_double_val(val, g)) return g != 0;
-    return val == "1";
+    if (val == "0") return !m.grid;
+    if (val == "1") return m.grid;
+    return false;
   }
-  if (name == "color-gamut") return val == "srgb";
-  if (name == "hover" || name == "any-hover") return val == "hover";
-  if (name == "pointer" || name == "any-pointer") return val == "fine";
+  auto gamut_rank = [](std::string_view s) -> int {
+    if (s == "srgb") return 1;
+    if (s == "p3") return 2;
+    if (s == "rec2020") return 3;
+    return 0;
+  };
+  if (name == "color-gamut" || name == "video-color-gamut") {
+    const std::string& supported = name == "color-gamut" ? m.color_gamut : m.video_color_gamut;
+    const int have = gamut_rank(lower_str(trim_sv(supported)));
+    const int want = gamut_rank(val);
+    return want > 0 && have >= want;
+  }
+  if (name == "hover") {
+    if (val == "hover") return m.hover_hover;
+    if (val == "none") return m.hover_none;
+    return false;
+  }
+  if (name == "any-hover") {
+    if (val == "hover") return m.any_hover_hover;
+    if (val == "none") return m.any_hover_none;
+    return false;
+  }
+  if (name == "pointer") {
+    if (val == "fine") return m.pointer_fine;
+    if (val == "coarse") return m.pointer_coarse;
+    if (val == "none") return m.pointer_none;
+    return false;
+  }
+  if (name == "any-pointer") {
+    if (val == "fine") return m.any_pointer_fine;
+    if (val == "coarse") return m.any_pointer_coarse;
+    if (val == "none") return m.any_pointer_none;
+    return false;
+  }
   if (name == "prefers-color-scheme") {
     if (val == "dark") return m.prefers_dark;
     if (val == "light") return !m.prefers_dark;
@@ -460,18 +499,46 @@ bool eval_media_feature(std::string_view inner, const MediaContext& m) {
     if (val == "no-preference") return !m.prefers_contrast_more;
     return false;
   }
-  if (name == "prefers-reduced-transparency") return val == "no-preference";
-  if (name == "forced-colors") return val == "none";
-  if (name == "inverted-colors") return val == "none";
-  if (name == "scripting") return val == "enabled";
-  if (name == "update") return val == "fast";
-  if (name == "display-mode") return val == "browser";
-  if (name == "overflow-block" || name == "overflow-inline") return val == "scroll" || val == "optional-paged";
-  if (name == "dynamic-range" || name == "video-dynamic-range") return val == "standard";
-  if (name == "environment-blending") return val == "opaque";
-  if (name == "nav-controls") return val == "none";
-  if (name == "device-posture") return val == "continuous";
-  if (name == "prefers-reduced-data") return val == "no-preference";
+  if (name == "prefers-reduced-transparency") {
+    if (val == "reduce") return m.prefers_reduced_transparency;
+    if (val == "no-preference") return !m.prefers_reduced_transparency;
+    return false;
+  }
+  if (name == "prefers-reduced-data") {
+    if (val == "reduce") return m.prefers_reduced_data;
+    if (val == "no-preference") return !m.prefers_reduced_data;
+    return false;
+  }
+  if (name == "forced-colors") {
+    if (val == "active") return m.forced_colors;
+    if (val == "none") return !m.forced_colors;
+    return false;
+  }
+  if (name == "inverted-colors") {
+    if (val == "inverted") return m.inverted_colors;
+    if (val == "none") return !m.inverted_colors;
+    return false;
+  }
+  if (name == "scripting") {
+    if (val == "enabled") return m.scripting_enabled;
+    if (val == "none") return !m.scripting_enabled;
+    return false;
+  }
+  if (name == "update") return val == lower_str(trim_sv(m.update));
+  if (name == "display-mode") return val == lower_str(trim_sv(m.display_mode));
+  if (name == "overflow-block") return val == lower_str(trim_sv(m.overflow_block));
+  if (name == "overflow-inline") return val == lower_str(trim_sv(m.overflow_inline));
+  if (name == "dynamic-range" || name == "video-dynamic-range") {
+    const std::string& dr = name == "dynamic-range" ? m.dynamic_range : m.video_dynamic_range;
+    if (val == "high") return lower_str(trim_sv(dr)) == "high";
+    if (val == "standard") return true;
+    return false;
+  }
+  if (name == "scan") return val == lower_str(trim_sv(m.scan));
+  if (name == "light-level") return val == lower_str(trim_sv(m.light_level));
+  if (name == "environment-blending") return val == lower_str(trim_sv(m.environment_blending));
+  if (name == "nav-controls") return val == lower_str(trim_sv(m.nav_controls));
+  if (name == "device-posture") return val == lower_str(trim_sv(m.device_posture));
   return false;
 }
 
@@ -1363,6 +1430,9 @@ struct CssParser {
   int initial_layer_order = 0;
   std::shared_ptr<SelectorList> current_scope_start;
   std::shared_ptr<SelectorList> current_scope_end;
+  std::shared_ptr<SelectorList> current_outer_scope_start;
+  std::shared_ptr<SelectorList> current_outer_scope_end;
+  bool current_starting_style = false;
   std::vector<std::string> current_container_queries;
   NamespaceMap namespaces_;
   bool namespace_phase_ = true;  // @namespace allowed until another rule/at-rule
@@ -2006,18 +2076,38 @@ struct CssParser {
       }
       if (lo == "property") {
         PropertyRegistration reg;
-        reg.name = std::string(rest);
+        const std::string pname = lower_str(trim_sv(rest));
+        if (pname.size() < 3 || pname[0] != '-' || pname[1] != '-') return;
+        for (size_t pi = 2; pi < pname.size(); ++pi) {
+          if (!is_ident_char(pname[pi])) return;
+        }
+        reg.name = pname;
         const auto decls = parse_declaration_list(block);
         bool have_syntax = false, have_inherits = false;
+        bool syntax_ok = false, inherits_ok = false;
         for (const Declaration& d : decls) {
-          const std::string prop = lower_str(d.name);
+          const std::string prop = lower_str(trim_sv(d.name));
           const std::string_view value = trim_sv(d.value);
           if (prop == "syntax" && value.size() >= 2 && (value.front() == '\'' || value.front() == '"') && value.back() == value.front()) {
-            reg.syntax = std::string(value.substr(1, value.size() - 2)); have_syntax = true;
-          } else if (prop == "inherits") { reg.inherits = ieq(value, "true"); have_inherits = ieq(value,"true") || ieq(value,"false"); }
-          else if (prop == "initial-value") reg.initial_value = std::string(value);
+            const std::string syn = std::string(value.substr(1, value.size() - 2));
+            have_syntax = true;
+            if (property_syntax_valid(syn)) { reg.syntax = syn; syntax_ok = true; }
+          } else if (prop == "inherits") {
+            have_inherits = true;
+            inherits_ok = ieq(value, "true") || ieq(value, "false");
+            if (inherits_ok) reg.inherits = ieq(value, "true");
+          } else if (prop == "initial-value") {
+            reg.initial_value = std::string(value);
+          }
         }
-        if (have_syntax && have_inherits && (reg.syntax == "*" || reg.initial_value.has_value())) sheet.register_property(std::move(reg));
+        if (!have_syntax || !syntax_ok || !have_inherits || !inherits_ok) return;
+        if (reg.syntax == "*") {
+          if (reg.initial_value.has_value() && reg.initial_value->empty()) return;
+        } else {
+          if (!reg.initial_value.has_value() || reg.initial_value->empty()) return;
+          if (!property_value_accepts_syntax(reg.syntax, *reg.initial_value)) return;
+        }
+        sheet.register_property(std::move(reg));
         return;
       }
       if (lo == "media") {
@@ -2042,10 +2132,21 @@ struct CssParser {
           }
         }
         auto prior_start=current_scope_start; auto prior_end=current_scope_end;
-        if (!start_text.empty()) { SelectorList sl; if (parse_selector_list(start_text,false,false,sl,&namespaces_)) current_scope_start=std::make_shared<SelectorList>(std::move(sl)); }
+        auto prior_outer_start=current_outer_scope_start; auto prior_outer_end=current_outer_scope_end;
+        if (!start_text.empty()) {
+          SelectorList sl;
+          if (parse_selector_list(start_text,false,false,sl,&namespaces_)) {
+            if (prior_start) {
+              current_outer_scope_start = prior_start;
+              current_outer_scope_end = prior_end;
+            }
+            current_scope_start=std::make_shared<SelectorList>(std::move(sl));
+          }
+        }
         if (!end_text.empty()) { SelectorList sl; if (parse_selector_list(end_text,false,false,sl,&namespaces_)) current_scope_end=std::make_shared<SelectorList>(std::move(sl)); else current_scope_end.reset(); }
         parse_block(block,ctx,parent_selectors,parent_pseudo,order_counter,depth+1);
         current_scope_start=std::move(prior_start); current_scope_end=std::move(prior_end);
+        current_outer_scope_start=std::move(prior_outer_start); current_outer_scope_end=std::move(prior_outer_end);
         return;
       }
       if (lo == "container") {
@@ -2156,7 +2257,10 @@ struct CssParser {
         return;
       }
       if (lo == "starting-style") {
+        const bool prior = current_starting_style;
+        current_starting_style = true;
         parse_block(block, ctx, parent_selectors, parent_pseudo, order_counter, depth + 1);
+        current_starting_style = prior;
         return;
       }
       if (lo == "document" || lo == "-moz-document") {
@@ -2279,8 +2383,11 @@ struct CssParser {
     for (auto& g : groups) {
       StyleRule rule;
       rule.pseudo = static_cast<PseudoElement>(g.first);
+      rule.starting_style = current_starting_style;
       rule.scope_start = current_scope_start;
       rule.scope_end = current_scope_end;
+      rule.outer_scope_start = current_outer_scope_start;
+      rule.outer_scope_end = current_outer_scope_end;
       rule.container_queries = current_container_queries;
       rule.declarations = decls;
       rule.order = rule_order;
@@ -2581,7 +2688,8 @@ void collect_style_sheets(const Document& doc, StyleSheet& sheet) {
 }
 
 void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaContext& media,
-                          const std::string& base_url, const std::map<std::string, std::string>* external) {
+                          const std::string& base_url, const std::map<std::string, std::string>* external,
+                          const std::map<const Node*, std::string>* node_external) {
   const std::string base = document_base_url(doc, base_url);
   MediaContext effective = media;
   if (effective.document_url.empty()) effective.document_url = base_url;
@@ -2597,10 +2705,22 @@ void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaCon
       const std::string url = resolve_ref(base, *href);
       // Apply every matching <link> in document order, even when two links
       // share an href, so later rules win the cascade as in a browser.
-      const auto it = external->find(url);
-      if (it == external->end()) return;
+      std::string css;
+      bool found = false;
+      if (node_external != nullptr) {
+        const auto nit = node_external->find(&el);
+        if (nit != node_external->end()) {
+          css = nit->second;
+          found = true;
+        }
+      }
+      if (!found) {
+        const auto it = external->find(url);
+        if (it == external->end()) return;
+        css = it->second;
+      }
       CssParser parser(sheet, effective, url, external, 0, nullptr);
-      parser.parse_stylesheet(it->second);
+      parser.parse_stylesheet(css);
       return;
     }
     if (tag == "style" && !el.has_attr("disabled")) {
