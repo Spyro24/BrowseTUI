@@ -247,7 +247,8 @@ class Browser {
   void page_move_cursor(int dline, int dcol, bool extend);
   void page_move_line_edge(bool to_end, bool extend);
   void page_scroll_by(int delta);
-  void page_wheel(int delta);
+  bool scroll_nested_at(int row, int col, int delta);
+  void page_wheel(int delta, int mx = -1, int my = -1);
   void page_click(int mx, int my);
   void page_drag_to(int mx, int my);
   void page_finish_drag();

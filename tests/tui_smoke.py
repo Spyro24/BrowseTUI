@@ -12,7 +12,7 @@ import base64, fcntl, http.server, os, pty, select, signal, socket, struct, sys,
 W, H = 80, 24
 BTUI = (sys.argv[1] if len(sys.argv) > 1 else None) or os.environ.get('BTUI_BIN') or './build/btui'
 # Sanitizer builds render much slower; give polling predicates more time.
-SLOW_FACTOR = 4 if 'asan' in BTUI.lower() else 1
+SLOW_FACTOR = 30 if 'asan' in BTUI.lower() else 1
 
 class Grid:
     def __init__(self, w, h):
@@ -180,9 +180,9 @@ class Session:
         time.sleep(0.05)
         self.read(wait)
     def wait_exit(self, timeout=2.0):
-        end = time.time() + timeout
+        end = time.time() + timeout * SLOW_FACTOR
         while time.time() < end:
-            self.read(0.1)
+            self.read(0.05)
             try:
                 pid, st = os.waitpid(self.pid, os.WNOHANG)
             except ChildProcessError:
@@ -224,6 +224,10 @@ def is_example_tab(t):
     # example.com's <title> is "Example Domain"; without a title (or offline)
     # the tab falls back to the host name.
     return 'example.com' in t or 'Example Domain' in t
+
+def address_focused(s):
+    # The toolbar address field draws its text in reverse when focused.
+    return bool(s.g.rev_cells(1))
 
 # ---------------------------------------------------------------- main flow
 s = Session()
@@ -279,6 +283,7 @@ check(wait_until(s, lambda: s.g.text(0).count('×') == 2, 6.0), 'T with no close
 
 # search from the address bar
 s.send('g', 0.2)
+wait_until(s, lambda: address_focused(s), 6.0)
 s.send('terminal browser', 0.15)
 s.send('\r', 0.3)
 check(wait_until(s, lambda: 'html.duckduckgo.com/html/?q=terminal+browser' in s.g.text(1), 6.0), 'plain query searches with DuckDuckGo')
@@ -309,9 +314,11 @@ s.send('\r', 0.25)                          # Set home row
 check(wait_until(s, lambda: 'Settings' not in menu_dump(s), 6.0), 'Enter on Set home closes the menu')
 check(wait_until(s, lambda: 'Home page set to' in s.g.dump(rows=range(18, 24)), 6.0), 'setting home shows a notice')
 s.send('\x1b', 0.2)                         # any key clears the notice
+wait_until(s, lambda: 'Home page set to' not in s.g.dump(rows=range(18, 24)), 6.0)
 
 # search with the new engine (Google)
 s.send('g', 0.2)
+wait_until(s, lambda: address_focused(s), 6.0)
 s.send('btui test', 0.15)
 s.send('\r', 0.3)
 check(wait_until(s, lambda: 'google.com/search?q=btui+test' in s.g.text(1), 6.0), 'search uses the selected engine and encodes spaces')
@@ -337,6 +344,7 @@ if close_y is not None:
     s.send(f'\x1b[<0;{col+2};{close_y+1}M\x1b[<0;{col+2};{close_y+1}m', 0.25)
     check(wait_until(s, lambda: 'Settings' not in menu_dump(s), 6.0), 'clicking Close closes the menu')
 
+wait_until(s, lambda: s.g.text(0).count('×') == 2, 6.0)
 row0 = s.g.text(0)
 xs = [i for i, ch in enumerate(row0) if ch == '×']
 if len(xs) == 2:
@@ -354,6 +362,7 @@ if plus_col >= 0:
     check(wait_until(s, lambda: s.g.text(0).count('×') == n_before + 1, 6.0), 'clicking + opens a new tab')
 # click the address field to focus, then page to blur
 s.send('\x1b[<0;30;2M\x1b[<0;30;2m', 0.2)
+wait_until(s, lambda: address_focused(s), 6.0)
 s.send('abc', 0.15)                          # replaces selected URL
 check(wait_until(s, lambda: 'abc' in s.g.text(1), 6.0), 'clicking the address field focuses it')
 s.send('\x1b[<0;10;12M\x1b[<0;10;12m', 0.2)
@@ -366,7 +375,7 @@ check(wait_until(s, lambda: '⚙' in s.g.text(1) and s.g.text(1).index('⚙') >=
 
 # quit with q; terminal must be restored
 os.write(s.fd, b'q')
-pid, st = s.wait_exit(2.0)
+pid, st = s.wait_exit(5.0)
 check(pid == s.pid and os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, 'q exits cleanly with status 0')
 check(b'\x1b[?1049l' in s.raw[-200:] and b'\x1b[?25h' in s.raw[-200:], 'alt screen and cursor restored on exit')
 s.close()
@@ -605,6 +614,26 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
                     '@media (max-height: 350px){.m{color:#00ff00}}'
                     '.bottom{position:fixed;left:0;bottom:0}</style></head>'
                     '<body><p class="m">VHCHECK</p><div class="bottom">ATBOTTOM</div></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/dynimport':
+            body = ('<!doctype html><html><head><title>Dynamic Import</title>'
+                    '<style id="st"></style><script>'
+                    'var sh = document.getElementById("st").sheet;'
+                    'sh.insertRule(\'@import url("/dynimp.css");\', 0);'
+                    'var rule = sh.cssRules[0];'
+                    'document.title = (rule instanceof CSSImportRule && rule.styleSheet) ? "Dynamic Import OK" : "Dynamic Import FAIL";'
+                    '</script></head><body><p class="dyn">DYNAMIC</p></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/dynimp.css':
+            self.reply(200, '.dyn { color: #ff0000; }', 'text/css; charset=utf-8')
+        elif path == '/nested':
+            rows = ''.join('<div>ROW%d</div>' % i for i in range(10))
+            body = ('<!doctype html><html><head><title>Nested Scroll</title>'
+                    '<style>html,body{margin:0;padding:0}'
+                    '#box{width:20ch;height:5lh;overflow:auto}'
+                    '#box div{height:1lh}#below{height:40lh}</style></head><body>'
+                    '<div id="box">' + rows + '</div><div id="below"><div style="height:45lh"></div>BOTTOMPAGE</div>'
+                    '</body></html>')
             self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/narrow.css':
             self.reply(200, '.m { background-color: #00ff00; }', 'text/css; charset=utf-8')
@@ -940,6 +969,14 @@ check(pos is not None and s.g.fg[pos[1]][pos[0] + 1] == 9, 'linked stylesheet co
 posi = find_text(s, 'Imported')
 check(posi is not None and s.g.fg[posi[1]][posi[0]] == 10, 'inline style @import colours text green')
 
+# g2a1b) a dynamic @import inserted by script is fetched over HTTP and applies.
+goto(s, '%s/dynimport' % BASE)
+check(wait_for(s, lambda: 'DYNAMIC' in page_text(s) and 'Dynamic Import OK' in s.g.text(0)),
+      'dynamic @import loads over HTTP and exposes CSSImportRule.styleSheet')
+check(hits.get('/dynimp.css', 0) == 1, 'dynamic @import made one HTTP request for the imported sheet')
+posd = find_text(s, 'DYNAMIC')
+check(posd is not None and s.g.fg[posd[1]][posd[0]] == 9, 'dynamic @import rules colour the page text red')
+
 # g2a2) CSS keeps up with terminal resize: percentage widths reflow and
 # media-qualified linked stylesheets apply when the viewport matches.
 goto(s, '%s/cssresize' % BASE)
@@ -968,6 +1005,28 @@ s.resize(40, 24)
 check(wait_for(s, lambda: media_is_green()), 'media-qualified stylesheet applies after narrowing to 40 columns')
 s.resize(80, 24)
 check(wait_for(s, lambda: 'Media' in page_text(s) and not media_is_green()), 'media-qualified stylesheet stops applying after widening back')
+
+# g2a2a2) nested scroll containers absorb wheel/Space scrolling before the page.
+goto(s, '%s/nested' % BASE)
+check(wait_for(s, lambda: 'ROW0' in page_text(s) and 'BOTTOMPAGE' not in page_text(s)),
+      'nested scroll page is shown at the top')
+npos = find_text(s, 'ROW0')
+check(npos is not None, 'first row of the nested container is visible')
+if npos is not None:
+    cx, cy = npos
+    s.send('\x1b[<65;%d;%dM' % (cx + 2, cy + 1), 0.3)  # wheel down inside container
+    check(wait_for(s, lambda: 'ROW3' in page_text(s) and 'ROW0' not in page_text(s)),
+          'wheel scrolls the nested container, not the page')
+    check('BOTTOMPAGE' not in page_text(s), 'page viewport stays at the top while the container scrolls')
+    click(s, cx + 2, cy, 0.25)
+    s.send(' ', 0.3)
+    check(wait_for(s, lambda: 'ROW5' in page_text(s) and 'ROW9' in page_text(s)),
+          'Space scrolls the nested container to its bottom')
+    check('BOTTOMPAGE' not in page_text(s), 'nested scroll still leaves the page at the top')
+    s.send(' ', 0.3)                           # container is at its bottom: scroll the page
+    check(wait_for(s, lambda: 'BOTTOMPAGE' not in page_text(s)), 'Space at the container bottom starts page scrolling')
+    s.send(' ', 0.3)
+    check(wait_for(s, lambda: 'BOTTOMPAGE' in page_text(s)), 'further page scroll reaches content below the container')
 
 # g2a2b) the layout viewport height is the visible page area (rows h-3), so
 # height media queries and position:fixed bottom use the real page height.

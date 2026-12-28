@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "dom/bootstrap_js.hpp"
+#include "html/layout.hpp"
 #include "html/parser.hpp"
 #include "html/style_internal.hpp"
 #include "js/js.hpp"
@@ -294,6 +295,7 @@ struct ScriptSession::Impl {
   int scroll_viewport_h_px_ = 0;
   int scroll_content_h_px_ = 0;
   std::map<int, std::pair<int, int>> scroll_offsets_px_;
+  int scroll_epoch_ = 0;
   std::map<std::string, bool> pending_link_events_;
   std::map<std::string, std::string> external_css_;
   std::map<const html::Node*, std::string> link_css_overrides_;
@@ -486,6 +488,43 @@ struct ScriptSession::Impl {
     std::map<const html::Node*, EstBox> boxes;
     layout_subtree_estimate(doc_->root.get(), 0, 0, std::max(1, viewport_width_), styles, boxes);
     return boxes;
+  }
+
+  // Real layout boxes from the shared layout engine, cached per revision,
+  // viewport and scroll state. Falls back to the DOM estimate for elements
+  // that do not create a block box (for example inline spans).
+  bool metrics_valid_ = false;
+  uint64_t metrics_rev_ = 0;
+  int metrics_vw_ = -1;
+  int metrics_vh_ = -1;
+  int metrics_epoch_ = -1;
+  std::map<const html::Node*, html::BoxInfo> metric_boxes_;
+
+  void ensure_layout_boxes() {
+    if (metrics_valid_ && metrics_rev_ == revision_ && metrics_vw_ == viewport_width_ &&
+        metrics_vh_ == viewport_height_ && metrics_epoch_ == scroll_epoch_) {
+      return;
+    }
+    html::PageState ps;
+    for (const auto& kv : scroll_offsets_px_) {
+      html::Node* n = node_of(kv.first);
+      if (n == nullptr) continue;
+      ps.scroll_offsets[n] = {std::max(0, kv.second.first) / 8, std::max(0, kv.second.second) / 18};
+    }
+    const std::map<const html::Node*, std::string>* node_sheets =
+        link_css_overrides_.empty() ? nullptr : &link_css_overrides_;
+    html::RenderedPage page = html::layout_document(
+        *doc_, ps, url_, std::max(1, viewport_width_), nullptr, {}, &external_css_,
+        std::max(1, viewport_height_), node_sheets, std::max(0, scroll_y_px_) / 18);
+    metric_boxes_.clear();
+    for (const html::BoxInfo& b : page.boxes) {
+      if (b.node != nullptr) metric_boxes_[b.node] = b;
+    }
+    metrics_valid_ = true;
+    metrics_rev_ = revision_;
+    metrics_vw_ = viewport_width_;
+    metrics_vh_ = viewport_height_;
+    metrics_epoch_ = scroll_epoch_;
   }
 
   void invoke_link_loaded(const std::string& href, bool ok) {
@@ -1488,6 +1527,16 @@ struct ScriptSession::Impl {
       put("rotate", html::detail::rotate_property_string(st));
       put("scale", html::detail::scale_property_string(st));
       put("transform-origin", html::detail::transform_origin_string(st));
+      put("offset-path", st.offset_path);
+      put("offset-distance", st.offset_distance);
+      put("offset-rotate", st.offset_rotate);
+      put("offset-anchor", st.offset_anchor);
+      put("view-transition-name", st.view_transition_name);
+      put("scroll-timeline-name", st.scroll_timeline_name);
+      put("scroll-timeline-axis", st.scroll_timeline_axis);
+      put("view-timeline-name", st.view_timeline_name);
+      put("view-timeline-axis", st.view_timeline_axis);
+      put("view-timeline-inset", st.view_timeline_inset);
       put("border-radius", html::detail::border_radius_shorthand_string(st.border_radius));
       put("border-top-left-radius", html::detail::border_radius_corner_string(st.border_radius[0]));
       put("border-top-right-radius", html::detail::border_radius_corner_string(st.border_radius[1]));
@@ -1574,6 +1623,8 @@ struct ScriptSession::Impl {
         put("animation-fill-mode", afill);
         put("animation-play-state", aps);
         put("animation-timeline", atl);
+        put("animation-range-start", join_list(st.animation_range_starts, "normal"));
+        put("animation-range-end", join_list(st.animation_range_ends, "normal"));
         put("animation", an + " " + ad + " " + atf + " " + adl + " " + aic + " " + adir + " " + afill + " " + aps);
         std::string tp, td, ttf, tdl, tb;
         const size_t tcount = std::max<size_t>(1, st.transition_properties.size());
@@ -2238,10 +2289,28 @@ struct ScriptSession::Impl {
       const int id = static_cast<int>(id_num);
       html::Node* node = node_of(id);
       EstBox b;
+      double lay_sl = 0.0, lay_st = 0.0;
       if (node != nullptr && node->type == html::NodeType::Element) {
-        const auto boxes = compute_layout_boxes();
-        const auto it = boxes.find(node);
-        if (it != boxes.end()) b = it->second;
+        ensure_layout_boxes();
+        const auto mit = metric_boxes_.find(node);
+        if (mit != metric_boxes_.end()) {
+          const html::BoxInfo& lb = mit->second;
+          b.x = lb.x;
+          b.y = lb.y;
+          b.w = lb.width;
+          b.h = lb.height;
+          b.scroll_w = std::max(lb.scroll_width, lb.width);
+          b.scroll_h = std::max(lb.scroll_height, lb.height);
+          b.present = true;
+          b.scroll_container = lb.scroll_container;
+          b.fixed = lb.fixed;
+          lay_sl = static_cast<double>(lb.scroll_left) * 8.0;
+          lay_st = static_cast<double>(lb.scroll_top) * 18.0;
+        } else {
+          const auto boxes = compute_layout_boxes();
+          const auto it = boxes.find(node);
+          if (it != boxes.end()) b = it->second;
+        }
       }
       const auto off = scroll_offsets_px_.find(id);
       if (off != scroll_offsets_px_.end()) {
@@ -2252,8 +2321,8 @@ struct ScriptSession::Impl {
       const double sy = static_cast<double>(b.present ? b.y * 18 : 0);
       const double sw = static_cast<double>(b.present ? b.w * 8 : 0);
       const double sh = static_cast<double>(b.present ? b.h * 18 : 0);
-      const double sl = off != scroll_offsets_px_.end() ? static_cast<double>(off->second.first) : 0.0;
-      const double st = off != scroll_offsets_px_.end() ? static_cast<double>(off->second.second) : 0.0;
+      const double sl = off != scroll_offsets_px_.end() ? static_cast<double>(off->second.first) : lay_sl;
+      const double st = off != scroll_offsets_px_.end() ? static_cast<double>(off->second.second) : lay_st;
       const double scw = static_cast<double>(std::max(b.scroll_w, b.w) * 8);
       const double sch = static_cast<double>(std::max(b.scroll_h, b.h) * 18);
       result = rt_.make_array({js::Value::number(sx), js::Value::number(sy),
@@ -2270,6 +2339,8 @@ struct ScriptSession::Impl {
       int sx = static_cast<int>(xv < 0.0 ? 0.0 : xv);
       int sy = static_cast<int>(yv < 0.0 ? 0.0 : yv);
       scroll_offsets_px_[id] = {sx, sy};
+      ++scroll_epoch_;
+      ++revision_;
       result = js::Value::undefined();
       return true;
     }
@@ -2962,7 +3033,26 @@ void ScriptSession::set_scroll_state(int scroll_x_px, int scroll_y_px, int viewp
   impl_->scroll_viewport_w_px_ = vw;
   impl_->scroll_viewport_h_px_ = vh;
   impl_->scroll_content_h_px_ = ch;
+  ++impl_->scroll_epoch_;
   if (impl_->started_ && impl_->events_fired_) impl_->invoke_css_sync();
+}
+
+void ScriptSession::set_scroll_offset_node(const html::Node* node, int scroll_left_px, int scroll_top_px) {
+  if (node == nullptr) return;
+  const int id = impl_->id_of(node);
+  impl_->scroll_offsets_px_[id] = {std::max(0, scroll_left_px), std::max(0, scroll_top_px)};
+  ++impl_->scroll_epoch_;
+  ++impl_->revision_;
+}
+
+std::map<const html::Node*, std::pair<int, int>> ScriptSession::scroll_offsets_cells() const {
+  std::map<const html::Node*, std::pair<int, int>> out;
+  for (const auto& kv : impl_->scroll_offsets_px_) {
+    if (kv.first <= 0 || static_cast<size_t>(kv.first) >= impl_->id_nodes_.size()) continue;
+    const html::Node* n = impl_->id_nodes_[static_cast<size_t>(kv.first)];
+    if (n != nullptr) out[n] = {std::max(0, kv.second.first) / 8, std::max(0, kv.second.second) / 18};
+  }
+  return out;
 }
 
 void ScriptSession::notify_stylesheet_loaded(const std::string& href, bool ok) {

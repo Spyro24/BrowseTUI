@@ -1010,6 +1010,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   if (sess) {
     sess->set_viewport(std::max(8, tw), std::max(1, rows));
     if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets);
+    e.state->scroll_offsets = sess->scroll_offsets_cells();
   }
   const html::Document& source_doc = sess ? *sess->document() : e.doc->page.doc;
   const std::string final_url = sess ? sess->url() : e.doc->response.url.serialize();
@@ -1569,13 +1570,55 @@ void Browser::page_scroll_by(int delta) {
                       layout_.page_rows > 0 ? layout_.page_rows : 24);
 }
 
-void Browser::page_wheel(int delta) {
+bool Browser::scroll_nested_at(int row, int col, int delta) {
+  Tab& t = tabs_[cur_];
+  HistoryEntry& e = t.entry();
+  if (e.rendered == nullptr || e.state == nullptr || delta == 0) return false;
+  const html::BoxInfo* target = nullptr;
+  int best_area = 0;
+  for (const html::BoxInfo& b : e.rendered->boxes) {
+    if (!b.scroll_container || b.width <= 0 || b.height <= 0) continue;
+    if (b.scroll_height <= b.height) continue;
+    if (col < b.x || col >= b.x + b.width || row < b.y || row >= b.y + b.height) continue;
+    const int area = b.width * b.height;
+    if (target == nullptr || area < best_area) {
+      target = &b;
+      best_area = area;
+    }
+  }
+  if (target == nullptr) return false;
+  int cur_x = target->scroll_left;
+  int cur_y = target->scroll_top;
+  const auto it = e.state->scroll_offsets.find(target->node);
+  if (it != e.state->scroll_offsets.end()) {
+    cur_x = it->second.first;
+    cur_y = it->second.second;
+  }
+  const int max_y = std::max(0, target->scroll_height - target->height);
+  const int new_y = std::clamp(cur_y + delta, 0, max_y);
+  if (new_y == cur_y) return false;
+  if (e.session != nullptr) {
+    e.session->set_scroll_offset_node(target->node, cur_x * 8, new_y * 18);
+    e.session_rev = e.session->revision();
+  } else {
+    e.state->scroll_offsets[target->node] = {cur_x, new_y};
+  }
+  e.rendered_dirty = true;
+  return true;
+}
+
+void Browser::page_wheel(int delta, int mx, int my) {
   Tab& t = tabs_[cur_];
   if (t.lock_mouse) {
     notice_ = "Mouse locked by page — Shift+Esc releases";
     return;
   }
   dragging_ = false;
+  if (mx >= 0 && my >= layout_.page_y0) {
+    const int row = my - layout_.page_y0;
+    const int col = mx - layout_.page_x0;
+    if (scroll_nested_at(row, col, delta)) return;
+  }
   page_scroll_by(delta);
 }
 
@@ -2403,6 +2446,10 @@ void Browser::on_page_key(const term::KeyEvent& k, bool& quit) {
         return;
       }
       const int page = std::max(1, layout_.page_rows);
+      {
+        const PageView& pv = tabs_[cur_].view();
+        if (scroll_nested_at(pv.cur_line - pv.scroll, pv.cur_col, page)) return;
+      }
       page_scroll_by(page);
       return;
     }
@@ -2447,8 +2494,20 @@ void Browser::on_page_key(const term::KeyEvent& k, bool& quit) {
       case KeyKind::Down: page_move_cursor(+1, 0, k.shift); break;
       case KeyKind::Home: page_move_line_edge(false, k.shift); break;
       case KeyKind::End: page_move_line_edge(true, k.shift); break;
-      case KeyKind::PgUp: page_move_cursor(-page, 0, k.shift); break;
-      case KeyKind::PgDn: page_move_cursor(+page, 0, k.shift); break;
+      case KeyKind::PgUp: {
+        const PageView& pv = tabs_[cur_].view();
+        if (!scroll_nested_at(pv.cur_line - pv.scroll, pv.cur_col, -page)) {
+          page_move_cursor(-page, 0, k.shift);
+        }
+        break;
+      }
+      case KeyKind::PgDn: {
+        const PageView& pv = tabs_[cur_].view();
+        if (!scroll_nested_at(pv.cur_line - pv.scroll, pv.cur_col, page)) {
+          page_move_cursor(+page, 0, k.shift);
+        }
+        break;
+      }
       default: break;
     }
     return;
@@ -2696,7 +2755,7 @@ void Browser::on_mouse(const term::MouseEvent& m) {
 
   if (m.kind == Kind::WheelUp || m.kind == Kind::WheelDown) {
     if (menu_open_ || my < layout_.page_y0) return;
-    page_wheel(m.kind == Kind::WheelUp ? -3 : +3);
+    page_wheel(m.kind == Kind::WheelUp ? -3 : +3, mx, my);
     return;
   }
   if (m.kind != Kind::Press) return;

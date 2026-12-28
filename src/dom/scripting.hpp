@@ -71,6 +71,9 @@ class ScriptSession {
                         int viewport_h_px, int content_height_px);
   // Dispatches a load/error event for matching stylesheet links.
   void notify_stylesheet_loaded(const std::string& href, bool ok);
+  // Per-element scroll offsets (CSS pixels) for nested scroll containers.
+  void set_scroll_offset_node(const html::Node* node, int scroll_left_px, int scroll_top_px);
+  std::map<const html::Node*, std::pair<int, int>> scroll_offsets_cells() const;
   // CSS text overrides produced by CSSOM edits to linked sheets, keyed by the
   // owning <link> element so two links to one URL stay independent.
   const std::map<const html::Node*, std::string>& link_css_overrides() const;

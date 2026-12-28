@@ -135,6 +135,7 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
   add_executable(btui_dom_test tests/unit_dom.cpp
     src/dom/bootstrap.cpp
     src/dom/scripting.cpp
+    src/html/layout.cpp
     src/html/dom.cpp
     src/html/entities.cpp
     src/html/charset.cpp
@@ -181,6 +182,7 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
   add_executable(btui_runtime_test tests/unit_runtime.cpp
     src/dom/bootstrap.cpp
     src/dom/scripting.cpp
+    src/html/layout.cpp
     src/html/dom.cpp
     src/html/entities.cpp
     src/html/charset.cpp
