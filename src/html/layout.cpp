@@ -754,6 +754,8 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   }
   add(s.list_style_explicit ? 1u : 0u);
   add(s.list_position_inside ? 1u : 0u);
+  add(s.has_list_image ? 1u : 0u);
+  for (char ch : s.list_image_url) add(static_cast<unsigned char>(ch));
   add_i(s.width);
   add_i(s.height);
   add_i(s.min_width);
@@ -3295,6 +3297,56 @@ class Engine {
     return it->second.image.get();
   }
 
+  const image::Image* find_list_image(const ComputedStyle& st) const {
+    if (!st.has_list_image || st.list_image_url.empty() || images_ == nullptr) return nullptr;
+    std::string resolved;
+    if (const auto u = net::parse_url(trim_view(st.list_image_url), base_ok_ ? &base_obj_ : nullptr)) {
+      resolved = u->serialize();
+    }
+    if (resolved.empty()) return nullptr;
+    const auto it = images_->find(resolved);
+    if (it == images_->end() || it->second.image == nullptr || it->second.image->empty()) return nullptr;
+    return it->second.image.get();
+  }
+
+  // Renders a list-style-image as a compact one-row marker followed by a
+  // single separating space. Empty when the image is missing/unusable.
+  std::vector<PageRun> list_marker_image_runs(const ComputedStyle& st, int max_cols) const {
+    std::vector<PageRun> runs;
+    const image::Image* img = find_list_image(st);
+    if (img == nullptr) return runs;
+    image::ArtSpec spec;
+    spec.max_cols = std::max(1, max_cols);
+    spec.max_rows = 1;
+    spec.cell_w = std::max(1, cell_px_.w > 0 ? cell_px_.w : 8);
+    spec.cell_h = std::max(1, cell_px_.h > 0 ? cell_px_.h : 18);
+    const image::Art art = image::render_ascii(*img, spec);
+    if (art.empty()) return runs;
+    const term::Style base = run_style(st);
+    for (int x = 0; x < art.cols;) {
+      const image::ArtCell& c0 = art.at(x, 0);
+      int xe = x + 1;
+      while (xe < art.cols) {
+        const image::ArtCell& c1 = art.at(xe, 0);
+        if (c1.ch != c0.ch || c1.fg.v != c0.fg.v || c1.bg.v != c0.bg.v) break;
+        ++xe;
+      }
+      PageRun run;
+      run.style = base;
+      if (c0.fg.v >= 0) run.style.fg = paint_color(st, c0.fg, st.paint_bg);
+      if (c0.bg.v >= 0) run.style.bg = paint_color(st, c0.bg, st.paint_bg);
+      run.text.reserve(static_cast<size_t>(xe - x) * 3);
+      for (int k = x; k < xe; ++k) term::append_utf8(run.text, c0.ch);
+      runs.push_back(std::move(run));
+      x = xe;
+    }
+    PageRun gap;
+    gap.text = " ";
+    gap.style = base;
+    runs.push_back(std::move(gap));
+    return runs;
+  }
+
   // Renders a CSS background image as coloured character art placed inside a
   // box of area_w x area_h cells according to background-size/position. When
   // grow_from_art is set (form widgets), a zero dimension follows the art.
@@ -5469,10 +5521,12 @@ class Engine {
   // Renders one list item as a hanging-indented block: the marker sits at
   // marker_col and continuation lines align past the marker.
   void render_list_item_block(const Node* li, const ComputedStyle& st, const Flow& parent_flow, int marker_col,
-                              const std::string& marker, const ComputedStyle& marker_st, int depth) {
+                              const std::string& marker, const ComputedStyle& marker_st, int depth,
+                              const std::vector<PageRun>& image_runs, int image_w) {
     flush();
-    const int mw = cells_of(marker);
-    const bool show_marker = marker_st.visible && !marker.empty();
+    const bool show_image = marker_st.visible && image_w > 0 && !image_runs.empty();
+    const int mw = show_image ? image_w : cells_of(marker);
+    const bool show_marker = marker_st.visible && (show_image || !marker.empty());
     const bool inside = st.list_position_inside;
     Flow cf;
     cf.base = 0;
@@ -5494,6 +5548,17 @@ class Engine {
     apply_block_pseudos(li, st, sub);
     trim_blank_edges(sub);
     const term::Style ms = run_style(marker_st);
+    auto append_marker = [&](PageLine& line) {
+      if (!show_marker) return;
+      if (show_image) {
+        for (const PageRun& ir : image_runs) line.runs.push_back(ir);
+      } else {
+        PageRun mr;
+        mr.text = marker;
+        mr.style = ms;
+        line.runs.push_back(std::move(mr));
+      }
+    };
     if (sub.empty()) {
       PageLine line;
       if (marker_col > 0) {
@@ -5502,12 +5567,7 @@ class Engine {
         pad.style.bg = cf.bg;
         line.runs.push_back(std::move(pad));
       }
-      if (show_marker) {
-        PageRun mr;
-        mr.text = marker;
-        mr.style = ms;
-        line.runs.push_back(std::move(mr));
-      }
+      append_marker(line);
       out_->push_back(std::move(line));
       return;
     }
@@ -5524,12 +5584,7 @@ class Engine {
         pad.style.bg = cf.bg;
         line.runs.push_back(std::move(pad));
       }
-      if (i == 0 && show_marker) {
-        PageRun mr;
-        mr.text = marker;
-        mr.style = ms;
-        line.runs.push_back(std::move(mr));
-      }
+      if (i == 0) append_marker(line);
       for (auto& r : sub[i].runs) line.runs.push_back(std::move(r));
       out_->push_back(std::move(line));
     }
@@ -5701,15 +5756,23 @@ class Engine {
           marker = format_list_marker(mst.list_type, mst.list_style_name, ordinal, sheet_.counter_styles(),
                                       mst.list_style_inline.get());
         }
+        std::vector<PageRun> image_runs;
+        int image_w = 0;
+        if (!mst.has_content && mst.visible && mst.has_list_image) {
+          const int max_cols = std::max(1, std::min(marker_col, item_avail));
+          image_runs = list_marker_image_runs(mst, max_cols);
+          for (const PageRun& ir : image_runs) image_w += cells_of(ir.text);
+          if (image_w <= 0) image_runs.clear();
+        }
         if (cs.float_mode != FloatMode::None && cs.position != Position::Absolute &&
             cs.position != Position::Fixed) {
-          render_float_list_item(child, cs, st, parent_flow, depth, 0, marker, mst);
+          render_float_list_item(child, cs, st, parent_flow, depth, 0, marker, mst, image_runs, image_w);
           continue;
         }
         Flow pf = parent_flow;
         pf.base = parent_flow.base;  // render_list_item_block computes columns from marker_col
         pf.avail = parent_flow.avail;
-        render_list_item_block(child, cs, pf, marker_col, marker, mst, depth);
+        render_list_item_block(child, cs, pf, marker_col, marker, mst, depth, image_runs, image_w);
         continue;
       }
       // Non-li content directly inside a list: a block at the list's indent.
@@ -7130,15 +7193,28 @@ class Engine {
   // prepend its list marker like a normal item.
   void render_float_list_item(const Node* li, const ComputedStyle& cs, const ComputedStyle& list_st,
                               const Flow& flow, int depth, int marker_col, const std::string& marker,
-                              const ComputedStyle& marker_st) {
+                              const ComputedStyle& marker_st, const std::vector<PageRun>& image_runs,
+                              int image_w) {
     flush();
     const int ml = std::max(0, cs.margin_left);
     const int mr = std::max(0, cs.margin_right);
     const int box_h = std::max(0, cs.padding_left) + std::max(0, cs.padding_right) +
                       (cs.border_left.visible() ? 1 : 0) + (cs.border_right.visible() ? 1 : 0);
     const int avail = std::max(1, flow.avail - ml - mr);
-    const int mw = cells_of(marker);
-    const bool show_marker = marker_st.visible && !marker.empty();
+    const bool show_image = marker_st.visible && image_w > 0 && !image_runs.empty();
+    const int mw = show_image ? image_w : cells_of(marker);
+    const bool show_marker = marker_st.visible && (show_image || !marker.empty());
+    auto append_marker = [&](PageLine& line) {
+      if (!show_marker) return;
+      if (show_image) {
+        for (const PageRun& ir : image_runs) line.runs.push_back(ir);
+      } else {
+        PageRun mrk;
+        mrk.text = marker;
+        mrk.style = run_style(marker_st);
+        line.runs.push_back(std::move(mrk));
+      }
+    };
     int content_avail = avail;
     if (cs.width >= 0) {
       const int wspec = cs.box_sizing == BoxSizing::BorderBox ? cs.width + ml + mr
@@ -7160,12 +7236,7 @@ class Engine {
           pad.style.bg = flow.bg;
           line.runs.push_back(std::move(pad));
         }
-        if (show_marker) {
-          PageRun mrk;
-          mrk.text = marker;
-          mrk.style = run_style(marker_st);
-          line.runs.push_back(std::move(mrk));
-        }
+        append_marker(line);
         sink.push_back(std::move(line));
       }
     } else {
@@ -7178,12 +7249,7 @@ class Engine {
           pad.style.bg = flow.bg;
           line.runs.push_back(std::move(pad));
         }
-        if (i == 0 && show_marker) {
-          PageRun mrk;
-          mrk.text = marker;
-          mrk.style = run_style(marker_st);
-          line.runs.push_back(std::move(mrk));
-        }
+        if (i == 0) append_marker(line);
         for (auto& r : sub[i].runs) line.runs.push_back(std::move(r));
         sink.push_back(std::move(line));
       }

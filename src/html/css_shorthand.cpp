@@ -634,23 +634,33 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
   }
   if (nm == "list-style") {
     if (kw) {
-      emit_kw(out, {"list-style-type", "list-style-position"}, v);
+      emit_kw(out, {"list-style-type", "list-style-position", "list-style-image"}, v);
       return true;
     }
     std::string type = "disc";
     std::string pos = "outside";
+    std::string image = "none";
     const auto toks = split_top_level_ws(v);
     bool any_type = false;
+    bool any_image = false;
     for (const std::string_view tok : toks) {
       const std::string lo = lower_str(tok);
       if (lo == "inside" || lo == "outside") { pos = lo; continue; }
-      if (lo.rfind("url(", 0) == 0) continue;
+      if (lo.rfind("url(", 0) == 0) {
+        bool is_none = false;
+        std::string url;
+        if (!parse_css_url_or_none(tok, is_none, url)) return false;
+        image = is_none ? "none" : "url(\"" + url + "\")";
+        any_image = true;
+        continue;
+      }
       if (lo.rfind("symbols(", 0) == 0) {
         if (!any_type) { type = std::string(tok); any_type = true; }
         continue;
       }
       if (lo == "none") {
         if (!any_type) { type = "none"; any_type = true; }
+        else if (!any_image) { image = "none"; any_image = true; }
         continue;
       }
       if (lo == "disc" || lo == "circle" || lo == "square" || lo == "decimal" || lo == "decimal-leading-zero" ||
@@ -670,8 +680,10 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
       }
     }
     (void)any_type;
+    (void)any_image;
     out.emplace_back("list-style-type", type);
     out.emplace_back("list-style-position", pos);
+    out.emplace_back("list-style-image", image);
     return true;
   }
   if (nm == "text-decoration") {

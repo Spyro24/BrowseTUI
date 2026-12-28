@@ -9,6 +9,67 @@
 
 namespace btui::html::detail {
 
+bool parse_css_url_or_none(std::string_view value, bool& is_none, std::string& url) {
+  is_none = false;
+  url.clear();
+  const std::string_view v = trim_sv(value);
+  if (v.empty()) return false;
+  if (ieq(v, "none")) {
+    is_none = true;
+    return true;
+  }
+  if (v.size() < 5 || !ieq(v.substr(0, 4), "url(")) return false;
+  size_t i = 4;
+  while (i < v.size() && is_ws(v[i])) ++i;
+  if (i >= v.size()) return false;
+  std::string raw;
+  if (v[i] == '"' || v[i] == '\'') {
+    const char q = v[i++];
+    bool closed = false;
+    while (i < v.size()) {
+      const char c = v[i++];
+      if (c == '\\' && i < v.size()) {
+        const char n = v[i++];
+        if (n == q || n == '\\') raw.push_back(n);
+        else {
+          raw.push_back('\\');
+          raw.push_back(n);
+        }
+      } else if (c == q) {
+        closed = true;
+        break;
+      } else {
+        raw.push_back(c);
+      }
+    }
+    if (!closed) return false;
+    while (i < v.size() && is_ws(v[i])) ++i;
+    if (i >= v.size() || v[i] != ')') return false;
+    ++i;
+    while (i < v.size() && is_ws(v[i])) ++i;
+    if (i != v.size()) return false;
+    raw = std::string(trim_sv(raw));
+  } else {
+    const size_t close = v.find(')', i);
+    if (close == std::string_view::npos) return false;
+    size_t a = i;
+    while (a < close && is_ws(v[a])) ++a;
+    size_t b = close;
+    while (b > a && is_ws(v[b - 1])) --b;
+    for (size_t k = a; k < b; ++k) {
+      const char c = v[k];
+      if (is_ws(c) || c == '"' || c == '\'' || c == '(') return false;
+    }
+    raw = std::string(v.substr(a, b - a));
+    size_t after = close + 1;
+    while (after < v.size() && is_ws(v[after])) ++after;
+    if (after != v.size()) return false;
+  }
+  if (raw.empty()) return false;
+  url = std::move(raw);
+  return true;
+}
+
 namespace {
 
 bool parse_plain_number(std::string_view t, double& v) {
@@ -1939,7 +2000,14 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     st.clip_hidden = false;
     return true;
   }
-  if (n == "list-style-image") return true;
+  if (n == "list-style-image") {
+    bool is_none = false;
+    std::string url;
+    if (!parse_css_url_or_none(v, is_none, url)) return false;
+    st.has_list_image = !is_none;
+    st.list_image_url = is_none ? std::string() : std::move(url);
+    return true;
+  }
   if (n == "text-decoration-line") {
     if (lo == "none") {
       st.underline = st.overline = st.strike = false;

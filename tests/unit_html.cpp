@@ -2,6 +2,7 @@
 // text extraction, page sniffing). Built as btui_html_test, run via CTest.
 #include <zlib.h>
 
+#include <algorithm>
 #include <clocale>
 #include <cmath>
 #include <cstdint>
@@ -6700,6 +6701,198 @@ void test_wikipedia_rendering_fixes() {
 }
 
 
+void test_css_list_style_image() {
+  // Longhand parsing, none, quoted/unquoted URLs, case-insensitivity and
+  // rejection of malformed values without clobbering the previous value.
+  {
+    const PageContent pc = parse_page("<!doctype html><div>x</div>", "text/html");
+    const Node* el = find_first(pc.doc.root.get(), "div");
+    CHECK(el != nullptr);
+    auto styled = [&](const std::string& css) {
+      ComputedStyle st = root_style();
+      StyleSheet sheet;
+      sheet.add_css(css);
+      if (el != nullptr) sheet.apply(*el, st);
+      return st;
+    };
+    ComputedStyle st = styled("div { list-style-image: url(\"a.png\"); }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "a.png");
+    st = styled("div { list-style-image: URL( star.png ); }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "star.png");
+    st = styled("div { list-style-image: url('dir/my icon.png'); }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "dir/my icon.png");
+    st = styled("div { list-style-image: NONE; }");
+    CHECK(!st.has_list_image && st.list_image_url.empty());
+    st = styled("div { list-style-image: url(a.png); list-style-image: none; }");
+    CHECK(!st.has_list_image && st.list_image_url.empty());
+    st = styled("div { list-style-image: url(a.png); list-style-image: bogus; }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "a.png");
+    st = styled("div { list-style-image: url(a.png); list-style-image: url(); }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "a.png");
+    st = styled("div { list-style-image: url(a.png); list-style-image: url(a b); }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "a.png");
+    st = styled("div { list-style-image: url(a.png); list-style-image: url(\"unterminated); }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "a.png");
+  }
+
+  // list-style shorthand accepts image, position and type in any order and
+  // CSS-wide keywords reset/inherit the image as an inherited longhand.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><div class=\"p\"><span class=\"c\" id=\"c\">x</span></div>", "text/html");
+    const Node* outer = find_first(pc.doc.root.get(), "div");
+    const Node* inner = outer != nullptr ? find_in(outer, "span") : nullptr;
+    CHECK(outer != nullptr && inner != nullptr);
+    auto styled = [&](const std::string& css) {
+      ComputedStyle parent = root_style();
+      StyleSheet sheet;
+      sheet.add_css(css);
+      if (outer != nullptr) sheet.apply_cascade(*outer, parent, CascadeContext{});
+      ComputedStyle child = parent;  // inherited properties start from the parent
+      CascadeContext ctx;
+      ctx.parent = &parent;
+      if (inner != nullptr) sheet.apply_cascade(*inner, child, ctx);
+      return child;
+    };
+    ComputedStyle st = styled("div { list-style: url(star.png) inside square; }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "star.png");
+    CHECK(st.list_position_inside && st.list_type == ListStyleType::Square && !st.list_none);
+    st = styled("div { list-style: upper-roman outside url('x.png'); }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "x.png");
+    CHECK(!st.list_position_inside && st.list_type == ListStyleType::UpperRoman);
+    st = styled("div { list-style: url(a.png) lower-alpha; }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "a.png");
+    CHECK(!st.list_position_inside && st.list_type == ListStyleType::LowerAlpha);
+    st = styled("div { list-style: inside url(b.png) circle; }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "b.png");
+    CHECK(st.list_position_inside && st.list_type == ListStyleType::Circle);
+    st = styled("div { list-style: none; }");
+    CHECK(!st.has_list_image && st.list_type == ListStyleType::None && st.list_none);
+    st = styled("div { list-style: none url(c.png); }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "c.png");
+    CHECK(st.list_type == ListStyleType::None);
+    st = styled("div { list-style: url(d.png) none; }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "d.png");
+    CHECK(st.list_type == ListStyleType::None);
+    st = styled("div { list-style: url(bad.png) disc; list-style: url(also bad); }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "bad.png");
+
+    // Inheritance, initial/reset, inherit/unset and CSS-wide keywords.
+    st = styled("div { list-style-image: url(p.png); } span { color: red; }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "p.png");
+    st = styled("div { list-style-image: url(p.png); } span { list-style-image: initial; }");
+    CHECK(!st.has_list_image && st.list_image_url.empty());
+    st = styled("div { list-style-image: url(p.png); } span { list-style-image: inherit; }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "p.png");
+    st = styled("div { list-style-image: url(p.png); } span { list-style: initial; }");
+    CHECK(!st.has_list_image && st.list_image_url.empty());
+    st = styled("div { list-style-image: url(p.png); } span { list-style-image: revert; }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "p.png");
+    st = styled("div { list-style-image: url(p.png); } span { list-style-image: unset; }");
+    CHECK(st.has_list_image);
+    EXPECT_STR(st.list_image_url, "p.png");
+  }
+
+  // URL collection: only rules matching an element (including pseudo-element
+  // rules) contribute, resolved against the stylesheet base; the standalone
+  // collector also finds URLs in declarations regardless of matching.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><body><div class=\"used\">x</div><ul><li>item</li></ul></body>", "text/html");
+    StyleSheet sheet;
+    sheet.add_css(
+        ".unused{list-style-image:url(u.png)}"
+        ".used{list-style-image:url(img/a.png)}"
+        ".used{list-style:url(s.png) inside disc}"
+        "li::marker{list-style-image:url(m.png)}",
+        MediaContext{}, "http://e/css/site.css", nullptr);
+    std::vector<std::string> urls = sheet.used_list_image_urls(pc.doc);
+    CHECK(urls.size() == 3);
+    if (urls.size() == 3) {
+      CHECK(std::find(urls.begin(), urls.end(), "http://e/css/img/a.png") != urls.end());
+      CHECK(std::find(urls.begin(), urls.end(), "http://e/css/s.png") != urls.end());
+      CHECK(std::find(urls.begin(), urls.end(), "http://e/css/m.png") != urls.end());
+      CHECK(std::find(urls.begin(), urls.end(), "http://e/css/u.png") == urls.end());
+    }
+    std::vector<std::string> all = collect_list_image_urls(
+        ".x{list-style-image:url(i.png)} .y{list-style:square url(j.png) inside}",
+        "http://e/css/site.css");
+    CHECK(all.size() == 2);
+    if (all.size() == 2) {
+      CHECK(all[0] == "http://e/css/i.png" && all[1] == "http://e/css/j.png");
+    }
+  }
+
+  // Rendering: a fetched image becomes a compact coloured marker before the
+  // item text; missing images and none fall back to the text marker, and
+  // ::marker content still wins.
+  {
+    const std::string png = base64_str(kPng4x2B64);
+    auto render = [&](const std::string& css, bool with_image, int width = 30) {
+      PageState ps;
+      const PageContent pc = parse_page(
+          "<!doctype html><head><link rel=\"stylesheet\" href=\"/css/site.css\"></head>"
+          "<body><ul class=\"img\"><li>item</li></ul></body>",
+          "text/html");
+      std::map<std::string, std::string> sheets;
+      sheets["http://e/css/site.css"] = css;
+      std::map<std::string, ImageResource> images;
+      if (with_image) images.emplace("http://e/css/img/icon.png", make_resource(png));
+      return layout_document(pc.doc, ps, "http://e/", width, &images, ImageCellPixels{1, 2}, &sheets, 10);
+    };
+    auto line_has_art = [](const RenderedPage& rp, const char* needle) {
+      for (const PageLine& l : rp.lines) {
+        if (line_text(l).find(needle) == std::string::npos) continue;
+        for (const PageRun& r : l.runs) {
+          if (r.style.fg.v != -1 || r.style.bg.v != -1) return true;
+        }
+      }
+      return false;
+    };
+    const std::string img_css =
+        ".img { margin-left: 6ch; padding: 0; list-style-image: url(img/icon.png); }";
+    const RenderedPage with = render(img_css, true);
+    CHECK(find_run(with, "item") != nullptr);
+    CHECK(line_has_art(with, "item"));
+    CHECK(find_run(with, "\xE2\x80\xA2") == nullptr);
+    const RenderedPage missing = render(img_css, false);
+    CHECK(find_run(missing, "item") != nullptr);
+    CHECK(!line_has_art(missing, "item"));
+    CHECK(find_run(missing, "\xE2\x80\xA2") != nullptr);
+    const RenderedPage fallback = render(
+        ".img { margin-left: 6ch; padding: 0; list-style-image: url(img/icon.png); list-style-type: square; }",
+        false);
+    CHECK(find_run(fallback, "\xE2\x96\xAA") != nullptr);
+    const RenderedPage none = render(
+        ".img { margin-left: 6ch; padding: 0; list-style-image: none; }", true);
+    CHECK(!line_has_art(none, "item"));
+    CHECK(find_run(none, "\xE2\x80\xA2") != nullptr);
+    const RenderedPage marker = render(
+        ".img { margin-left: 6ch; padding: 0; list-style-image: url(img/icon.png); }"
+        ".img li::marker { content: '# '; }",
+        true);
+    CHECK(line_with(marker, "# item") >= 0);
+    CHECK(!line_has_art(marker, "item"));
+  }
+}
+
 void test_css_background_images_and_shorthands() {
   const std::string png = base64_str(kPng4x2B64);
   // background shorthand expands into longhands with a usable url() token,
@@ -7347,6 +7540,7 @@ int main() {
   test_dom_layout_fixes();
   test_style_index_correctness();
   test_wikipedia_rendering_fixes();
+  test_css_list_style_image();
   test_css_background_images_and_shorthands();
   test_css_container_queries_and_units();
   test_css_animations_and_transitions();

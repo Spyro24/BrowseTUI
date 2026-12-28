@@ -516,7 +516,7 @@ const char* bootstrap_js() {
     'padding','paddingTop','paddingRight','paddingBottom','paddingLeft','border','borderTop','borderRight','borderBottom','borderLeft',
     'borderColor','borderWidth','borderStyle','borderRadius','borderCollapse','borderSpacing','font','fontSize','fontFamily','fontWeight',
     'fontStyle','fontVariant','lineHeight','letterSpacing','wordSpacing','textAlign','textDecoration','textTransform','textIndent',
-    'whiteSpace','verticalAlign','wordBreak','wordWrap','overflowWrap','cursor','content','listStyle','listStyleType','flex','flexDirection',
+    'whiteSpace','verticalAlign','wordBreak','wordWrap','overflowWrap','cursor','content','listStyle','listStyleType','listStyleImage','flex','flexDirection',
     'flexWrap','flexGrow','flexShrink','flexBasis','justifyContent','alignItems','alignSelf','alignContent','gap','rowGap','columnGap',
     'gridTemplateColumns','gridTemplateRows','gridColumn','gridRow','order','transform','transition','boxShadow','boxSizing','outline',
     'clip','clipPath','direction','unicodeBidi','tableLayout','captionSide','emptyCells','quotes','counterReset','counterIncrement',

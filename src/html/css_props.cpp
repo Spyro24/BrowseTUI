@@ -57,8 +57,8 @@ bool is_inherited(std::string_view prop) {
       "color", "visibility", "cursor", "direction", "font-family", "font-size", "font-style", "font-weight",
       "font-variant-caps", "line-height", "letter-spacing", "word-spacing", "text-align", "text-align-last", "text-justify", "text-indent",
       "text-transform", "white-space", "white-space-collapse", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens",
-      "tab-size", "list-style-type", "list-style-position", "quotes", "border-collapse", "border-spacing",
-      "caption-side", "empty-cells",
+      "tab-size", "list-style-type", "list-style-position", "list-style-image", "quotes", "border-collapse",
+      "border-spacing", "caption-side", "empty-cells",
   };
   return kInherited.count(std::string(n)) != 0;
 }
@@ -177,7 +177,10 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
     dst.list_style_explicit = src.list_style_explicit;
   }
   else if (n == "list-style-position") dst.list_position_inside = src.list_position_inside;
-  else if (n == "list-style-image") {}
+  else if (n == "list-style-image") {
+    dst.has_list_image = src.has_list_image;
+    dst.list_image_url = src.list_image_url;
+  }
   else if (n == "flex-direction") dst.flex_direction = src.flex_direction;
   else if (n == "flex-wrap") dst.flex_wrap = src.flex_wrap;
   else if (n == "justify-content") dst.justify_content = src.justify_content;

@@ -227,6 +227,8 @@ struct ComputedStyle {
   std::shared_ptr<const CounterStyle> list_style_inline;  // symbols() anonymous style
   bool list_style_explicit = false;
   bool list_position_inside = false;
+  bool has_list_image = false;  // CSS list-style-image url(...)
+  std::string list_image_url;   // resolved URL text from list-style-image: url(...)
 
   // sizing (cells / lines; -1 = auto, max -1 = none)
   int width = -1;
@@ -437,6 +439,7 @@ struct StylePatch {
   std::optional<int> margin_after;  // blank lines (0 or 1)
   std::optional<int> margin_top_cells;
   std::optional<bool> list_none;
+  std::optional<std::string> list_image_url;  // empty string clears (none)
   std::optional<int> margin_right;
   std::optional<int> padding_right;
   std::optional<int> width;
@@ -775,6 +778,9 @@ class StyleSheet {
   // Background/background-image URLs of rules whose selectors match at least
   // one element in doc (used to avoid fetching unused stylesheet images).
   std::vector<std::string> used_background_urls(const Document& doc) const;
+  // list-style-image URLs of rules whose selectors match at least one element
+  // (including pseudo-element rules) in doc.
+  std::vector<std::string> used_list_image_urls(const Document& doc) const;
   // Apps indices of author rules whose selectors can match element to out as
   // (rule index, selector index) pairs with the best specificity for each
   // rule. Keeps the cascade proportional to matching rules, not all rules.
@@ -877,6 +883,8 @@ std::vector<std::string> collect_import_urls(std::string_view css, std::string_v
 std::vector<std::string> collect_mask_urls(std::string_view css, std::string_view base_url);
 // Resolved absolute URLs referenced by background/background-image declarations.
 std::vector<std::string> collect_background_urls(std::string_view css, std::string_view base_url);
+// Resolved absolute URLs referenced by list-style-image/list-style declarations.
+std::vector<std::string> collect_list_image_urls(std::string_view css, std::string_view base_url);
 
 // Evaluates a media query list ("screen and (min-width: 600px), print").
 bool media_query_matches(std::string_view query, const MediaContext& media);

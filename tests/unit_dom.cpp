@@ -479,6 +479,25 @@ int main() {
     CHECK(ov && *ov == "upper-roman");
   }
   {
+    // getComputedStyle exposes list-style-image as none or url("...") and the
+    // camelCase property reflects it.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "ul { list-style-image: url(\"https://example.test/a.png\"); }"
+        "</style></head><body><ul id='u'><li>a</li></ul><ol id='o'><li>b</li></ol><script>"
+        "var u=getComputedStyle(document.getElementById('u'));"
+        "document.getElementById('u').setAttribute('data-u', u.listStyleImage+'|'+u.getPropertyValue('list-style-image'));"
+        "var o=getComputedStyle(document.getElementById('o'));"
+        "document.getElementById('o').setAttribute('data-o', o.listStyleImage+'|'+o.getPropertyValue('list-style-image'));"
+        "</script></body></html>", "https://example.test/");
+    auto* u = by_id(sp->document()->root.get(), "u");
+    const std::string* uv = u ? u->attr("data-u") : nullptr;
+    CHECK(uv && *uv == "url(\"https://example.test/a.png\")|url(\"https://example.test/a.png\")");
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* ov = o ? o->attr("data-o") : nullptr;
+    CHECK(ov && *ov == "none|none");
+  }
+  {
     // getComputedStyle serializes anonymous symbols() list-style-type and inherits it.
     auto sp = make_session(
         "<!doctype html><html><head><style>"

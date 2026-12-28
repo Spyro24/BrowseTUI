@@ -45,6 +45,9 @@ void append_utf8_cp(std::string& out, char32_t cp);
 bool parse_css_symbol_token(std::string_view tok, bool allow_ident, std::string& out);
 bool read_css_ident(std::string_view s, size_t& i, std::string& out);
 bool is_ident_char(char c);
+// Parses a CSS list-style-image value: none or url(...) (quoted/unquoted,
+// surrounding whitespace, case-insensitive none/url). Sets is_none or url.
+bool parse_css_url_or_none(std::string_view value, bool& is_none, std::string& url);
 
 // ------------------------------------------------------------------ colours
 

@@ -1511,6 +1511,10 @@ void parse_declarations(std::string_view text, StylePatch& p) {
       else if (lo == "disc" || lo == "circle" || lo == "square" || lo == "decimal" || lo.rfind("decimal ", 0) == 0) {
         p.list_none = false;
       }
+    } else if (name == "list-style-image") {
+      bool is_none = false;
+      std::string url;
+      if (parse_css_url_or_none(val, is_none, url)) p.list_image_url = is_none ? std::string() : std::move(url);
     } else if (name == "margin-top") {
       int lines = 0;
       if (legacy_length_cells(val, lines, true)) p.margin_before = lines > 0 ? 1 : 0;
@@ -1528,8 +1532,8 @@ void parse_declarations(std::string_view text, StylePatch& p) {
 bool patch_empty(const StylePatch& p) {
   return !p.display && !p.visible && !p.bold && !p.italic && !p.underline && !p.fg && !p.bg && !p.align &&
          !p.white_space && !p.margin_left && !p.padding_left && !p.text_indent && !p.margin_before &&
-         !p.margin_after && !p.list_none && !p.margin_right && !p.padding_right && !p.width && !p.height &&
-         !p.margin_top_cells;
+         !p.margin_after && !p.list_none && !p.list_image_url && !p.margin_right && !p.padding_right &&
+         !p.width && !p.height && !p.margin_top_cells;
 }
 
 void StylePatch::apply_to(ComputedStyle& st) const {
@@ -1574,6 +1578,10 @@ void StylePatch::apply_to(ComputedStyle& st) const {
     st.list_type = *list_none ? ListStyleType::None : ListStyleType::Disc;
     st.list_style_name.clear();
     st.list_style_inline.reset();
+  }
+  if (list_image_url) {
+    st.has_list_image = !list_image_url->empty();
+    st.list_image_url = *list_image_url;
   }
   if (any_set && st.indent != st.margin_left + st.padding_left + (st.border_left.visible() ? 1 : 0)) {
     // legacy patches adjust indent incrementally; leave it as computed
@@ -2442,6 +2450,8 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   st.list_style_inline = parent.list_style_inline;
   st.list_style_explicit = parent.list_style_explicit;
   st.list_position_inside = parent.list_position_inside;
+  st.has_list_image = parent.has_list_image;
+  st.list_image_url = parent.list_image_url;
   st.quotes = parent.quotes;
   st.border_collapse = parent.border_collapse;
   st.border_spacing_x = parent.border_spacing_x;

@@ -2325,6 +2325,57 @@ std::vector<std::string> StyleSheet::used_background_urls(const Document& doc) c
   return out;
 }
 
+std::vector<std::string> StyleSheet::used_list_image_urls(const Document& doc) const {
+  std::vector<std::string> out;
+  if (doc.root == nullptr) return out;
+  auto scan_value = [&](std::string_view value) {
+    size_t p = 0;
+    while (p < value.size()) {
+      const size_t u = value.find("url(", p);
+      if (u == std::string_view::npos) break;
+      if (u > 0 && (is_ident_char(value[u - 1]) || value[u - 1] == '-')) { p = u + 4; continue; }
+      size_t a = u + 4;
+      while (a < value.size() && is_ws(value[a])) ++a;
+      size_t b = a;
+      if (b < value.size() && (value[b] == '"' || value[b] == '\'')) {
+        const char q = value[b++];
+        a = b;
+        while (b < value.size() && value[b] != q) ++b;
+      } else {
+        while (b < value.size() && value[b] != ')') ++b;
+      }
+      const std::string_view raw = trim_sv(value.substr(a, b - a));
+      if (!raw.empty()) {
+        const std::string url(raw);
+        if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
+          if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
+        }
+      }
+      p = b < value.size() ? b + 1 : value.size();
+    }
+  };
+  const MatchState state;
+  std::vector<std::pair<uint32_t, uint32_t>> matched;
+  auto scan_rule = [&](uint32_t rule_idx) {
+    if (rule_idx >= rules_.size()) return;
+    for (const Declaration& d : rules_[rule_idx].declarations) {
+      const std::string_view nm = trim_sv(d.name);
+      if (!ieq(nm, "list-style-image") && !ieq(nm, "list-style")) continue;
+      if (d.value.find("url(") != std::string::npos) scan_value(d.value);
+    }
+  };
+  walk_elements(doc.root.get(), [&](const Node& el) {
+    for (unsigned pe = 0; pe <= static_cast<unsigned>(PseudoElement::FileSelectorButton); ++pe) {
+      const PseudoElement target = static_cast<PseudoElement>(pe);
+      if (target != PseudoElement::None && !has_pseudo_rules(target)) continue;
+      matched.clear();
+      matching_rules(el, state, target, matched);
+      for (const auto& m : matched) scan_rule(m.first);
+    }
+  });
+  return out;
+}
+
 // --------------------------------------------------------------- collection
 
 std::string document_base_url(const Document& doc, std::string_view document_url) {
@@ -2447,7 +2498,9 @@ std::vector<std::string> collect_import_urls(std::string_view css, std::string_v
   return out;
 }
 
-static std::vector<std::string> collect_decl_urls(std::string_view css, std::string_view base_url, bool backgrounds) {
+enum class UrlDeclKind { Mask, Background, ListImage };
+
+static std::vector<std::string> collect_decl_urls(std::string_view css, std::string_view base_url, UrlDeclKind kind) {
   std::vector<std::string> out;
   const std::string clean = strip_css_comments(css);
   int depth = 0;
@@ -2467,7 +2520,11 @@ static std::vector<std::string> collect_decl_urls(std::string_view css, std::str
                               ieq(name, "-webkit-mask") || ieq(name, "-webkit-mask-image");
     const bool is_bg_prop = ieq(name, "background") || ieq(name, "background-image") ||
                             ieq(name, "-webkit-background-image");
-    if (!(backgrounds ? is_bg_prop : is_mask_prop)) { i = j - 1; continue; }
+    const bool is_list_prop = ieq(name, "list-style-image") || ieq(name, "list-style");
+    const bool matched_prop = kind == UrlDeclKind::Mask     ? is_mask_prop
+                              : kind == UrlDeclKind::Background ? is_bg_prop
+                                                                : is_list_prop;
+    if (!matched_prop) { i = j - 1; continue; }
     size_t k = j;
     while (k < clean.size() && is_ws(clean[k])) ++k;
     if (k >= clean.size() || clean[k] != ':') { i = j - 1; continue; }
@@ -2527,11 +2584,15 @@ static std::vector<std::string> collect_decl_urls(std::string_view css, std::str
 }
 
 std::vector<std::string> collect_mask_urls(std::string_view css, std::string_view base_url) {
-  return collect_decl_urls(css, base_url, false);
+  return collect_decl_urls(css, base_url, UrlDeclKind::Mask);
 }
 
 std::vector<std::string> collect_background_urls(std::string_view css, std::string_view base_url) {
-  return collect_decl_urls(css, base_url, true);
+  return collect_decl_urls(css, base_url, UrlDeclKind::Background);
+}
+
+std::vector<std::string> collect_list_image_urls(std::string_view css, std::string_view base_url) {
+  return collect_decl_urls(css, base_url, UrlDeclKind::ListImage);
 }
 
 }  // namespace btui::html
