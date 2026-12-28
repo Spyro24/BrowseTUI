@@ -56,6 +56,8 @@ bool parse_css_url_or_none(std::string_view value, bool& is_none, std::string& u
 // Parses a linear/radial/conic gradient (including repeating variants).
 // Returns false for invalid syntax without modifying out.
 bool parse_gradient(std::string_view text, const PropEnv& env, const ComputedStyle& st, Gradient& out);
+// Resolves font-family/metrics into ComputedStyle's font-* px fields.
+void recompute_font_metrics(ComputedStyle& st);
 // Serializes a gradient or an image-layer list back to canonical CSS.
 std::string serialize_gradient(const Gradient& g);
 std::string serialize_image_layers(const std::vector<ImageLayer>& layers);
@@ -75,7 +77,8 @@ std::optional<term::Color> resolve_color(std::string_view value, const PropEnv& 
 // vh, vmin, vmax, calc(), min(), max(), clamp(), abs()) to CSS pixels.
 // em_px is the font size used for em; base_px is the base for percentages.
 std::optional<double> eval_length_px(std::string_view text, double em_px, double base_px, int vw_px, int vh_px,
-                                     double root_px = 16.0, int container_w_px = 640, int container_h_px = 384);
+                                     double root_px = 16.0, int container_w_px = 640, int container_h_px = 384,
+                                     const ComputedStyle* style = nullptr);
 // Converts a length to whole cells (horizontal) or lines (vertical).
 std::optional<int> len_cells(std::string_view text, bool vertical, const PropEnv& env, const ComputedStyle& st,
                              bool allow_negative);

@@ -87,6 +87,24 @@ struct PageState {
   std::vector<Value> values;
   int focus = -1;       // focused control index, or -1
   int focus_link = -1;  // keyboard-focused link index, or -1
+  // Per-element scrolling offsets (cells) for overflow: auto/scroll containers.
+  std::map<const Node*, std::pair<int, int>> scroll_offsets;
+};
+
+// Viewport-relative geometry of a rendered element box, exposed for script
+// (getBoundingClientRect/observers) and scroll-container hit testing.
+struct BoxInfo {
+  const Node* node = nullptr;
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+  int scroll_left = 0;
+  int scroll_top = 0;
+  int scroll_width = 0;
+  int scroll_height = 0;
+  bool scroll_container = false;
+  bool fixed = false;
 };
 
 struct RenderedPage {
@@ -94,6 +112,7 @@ struct RenderedPage {
   std::vector<LinkInfo> links;
   std::vector<ControlInfo> controls;
   std::vector<FormInfo> forms;
+  std::vector<BoxInfo> boxes;
   // True when the stylesheet depends on live focus/text control state, so
   // changing focus or text requires a full re-layout.
   bool live_focus_styles = false;

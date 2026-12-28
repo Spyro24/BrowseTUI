@@ -509,6 +509,17 @@ struct ComputedStyle {
   int root_font_size_px = 16;  // computed font-size of the root element (rem base)
   int font_level = 0;  // 0 normal, 1 small, 2 large (1.25em), 3 display (1.75em)
   int line_height = 1;     // extra line spacing level (1 normal, 2 when ratio >= 1.75)
+  // Font selection and resolved metrics (derived from font-family/size).
+  std::vector<std::string> font_families;
+  int font_weight = 400;
+  std::string font_style = "normal";
+  std::string font_stretch = "normal";
+  double font_ch_px = 8.0;
+  double font_ex_px = 8.32;
+  double font_cap_px = 11.2;
+  double font_ic_px = 16.0;
+  double font_lh_px = 16.0;
+  double line_height_px = 0.0;  // resolved line-height when declared
   int letter_spacing = 0;  // extra cells between characters (approximation)
   int word_spacing = 0;    // extra cells added to word separators
   int tab_size = 8;
@@ -678,6 +689,18 @@ struct ComputedStyle {
   bool has_scale_prop = false;
   TransformFunction scale_prop;
   TransformOrigin transform_origin{};
+  // CSS motion path (offset-*) and view transitions / scroll-driven timelines.
+  std::string offset_path = "none";
+  std::string offset_distance = "0%";
+  std::string offset_rotate = "auto";
+  std::string offset_anchor = "auto";
+  std::string offset_position = "normal";
+  std::string view_transition_name = "none";
+  std::string scroll_timeline_name = "none";
+  std::string scroll_timeline_axis = "block";
+  std::string view_timeline_name = "none";
+  std::string view_timeline_axis = "block";
+  std::string view_timeline_inset = "auto";
   bool rtl = false;
 
   // animations (parsed & stored; no runtime interpolation yet)
@@ -851,6 +874,12 @@ enum class PseudoElement {
   Selection,
   Backdrop,
   FileSelectorButton,
+  Highlight,
+  ViewTransition,
+  ViewTransitionGroup,
+  ViewTransitionImagePair,
+  ViewTransitionOld,
+  ViewTransitionNew,
   Unknown,
 };
 
@@ -946,6 +975,7 @@ struct ComplexSelector {
   std::vector<char> combinators;            // between compounds: ' ', '>', '+', '~'
   char leading = 0;                         // relative selector leading combinator (:has)
   PseudoElement pseudo = PseudoElement::None;
+  std::string pseudo_name;                  // functional argument for ::highlight()/::view-transition-*()
 };
 
 struct SelectorList {
@@ -1252,6 +1282,7 @@ class StyleSheet {
                     const std::vector<std::pair<uint32_t, uint32_t>>* prematched = nullptr) const;
   bool empty() const { return rules_.empty(); }
   size_t rule_count() const { return rules_.size(); }
+  const std::vector<StyleRule>& rules() const { return rules_; }
   // Background/background-image URLs of rules whose selectors match at least
   // one element in doc (used to avoid fetching unused stylesheet images).
   std::vector<std::string> used_background_urls(const Document& doc) const;

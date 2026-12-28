@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -3274,6 +3275,8 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   if (n == "line-height") {
     if (lo == "normal") {
       st.line_height = 1;
+      st.line_height_px = 0.0;
+      recompute_font_metrics(st);
       return true;
     }
     double ratio = 1.2;
@@ -3291,8 +3294,133 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       if (!px) return false;
       ratio = static_cast<double>(st.font_size_px) > 0 ? *px / static_cast<double>(st.font_size_px) : 1.2;
     }
+    st.line_height_px = ratio * static_cast<double>(st.font_size_px);
     st.line_height = ratio >= 1.75 ? 2 : 1;
+    recompute_font_metrics(st);
     return true;
+  }
+
+  // CSS motion path, view transitions and scroll/view timeline longhands.
+  if (n == "offset-path" || n == "offset-distance" || n == "offset-rotate" || n == "offset-anchor" ||
+      n == "offset-position" || n == "view-transition-name" || n == "scroll-timeline-name" ||
+      n == "scroll-timeline-axis" || n == "view-timeline-name" || n == "view-timeline-axis" ||
+      n == "view-timeline-inset") {
+    auto valid_custom_ident = [](std::string_view tok) {
+      if (tok.empty()) return false;
+      const std::string tl = lower_str(tok);
+      if (tl == "none" || tl == "default" || tl == "initial" || tl == "inherit" || tl == "unset" ||
+          tl == "revert" || tl == "revert-layer" || tl == "auto") return false;
+      const unsigned char c0 = static_cast<unsigned char>(tok[0]);
+      if (!(std::isalpha(c0) || c0 == '_' || c0 == '-')) return false;
+      for (char c : tok) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (!(std::isalnum(uc) || uc == '_' || uc == '-')) return false;
+      }
+      return true;
+    };
+    if (n == "offset-path") {
+      if (lo == "none") { st.offset_path = "none"; return true; }
+      bool is_none = false;
+      std::string url;
+      if (parse_css_url_or_none(v, is_none, url)) {
+        if (is_none) { st.offset_path = "none"; return true; }
+        st.offset_path = "url(\"" + url + "\")";
+        return true;
+      }
+      const size_t open = v.find('(');
+      if (open == std::string_view::npos || v.back() != ')') return false;
+      const std::string fn = lower_str(trim_sv(v.substr(0, open)));
+      const bool known = fn == "circle" || fn == "ellipse" || fn == "inset" || fn == "polygon" || fn == "path" ||
+                         fn == "ray" || fn == "shape" || fn == "rect" || fn == "xywh";
+      if (!known) return false;
+      const std::string_view inner = trim_sv(v.substr(open + 1, v.size() - open - 2));
+      if (inner.empty()) return false;
+      st.offset_path = std::string(v);
+      return true;
+    }
+    if (n == "offset-distance") {
+      const double fs = static_cast<double>(st.font_size_px > 0 ? st.font_size_px : 16);
+      const auto px = eval_length_px(v, fs, 100.0, env.viewport_w_px, env.viewport_h_px,
+                                     static_cast<double>(env.root_font_px), env.container_w_px, env.container_h_px);
+      if (!px || !std::isfinite(*px) || *px < 0.0) return false;
+      st.offset_distance = std::string(v);
+      return true;
+    }
+    if (n == "offset-rotate") {
+      const auto toks = split_top_level_ws(v);
+      if (toks.empty() || toks.size() > 2) return false;
+      double ang = 0.0;
+      if (toks.size() == 1) {
+        if (lo == "auto" || lo == "reverse") { st.offset_rotate = lo; return true; }
+        if (!parse_transform_angle(toks[0], ang)) return false;
+        st.offset_rotate = std::string(v);
+        return true;
+      }
+      const std::string first = lower_str(toks[0]);
+      if ((first != "auto" && first != "reverse") || !parse_transform_angle(toks[1], ang)) return false;
+      st.offset_rotate = first + " " + std::string(trim_sv(toks[1]));
+      return true;
+    }
+    if (n == "offset-anchor" || n == "offset-position") {
+      const bool anchor = n == "offset-anchor";
+      if (lo == "auto" || lo == "normal") {
+        if (anchor) st.offset_anchor = lo;
+        else st.offset_position = lo;
+        return true;
+      }
+      ObjectPosition pos;
+      if (!parse_object_position(v, env, st, pos)) return false;
+      if (anchor) st.offset_anchor = std::string(v);
+      else st.offset_position = std::string(v);
+      return true;
+    }
+    if (n == "view-transition-name") {
+      if (lo == "none") { st.view_transition_name = "none"; return true; }
+      if (!valid_custom_ident(v)) return false;
+      st.view_transition_name = std::string(v);
+      return true;
+    }
+    if (n == "scroll-timeline-name" || n == "view-timeline-name") {
+      const bool scroll = n == "scroll-timeline-name";
+      if (lo == "none") { (scroll ? st.scroll_timeline_name : st.view_timeline_name) = "none"; return true; }
+      std::string joined;
+      for (std::string_view part : split_top_level(v, ',')) {
+        const std::string_view t = trim_sv(part);
+        if (!valid_custom_ident(t)) return false;
+        if (!joined.empty()) joined += ", ";
+        joined += t;
+      }
+      if (joined.empty()) return false;
+      (scroll ? st.scroll_timeline_name : st.view_timeline_name) = std::move(joined);
+      return true;
+    }
+    if (n == "scroll-timeline-axis" || n == "view-timeline-axis") {
+      const bool scroll = n == "scroll-timeline-axis";
+      std::string joined;
+      for (std::string_view part : split_top_level(v, ',')) {
+        const std::string t = lower_str(trim_sv(part));
+        if (t != "block" && t != "inline" && t != "x" && t != "y") return false;
+        if (!joined.empty()) joined += ", ";
+        joined += t;
+      }
+      if (joined.empty()) return false;
+      (scroll ? st.scroll_timeline_axis : st.view_timeline_axis) = std::move(joined);
+      return true;
+    }
+    if (n == "view-timeline-inset") {
+      if (lo == "auto") { st.view_timeline_inset = "auto"; return true; }
+      const auto toks = split_top_level_ws(v);
+      if (toks.empty() || toks.size() > 2) return false;
+      const double fs = static_cast<double>(st.font_size_px > 0 ? st.font_size_px : 16);
+      for (std::string_view tok : toks) {
+        if (ieq(tok, "auto")) continue;
+        const auto px = eval_length_px(tok, fs, 100.0, env.viewport_w_px, env.viewport_h_px,
+                                       static_cast<double>(env.root_font_px), env.container_w_px, env.container_h_px);
+        if (!px) return false;
+      }
+      st.view_timeline_inset = std::string(v);
+      return true;
+    }
   }
   if (n == "white-space") {
     if (lo == "normal") {
@@ -3448,25 +3576,52 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else if (ratio >= 1.9) st.font_level = 3;
     else if (ratio >= 1.25) st.font_level = 2;
     else st.font_level = 0;
+    recompute_font_metrics(st);
     return true;
   }
   if (n == "font-weight") {
-    if (lo == "normal") st.bold = false;
-    else if (lo == "bold") st.bold = true;
-    else if (lo == "bolder") st.bold = true;
-    else if (lo == "lighter") st.bold = false;
-    else {
+    if (lo == "normal") { st.bold = false; st.font_weight = 400; }
+    else if (lo == "bold") { st.bold = true; st.font_weight = 700; }
+    else if (lo == "bolder") {
+      const int base = env.parent != nullptr ? env.parent->font_weight : 400;
+      st.font_weight = base < 400 ? 400 : base < 600 ? 700 : 900;
+      st.bold = st.font_weight >= 600;
+    } else if (lo == "lighter") {
+      const int base = env.parent != nullptr ? env.parent->font_weight : 400;
+      st.font_weight = base < 600 ? 100 : base < 800 ? 400 : 700;
+      st.bold = st.font_weight >= 600;
+    } else {
       int w = 0;
       if (!parse_integer(v, w) || w < 1 || w > 1000) return false;
       st.bold = w >= 600;
+      st.font_weight = w;
     }
+    recompute_font_metrics(st);
     return true;
   }
   if (n == "font-style") {
-    if (lo == "normal") st.italic = false;
-    else if (lo == "italic" || lo == "oblique" || lo.rfind("oblique ", 0) == 0) st.italic = true;
-    else return false;
+    if (lo == "normal") { st.italic = false; st.font_style = "normal"; }
+    else if (lo == "italic") { st.italic = true; st.font_style = "italic"; }
+    else if (lo == "oblique" || lo.rfind("oblique ", 0) == 0) {
+      st.italic = true;
+      st.font_style = std::string(v);
+    }     else return false;
+    recompute_font_metrics(st);
     return true;
+  }
+  if (n == "font-stretch") {
+    static const std::set<std::string> kStretch = {"normal", "ultra-condensed", "extra-condensed", "condensed",
+                                                   "semi-condensed", "semi-expanded", "expanded", "extra-expanded",
+                                                   "ultra-expanded"};
+    if (kStretch.count(lo) != 0) { st.font_stretch = lo; recompute_font_metrics(st); return true; }
+    if (v.size() > 1 && v.back() == '%') {
+      double num = 0.0;
+      if (!parse_plain_number(v.substr(0, v.size() - 1), num) || num <= 0.0) return false;
+      st.font_stretch = std::string(v);
+      recompute_font_metrics(st);
+      return true;
+    }
+    return false;
   }
   if (n == "font-variant-caps" || n == "font-variant") {
     if (lo == "normal" || lo == "none") st.small_caps = false;
@@ -3474,7 +3629,32 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else return true;
     return true;
   }
-  if (n == "font-family") return true;
+  if (n == "font-family") {
+    std::vector<std::string> families;
+    for (std::string_view part : split_top_level(v, ',')) {
+      const std::string_view t = trim_sv(part);
+      if (t.empty()) return false;
+      std::string family;
+      if (t.front() == '"' || t.front() == '\'') {
+        if (!parse_css_symbol_token(t, false, family) || family.empty()) return false;
+      } else {
+        std::string joined;
+        for (std::string_view tok : split_top_level_ws(t)) {
+          if (tok.empty()) continue;
+          if (tok.find_first_of("\"'(),") != std::string_view::npos) return false;
+          if (!joined.empty()) joined.push_back(' ');
+          joined.append(tok);
+        }
+        if (joined.empty()) return false;
+        family = std::move(joined);
+      }
+      families.push_back(std::move(family));
+    }
+    if (families.empty()) return false;
+    st.font_families = std::move(families);
+    recompute_font_metrics(st);
+    return true;
+  }
 
   // Border radii (longhands).
   if (n == "border-top-left-radius" || n == "border-top-right-radius" || n == "border-bottom-right-radius" ||

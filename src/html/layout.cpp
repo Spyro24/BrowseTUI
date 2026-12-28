@@ -279,7 +279,6 @@ void glyphs_to_line(std::vector<CellGlyph> cells, PageLine& line) {
     if (g.col > col) {
       PageRun pad;
       pad.text.assign(static_cast<size_t>(g.col - col), ' ');
-      pad.style.bg = g.style.bg;
       add_run_pl(line, pad);
       col = g.col;
     }
@@ -486,7 +485,371 @@ bool tf_is_identity(const TransformMat& m) {
 }
 
 bool style_has_transform(const ComputedStyle& st) {
-  return !st.transform_functions.empty() || st.has_translate_prop || st.has_rotate_prop || st.has_scale_prop;
+  return !st.transform_functions.empty() || st.has_translate_prop || st.has_rotate_prop || st.has_scale_prop ||
+         (st.offset_path != "none" && !st.offset_path.empty());
+}
+
+// ---------------------------------------------------------- CSS motion path
+// Evaluates offset-path/offset-distance/offset-rotate/offset-anchor into a
+// cell-grid transform. Coordinates are CSS px (converted from cells using the
+// 8x16 terminal cell grid); basic shapes and path()/shape() polylines are
+// sampled by arc length.
+struct MotionPoint {
+  bool active = false;
+  double x_cells = 0.0;
+  double y_cells = 0.0;
+  double angle = 0.0;
+  double anchor_x = 0.0;
+  double anchor_y = 0.0;
+};
+
+bool motion_len(std::string_view tok, double base, double fs, const ComputedStyle& st, double& out) {
+  const std::string t = detail::lower_str(detail::trim_sv(tok));
+  if (t.empty()) return false;
+  if (t.back() == '%') {
+    double n = 0.0;
+    if (!detail::parse_css_number(std::string_view(t).substr(0, t.size() - 1), n)) return false;
+    out = n / 100.0 * base;
+    return true;
+  }
+  const auto px = detail::eval_length_px(t, fs, 0.0, 640, 384, 16.0, 640, 384, &st);
+  if (!px) return false;
+  out = *px;
+  return true;
+}
+
+bool motion_angle(std::string_view tok, double& out) {
+  const std::string t = detail::lower_str(detail::trim_sv(tok));
+  if (t.empty()) return false;
+  auto with = [&](std::string_view suf, double scale) -> bool {
+    if (t.size() <= suf.size() || t.compare(t.size() - suf.size(), suf.size(), suf) != 0) return false;
+    double n = 0.0;
+    if (!detail::parse_css_number(std::string_view(t).substr(0, t.size() - suf.size()), n)) return false;
+    out = n * scale;
+    return true;
+  };
+  constexpr double kPi = 3.14159265358979323846;
+  if (with("deg", kPi / 180.0)) return true;
+  if (with("grad", kPi / 200.0)) return true;
+  if (with("rad", 1.0)) return true;
+  if (with("turn", 2.0 * kPi)) return true;
+  double n = 0.0;
+  if (detail::parse_css_number(std::string_view(t), n) && n == 0.0) { out = 0.0; return true; }
+  return false;
+}
+
+struct MotionPoly {
+  struct Pt { double x = 0.0; double y = 0.0; };
+  std::vector<Pt> pts;
+  bool closed = false;
+};
+
+void motion_add_pt(MotionPoly& poly, double x, double y) { poly.pts.push_back(MotionPoly::Pt{x, y}); }
+
+bool motion_path_poly(std::string_view data, MotionPoly& poly) {
+  std::string d = std::string(detail::trim_sv(data));
+  if (d.size() >= 2 && (d.front() == '"' || d.front() == '\'')) {
+    const char q = d.front();
+    if (d.back() != q) return false;
+    d = d.substr(1, d.size() - 2);
+  }
+  size_t i = 0;
+  double cx = 0.0, cy = 0.0, sx = 0.0, sy = 0.0;
+  char cmd = 0;
+  auto skip = [&]() {
+    while (i < d.size() && (d[i] == ' ' || d[i] == '\t' || d[i] == '\n' || d[i] == '\r' || d[i] == ',')) ++i;
+  };
+  auto next_num = [&](double& v) -> bool {
+    skip();
+    if (i >= d.size()) return false;
+    const size_t st = i;
+    if (d[i] == '+' || d[i] == '-') ++i;
+    bool dig = false;
+    while (i < d.size() && d[i] >= '0' && d[i] <= '9') { dig = true; ++i; }
+    if (i < d.size() && d[i] == '.') { ++i; while (i < d.size() && d[i] >= '0' && d[i] <= '9') { dig = true; ++i; } }
+    if (!dig) return false;
+    if (i < d.size() && (d[i] == 'e' || d[i] == 'E')) {
+      const size_t save = i;
+      ++i;
+      if (i < d.size() && (d[i] == '+' || d[i] == '-')) ++i;
+      bool ed = false;
+      while (i < d.size() && d[i] >= '0' && d[i] <= '9') { ed = true; ++i; }
+      if (!ed) i = save;
+    }
+    double n = 0.0;
+    if (!detail::parse_css_number(std::string_view(d).substr(st, i - st), n)) return false;
+    v = n;
+    return true;
+  };
+  skip();
+  if (i >= d.size() || !((d[i] >= 'A' && d[i] <= 'Z') || (d[i] >= 'a' && d[i] <= 'z'))) return false;
+  cmd = d[i++];
+  while (i < d.size()) {
+    skip();
+    if (i >= d.size()) break;
+    if ((d[i] >= 'A' && d[i] <= 'Z') || (d[i] >= 'a' && d[i] <= 'z')) {
+      cmd = d[i++];
+      if (cmd == 'Z' || cmd == 'z') {
+        motion_add_pt(poly, sx, sy);
+        cx = sx; cy = sy;
+        poly.closed = true;
+        skip();
+        continue;
+      }
+    }
+    const bool rel = cmd >= 'a' && cmd <= 'z';
+    const char uc = rel ? static_cast<char>(cmd - 'a' + 'A') : cmd;
+    if (uc == 'M') {
+      double x = 0.0, y = 0.0;
+      if (!next_num(x) || !next_num(y)) return false;
+      if (rel) { x += cx; y += cy; }
+      cx = sx = x; cy = sy = y;
+      motion_add_pt(poly, cx, cy);
+      cmd = rel ? 'l' : 'L';
+    } else if (uc == 'L' || uc == 'T') {
+      double x = 0.0, y = 0.0;
+      if (!next_num(x) || !next_num(y)) return false;
+      if (rel) { x += cx; y += cy; }
+      cx = x; cy = y;
+      motion_add_pt(poly, cx, cy);
+    } else if (uc == 'H') {
+      double x = 0.0;
+      if (!next_num(x)) return false;
+      if (rel) x += cx;
+      cx = x;
+      motion_add_pt(poly, cx, cy);
+    } else if (uc == 'V') {
+      double y = 0.0;
+      if (!next_num(y)) return false;
+      if (rel) y += cy;
+      cy = y;
+      motion_add_pt(poly, cx, cy);
+    } else if (uc == 'C' || uc == 'S' || uc == 'Q') {
+      const int cnt = uc == 'C' ? 6 : 4;
+      double v[6] = {0, 0, 0, 0, 0, 0};
+      for (int k = 0; k < cnt; ++k) if (!next_num(v[k])) return false;
+      double x = v[cnt - 2], y = v[cnt - 1];
+      if (rel) { x += cx; y += cy; }
+      cx = x; cy = y;
+      motion_add_pt(poly, cx, cy);
+    } else if (uc == 'A') {
+      double v[7] = {0, 0, 0, 0, 0, 0, 0};
+      for (int k = 0; k < 7; ++k) if (!next_num(v[k])) return false;
+      double x = v[5], y = v[6];
+      if (rel) { x += cx; y += cy; }
+      cx = x; cy = y;
+      motion_add_pt(poly, cx, cy);
+    } else {
+      return false;
+    }
+    skip();
+    if (i < d.size() && d[i] != 'Z' && d[i] != 'z' && !((d[i] >= 'A' && d[i] <= 'Z') || (d[i] >= 'a' && d[i] <= 'z'))) {
+      // Continue the same command with another argument group.
+      continue;
+    }
+  }
+  return poly.pts.size() >= 2;
+}
+
+MotionPoint evaluate_motion_path(const ComputedStyle& st, int box_w, int box_h) {
+  MotionPoint out;
+  if (st.offset_path.empty() || st.offset_path == "none" || box_w <= 0 || box_h <= 0) return out;
+  const double w_px = static_cast<double>(box_w) * 8.0;
+  const double h_px = static_cast<double>(box_h) * 16.0;
+  const double fs = static_cast<double>(st.font_size_px > 0 ? st.font_size_px : 16);
+  const std::string path = st.offset_path;
+  const size_t open = path.find('(');
+  if (open == std::string::npos || path.back() != ')') return out;
+  const std::string fn = detail::lower_str(detail::trim_sv(std::string_view(path).substr(0, open)));
+  const std::string inner = std::string(detail::trim_sv(std::string_view(path).substr(open + 1, path.size() - open - 2)));
+  if (fn == "url") return out;
+  MotionPoly poly;
+  if (fn == "path" || fn == "shape") {
+    if (!motion_path_poly(inner, poly)) return out;
+  } else if (fn == "polygon") {
+    std::vector<std::string> toks;
+    for (const std::string_view t : detail::split_top_level_ws(inner)) {
+      std::string tok(detail::trim_sv(t));
+      if (!tok.empty() && tok.back() == ',') tok.pop_back();
+      if (!tok.empty()) toks.push_back(std::move(tok));
+    }
+    std::vector<double> xs, ys;
+    for (size_t k = 0; k + 1 < toks.size(); k += 2) {
+      double x = 0.0, y = 0.0;
+      if (!motion_len(toks[k], w_px, fs, st, x) || !motion_len(toks[k + 1], h_px, fs, st, y)) return out;
+      xs.push_back(x); ys.push_back(y);
+      motion_add_pt(poly, x, y);
+    }
+    if (poly.pts.size() < 2) return out;
+    poly.closed = true;
+  } else if (fn == "circle" || fn == "ellipse") {
+    const auto toks = detail::split_top_level_ws(inner);
+    double cx = w_px * 0.5, cy = h_px * 0.5;
+    double rx = std::min(w_px, h_px) * 0.5, ry = rx;
+    bool at_seen = false;
+    std::vector<std::string> before_at;
+    for (size_t k = 0; k < toks.size(); ++k) {
+      const std::string t = detail::lower_str(detail::trim_sv(toks[k]));
+      if (t == "at") {
+        at_seen = true;
+        if (k + 2 < toks.size()) {
+          motion_len(std::string(toks[k + 1]), w_px, fs, st, cx);
+          motion_len(std::string(toks[k + 2]), h_px, fs, st, cy);
+        }
+        break;
+      }
+      before_at.push_back(t);
+    }
+    (void)at_seen;
+    auto radius_val = [&](const std::string& tok, double base) -> double {
+      double v = 0.0;
+      if (motion_len(tok, base, fs, st, v)) return v;
+      if (tok == "closest-side") return base * 0.5;
+      if (tok == "farthest-side") return base * 0.5;
+      return 0.0;
+    };
+    if (fn == "circle") {
+      if (!before_at.empty()) {
+        const double r = radius_val(before_at[0], std::min(w_px, h_px));
+        if (r > 0.0) rx = ry = r;
+      }
+    } else {
+      if (!before_at.empty()) rx = radius_val(before_at[0], w_px);
+      if (before_at.size() > 1) ry = radius_val(before_at[1], h_px);
+      if (rx <= 0.0) rx = w_px * 0.5;
+      if (ry <= 0.0) ry = h_px * 0.5;
+    }
+    const int segs = 96;
+    for (int k = 0; k <= segs; ++k) {
+      const double a = static_cast<double>(k) * 2.0 * 3.14159265358979323846 / static_cast<double>(segs);
+      motion_add_pt(poly, cx + rx * std::cos(a), cy + ry * std::sin(a));
+    }
+    poly.closed = true;
+  } else if (fn == "inset" || fn == "rect" || fn == "xywh" || fn == "ray") {
+    double x0 = 0.0, y0 = 0.0, x1 = w_px, y1 = h_px;
+    if (fn == "inset") {
+      const auto parts = detail::split_top_level(inner, ' ');
+      const auto toks = detail::split_top_level_ws(inner);
+      (void)parts;
+      double t = 0, r = 0, b = 0, l = 0;
+      if (!toks.empty()) motion_len(std::string(toks[0]), h_px, fs, st, t);
+      if (toks.size() > 1) motion_len(std::string(toks[1]), w_px, fs, st, r); else r = t;
+      if (toks.size() > 2) motion_len(std::string(toks[2]), h_px, fs, st, b); else b = t;
+      if (toks.size() > 3) motion_len(std::string(toks[3]), w_px, fs, st, l); else l = r;
+      x0 = l; y0 = t; x1 = w_px - r; y1 = h_px - b;
+    } else if (fn == "rect") {
+      const auto toks = detail::split_top_level_ws(inner);
+      if (toks.size() >= 4) {
+        motion_len(std::string(toks[0]), h_px, fs, st, y0);
+        motion_len(std::string(toks[1]), w_px, fs, st, x1);
+        motion_len(std::string(toks[2]), h_px, fs, st, y1);
+        motion_len(std::string(toks[3]), w_px, fs, st, x0);
+      }
+    } else if (fn == "xywh") {
+      const auto toks = detail::split_top_level_ws(inner);
+      double x = 0, y = 0, w = 0, h = 0;
+      if (toks.size() >= 4) {
+        motion_len(std::string(toks[0]), w_px, fs, st, x);
+        motion_len(std::string(toks[1]), h_px, fs, st, y);
+        motion_len(std::string(toks[2]), w_px, fs, st, w);
+        motion_len(std::string(toks[3]), h_px, fs, st, h);
+      }
+      x0 = x; y0 = y; x1 = x + w; y1 = y + h;
+    } else if (fn == "ray") {
+      const auto toks = detail::split_top_level_ws(inner);
+      double ang = 0.0;
+      if (!toks.empty()) motion_angle(std::string(toks[0]), ang);
+      const double len = std::hypot(w_px, h_px);
+      motion_add_pt(poly, w_px * 0.5, h_px * 0.5);
+      motion_add_pt(poly, w_px * 0.5 + std::cos(ang) * len, h_px * 0.5 + std::sin(ang) * len);
+    }
+    if (fn != "ray") {
+      motion_add_pt(poly, x0, y0);
+      motion_add_pt(poly, x1, y0);
+      motion_add_pt(poly, x1, y1);
+      motion_add_pt(poly, x0, y1);
+      motion_add_pt(poly, x0, y0);
+      poly.closed = true;
+    }
+  } else {
+    return out;
+  }
+  if (poly.pts.size() < 2) return out;
+  std::vector<double> seg_len;
+  double total = 0.0;
+  for (size_t k = 1; k < poly.pts.size(); ++k) {
+    const double dx = poly.pts[k].x - poly.pts[k - 1].x;
+    const double dy = poly.pts[k].y - poly.pts[k - 1].y;
+    const double l = std::hypot(dx, dy);
+    seg_len.push_back(l);
+    total += l;
+  }
+  if (total <= 1e-9) return out;
+  double dist = 0.0;
+  const auto dp = detail::eval_length_px(st.offset_distance, fs, total, 640, 384, 16.0, 640, 384, &st);
+  if (dp) dist = *dp;
+  if (dist < 0.0) dist = 0.0;
+  dist = std::fmod(dist, total);
+  double acc = 0.0, px = poly.pts[0].x, py = poly.pts[0].y, tangent = 0.0;
+  for (size_t k = 0; k < seg_len.size(); ++k) {
+    const double l = seg_len[k];
+    if (dist <= acc + l || k + 1 == seg_len.size()) {
+      const double t = l > 1e-9 ? (dist - acc) / l : 0.0;
+      const MotionPoly::Pt& a = poly.pts[k];
+      const MotionPoly::Pt& b = poly.pts[k + 1];
+      px = a.x + (b.x - a.x) * t;
+      py = a.y + (b.y - a.y) * t;
+      tangent = std::atan2(b.y - a.y, b.x - a.x);
+      break;
+    }
+    acc += l;
+  }
+  double rot = tangent;
+  const std::string rt = detail::lower_str(detail::trim_sv(st.offset_rotate));
+  const auto rtoks = detail::split_top_level_ws(rt);
+  if (!rtoks.empty()) {
+    if (rtoks[0] == "auto") {
+      rot = tangent;
+      if (rtoks.size() > 1) { double a = 0.0; if (motion_angle(std::string(rtoks[1]), a)) rot += a; }
+    } else if (rtoks[0] == "reverse") {
+      rot = tangent + 3.14159265358979323846;
+      if (rtoks.size() > 1) { double a = 0.0; if (motion_angle(std::string(rtoks[1]), a)) rot += a; }
+    } else {
+      double a = 0.0;
+      if (motion_angle(rt, a)) rot = a;
+    }
+  }
+  // Offset anchor defaults to the element center (50% 50%).
+  double ax = w_px * 0.5, ay = h_px * 0.5;
+  const std::string at = detail::lower_str(detail::trim_sv(st.offset_anchor));
+  if (at != "auto" && !at.empty()) {
+    const auto atoks = detail::split_top_level_ws(at);
+    for (size_t k = 0; k < atoks.size() && k < 2; ++k) {
+      const std::string tok = std::string(atoks[k]);
+      double v = 0.0;
+      if (tok == "left" || tok == "top") v = 0.0;
+      else if (tok == "center") v = 0.5;
+      else if (tok == "right" || tok == "bottom") v = 1.0;
+      else if (tok.back() == '%') {
+        double n = 0.0;
+        if (detail::parse_css_number(std::string_view(tok).substr(0, tok.size() - 1), n)) v = n / 100.0;
+      } else {
+        motion_len(tok, k == 0 ? w_px : h_px, fs, st, v);
+        v = k == 0 ? (w_px > 0.0 ? v / w_px : 0.0) : (h_px > 0.0 ? v / h_px : 0.0);
+      }
+      if (k == 0) ax = v * w_px; else ay = v * h_px;
+    }
+  }
+  out.active = true;
+  out.x_cells = px / 8.0;
+  out.y_cells = py / 16.0;
+  out.angle = rot;
+  // Save anchor in cell units for apply_box_transform via negative x/y? No:
+  // store anchor as cell offsets in dedicated members not needed: derive from
+  // box size using the same default; callers pass anchor ratio resolved here.
+  out.anchor_x = ax / 8.0;
+  out.anchor_y = ay / 16.0;
+  return out;
 }
 
 int transform_total_width(const ComputedStyle& st, int content_w) {
@@ -522,7 +885,15 @@ TransformedBox apply_box_transform(const ComputedStyle& st, std::vector<PageLine
   const TransformOrigin& org = st.transform_origin;
   const double ox = org.x.percent ? org.x.value / 100.0 * box_w : org.x.value / 8.0;
   const double oy = org.y.percent ? org.y.value / 100.0 * box_h : org.y.value / 16.0;
-  const TransformMat affine = tf_mul(tf_translate(ox, oy), tf_mul(m, tf_translate(-ox, -oy)));
+  TransformMat local = tf_mul(tf_translate(ox, oy), tf_mul(m, tf_translate(-ox, -oy)));
+  const MotionPoint mp = evaluate_motion_path(st, box_w, box_h);
+  if (mp.active) {
+    TransformMat motion = tf_rotate(mp.angle);
+    motion.e = mp.x_cells - (motion.a * mp.anchor_x + motion.c * mp.anchor_y);
+    motion.f = mp.y_cells - (motion.b * mp.anchor_x + motion.d * mp.anchor_y);
+    local = tf_mul(motion, local);
+  }
+  const TransformMat affine = local;
   if (tf_is_identity(affine)) return result;
   const double det = affine.a * affine.d - affine.b * affine.c;
   if (std::fabs(det) < 1e-12) {
@@ -1048,6 +1419,45 @@ bool rounded_contains(const RoundedGeom& g, double cx, double cy, double w, doub
   return true;
 }
 
+// Sub-cell coverage mask for a cell crossing a rounded corner. Samples a
+// 4x4 grid inside the cell and picks a Unicode quadrant/half block glyph so
+// the corner keeps fractional coverage instead of disappearing per cell.
+char32_t rounded_subcell_glyph(const RoundedGeom& g, int col, int y, int total_w, int box_h) {
+  bool quad[4] = {false, false, false, false};  // TL, TR, BL, BR
+  int inside_count = 0;
+  for (int sy = 0; sy < 4; ++sy) {
+    for (int sx = 0; sx < 4; ++sx) {
+      const double cx = static_cast<double>(col) + (static_cast<double>(sx) + 0.5) / 4.0;
+      const double cy = static_cast<double>(y) + (static_cast<double>(sy) + 0.5) / 4.0;
+      if (!rounded_contains(g, cx, cy, static_cast<double>(total_w), static_cast<double>(box_h))) continue;
+      ++inside_count;
+      const int q = (sy < 2 ? 0 : 2) + (sx < 2 ? 0 : 1);
+      quad[q] = true;
+    }
+  }
+  if (inside_count == 0 || inside_count >= 16) return U' ';
+  const int mask = (quad[0] ? 1 : 0) | (quad[1] ? 2 : 0) | (quad[2] ? 4 : 0) | (quad[3] ? 8 : 0);
+  switch (mask) {
+    case 0: return U' ';
+    case 1: return U'\x2598';   // quadrant upper left
+    case 2: return U'\x259D';   // quadrant upper right
+    case 4: return U'\x2596';   // quadrant lower left
+    case 8: return U'\x2597';   // quadrant lower right
+    case 3: return U'\x2580';   // upper half
+    case 12: return U'\x2584';  // lower half
+    case 5: return U'\x258C';   // left half
+    case 10: return U'\x2590';  // right half
+    case 9: return U'\x259A';   // UL + LR
+    case 6: return U'\x259E';   // UR + BL
+    case 7: return U'\x259B';   // missing LR
+    case 11: return U'\x259C';  // missing LL
+    case 13: return U'\x2599';  // missing UR
+    case 14: return U'\x259F';  // missing UL
+    case 15: return U'\x2588';  // full block
+    default: return U' ';
+  }
+}
+
 void apply_rounded_clip_to_line(PageLine& line, int y, const RoundedGeom& g, int total_w, int box_h) {
   if (!g.active) return;
   PageLine out;
@@ -1070,8 +1480,22 @@ void apply_rounded_clip_to_line(PageLine& line, int y, const RoundedGeom& g, int
         nr.text = r.text.substr(s0, i - s0);
         add_run_pl(out, nr);
       } else {
+        // Fractional rounded corners keep sub-cell background coverage as a
+        // block glyph in the foreground colour (the cell background stays
+        // default so text/graphics behind keep showing through).
+        const char32_t sub = (gw == 1 && cp == U' ' && r.style.bg.v >= 0 && r.style.fg.v < 0)
+                                 ? rounded_subcell_glyph(g, col, y, total_w, box_h)
+                                 : U' ';
         PageRun blank;
-        blank.text.assign(static_cast<size_t>(gw), ' ');
+        if (sub != U' ' && sub != U'\x2588') {
+          blank = r;
+          blank.style.bg = term::Color{-1};
+          blank.style.fg = r.style.bg;
+          blank.text.clear();
+          term::append_utf8(blank.text, sub);
+        } else {
+          blank.text.assign(static_cast<size_t>(gw), ' ');
+        }
         add_run_pl(out, blank);
       }
       col += gw;
@@ -1879,6 +2303,30 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add_i(s.font_size_px);
   add_i(s.font_level);
   add_i(s.line_height);
+  add(s.line_height_px > 0.0 ? static_cast<uint64_t>(std::llround(s.line_height_px * 100.0)) : 0u);
+  add_i(s.font_weight);
+  for (const std::string& f : s.font_families) {
+    for (char ch : f) add(static_cast<unsigned char>(ch));
+    add(0x1fu);
+  }
+  for (char ch : s.font_style) add(static_cast<unsigned char>(ch));
+  for (char ch : s.font_stretch) add(static_cast<unsigned char>(ch));
+  add(static_cast<uint64_t>(std::llround(s.font_ch_px * 100.0)));
+  add(static_cast<uint64_t>(std::llround(s.font_ex_px * 100.0)));
+  add(static_cast<uint64_t>(std::llround(s.font_cap_px * 100.0)));
+  add(static_cast<uint64_t>(std::llround(s.font_ic_px * 100.0)));
+  add(static_cast<uint64_t>(std::llround(s.font_lh_px * 100.0)));
+  for (char ch : s.offset_path) add(static_cast<unsigned char>(ch));
+  for (char ch : s.offset_distance) add(static_cast<unsigned char>(ch));
+  for (char ch : s.offset_rotate) add(static_cast<unsigned char>(ch));
+  for (char ch : s.offset_anchor) add(static_cast<unsigned char>(ch));
+  for (char ch : s.offset_position) add(static_cast<unsigned char>(ch));
+  for (char ch : s.view_transition_name) add(static_cast<unsigned char>(ch));
+  for (char ch : s.scroll_timeline_name) add(static_cast<unsigned char>(ch));
+  for (char ch : s.scroll_timeline_axis) add(static_cast<unsigned char>(ch));
+  for (char ch : s.view_timeline_name) add(static_cast<unsigned char>(ch));
+  for (char ch : s.view_timeline_axis) add(static_cast<unsigned char>(ch));
+  for (char ch : s.view_timeline_inset) add(static_cast<unsigned char>(ch));
   add_i(s.letter_spacing);
   add_i(s.word_spacing);
   add_i(s.tab_size);
@@ -2869,6 +3317,7 @@ class Engine {
     node_string_assigned_.clear();
     collect_target_counters();
     out_ = &top_;
+    page_.boxes.clear();
     hidden_nodes_.clear();
     summary_markers_.clear();
     page_bfc_.floats.clear();
@@ -4953,6 +5402,31 @@ class Engine {
   }
 
   // --------------------------------------------------------------- boxes
+  void add_box_info(const Node* n, int x, int y_doc, int w, int h, int scroll_left, int scroll_top,
+                    int scroll_w, int scroll_h, bool scroll_container, bool fixed) {
+    if (n == nullptr || w <= 0 || h <= 0) return;
+    BoxInfo b;
+    b.node = n;
+    b.x = x;
+    b.y = y_doc - scroll_y_;
+    b.width = w;
+    b.height = h;
+    b.scroll_left = scroll_left;
+    b.scroll_top = scroll_top;
+    b.scroll_width = scroll_w;
+    b.scroll_height = scroll_h;
+    b.scroll_container = scroll_container;
+    b.fixed = fixed;
+    page_.boxes.push_back(b);
+  }
+
+  std::pair<int, int> scroll_offset_for(const Node* n) const {
+    if (n == nullptr) return {0, 0};
+    const auto it = state_.scroll_offsets.find(n);
+    if (it == state_.scroll_offsets.end()) return {0, 0};
+    return {std::max(0, it->second.first), std::max(0, it->second.second)};
+  }
+
   int explicit_content_height(const ComputedStyle& st, int content_w) const {
     const int pad_t = std::max(0, st.padding_top);
     const int pad_b = std::max(0, st.padding_bottom);
@@ -6248,6 +6722,7 @@ class Engine {
     const int pre = (st.margin_before > 0 && !out_->empty() && !out_->back().runs.empty()) ? 1 : 0;
     const int frame_top = (st.border_top.visible() ? 1 : 0) + std::max(0, st.padding_top);
     const int frame_left = (st.border_left.visible() ? 1 : 0) + std::max(0, st.padding_left);
+    const int frame_bottom = (st.border_bottom.visible() ? 1 : 0) + std::max(0, st.padding_bottom);
     const int origin_y = scope_base_y() + static_cast<int>(out_->size()) + pre + g.vertical_shift;
     const int origin_x = scope_x_off() + g.box_left;
     scopes_.push_back(make_layout_scope(scopes_.empty() ? nullptr : scopes_.back().bfc,
@@ -6256,10 +6731,25 @@ class Engine {
     std::vector<PageLine> raw_content = box_content(n, st, g.content_w, depth, kind);
     scopes_.pop_back();
     if (kind == BlockContent::Normal) apply_block_pseudos(n, st, raw_content);
+    const bool scroll_container = st.overflow_x == Overflow::Scroll || st.overflow_x == Overflow::Auto ||
+                                  st.overflow_y == Overflow::Scroll || st.overflow_y == Overflow::Auto;
+    const auto [scroll_left, scroll_top] = scroll_offset_for(n);
+    int raw_h = static_cast<int>(raw_content.size());
+    int raw_w = 0;
+    for (const PageLine& ln : raw_content) raw_w = std::max(raw_w, line_cells_used(ln));
+    if (scroll_container) {
+      if (scroll_top > 0) {
+        const size_t drop = std::min(static_cast<size_t>(scroll_top), raw_content.size());
+        raw_content.erase(raw_content.begin(), raw_content.begin() + static_cast<std::ptrdiff_t>(drop));
+      }
+      if (scroll_left > 0) crop_lines_left(raw_content, scroll_left);
+    }
     std::vector<PageLine> lines = frame_box(st, std::move(raw_content), g.content_w, -1);
     int box_left = g.box_left;
+    const int box_w = transform_total_width(st, g.content_w);
+    const int box_h = static_cast<int>(lines.size());
     if (style_has_transform(st)) {
-      TransformedBox tb = apply_box_transform(st, std::move(lines), transform_total_width(st, g.content_w));
+      TransformedBox tb = apply_box_transform(st, std::move(lines), box_w);
       lines = std::move(tb.lines);
       box_left += tb.x_offset;
       if (box_left < 0) {
@@ -6267,6 +6757,12 @@ class Engine {
         box_left = 0;
       }
     }
+    const int pad_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
+                      (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
+    const int scroll_w = std::max(box_w, raw_w + pad_h);
+    const int scroll_h = std::max(box_h, raw_h + frame_top + frame_bottom);
+    add_box_info(n, origin_x, origin_y, box_w, box_h, scroll_left, scroll_top, scroll_w, scroll_h,
+                 scroll_container, false);
     flush();
     space_before(st.margin_before);
     const int sticky = sticky_top_shift(st);
@@ -10972,6 +11468,7 @@ class Engine {
       else if (st.has_right) x = std::max(0, width_ - st.right - w);
       x = std::clamp(x, 0, std::max(0, width_ - 1));
       if (y < 0) y = 0;
+      add_box_info(n, x, y, w, h, 0, 0, w, h, false, true);
       FloatLayer layer;
       layer.y = y;
       layer.x = x;
@@ -10995,6 +11492,7 @@ class Engine {
     if (st.has_left) x = cb_x + st.left;
     else if (st.has_right) x = cb_x + cb_w - st.right - w;
     x = std::max(0, x);
+    add_box_info(n, x, y, w, h, 0, 0, w, h, false, false);
     FloatLayer layer;
     layer.y = y;
     layer.x = x;

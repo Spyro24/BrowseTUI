@@ -59,7 +59,7 @@ bool is_inherited(std::string_view prop) {
   std::string nbuf;
   const std::string_view n = normalize_property_sv(prop, nbuf);
   static const std::set<std::string> kInherited = {
-      "color", "visibility", "cursor", "direction", "font-family", "font-size", "font-style", "font-weight",
+      "color", "visibility", "cursor", "direction", "font-family", "font-size", "font-style", "font-weight", "font-stretch",
       "font-variant-caps", "line-height", "letter-spacing", "word-spacing", "text-align", "text-align-last", "text-justify", "text-indent",
       "text-transform", "white-space", "white-space-collapse", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens",
       "tab-size", "list-style-type", "list-style-position", "list-style-image", "quotes", "border-collapse",
@@ -267,16 +267,17 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "text-decoration-skip-ink") dst.deco_skip_ink = src.deco_skip_ink;
   else if (n == "letter-spacing") dst.letter_spacing = src.letter_spacing;
   else if (n == "word-spacing") dst.word_spacing = src.word_spacing;
-  else if (n == "line-height") dst.line_height = src.line_height;
+  else if (n == "line-height") { dst.line_height = src.line_height; dst.line_height_px = src.line_height_px; }
   else if (n == "white-space") { dst.pre_space = src.pre_space; dst.pre_line = src.pre_line; dst.pre_wrap = src.pre_wrap; dst.nowrap = src.nowrap; }
   else if (n == "white-space-collapse") dst.pre_space = src.pre_space;
   else if (n == "text-wrap" || n == "text-wrap-mode" || n == "text-wrap-style") { dst.nowrap = src.nowrap; dst.text_wrap = src.text_wrap; }
   else if (n == "word-break" || n == "overflow-wrap") dst.break_anywhere = src.break_anywhere;
   else if (n == "font-size") { dst.font_size_px = src.font_size_px; dst.font_level = src.font_level; }
-  else if (n == "font-weight") dst.bold = src.bold;
-  else if (n == "font-style") dst.italic = src.italic;
+  else if (n == "font-weight") { dst.bold = src.bold; dst.font_weight = src.font_weight; }
+  else if (n == "font-style") { dst.italic = src.italic; dst.font_style = src.font_style; }
+  else if (n == "font-stretch") dst.font_stretch = src.font_stretch;
   else if (n == "font-variant-caps" || n == "font-variant") dst.small_caps = src.small_caps;
-  else if (n == "font-family") {}
+  else if (n == "font-family") dst.font_families = src.font_families;
   else if (n == "tab-size") dst.tab_size = src.tab_size;
   else if (n == "direction") dst.rtl = src.rtl;
   else if (n == "list-style-type") {
@@ -336,6 +337,17 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
     dst.scale_prop = src.scale_prop;
   }
   else if (n == "transform-origin") dst.transform_origin = src.transform_origin;
+  else if (n == "offset-path") dst.offset_path = src.offset_path;
+  else if (n == "offset-distance") dst.offset_distance = src.offset_distance;
+  else if (n == "offset-rotate") dst.offset_rotate = src.offset_rotate;
+  else if (n == "offset-anchor") dst.offset_anchor = src.offset_anchor;
+  else if (n == "offset-position") dst.offset_position = src.offset_position;
+  else if (n == "view-transition-name") dst.view_transition_name = src.view_transition_name;
+  else if (n == "scroll-timeline-name") dst.scroll_timeline_name = src.scroll_timeline_name;
+  else if (n == "scroll-timeline-axis") dst.scroll_timeline_axis = src.scroll_timeline_axis;
+  else if (n == "view-timeline-name") dst.view_timeline_name = src.view_timeline_name;
+  else if (n == "view-timeline-axis") dst.view_timeline_axis = src.view_timeline_axis;
+  else if (n == "view-timeline-inset") dst.view_timeline_inset = src.view_timeline_inset;
   else if (n == "content") {
     dst.has_content = src.has_content;
     dst.content = src.content;
@@ -627,13 +639,16 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "text-overflow", "line-clamp", "clip-path", "clip", "clip-rule", "mask", "mask-image", "mask-position",
       "mask-size", "mask-repeat", "mask-mode", "mask-composite", "mask-origin", "mask-clip", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-underline-offset", "text-decoration-skip-ink", "letter-spacing",
       "word-spacing", "line-height", "white-space", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens", "font-size",
-      "font-weight", "font-style", "font-variant-caps", "font-family", "tab-size", "direction", "list-style-type",
+      "font-weight", "font-style", "font-stretch", "font-variant-caps", "font-family", "tab-size", "direction", "list-style-type",
       "list-style-position", "list-style-image", "flex-direction", "flex-wrap", "justify-content", "align-items",
       "align-content", "align-self", "justify-self", "justify-items", "flex-grow", "flex-shrink", "flex-basis",
       "order", "row-gap", "column-gap", "column-count", "column-width", "column-span", "column-rule-width",
       "column-rule-style", "column-rule-color", "grid-template-columns", "grid-template-rows", "grid-template-areas",
       "grid-auto-flow", "grid-auto-columns", "grid-auto-rows", "grid-column-start", "grid-column-end",
-      "grid-row-start", "grid-row-end", "transform", "translate", "rotate", "scale", "transform-origin", "content", "string-set", "quotes", "counter-reset", "counter-increment",
+      "grid-row-start", "grid-row-end", "transform", "translate", "rotate", "scale", "transform-origin",
+      "offset-path", "offset-distance", "offset-rotate", "offset-anchor", "offset-position", "view-transition-name",
+      "scroll-timeline-name", "scroll-timeline-axis", "view-timeline-name", "view-timeline-axis", "view-timeline-inset",
+      "content", "string-set", "quotes", "counter-reset", "counter-increment",
       "counter-set", "filter", "backdrop-filter", "mix-blend-mode", "isolation", "box-shadow", "text-shadow", "column-fill",
       "content-visibility", "contain", "overflow-clip-margin", "zoom", "will-change", "writing-mode", "text-orientation",
       "unicode-bidi", "animation-name", "animation-duration", "animation-timing-function",

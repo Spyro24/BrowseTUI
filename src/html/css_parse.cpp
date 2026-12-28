@@ -2536,6 +2536,7 @@ struct CssParser {
       for (const CompoundSelector& c : child.compounds) out.compounds.push_back(c);
     }
     out.pseudo = child.pseudo != PseudoElement::None ? child.pseudo : parent.pseudo;
+    out.pseudo_name = child.pseudo != PseudoElement::None ? child.pseudo_name : parent.pseudo_name;
     return out;
   }
 

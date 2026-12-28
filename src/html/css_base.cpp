@@ -1497,6 +1497,16 @@ struct CalcParser {
   int vw = 640;
   int vh = 384;
   double root_px = 16.0;
+  double ch_px = 0.0;
+  double ex_px = 0.0;
+  double cap_px = 0.0;
+  double ic_px = 0.0;
+  double lh_px = 0.0;
+  double rch_px = 0.0;
+  double rex_px = 0.0;
+  double rcap_px = 0.0;
+  double ric_px = 0.0;
+  double rlh_px = 0.0;
   int cqw = 640;
   int cqh = 384;
   bool ok = true;
@@ -1669,6 +1679,16 @@ struct CalcParser {
           sub.vw = vw;
           sub.vh = vh;
           sub.root_px = root_px;
+          sub.ch_px = ch_px;
+          sub.ex_px = ex_px;
+          sub.cap_px = cap_px;
+          sub.ic_px = ic_px;
+          sub.lh_px = lh_px;
+          sub.rch_px = rch_px;
+          sub.rex_px = rex_px;
+          sub.rcap_px = rcap_px;
+          sub.ric_px = ric_px;
+          sub.rlh_px = rlh_px;
           sub.cqw = cqw;
           sub.cqh = cqh;
           if (sub.s.empty()) return false;
@@ -1920,15 +1940,18 @@ struct CalcParser {
     }
     out.num = false;
     if (unit == "px") out.v = num;
-    else if (unit == "em" || unit == "lh") out.v = num * em_px;
-    else if (unit == "rlh") out.v = num * root_px;
+    else if (unit == "em") out.v = num * em_px;
+    else if (unit == "lh") out.v = num * (lh_px > 0.0 ? lh_px : em_px);
+    else if (unit == "rlh") out.v = num * (rlh_px > 0.0 ? rlh_px : root_px);
     else if (unit == "rem") out.v = num * root_px;
-    else if (unit == "rex" || unit == "rch") out.v = num * root_px * 0.5;
-    else if (unit == "ric") out.v = num * root_px;
-    else if (unit == "rcap") out.v = num * root_px * 0.7;
-    else if (unit == "ch" || unit == "ex") out.v = num * em_px * 0.5;
-    else if (unit == "ic") out.v = num * em_px;
-    else if (unit == "cap") out.v = num * em_px * 0.7;
+    else if (unit == "rex") out.v = num * (rex_px > 0.0 ? rex_px : root_px * 0.5);
+    else if (unit == "rch") out.v = num * (rch_px > 0.0 ? rch_px : root_px * 0.5);
+    else if (unit == "ric") out.v = num * (ric_px > 0.0 ? ric_px : root_px);
+    else if (unit == "rcap") out.v = num * (rcap_px > 0.0 ? rcap_px : root_px * 0.7);
+    else if (unit == "ch") out.v = num * (ch_px > 0.0 ? ch_px : em_px * 0.5);
+    else if (unit == "ex") out.v = num * (ex_px > 0.0 ? ex_px : em_px * 0.5);
+    else if (unit == "ic") out.v = num * (ic_px > 0.0 ? ic_px : em_px);
+    else if (unit == "cap") out.v = num * (cap_px > 0.0 ? cap_px : em_px * 0.7);
     else if (unit == "pt") out.v = num * (4.0 / 3.0);
     else if (unit == "pc") out.v = num * 16.0;
     else if (unit == "in") out.v = num * 96.0;
@@ -1966,7 +1989,8 @@ static bool eval_calc_number(std::string_view t, double& out) {
 }
 
 std::optional<double> eval_length_px(std::string_view text, double em_px, double base_px, int vw_px, int vh_px,
-                                     double root_px, int container_w_px, int container_h_px) {
+                                     double root_px, int container_w_px, int container_h_px,
+                                     const ComputedStyle* style) {
   const std::string_view t = trim_sv(text);
   if (t.empty()) return std::nullopt;
   CalcParser p;
@@ -1978,6 +2002,19 @@ std::optional<double> eval_length_px(std::string_view text, double em_px, double
   p.root_px = root_px;
   p.cqw = container_w_px;
   p.cqh = container_h_px;
+  if (style != nullptr && style->font_size_px > 0) {
+    p.ch_px = style->font_ch_px;
+    p.ex_px = style->font_ex_px;
+    p.cap_px = style->font_cap_px;
+    p.ic_px = style->font_ic_px;
+    p.lh_px = style->font_lh_px;
+    const double zoom = root_px / static_cast<double>(style->font_size_px);
+    p.rch_px = style->font_ch_px * zoom;
+    p.rex_px = style->font_ex_px * zoom;
+    p.rcap_px = style->font_cap_px * zoom;
+    p.ric_px = style->font_ic_px * zoom;
+    p.rlh_px = style->font_lh_px * zoom;
+  }
   CalcVal v = p.parse_expr();
   p.skip_ws();
   if (!p.ok || p.i != t.size()) return std::nullopt;
@@ -1992,7 +2029,7 @@ std::optional<int> len_cells(std::string_view text, bool vertical, const PropEnv
   const double base_px = vertical ? rows * 16.0
                                   : static_cast<double>(env.percent_cols) * 8.0;
   const auto px = eval_length_px(text, static_cast<double>(st.font_size_px), base_px, env.viewport_w_px, env.viewport_h_px,
-                                 static_cast<double>(env.root_font_px), env.container_w_px, env.container_h_px);
+                                 static_cast<double>(env.root_font_px), env.container_w_px, env.container_h_px, &st);
   if (!px) return std::nullopt;
   const double cells = vertical ? *px / 16.0 : *px / 8.0;
   long v = std::lround(cells);

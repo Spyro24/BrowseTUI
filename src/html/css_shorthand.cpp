@@ -192,7 +192,10 @@ bool known_property(std::string_view name) {
       "text-overflow", "text-align", "text-indent", "text-transform", "text-decoration-line", "text-decoration-color",
       "text-decoration-style", "text-decoration-thickness", "text-underline-offset", "text-decoration-skip-ink", "letter-spacing", "word-spacing", "line-height",
       "white-space", "white-space-collapse", "text-wrap", "word-break", "overflow-wrap", "hyphens", "font-size",
-      "font-weight", "font-style", "font-variant-caps", "font-family", "font-feature-settings", "font-kerning",
+      "font-weight", "font-style", "font-variant-caps", "font-family", "font-stretch", "font-feature-settings", "font-kerning",
+      "offset-path", "offset-distance", "offset-rotate", "offset-anchor", "offset-position",
+      "view-transition-name", "scroll-timeline-name", "scroll-timeline-axis", "view-timeline-name",
+      "view-timeline-axis", "view-timeline-inset",
       "tab-size", "list-style-type", "list-style-position", "list-style-image", "flex-direction", "flex-wrap",
       "justify-content", "align-items", "align-content", "align-self", "justify-self", "justify-items", "flex-grow",
       "flex-shrink", "flex-basis", "order", "row-gap", "column-gap", "grid-template-columns", "grid-template-rows",
@@ -561,7 +564,7 @@ bool expand_shorthand(std::string_view name, std::string_view value, const PropE
   }
   if (nm == "font") {
     if (kw) {
-      emit_kw(out, {"font-style", "font-variant-caps", "font-weight", "font-size", "line-height"}, v);
+      emit_kw(out, {"font-style", "font-variant-caps", "font-weight", "font-stretch", "font-size", "line-height", "font-family"}, v);
       return true;
     }
     std::vector<std::string_view> toks = split_top_level_ws(v);
@@ -571,6 +574,7 @@ bool expand_shorthand(std::string_view name, std::string_view value, const PropE
     bool found_size = false;
     std::string size_val;
     std::string lh = "normal";
+    size_t family_start = toks.size();
     auto is_size_word = [](std::string_view t) {
       const std::string s = lower_str(t);
       return s == "xx-small" || s == "x-small" || s == "small" || s == "medium" || s == "large" ||
@@ -603,6 +607,7 @@ bool expand_shorthand(std::string_view name, std::string_view value, const PropE
       }
       size_val = std::string(cand);
       found_size = true;
+      family_start = i + 1;
       if (!tail.empty()) {
         lh = std::string(tail);
       } else if (i + 1 < toks.size()) {
@@ -611,9 +616,11 @@ bool expand_shorthand(std::string_view name, std::string_view value, const PropE
           if (next.size() > 1) {
             lh = std::string(trim_sv(next.substr(1)));
             ++i;
+            family_start = i + 1;
           } else if (i + 2 < toks.size()) {
             lh = std::string(toks[i + 2]);
             i += 2;
+            family_start = i + 1;
           }
         }
       }
@@ -622,8 +629,17 @@ bool expand_shorthand(std::string_view name, std::string_view value, const PropE
     out.emplace_back("font-style", style);
     out.emplace_back("font-variant-caps", variant);
     out.emplace_back("font-weight", weight);
+    out.emplace_back("font-stretch", "normal");
     out.emplace_back("font-size", size_val);
     out.emplace_back("line-height", lh);
+    if (family_start < toks.size()) {
+      std::string fam;
+      for (size_t fi = family_start; fi < toks.size(); ++fi) {
+        if (!fam.empty()) fam.push_back(' ');
+        fam.append(toks[fi]);
+      }
+      out.emplace_back("font-family", fam);
+    }
     return true;
   }
   if (nm == "flex") {

@@ -285,6 +285,12 @@ PseudoElement pseudo_element_from_name(std::string_view lo) {
   if (lo == "selection") return PseudoElement::Selection;
   if (lo == "backdrop") return PseudoElement::Backdrop;
   if (lo == "file-selector-button") return PseudoElement::FileSelectorButton;
+  if (lo == "highlight") return PseudoElement::Highlight;
+  if (lo == "view-transition") return PseudoElement::ViewTransition;
+  if (lo == "view-transition-group") return PseudoElement::ViewTransitionGroup;
+  if (lo == "view-transition-image-pair") return PseudoElement::ViewTransitionImagePair;
+  if (lo == "view-transition-old") return PseudoElement::ViewTransitionOld;
+  if (lo == "view-transition-new") return PseudoElement::ViewTransitionNew;
   return PseudoElement::Unknown;
 }
 
@@ -341,6 +347,7 @@ bool parse_complex(std::string_view text, bool allow_relative, ComplexSelector& 
     if (comp_pseudo) {
       const SimpleSelector& last = out.compounds.back().parts.back();
       out.pseudo = last.pseudo_el;
+      out.pseudo_name = last.value;
       out.compounds.back().parts.pop_back();
       saw_pseudo_el = true;
       while (i < text.size() && is_ws(text[i])) ++i;
@@ -511,10 +518,20 @@ bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& 
       }
       if (double_colon || (!has_arg && (plo == "before" || plo == "after" || plo == "first-line" ||
                                         plo == "first-letter"))) {
+        const bool functional_ok = plo == "highlight" || plo == "view-transition-group" ||
+                                   plo == "view-transition-image-pair" || plo == "view-transition-old" ||
+                                   plo == "view-transition-new";
+        if (plo == "highlight" && (!has_arg || trim_sv(arg).empty())) return false;
+        if (plo == "view-transition" && has_arg) return false;
+        if (has_arg && !functional_ok) {
+          // Unknown functional pseudo-elements stay parsed as Unknown; keep arg
+          // text in the selector for diagnostics/CSSOM serialization.
+        }
         SimpleSelector sel;
         sel.kind = SimpleSelector::Kind::PseudoElement;
         sel.name = plo;
         sel.pseudo_el = pseudo_element_from_name(plo);
+        if (has_arg) sel.value = std::string(trim_sv(arg));
         out.parts.push_back(sel);
         saw_pseudo_el = true;
         break;

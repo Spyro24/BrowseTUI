@@ -10,10 +10,12 @@
 #include <string_view>
 #include <vector>
 
+#include "html/font_metrics.hpp"
 #include "html/layout.hpp"
 #include "html/page.hpp"
 #include "html/parser.hpp"
 #include "html/style.hpp"
+#include "html/style_internal.hpp"
 #include "term/screen.hpp"
 
 using namespace btui::html;
@@ -894,6 +896,306 @@ void test_fixed_and_sticky_scroll_offsets() {
   CHECK(line_with(s12, "STICK") == 13);
 }
 
+void test_motion_timelines_pseudos_and_fonts() {
+  const int BLUE = rgb_to_xterm(0, 0, 255);
+  {
+    const ComputedStyle st = style_with_css(
+        "div { offset-path: path('M 0 0 L 100 0'); offset-distance: 50%; offset-rotate: auto 30deg;"
+        " offset-anchor: 25% 75%; offset-position: center; view-transition-name: card;"
+        " scroll-timeline-name: --scroller; scroll-timeline-axis: inline;"
+        " view-timeline-name: --view; view-timeline-axis: block; view-timeline-inset: 10%; }");
+    CHECK(st.offset_path == "path('M 0 0 L 100 0')");
+    CHECK(st.offset_distance == "50%");
+    CHECK(st.offset_rotate == "auto 30deg");
+    CHECK(st.offset_anchor == "25% 75%");
+    CHECK(st.offset_position == "center");
+    CHECK(st.view_transition_name == "card");
+    CHECK(st.scroll_timeline_name == "--scroller");
+    CHECK(st.scroll_timeline_axis == "inline");
+    CHECK(st.view_timeline_name == "--view");
+    CHECK(st.view_timeline_axis == "block");
+    CHECK(st.view_timeline_inset == "10%");
+  }
+  {
+    // Invalid values do not replace defaults; copy_property and all:initial cover new fields.
+    const ComputedStyle bad = style_with_css(
+        "div { offset-path: nope(); offset-distance: -5px; offset-rotate: 10px;"
+        " view-transition-name: initial; scroll-timeline-axis: sideways; }");
+    CHECK(bad.offset_path == "none");
+    CHECK(bad.offset_distance == "0%");
+    CHECK(bad.offset_rotate == "auto");
+    CHECK(bad.view_transition_name == "none");
+    CHECK(bad.scroll_timeline_axis == "block");
+    const ComputedStyle set = style_with_css(
+        "div { offset-path: circle(10px at center); view-transition-name: hero; font-family: monospace;"
+        " font-weight: 700; font-stretch: condensed; scroll-timeline-name: --s; }");
+    ComputedStyle dst = root_style();
+    detail::copy_property(dst, set, "offset-path");
+    detail::copy_property(dst, set, "view-transition-name");
+    detail::copy_property(dst, set, "scroll-timeline-name");
+    detail::copy_property(dst, set, "font-family");
+    detail::copy_property(dst, set, "font-weight");
+    detail::copy_property(dst, set, "font-stretch");
+    CHECK(dst.offset_path == "circle(10px at center)");
+    CHECK(dst.view_transition_name == "hero");
+    CHECK(dst.scroll_timeline_name == "--s");
+    CHECK(dst.font_weight == 700 && dst.font_stretch == "condensed");
+    CHECK(dst.font_families.size() == 1 && dst.font_families[0] == "monospace");
+    const ComputedStyle cleared = style_with_css(
+        "div { offset-path: circle(10px); view-transition-name: hero; scroll-timeline-name: --s;"
+        " all: initial; }");
+    CHECK(cleared.offset_path == "none");
+    CHECK(cleared.view_transition_name == "none");
+    CHECK(cleared.scroll_timeline_name == "none");
+  }
+  {
+    // Pseudo-element rules parse with selector-specific pseudo names.
+    StyleSheet sheet;
+    sheet.add_css(
+        "::view-transition { animation-duration: 200ms; }"
+        "::view-transition-group(card) { animation-duration: 300ms; }"
+        "::view-transition-image-pair(card) { isolation: isolate; }"
+        "::view-transition-old(card) { opacity: 0; }"
+        "::view-transition-new(card) { opacity: 1; }"
+        "::highlight(mark) { background-color: #ffff00; }");
+    bool vt = false, group = false, pair = false, old = false, newer = false, highlight = false;
+    for (const StyleRule& rule : sheet.rules()) {
+      for (const ComplexSelector& sel : rule.selectors) {
+        if (rule.pseudo == PseudoElement::ViewTransition && sel.pseudo == PseudoElement::ViewTransition) vt = true;
+        if (sel.pseudo == PseudoElement::ViewTransitionGroup && sel.pseudo_name == "card") group = true;
+        if (sel.pseudo == PseudoElement::ViewTransitionImagePair && sel.pseudo_name == "card") pair = true;
+        if (sel.pseudo == PseudoElement::ViewTransitionOld && sel.pseudo_name == "card") old = true;
+        if (sel.pseudo == PseudoElement::ViewTransitionNew && sel.pseudo_name == "card") newer = true;
+        if (sel.pseudo == PseudoElement::Highlight && sel.pseudo_name == "mark") highlight = true;
+      }
+    }
+    CHECK(vt && group && pair && old && newer && highlight);
+  }
+  {
+    // Motion path translates the painted box according to path length/anchor.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style='margin:0'><div style='width:4ch;height:1lh;background:#0000ff;"
+        "offset-path:path(\"M 0 0 L 128 0\");offset-distance:64px;offset-rotate:0deg;"
+        "offset-anchor:left top'></div></body>",
+        20);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) {
+      CHECK(bg_at(rp, 0, 0) == -1);
+      CHECK(bg_at(rp, 0, 8) == BLUE);
+      CHECK(bg_at(rp, 0, 11) == BLUE);
+      CHECK(bg_at(rp, 0, 12) == -1);
+    }
+  }
+  {
+    // Font metrics presets affect ch/ex/cap/ic/lh and layout widths.
+    const ComputedStyle mono = style_with_css("div { font-family: monospace; font-size: 20px; }");
+    CHECK(std::fabs(mono.font_ch_px - 10.0) < 1e-6);
+    CHECK(std::fabs(mono.font_ex_px - 10.4) < 1e-6);
+    CHECK(std::fabs(mono.font_cap_px - 14.0) < 1e-6);
+    CHECK(std::fabs(mono.font_ic_px - 20.0) < 1e-6);
+    CHECK(std::fabs(mono.font_lh_px - 20.0) < 1e-6);
+    const ComputedStyle serif = style_with_css("div { font-family: serif; font-size: 16px; }");
+    CHECK(std::fabs(serif.font_ex_px - 7.2) < 1e-6);
+    CHECK(std::fabs(serif.font_cap_px - 10.592) < 1e-6);
+    CHECK(std::fabs(serif.font_lh_px - 18.384) < 1e-6);
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style='margin:0'><div style='font-family:monospace;font-size:20px;"
+        "width:8ch;height:1lh;background:#0000ff'></div></body>",
+        30);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) {
+      CHECK(line_width(rp.lines[0]) == 10);
+      CHECK(bg_at(rp, 0, 9) == BLUE);
+      CHECK(bg_at(rp, 0, 10) != BLUE);
+    }
+  }
+  {
+    // Minimal synthetic SFNT metrics parser (head/hhea/hmtx/OS2/cmap format 4).
+    using Bytes = std::vector<uint8_t>;
+    auto put16 = [](Bytes& b, size_t off, uint16_t v) {
+      b[off] = static_cast<uint8_t>(v >> 8);
+      b[off + 1] = static_cast<uint8_t>(v & 0xff);
+    };
+    auto put32 = [](Bytes& b, size_t off, uint32_t v) {
+      b[off] = static_cast<uint8_t>(v >> 24);
+      b[off + 1] = static_cast<uint8_t>((v >> 16) & 0xff);
+      b[off + 2] = static_cast<uint8_t>((v >> 8) & 0xff);
+      b[off + 3] = static_cast<uint8_t>(v & 0xff);
+    };
+    Bytes buf(12, 0);
+    const uint16_t ntab = 5;
+    put16(buf, 4, ntab);
+    buf.resize(12 + static_cast<size_t>(ntab) * 16, 0);
+    auto add_table = [&](size_t idx, const char tag[5], const Bytes& t) {
+      while ((buf.size() % 4) != 0) buf.push_back(0);
+      const uint32_t off = static_cast<uint32_t>(buf.size());
+      const size_t d = 12 + idx * 16;
+      for (int k = 0; k < 4; ++k) buf[d + static_cast<size_t>(k)] = static_cast<uint8_t>(tag[k]);
+      put32(buf, d + 8, off);
+      put32(buf, d + 12, static_cast<uint32_t>(t.size()));
+      buf.insert(buf.end(), t.begin(), t.end());
+    };
+    Bytes head(54, 0), hhea(36, 0), maxp(6, 0), hmtx(12, 0), os2(90, 0), cmap(52, 0);
+    put32(buf, 0, 0x00010000u);
+    put32(head, 18, 2048);
+    put16(hhea, 4, 1600);
+    put16(hhea, 6, static_cast<uint16_t>(static_cast<int16_t>(-400)));
+    put16(hhea, 8, 200);
+    put16(hhea, 34, 3);
+    put16(maxp, 4, 3);
+    put16(hmtx, 0, 500);
+    put16(hmtx, 4, 1200);
+    put16(hmtx, 8, 800);
+    put16(os2, 0, 2);
+    put16(os2, 86, 1000);
+    put16(os2, 88, 1400);
+    put16(cmap, 0, 0);
+    put16(cmap, 2, 1);
+    put16(cmap, 4, 3);
+    put16(cmap, 6, 1);
+    put32(cmap, 8, 12);
+    put16(cmap, 12, 4);
+    put16(cmap, 14, 40);
+    put16(cmap, 16, 0);
+    put16(cmap, 18, 6);
+    put16(cmap, 20, 0);
+    put16(cmap, 22, 0);
+    put16(cmap, 24, 0);
+    put16(cmap, 26, 0x20);
+    put16(cmap, 28, 0x30);
+    put16(cmap, 30, 0xffff);
+    put16(cmap, 32, 0);
+    put16(cmap, 34, 0x20);
+    put16(cmap, 36, 0x30);
+    put16(cmap, 38, 0xffff);
+    put16(cmap, 40, static_cast<uint16_t>(static_cast<int16_t>(-30)));
+    put16(cmap, 42, static_cast<uint16_t>(static_cast<int16_t>(-47)));
+    put16(cmap, 44, 1);
+    put16(cmap, 46, 0);
+    put16(cmap, 48, 0);
+    put16(cmap, 50, 0);
+    add_table(0, "cmap", cmap);
+    add_table(1, "head", head);
+    add_table(2, "hhea", hhea);
+    add_table(3, "hmtx", hmtx);
+    add_table(4, "OS/2", os2);
+    // The parser handles a missing maxp table; hmtx/cmap/OS2 are enough for
+    // this metrics check.
+    FontMetrics fm;
+    CHECK(parse_sfnt_metrics(buf.data(), buf.size(), fm));
+    if (fm.parsed) {
+      CHECK(fm.units_per_em == 2048);
+      CHECK(fm.ascent == 1600 && fm.descent == -400 && fm.line_gap == 200);
+      CHECK(fm.x_height == 1000 && fm.cap_height == 1400);
+      CHECK(fm.glyph_id(U'0') == 1);
+      CHECK(fm.advance_units(U'0') == 1200);
+      CHECK(fm.advance_units(U' ') == 800);
+      CHECK(std::fabs(fm.ratio_ch() - 1200.0 / 2048.0) < 1e-9);
+      CHECK(std::fabs(fm.ratio_lh() - 2200.0 / 2048.0) < 1e-9);
+    }
+    FontMetrics bad;
+    const uint8_t junk[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    CHECK(!parse_sfnt_metrics(junk, sizeof(junk), bad));
+  }
+  {
+    // Independent scroll container: clipping, per-node scroll offset and boxes.
+    PageState ps;
+    const PageContent pc = parse_page(
+        "<!doctype html><body style='margin:0'>"
+        "<div id='sc' style='width:6ch;height:2lh;overflow:auto'>A<br>B<br>C<br>D</div>"
+        "</body>", "text/html; charset=utf-8");
+    const Node* scnode = find_node_by_id(pc.doc.root.get(), "sc");
+    CHECK(scnode != nullptr);
+    const RenderedPage base =
+        layout_document(pc.doc, ps, "http://e/", 20, nullptr, {}, nullptr, 10);
+    CHECK(line_with(base, "A") == 0);
+    CHECK(line_with(base, "B") == 1);
+    CHECK(line_with(base, "C") == -1);
+    const BoxInfo* bi = nullptr;
+    for (const BoxInfo& b : base.boxes) if (b.node == scnode) bi = &b;
+    CHECK(bi != nullptr);
+    if (bi != nullptr) {
+      CHECK(bi->scroll_container);
+      CHECK(bi->width == 6 && bi->height == 2);
+      CHECK(bi->scroll_height == 4 && bi->scroll_top == 0);
+    }
+    if (scnode != nullptr) ps.scroll_offsets[scnode] = {0, 1};
+    const RenderedPage shifted =
+        layout_document(pc.doc, ps, "http://e/", 20, nullptr, {}, nullptr, 10);
+    CHECK(line_with(shifted, "A") == -1);
+    CHECK(line_with(shifted, "B") == 0);
+    CHECK(line_with(shifted, "C") == 1);
+    CHECK(line_with(shifted, "D") == -1);
+    bool shifted_box = false;
+    for (const BoxInfo& b : shifted.boxes) {
+      if (b.node == scnode && b.scroll_top == 1) shifted_box = true;
+    }
+    CHECK(shifted_box);
+  }
+  {
+    // Horizontal scroll inside an overflow container clips/shifts its text.
+    PageState ps;
+    const PageContent pc = parse_page(
+        "<!doctype html><body style='margin:0'><div id='h' style='width:4ch;height:1lh;"
+        "overflow:auto;white-space:nowrap'>ABCDEFGH</div></body>", "text/html; charset=utf-8");
+    const Node* hn = find_node_by_id(pc.doc.root.get(), "h");
+    if (hn != nullptr) ps.scroll_offsets[hn] = {2, 0};
+    const RenderedPage rp =
+        layout_document(pc.doc, ps, "http://e/", 20, nullptr, {}, nullptr, 10);
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) {
+      CHECK(rtrim(line_at(rp, 0)) == "CDEF");
+      CHECK(line_width(rp.lines[0]) == 4);
+    }
+    const BoxInfo* hb = nullptr;
+    for (const BoxInfo& b : rp.boxes) if (b.node == hn) hb = &b;
+    CHECK(hb != nullptr && hb->scroll_left == 2 && hb->scroll_width == 8);
+  }
+  {
+    // Fixed boxes stay viewport-relative in boxes and independent of page scroll.
+    PageState ps;
+    const PageContent pc = parse_page(
+        "<!doctype html><body style='margin:0'><div id='fx' style='position:fixed;top:1lh'>FIX</div>"
+        "<div style='height:12lh'></div><div>END</div></body>", "text/html; charset=utf-8");
+    const Node* fx = find_node_by_id(pc.doc.root.get(), "fx");
+    const RenderedPage rp =
+        layout_document(pc.doc, ps, "http://e/", 20, nullptr, {}, nullptr, 10, nullptr, 5);
+    CHECK(line_with(rp, "FIX") == 6);
+    const BoxInfo* fb = nullptr;
+    for (const BoxInfo& b : rp.boxes) if (b.node == fx) fb = &b;
+    CHECK(fb != nullptr && fb->fixed && fb->y == 1);
+  }
+  {
+    // Sub-cell rounded corners paint quadrant block glyphs for fractional cells.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style='margin:0'><div style='width:10ch;height:4lh;"
+        "background:#0000ff;border-radius:50%'></div></body>",
+        20);
+    CHECK(rp.lines.size() >= 4);
+    auto glyph_at = [](const RenderedPage& page, int line, int col) -> char32_t {
+      if (line < 0 || line >= static_cast<int>(page.lines.size()) || col < 0) return 0;
+      int c = 0;
+      for (const PageRun& r : page.lines[static_cast<size_t>(line)].runs) {
+        size_t i = 0;
+        while (i < r.text.size()) {
+          const char32_t cp = btui::term::next_cp(r.text, i);
+          const int w = std::max(1, btui::term::char_width(cp));
+          if (col >= c && col < c + w) return cp;
+          c += w;
+        }
+      }
+      return 0;
+    };
+    if (rp.lines.size() >= 4) {
+      const char32_t g00 = glyph_at(rp, 0, 0);
+      CHECK(g00 >= 0x2580 && g00 <= 0x259f);
+      CHECK(cell_style(rp, 0, 0).bg.v == -1);
+      CHECK(cell_style(rp, 0, 0).fg.v == BLUE);
+      CHECK(bg_at(rp, 0, 5) == BLUE);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -911,6 +1213,7 @@ int main() {
   test_layout_gaps_table_columns_grid_fit_caption_and_multicol();
   test_css_wide_keywords_and_shorthands();
   test_fixed_and_sticky_scroll_offsets();
+  test_motion_timelines_pseudos_and_fonts();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

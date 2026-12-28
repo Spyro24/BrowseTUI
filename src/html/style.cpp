@@ -19,6 +19,8 @@
 
 #include "html/style_internal.hpp"
 
+#include "html/font_metrics.hpp"
+
 namespace btui::html {
 
 using namespace detail;
@@ -2610,6 +2612,7 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   }
   if (element.parent != nullptr && element.parent->type == NodeType::Document) st.root_font_size_px = std::max(1, st.font_size_px);
   else st.root_font_size_px = std::max(1, root_px);
+  recompute_font_metrics(st);
   recompute_indent(st);
 }
 
@@ -2674,6 +2677,7 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
     }
   }
   st.root_font_size_px = std::max(1, root_px);
+  recompute_font_metrics(st);
   recompute_indent(st);
 }
 
@@ -2693,6 +2697,7 @@ bool in_tags(std::string_view tag, std::initializer_list<std::string_view> list)
 ComputedStyle root_style() {
   ComputedStyle st;
   st.display = Display::Block;
+  recompute_font_metrics(st);
   return st;
 }
 
@@ -3102,7 +3107,19 @@ bool parse_string_set_value(std::string_view value, std::vector<StringSetEntry>&
   return !out.empty();
 }
 
+void recompute_font_metrics(ComputedStyle& st) {
+  const int fs = st.font_size_px > 0 ? st.font_size_px : 16;
+  const FontMetrics m = font_metrics_for_style(st.font_families, st.font_weight, st.font_style != "normal");
+  st.font_ch_px = m.ch_px(fs);
+  st.font_ex_px = m.ex_px(fs);
+  st.font_cap_px = m.cap_px(fs);
+  st.font_ic_px = m.ic_px(fs);
+  st.font_lh_px = st.line_height_px > 0.0 ? st.line_height_px : m.lh_px(fs);
+  if (st.line_height_px <= 0.0) st.line_height = m.ratio_lh() >= 1.75 ? 2 : 1;
+}
+
 void finalize_style(ComputedStyle& st, const ComputedStyle& parent) {
+  recompute_font_metrics(st);
   st.eff_opacity = clamp_unit(parent.eff_opacity * clamp_unit(st.opacity));
   st.eff_filters.clear();
   st.eff_filters.reserve(st.filters.size() + parent.eff_filters.size());
@@ -3172,6 +3189,16 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   st.root_font_size_px = parent.root_font_size_px;
   st.font_level = parent.font_level;
   st.line_height = parent.line_height;
+  st.font_families = parent.font_families;
+  st.font_weight = parent.font_weight;
+  st.font_style = parent.font_style;
+  st.font_stretch = parent.font_stretch;
+  st.font_ch_px = parent.font_ch_px;
+  st.font_ex_px = parent.font_ex_px;
+  st.font_cap_px = parent.font_cap_px;
+  st.font_ic_px = parent.font_ic_px;
+  st.font_lh_px = parent.font_lh_px;
+  st.line_height_px = parent.line_height_px;
   st.letter_spacing = parent.letter_spacing;
   st.word_spacing = parent.word_spacing;
   st.tab_size = parent.tab_size;
@@ -3232,11 +3259,11 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
     st.display = Display::InlineBlock;
   if (tag == "dialog" && !el.has_attr("open")) st.display = Display::None;
 
-  if (in_tags(tag, {"b", "strong", "th"})) st.bold = true;
+  if (in_tags(tag, {"b", "strong", "th"})) { st.bold = true; st.font_weight = 700; }
   if (in_tags(tag, {"i", "em", "cite", "var", "dfn", "address"})) st.italic = true;
   if (in_tags(tag, {"u", "ins"})) st.underline = true;
   if (in_tags(tag, {"s", "strike", "del"})) st.strike = true;
-  if (in_tags(tag, {"h1", "h2", "h3", "h4", "h5", "h6"})) st.bold = true;
+  if (in_tags(tag, {"h1", "h2", "h3", "h4", "h5", "h6"})) { st.bold = true; st.font_weight = 700; }
   if (tag == "small") st.font_level = std::max(st.font_level, 1);
   if (tag == "big") st.font_level = std::max(st.font_level, 2);
   if (tag == "sub") st.vertical_align = VerticalAlign::Sub;
