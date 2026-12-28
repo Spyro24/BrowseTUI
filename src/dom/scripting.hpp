@@ -66,6 +66,11 @@ class ScriptSession {
   // Updates the CSS/media viewport in terminal cells.
   void set_viewport(int width, int height);
   void set_external_css(std::map<std::string, std::string> css);
+  // Page scroll/viewport metrics exposed to script as CSS pixels.
+  void set_scroll_state(int scroll_x_px, int scroll_y_px, int viewport_w_px,
+                        int viewport_h_px, int content_height_px);
+  // Dispatches a load/error event for matching stylesheet links.
+  void notify_stylesheet_loaded(const std::string& href, bool ok);
   // CSS text overrides produced by CSSOM edits to linked sheets, keyed by the
   // owning <link> element so two links to one URL stay independent.
   const std::map<const html::Node*, std::string>& link_css_overrides() const;

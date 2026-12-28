@@ -178,6 +178,52 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
   endif()
   add_test(NAME unit_dom COMMAND btui_dom_test)
 
+  add_executable(btui_runtime_test tests/unit_runtime.cpp
+    src/dom/bootstrap.cpp
+    src/dom/scripting.cpp
+    src/html/dom.cpp
+    src/html/entities.cpp
+    src/html/charset.cpp
+    src/html/tokenizer.cpp
+    src/html/parser.cpp
+    src/html/text.cpp
+    src/html/style.cpp
+    src/html/css_base.cpp
+    src/html/css_shorthand.cpp
+    src/html/css_longhand.cpp
+    src/html/css_props.cpp
+    src/html/css_selectors.cpp
+    src/html/css_parse.cpp
+    src/term/screen.cpp
+    src/xml/xml.cpp
+    src/svg/svg.cpp
+    src/image/png.cpp
+    src/image/gif.cpp
+    src/image/jpeg.cpp
+    src/image/decode.cpp
+    src/image/art.cpp
+    src/net/url.cpp
+    src/net/http1.cpp
+    src/net/cors.cpp
+    src/net/fetch.cpp
+    src/js/parser.cpp
+    src/js/interpreter.cpp
+    src/js/builtins.cpp
+    src/js/value.cpp
+    src/js/regexp.cpp
+    src/js/json.cpp
+  )
+  target_link_libraries(btui_runtime_test PRIVATE OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Threads::Threads)
+  target_include_directories(btui_runtime_test PRIVATE src)
+  target_compile_options(btui_runtime_test PRIVATE
+    -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+  )
+  if(BTUI_SANITIZE)
+    target_compile_options(btui_runtime_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(btui_runtime_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME unit_runtime COMMAND btui_runtime_test)
+
   add_executable(btui_wasm_spec tests/wasm/spec_runner.cpp
     src/wasm/decode.cpp
     src/wasm/validate.cpp

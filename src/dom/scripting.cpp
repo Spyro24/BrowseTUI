@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -287,6 +288,13 @@ struct ScriptSession::Impl {
   uint64_t revision_ = 1;
   int viewport_width_ = 80;
   int viewport_height_ = 24;
+  int scroll_x_px_ = 0;
+  int scroll_y_px_ = 0;
+  int scroll_viewport_w_px_ = 0;
+  int scroll_viewport_h_px_ = 0;
+  int scroll_content_h_px_ = 0;
+  std::map<int, std::pair<int, int>> scroll_offsets_px_;
+  std::map<std::string, bool> pending_link_events_;
   std::map<std::string, std::string> external_css_;
   std::map<const html::Node*, std::string> link_css_overrides_;
   std::map<std::string, html::PropertyRegistration> registered_props_;
@@ -335,6 +343,168 @@ struct ScriptSession::Impl {
   html::Node* node_of(int id) {
     if (id <= 0 || static_cast<size_t>(id) >= id_nodes_.size()) return nullptr;
     return id_nodes_[static_cast<size_t>(id)];
+  }
+
+  // ------------------------------------------------------ layout geometry
+  // Standalone estimate of element boxes for script geometry queries
+  // (getBoundingClientRect, observers). The browser's layout engine exposes
+  // the same information through RenderedPage::boxes when integrated.
+  struct EstBox {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    int scroll_w = 0;
+    int scroll_h = 0;
+    bool present = false;
+    bool scroll_container = false;
+    bool fixed = false;
+  };
+
+  int estimate_text_width(const html::Node* n) const {
+    if (n == nullptr) return 0;
+    if (n->type == html::NodeType::Text) {
+      int cells = 0;
+      for (size_t i = 0; i < n->text.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(n->text[i]);
+        if ((c & 0xc0) != 0x80) ++cells;
+      }
+      return cells;
+    }
+    int cells = 0;
+    for (const auto& c : n->children) cells += estimate_text_width(c.get());
+    return cells;
+  }
+
+  void collect_element_styles(html::Node* n, const html::ComputedStyle& parent_st,
+                              const html::StyleSheet& sheet, html::MatchState& state,
+                              std::map<const html::Node*, html::ComputedStyle>& styles) {
+    if (n == nullptr) return;
+    for (const auto& c : n->children) {
+      if (!c || c->type != html::NodeType::Element) continue;
+      html::ComputedStyle st = html::ua_style(*c, parent_st);
+      html::apply_presentational_hints(*c, st, viewport_width_, viewport_height_);
+      html::CascadeContext ctx;
+      ctx.parent = &parent_st;
+      ctx.state = &state;
+      ctx.percent_base_cols = ctx.viewport_cols = viewport_width_;
+      ctx.percent_base_rows = ctx.viewport_rows = viewport_height_;
+      std::vector<std::pair<uint32_t, uint32_t>> matched;
+      sheet.matching_rules(*c, state, html::PseudoElement::None, matched);
+      const std::string* inl = c->attr("style");
+      sheet.apply_cascade(*c, st, ctx, inl ? *inl : std::string_view{}, &matched);
+      styles[c.get()] = st;
+      collect_element_styles(c.get(), styles[c.get()], sheet, state, styles);
+    }
+  }
+
+  int layout_subtree_estimate(const html::Node* container, int parent_x, int y, int avail_w,
+                              const std::map<const html::Node*, html::ComputedStyle>& styles,
+                              std::map<const html::Node*, EstBox>& boxes) const {
+    int cursor_y = y;
+    int inline_x = parent_x;
+    if (container == nullptr) return cursor_y;
+    for (const auto& cp : container->children) {
+      const html::Node* child = cp.get();
+      if (child == nullptr || child->type != html::NodeType::Element) continue;
+      const auto it = styles.find(child);
+      if (it == styles.end()) continue;
+      const html::ComputedStyle& st = it->second;
+      EstBox b;
+      if (st.display == html::Display::None) {
+        boxes[child] = b;
+        continue;
+      }
+      if (st.display == html::Display::Contents) {
+        cursor_y = layout_subtree_estimate(child, parent_x, cursor_y, avail_w, styles, boxes);
+        continue;
+      }
+      const bool inline_box = st.display == html::Display::Inline ||
+                              st.display == html::Display::InlineBlock ||
+                              st.display == html::Display::InlineFlex ||
+                              st.display == html::Display::InlineGrid ||
+                              st.display == html::Display::TableCell;
+      if (inline_box) {
+        const int text_w = estimate_text_width(child);
+        int w = st.width >= 0 ? st.width : std::max(1, text_w + st.padding_left + st.padding_right);
+        if (avail_w > 0 && w > avail_w) w = avail_w;
+        if (w < 1) w = 1;
+        const int h = std::max(1, st.height >= 0 ? st.height : 1);
+        const int bx = inline_x + st.margin_left;
+        b.x = bx;
+        b.y = cursor_y;
+        b.w = w;
+        b.h = h;
+        b.present = true;
+        b.scroll_w = w;
+        b.scroll_h = h;
+        boxes[child] = b;
+        inline_x = bx + w + st.margin_right;
+       } else {
+        int w = st.width >= 0 ? st.width : std::max(1, avail_w - st.margin_left - st.margin_right);
+        if (avail_w > 0 && w > avail_w) w = avail_w;
+        if (w < 1) w = 1;
+        int bx = parent_x + st.margin_left;
+        int by = cursor_y + st.margin_before;
+        if (st.position == html::Position::Fixed) {
+          if (st.has_left) bx = std::max(0, st.left);
+          if (st.has_top) by = std::max(0, st.top);
+        }
+        const int inner_x = bx + st.padding_left;
+        const int inner_y = by + st.padding_top;
+        const int inner_w = std::max(1, w - st.padding_left - st.padding_right);
+        const int children_bottom = layout_subtree_estimate(child, inner_x, inner_y, inner_w, styles, boxes);
+        const int content_h = std::max(1, children_bottom - inner_y);
+        const int h = st.height >= 0 ? st.height : std::max(1, content_h + st.padding_top + st.padding_bottom);
+        b.x = bx;
+        b.y = by;
+        b.w = w;
+        b.h = std::max(1, h);
+        b.present = true;
+        b.fixed = st.position == html::Position::Fixed;
+        b.scroll_container = st.overflow_x != html::Overflow::Visible || st.overflow_y != html::Overflow::Visible;
+        b.scroll_w = std::max(b.w, estimate_text_width(child) + st.padding_left + st.padding_right);
+        b.scroll_h = std::max(b.h, content_h + st.padding_top + st.padding_bottom);
+        boxes[child] = b;
+        cursor_y = by + b.h + st.margin_after;
+      }
+    }
+    return cursor_y;
+  }
+
+  std::map<const html::Node*, EstBox> compute_layout_boxes() {
+    html::StyleSheet sheet;
+    const html::MediaContext media = media_from_environment(viewport_width_, viewport_height_);
+    const std::string base = html::document_base_url(*doc_, url_);
+    html::collect_style_sheets(*doc_, sheet, media, base, &external_css_, &link_css_overrides_);
+    for (const auto& kv : registered_props_) sheet.register_property(kv.second);
+    html::MatchState state;
+    state.document_url = url_;
+    std::map<const html::Node*, html::ComputedStyle> styles;
+    const html::ComputedStyle root = html::root_style();
+    collect_element_styles(doc_->root.get(), root, sheet, state, styles);
+    std::map<const html::Node*, EstBox> boxes;
+    layout_subtree_estimate(doc_->root.get(), 0, 0, std::max(1, viewport_width_), styles, boxes);
+    return boxes;
+  }
+
+  void invoke_link_loaded(const std::string& href, bool ok) {
+    js::Value fn;
+    if (!rt_.get_property(rt_.global_object(), "__btui_link_loaded", fn) ||
+        !rt_.is_callable_value(fn)) {
+      return;
+    }
+    js::Value out;
+    std::string derr;
+    if (!rt_.invoke(fn, rt_.global_object(),
+                    {js::Value::string_utf8(href), js::Value::boolean(ok)}, out, derr) &&
+        !derr.empty()) {
+      errors_.push_back(derr);
+    }
+    js::Value ignored;
+    std::string merr;
+    if (!rt_.drain_microtasks(merr) && !merr.empty()) errors_.push_back(merr);
+    (void)ignored;
   }
 
   // ---------------------------------------------------------- ownership
@@ -2051,6 +2221,58 @@ struct ScriptSession::Impl {
       result = js::Value::number(dim == 0.0 ? viewport_width_ * 8 : viewport_height_ * 16);
       return true;
     }
+    if (op == "scroll_metrics") {
+      const int vw = scroll_viewport_w_px_ > 0 ? scroll_viewport_w_px_ : viewport_width_ * 8;
+      const int vh = scroll_viewport_h_px_ > 0 ? scroll_viewport_h_px_ : viewport_height_ * 16;
+      const int ch = scroll_content_h_px_ > 0 ? scroll_content_h_px_ : vh;
+      result = rt_.make_array({js::Value::number(static_cast<double>(scroll_x_px_)),
+                               js::Value::number(static_cast<double>(scroll_y_px_)),
+                               js::Value::number(static_cast<double>(vw)),
+                               js::Value::number(static_cast<double>(vh)),
+                               js::Value::number(static_cast<double>(ch))});
+      return true;
+    }
+    if (op == "layout_metrics") {
+      double id_num = 0.0;
+      if (!arg_number(a, 1, id_num, err)) return false;
+      const int id = static_cast<int>(id_num);
+      html::Node* node = node_of(id);
+      EstBox b;
+      if (node != nullptr && node->type == html::NodeType::Element) {
+        const auto boxes = compute_layout_boxes();
+        const auto it = boxes.find(node);
+        if (it != boxes.end()) b = it->second;
+      }
+      const auto off = scroll_offsets_px_.find(id);
+      if (off != scroll_offsets_px_.end()) {
+        b.scroll_w = std::max(b.scroll_w, b.w);
+        b.scroll_h = std::max(b.scroll_h, b.h);
+      }
+      const double sx = static_cast<double>(b.present ? b.x * 8 : 0);
+      const double sy = static_cast<double>(b.present ? b.y * 18 : 0);
+      const double sw = static_cast<double>(b.present ? b.w * 8 : 0);
+      const double sh = static_cast<double>(b.present ? b.h * 18 : 0);
+      const double sl = off != scroll_offsets_px_.end() ? static_cast<double>(off->second.first) : 0.0;
+      const double st = off != scroll_offsets_px_.end() ? static_cast<double>(off->second.second) : 0.0;
+      const double scw = static_cast<double>(std::max(b.scroll_w, b.w) * 8);
+      const double sch = static_cast<double>(std::max(b.scroll_h, b.h) * 18);
+      result = rt_.make_array({js::Value::number(sx), js::Value::number(sy),
+                               js::Value::number(sw), js::Value::number(sh),
+                               js::Value::number(sl), js::Value::number(st),
+                               js::Value::number(scw), js::Value::number(sch)});
+      return true;
+    }
+    if (op == "set_scroll_offset") {
+      double id_num = 0.0, xv = 0.0, yv = 0.0;
+      if (!arg_number(a, 1, id_num, err) || !arg_number(a, 2, xv, err) ||
+          !arg_number(a, 3, yv, err)) return false;
+      const int id = static_cast<int>(id_num);
+      int sx = static_cast<int>(xv < 0.0 ? 0.0 : xv);
+      int sy = static_cast<int>(yv < 0.0 ? 0.0 : yv);
+      scroll_offsets_px_[id] = {sx, sy};
+      result = js::Value::undefined();
+      return true;
+    }
     if (op == "cookie_get") {
       result = js::Value::string_utf8(cookie_);
       return true;
@@ -2560,6 +2782,11 @@ struct ScriptSession::Impl {
       }
     }
     if (events_fired_) {
+      if (!pending_link_events_.empty()) {
+        std::map<std::string, bool> pending;
+        pending.swap(pending_link_events_);
+        for (const auto& kv : pending) invoke_link_loaded(kv.first, kv.second);
+      }
       const auto now = std::chrono::steady_clock::now();
       if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_css_sync_).count() >= 50) {
         last_css_sync_ = now;
@@ -2698,8 +2925,53 @@ void ScriptSession::set_viewport(int width, int height) {
 
 void ScriptSession::set_external_css(std::map<std::string, std::string> css) {
   if (impl_->external_css_ == css) return;
+  std::vector<std::pair<std::string, bool>> events;
+  for (const auto& kv : css) {
+    if (impl_->external_css_.find(kv.first) == impl_->external_css_.end()) {
+      events.emplace_back(kv.first, true);
+    }
+  }
+  for (const auto& kv : impl_->external_css_) {
+    if (css.find(kv.first) == css.end()) events.emplace_back(kv.first, false);
+  }
   impl_->external_css_ = std::move(css);
   ++impl_->revision_;
+  for (const auto& ev : events) {
+    if (impl_->started_ && impl_->events_fired_) {
+      impl_->invoke_link_loaded(ev.first, ev.second);
+    } else {
+      impl_->pending_link_events_[ev.first] = ev.second;
+    }
+  }
+}
+
+void ScriptSession::set_scroll_state(int scroll_x_px, int scroll_y_px, int viewport_w_px,
+                                     int viewport_h_px, int content_height_px) {
+  const int sx = std::max(0, scroll_x_px);
+  const int sy = std::max(0, scroll_y_px);
+  const int vw = std::max(1, viewport_w_px);
+  const int vh = std::max(1, viewport_h_px);
+  const int ch = std::max(vh, content_height_px);
+  if (impl_->scroll_x_px_ == sx && impl_->scroll_y_px_ == sy &&
+      impl_->scroll_viewport_w_px_ == vw && impl_->scroll_viewport_h_px_ == vh &&
+      impl_->scroll_content_h_px_ == ch) {
+    return;
+  }
+  impl_->scroll_x_px_ = sx;
+  impl_->scroll_y_px_ = sy;
+  impl_->scroll_viewport_w_px_ = vw;
+  impl_->scroll_viewport_h_px_ = vh;
+  impl_->scroll_content_h_px_ = ch;
+  if (impl_->started_ && impl_->events_fired_) impl_->invoke_css_sync();
+}
+
+void ScriptSession::notify_stylesheet_loaded(const std::string& href, bool ok) {
+  if (href.empty()) return;
+  if (!impl_->started_ || !impl_->events_fired_) {
+    impl_->pending_link_events_[href] = ok;
+    return;
+  }
+  impl_->invoke_link_loaded(href, ok);
 }
 
 const std::map<const html::Node*, std::string>& ScriptSession::link_css_overrides() const {

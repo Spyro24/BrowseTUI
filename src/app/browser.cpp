@@ -915,7 +915,14 @@ bool css_needs_animation_runtime(std::string_view css) {
       const std::string_view prop(s.data() + start, ident_end - start);
       const bool anim = prop == "animation" || prop.rfind("animation-", 0) == 0 ||
                         prop == "transition" || prop.rfind("transition-", 0) == 0;
-      if (anim) {
+      const bool motion = prop == "offset-path" || prop == "offset-distance" ||
+                          prop == "offset-rotate" || prop == "offset-anchor" ||
+                          prop == "offset-position" || prop == "view-transition-name" ||
+                          prop == "scroll-timeline" || prop == "scroll-timeline-name" ||
+                          prop == "scroll-timeline-axis" || prop == "view-timeline" ||
+                          prop == "view-timeline-name" || prop == "view-timeline-axis" ||
+                          prop == "view-timeline-inset";
+      if (anim || motion) {
         size_t k = j + 1;
         while (k < s.size() && s[k] != ';' && s[k] != '}') ++k;
         size_t vs = j + 1, ve = k;
@@ -923,7 +930,8 @@ bool css_needs_animation_runtime(std::string_view css) {
         while (ve > vs && (s[ve - 1] == ' ' || s[ve - 1] == '\t' || s[ve - 1] == '\n' || s[ve - 1] == '\r')) --ve;
         const std::string_view val(s.data() + vs, ve - vs);
         if (!val.empty() && val != "none" && val != "initial" && val != "inherit" && val != "unset" &&
-            val != "revert" && val != "revert-layer" && val != "0s" && val != "0ms") {
+            val != "revert" && val != "revert-layer" && val != "0s" && val != "0ms" &&
+            val != "auto" && val != "normal" && val != "0px" && val != "0%") {
           return true;
         }
       }
@@ -932,6 +940,10 @@ bool css_needs_animation_runtime(std::string_view css) {
       continue;
     }
     prev_sig = s[ident_end - 1];
+  }
+  if (s.find("::view-transition") != std::string::npos ||
+      s.find("::highlight(") != std::string::npos) {
+    return true;
   }
   return false;
 }
@@ -974,6 +986,20 @@ bool document_needs_scripting(const html::Document& doc) {
 }
 
 }  // namespace
+
+void Browser::sync_session_scroll(const HistoryEntry& e, int viewport_cols, int viewport_rows) const {
+  if (e.session == nullptr) return;
+  const int cols = std::max(1, viewport_cols);
+  const int rows = std::max(1, viewport_rows);
+  const int vw = cols * cell_w_px_;
+  const int vh = rows * cell_h_px_;
+  int content_lines = rows;
+  if (e.rendered != nullptr && !e.rendered->lines.empty()) {
+    content_lines = std::max(content_lines, static_cast<int>(e.rendered->lines.size()));
+  }
+  const int content_h = std::max(vh, content_lines * cell_h_px_);
+  e.session->set_scroll_state(0, std::max(0, e.view.scroll) * cell_h_px_, vw, vh, content_h);
+}
 
 void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) return;
@@ -1079,6 +1105,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   e.rendered_w = tw;
   e.rendered_h = rows;
   e.rendered_dirty = false;
+  sync_session_scroll(e, std::max(8, tw), std::max(1, rows));
 }
 
 html::PageState* Browser::entry_state(const HistoryEntry& e) const { return e.state.get(); }
@@ -1102,6 +1129,11 @@ std::shared_ptr<dom::ScriptSession> Browser::ensure_session(const HistoryEntry& 
   e.session_rev = 0;
   sess->set_external_css(e.resources != nullptr ? e.resources->stylesheets : e.doc->page.stylesheets);
   sess->start();
+  if (e.resources != nullptr) {
+    for (const std::string& failed : e.resources->failed_stylesheets) {
+      sess->notify_stylesheet_loaded(failed, false);
+    }
+  }
   e.session_rev = sess->revision();
   e.rendered_dirty = true;
   return sess;
@@ -1298,8 +1330,17 @@ void Browser::tick() {
         if (!take_resources(*e.job, e.resources_rev, updates)) return false;
         if (e.resources == nullptr) e.resources = std::make_shared<PageResources>();
         for (ResourceUpdate& up : updates) {
-          if (up.is_stylesheet) e.resources->stylesheets[up.url] = std::move(up.css);
-          else e.resources->images[up.url] = std::move(up.image);
+          if (up.is_stylesheet) {
+            if (up.failed) {
+              e.resources->stylesheets.erase(up.url);
+              e.resources->failed_stylesheets.push_back(up.url);
+              if (e.session != nullptr) e.session->notify_stylesheet_loaded(up.url, false);
+            } else {
+              e.resources->stylesheets[up.url] = std::move(up.css);
+            }
+          } else {
+            e.resources->images[up.url] = std::move(up.image);
+          }
         }
         return !updates.empty();
       };
@@ -1326,6 +1367,8 @@ void Browser::tick() {
     if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) continue;
     auto sess = ensure_session(e);
     if (sess == nullptr) continue;
+    sync_session_scroll(e, layout_.page_tw > 0 ? layout_.page_tw : 80,
+                        layout_.page_rows > 0 ? layout_.page_rows : 24);
     sess->tick();
     sync_session_revision(e);
     std::vector<dom::Navigation> navs = sess->take_navigations();
@@ -1522,6 +1565,8 @@ void Browser::page_scroll_by(int delta) {
   PageView& v = tabs_[cur_].view();
   v.scroll += delta;
   page_clamp(v);
+  sync_session_scroll(tabs_[cur_].entry(), layout_.page_tw > 0 ? layout_.page_tw : 80,
+                      layout_.page_rows > 0 ? layout_.page_rows : 24);
 }
 
 void Browser::page_wheel(int delta) {

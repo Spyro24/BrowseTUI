@@ -54,6 +54,16 @@ void publish_stylesheet(LoadJob& job, const std::string& url, std::string css) {
   ++job.resource_revision;
 }
 
+void publish_stylesheet_failed(LoadJob& job, const std::string& url) {
+  std::lock_guard<std::mutex> lock(job.mu);
+  ResourceUpdate up;
+  up.url = url;
+  up.is_stylesheet = true;
+  up.failed = true;
+  job.updates.push_back(std::move(up));
+  ++job.resource_revision;
+}
+
 // Fetches the document's remote <img src> images (PNG/GIF) and decodes them.
 // Runs on background worker threads while the page is already displayed;
 // each finished image bumps the resource revision so the UI can redraw.
@@ -190,6 +200,8 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
           for (std::string& m : assets) mask_urls.push_back(std::move(m));
         }
         publish_stylesheet(job, cur.url, std::move(body));
+      } else {
+        publish_stylesheet_failed(job, cur.url);
       }
       {
         std::lock_guard<std::mutex> lock(mu);

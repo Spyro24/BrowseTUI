@@ -26,12 +26,14 @@ struct FetchResult {
 struct PageResources {
   std::map<std::string, html::ImageResource> images;
   std::map<std::string, std::string> stylesheets;
+  std::vector<std::string> failed_stylesheets;
 };
 
 // One subresource update produced by a fetch thread and consumed by the UI.
 struct ResourceUpdate {
   std::string url;
   bool is_stylesheet = false;
+  bool failed = false;
   std::string css;
   html::ImageResource image;
 };

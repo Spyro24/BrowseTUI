@@ -207,6 +207,7 @@ class Browser {
   void start_entry_load(HistoryEntry& e);
   // Lays out the entry's HTML document for tw cells (cached per entry).
   void ensure_rendered(const HistoryEntry& e, int tw, int rows) const;
+  void sync_session_scroll(const HistoryEntry& e, int viewport_cols, int viewport_rows) const;
   html::PageState* entry_state(const HistoryEntry& e) const;
   // Interaction with a laid-out page.
   const html::PageRun* run_at(int line, int col) const;
