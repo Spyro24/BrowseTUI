@@ -619,6 +619,35 @@ int main() {
     const std::string* iv = i ? i->attr("data-i") : nullptr;
     CHECK(iv && *iv == "2px 3px 4px red|8px 16px rgb(0,255,0)|2px 3px 4px rgb(255,0,0)|8px 16px rgb(0,255,0)");
   }
+  {
+    // getComputedStyle serializes gradient background-image and mask-image
+    // layers, and inline style accepts gradient values.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "#g { background-image: linear-gradient(to right, red, blue); "
+        "mask-image: repeating-radial-gradient(circle closest-side at center, red 0%, blue 10%); }"
+        "</style></head><body><div id='g'></div><div id='e'></div><script>"
+        "var g=getComputedStyle(document.getElementById('g'));"
+        "document.getElementById('g').setAttribute('data-g', g.backgroundImage+'|'+g.maskImage+'|'"
+        "+g.getPropertyValue('background-image')+'|'+g.getPropertyValue('mask-image'));"
+        "var s=document.getElementById('e').style;"
+        "s.backgroundImage='linear-gradient(to right, red, blue)';"
+        "s.maskImage='radial-gradient(circle, red, blue)';"
+        "document.getElementById('e').setAttribute('data-e', s.getPropertyValue('background-image')+'|'"
+        "+s.getPropertyValue('mask-image')+'|'+s.backgroundImage+'|'+s.maskImage);"
+        "</script></body></html>", "https://example.test/");
+    auto* g = by_id(sp->document()->root.get(), "g");
+    const std::string* gv = g ? g->attr("data-g") : nullptr;
+    const std::string lin = "linear-gradient(to right, rgb(255, 0, 0), rgb(0, 0, 255))";
+    const std::string rad =
+        "repeating-radial-gradient(circle closest-side at center, rgb(255, 0, 0) 0%, rgb(0, 0, 255) 10%)";
+    CHECK(gv && *gv == lin + "|" + rad + "|" + lin + "|" + rad);
+    auto* e = by_id(sp->document()->root.get(), "e");
+    const std::string* ev = e ? e->attr("data-e") : nullptr;
+    const std::string elin = "linear-gradient(to right, red, blue)";
+    const std::string erad = "radial-gradient(circle, red, blue)";
+    CHECK(ev && *ev == elin + "|" + erad + "|" + elin + "|" + erad);
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

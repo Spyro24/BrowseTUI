@@ -644,7 +644,8 @@ static bool color_function(std::string_view name, std::string_view inner, double
     return true;
   }
   if (name == "linear-gradient" || name == "radial-gradient" || name == "conic-gradient" ||
-      name == "repeating-linear-gradient" || name == "repeating-radial-gradient") {
+      name == "repeating-linear-gradient" || name == "repeating-radial-gradient" ||
+      name == "repeating-conic-gradient") {
     return gradient_avg_color(inner, r, g, b, a);
   }
   if (inner.size() > 5 && lower_str(inner.substr(0, 5)) == "from ") {

@@ -1262,6 +1262,13 @@ struct ScriptSession::Impl {
         put("list-style-type", lt);
         put("list-style-image", st.has_list_image ? ("url(\"" + st.list_image_url + "\")") : "none");
       }
+      {
+        const std::string bg_img = html::detail::serialize_image_layers(st.bg_layers);
+        put("background-image", bg_img);
+        const std::string mask_img = html::detail::serialize_image_layers(st.mask_layers);
+        put("mask-image", mask_img);
+        put("mask", mask_img);
+      }
       if (st.has_content) {
         std::string c = st.content;
         if (!st.content_alt.empty()) {

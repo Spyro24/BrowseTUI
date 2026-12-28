@@ -383,15 +383,15 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
                     "background-repeat"}, v);
       return true;
     }
-    // Only the first (bottom-most) layer can be painted as a single image;
-    // the remaining layers are mostly gradients that act as background colours.
-    const std::string_view layer = split_top_level(v, ',').empty() ? v : split_top_level(v, ',')[0];
+    // Keep every layer's image (URL or gradient) in background-image; the
+    // first layer also supplies the colour/position/size/repeat longhands.
+    const auto layers = split_top_level(v, ',');
     std::string color = "transparent";
-    std::string image = "none";
     std::string pos;
     std::string size;
     std::string repeat = "repeat";
     bool slash = false;
+    std::vector<std::string> images;
     auto looks_len_or_pct = [](std::string_view t) {
       if (t.empty()) return false;
       const std::string s = lower_str(t);
@@ -400,55 +400,81 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
       if (last == '%' || (last >= '0' && last <= '9')) return true;
       return eval_length_px(t, 16.0, 0.0, 640, 384).has_value();
     };
-    for (const std::string_view tok : split_top_level_ws(layer)) {
-      const std::string tl = lower_str(tok);
-      const size_t u = tl.find("url(");
-      if (u != std::string_view::npos) {
-        size_t a = u + 4;
-        while (a < tok.size() && is_ws(tok[a])) ++a;
-        size_t b = a;
-        if (b < tok.size() && (tok[b] == '"' || tok[b] == '\'')) {
-          const char q = tok[b++];
-          a = b;
-          while (b < tok.size() && tok[b] != q) ++b;
-        } else {
-          while (b < tok.size() && tok[b] != ')') ++b;
+    auto is_gradient_token = [](const std::string& s) {
+      if (s.empty() || s.back() != ')') return false;
+      return s.rfind("linear-gradient(", 0) == 0 || s.rfind("radial-gradient(", 0) == 0 ||
+             s.rfind("conic-gradient(", 0) == 0 || s.rfind("repeating-linear-gradient(", 0) == 0 ||
+             s.rfind("repeating-radial-gradient(", 0) == 0 || s.rfind("repeating-conic-gradient(", 0) == 0;
+    };
+    for (size_t li = 0; li < (layers.empty() ? 1 : layers.size()); ++li) {
+      const std::string_view cur = layers.empty() ? v : layers[li];
+      bool layer_has_image = false;
+      for (const std::string_view tok : split_top_level_ws(cur)) {
+        const std::string tl = lower_str(tok);
+        const size_t u = tl.find("url(");
+        if (u != std::string_view::npos) {
+          size_t a = u + 4;
+          while (a < tok.size() && is_ws(tok[a])) ++a;
+          size_t b = a;
+          if (b < tok.size() && (tok[b] == '"' || tok[b] == '\'')) {
+            const char q = tok[b++];
+            a = b;
+            while (b < tok.size() && tok[b] != q) ++b;
+          } else {
+            while (b < tok.size() && tok[b] != ')') ++b;
+          }
+          const std::string_view raw = trim_sv(tok.substr(a, b - a));
+          if (!raw.empty() && !ieq(raw, "none")) images.push_back("url(\"" + std::string(raw) + "\")");
+          layer_has_image = true;
+          continue;
         }
-        const std::string_view raw = trim_sv(tok.substr(a, b - a));
-        if (!raw.empty() && !ieq(raw, "none")) image = "url(\"" + std::string(raw) + "\")";
-        continue;
+        if (is_gradient_token(tl)) {
+          images.emplace_back(trim_sv(tok));
+          layer_has_image = true;
+          continue;
+        }
+        if (tl == "none") {
+          images.emplace_back("none");
+          layer_has_image = true;
+          continue;
+        }
+        if (li != 0) continue;
+        if (tl == "no-repeat" || tl == "repeat" || tl == "repeat-x" || tl == "repeat-y" || tl == "space" || tl == "round") {
+          repeat = tl == "no-repeat" ? "no-repeat" : "repeat";
+          continue;
+        }
+        if (ieq(tok, "currentcolor")) { color = "currentcolor"; continue; }
+        double cr = 0, cg = 0, cb = 0, ca = 1;
+        if (parse_color_rgb(tok, cr, cg, cb, ca)) { color = std::string(tok); continue; }
+        if (tl == "/") { slash = true; continue; }
+        const size_t sp = tok.find('/');
+        if (sp != std::string_view::npos) {
+          const std::string_view before = trim_sv(tok.substr(0, sp));
+          const std::string_view after = trim_sv(tok.substr(sp + 1));
+          if (!before.empty()) pos += (pos.empty() ? "" : " ") + std::string(before);
+          if (!after.empty()) size += (size.empty() ? "" : " ") + std::string(after);
+          slash = true;
+          continue;
+        }
+        if (slash) {
+          if (!size.empty()) size += ' ';
+          size += std::string(tok);
+          continue;
+        }
+        if (tl == "left" || tl == "right" || tl == "top" || tl == "bottom" || tl == "center" || looks_len_or_pct(tok)) {
+          if (!pos.empty()) pos += ' ';
+          pos += std::string(tok);
+          continue;
+        }
       }
-      if (tl == "none") { image = "none"; continue; }
-      if (tl == "no-repeat" || tl == "repeat" || tl == "repeat-x" || tl == "repeat-y" || tl == "space" || tl == "round") {
-        repeat = tl == "no-repeat" ? "no-repeat" : "repeat";
-        continue;
-      }
-      if (ieq(tok, "currentcolor")) { color = "currentcolor"; continue; }
-      double cr = 0, cg = 0, cb = 0, ca = 1;
-      if (parse_color_rgb(tok, cr, cg, cb, ca)) { color = std::string(tok); continue; }
-      if (tl == "/") { slash = true; continue; }
-      const size_t sp = tok.find('/');
-      if (sp != std::string_view::npos) {
-        const std::string_view before = trim_sv(tok.substr(0, sp));
-        const std::string_view after = trim_sv(tok.substr(sp + 1));
-        if (!before.empty()) pos += (pos.empty() ? "" : " ") + std::string(before);
-        if (!after.empty()) size += (size.empty() ? "" : " ") + std::string(after);
-        slash = true;
-        continue;
-      }
-      if (slash) {
-        if (!size.empty()) size += ' ';
-        size += std::string(tok);
-        continue;
-      }
-      if (tl == "left" || tl == "right" || tl == "top" || tl == "bottom" || tl == "center" || looks_len_or_pct(tok)) {
-        if (!pos.empty()) pos += ' ';
-        pos += std::string(tok);
-        continue;
-      }
-      if (tl.rfind("linear-gradient(", 0) == 0 || tl.rfind("radial-gradient(", 0) == 0 ||
-          tl.rfind("repeating-linear-gradient(", 0) == 0 || tl.rfind("repeating-radial-gradient(", 0) == 0) {
-        continue;
+      if (!layer_has_image) images.emplace_back("none");
+    }
+    std::string image = "none";
+    if (!images.empty()) {
+      image = images[0];
+      for (size_t i = 1; i < images.size(); ++i) {
+        image += ", ";
+        image += images[i];
       }
     }
     if (pos.empty()) pos = "0% 0%";

@@ -8760,6 +8760,174 @@ void test_css_transforms() {
   }
 }
 
+void test_css_gradients() {
+  auto parse = [](const char* css, Gradient& g) {
+    detail::PropEnv env;
+    const ComputedStyle st = root_style();
+    return detail::parse_gradient(css, env, st, g);
+  };
+  // Structured parsing and canonical serialization for all gradient kinds.
+  {
+    Gradient g;
+    CHECK(parse("linear-gradient(45deg, #ff0000 10%, #0000ff 90%)", g));
+    CHECK(g.kind == GradientKind::Linear && !g.repeating);
+    CHECK(std::fabs(g.angle_deg - 45.0) < 1e-6);
+    CHECK(g.stops.size() == 2 && g.stops[0].has_pos && g.stops[1].has_pos);
+    EXPECT_STR(detail::serialize_gradient(g),
+               "linear-gradient(45deg, rgb(255, 0, 0) 10%, rgb(0, 0, 255) 90%)");
+  }
+  {
+    Gradient g;
+    CHECK(parse("linear-gradient(to top right, red, blue)", g));
+    CHECK(g.kind == GradientKind::Linear && g.direction == GradientDirection::TopRight);
+    EXPECT_STR(detail::serialize_gradient(g),
+               "linear-gradient(to top right, rgb(255, 0, 0), rgb(0, 0, 255))");
+  }
+  {
+    Gradient g;
+    CHECK(parse("radial-gradient(circle closest-side at center, red, blue)", g));
+    CHECK(g.kind == GradientKind::Radial && g.shape == GradientShape::Circle &&
+          g.radial_size.kind == GradientExtent::ClosestSide);
+    EXPECT_STR(detail::serialize_gradient(g),
+               "radial-gradient(circle closest-side at center, rgb(255, 0, 0), rgb(0, 0, 255))");
+    Gradient e;
+    CHECK(parse("radial-gradient(ellipse 100px 50px at left 10px top 20px, red, blue)", e));
+    CHECK(e.kind == GradientKind::Radial && e.shape == GradientShape::Ellipse &&
+          e.radial_size.kind == GradientExtent::Explicit && e.radial_size.has_ry);
+    CHECK(e.position.x.has_offset && e.position.y.has_offset);
+  }
+  {
+    Gradient g;
+    CHECK(parse("conic-gradient(from 45deg at center, red 0deg, blue 90deg)", g));
+    CHECK(g.kind == GradientKind::Conic);
+    CHECK(std::fabs(g.from_angle_deg - 45.0) < 1e-6);
+    EXPECT_STR(detail::serialize_gradient(g),
+               "conic-gradient(from 45deg at center, rgb(255, 0, 0) 0deg, rgb(0, 0, 255) 90deg)");
+    Gradient r;
+    CHECK(parse("repeating-conic-gradient(from 0deg at center, red 0deg, blue 90deg)", r));
+    CHECK(r.kind == GradientKind::Conic && r.repeating);
+    CHECK(detail::serialize_gradient(r).rfind("repeating-conic-gradient(from 0deg at center, ", 0) == 0);
+  }
+  {
+    Gradient g;
+    CHECK(parse("linear-gradient(red 0% 50%, blue)", g));
+    CHECK(g.stops.size() == 3 && g.stops[1].has_pos);
+    Gradient h;
+    CHECK(parse("linear-gradient(red, 25%, blue)", h));
+    CHECK(h.hints.size() == 1 && h.hints[0].stop_index == 1);
+    Gradient bad;
+    CHECK(!parse("linear-gradient(red)", bad));
+    CHECK(!parse("linear-gradient(to nowhere, red, blue)", bad));
+    CHECK(!parse("conic-gradient(from nope at center, red, blue)", bad));
+  }
+  auto cell_style = [](const RenderedPage& page, int li, int col) {
+    btui::term::Style out;
+    if (li < 0 || li >= static_cast<int>(page.lines.size()) || col < 0) return out;
+    int c = 0;
+    for (const PageRun& r : page.lines[static_cast<size_t>(li)].runs) {
+      size_t i = 0;
+      while (i < r.text.size()) {
+        const char32_t cp = btui::term::next_cp(r.text, i);
+        const int w = std::max(1, btui::term::char_width(cp));
+        if (col >= c && col < c + w) return r.style;
+        c += w;
+      }
+    }
+    return out;
+  };
+  const int RED = xterm_rgb(255, 0, 0);
+  const int BLUE = xterm_rgb(0, 0, 255);
+  // Linear gradient paints cell-centred red/blue halves behind box content.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:1ch;"
+        "background-image:linear-gradient(to right, red 0%, red 50%, blue 50%, blue 100%)\">"
+        "x</div></body>", ps, 20);
+    CHECK(cell_style(rp, 0, 0).bg.v == RED);
+    CHECK(cell_style(rp, 0, 3).bg.v == RED);
+    CHECK(cell_style(rp, 0, 4).bg.v == BLUE);
+    CHECK(cell_style(rp, 0, 7).bg.v == BLUE);
+    CHECK(find_run(rp, "x") != nullptr);
+  }
+  // Radial gradient: centre cell red, far corner blue.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:10ch;height:6ch;"
+        "background-image:radial-gradient(circle closest-side at center, red 40%, blue 40%)\">"
+        "</div></body>", ps, 20);
+    CHECK(cell_style(rp, 1, 5).bg.v == RED);
+    CHECK(cell_style(rp, 0, 0).bg.v == BLUE);
+  }
+  // Conic gradient: upper-right cell before 90deg is red, below is blue.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:4ch;height:4ch;"
+        "background-image:conic-gradient(from 0deg at center, red 0deg 90deg, blue 90deg 360deg)\">"
+        "</div></body>", ps, 20);
+    CHECK(cell_style(rp, 0, 3).bg.v == RED);
+    CHECK(cell_style(rp, 1, 3).bg.v == BLUE);
+  }
+  // Repeating linear gradient repeats every 25% of the box.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:1ch;"
+        "background-image:repeating-linear-gradient(to right, red 0%, red 25%, blue 25%, blue 50%)\">"
+        "</div></body>", ps, 20);
+    CHECK(cell_style(rp, 0, 0).bg.v == RED);
+    CHECK(cell_style(rp, 0, 2).bg.v == BLUE);
+    CHECK(cell_style(rp, 0, 4).bg.v == RED);
+    CHECK(cell_style(rp, 0, 6).bg.v == BLUE);
+  }
+  // currentColor resolves to the element's computed text colour.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:5ch;height:1ch;color:#ff0000;"
+        "background-image:linear-gradient(to right, currentColor 0%, currentColor 100%)\">"
+        "</div></body>", ps, 20);
+    CHECK(cell_style(rp, 0, 0).bg.v == RED);
+    CHECK(cell_style(rp, 0, 4).bg.v == RED);
+  }
+  // An invalid background-image declaration preserves the previous valid value.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:1ch;"
+        "background-image:linear-gradient(to right, red 0%, red 50%, blue 50%, blue 100%);"
+        "background-image:linear-gradient(to nowhere, red, blue)\"></div></body>", ps, 20);
+    CHECK(cell_style(rp, 0, 0).bg.v == RED);
+    CHECK(cell_style(rp, 0, 4).bg.v == BLUE);
+  }
+  // A gradient mask renders monochrome braille dots where gradient alpha > 0.5.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:1ch;color:#ff0000;"
+        "mask-image:linear-gradient(to right, black 50%, transparent 50%)\">"
+        "hidden</div></body>", ps, 20);
+    bool braille = false;
+    bool fg_only = false;
+    for (const PageLine& line : rp.lines) {
+      const std::string t = line_text(line);
+      if (t.find("\xE2\xA3\xBF") != std::string::npos) {
+        braille = true;
+        for (const PageRun& run : line.runs) {
+          if (run.text.find("\xE2\xA3\xBF") != std::string::npos) {
+            fg_only = run.style.fg.v != -1 && run.style.bg.v == -1;
+          }
+        }
+      }
+    }
+    CHECK(braille);
+    CHECK(fg_only);
+    CHECK(find_run(rp, "hidden") == nullptr);
+  }
+}
+
 void test_css_box_and_text_shadows() {
   // Parsing, serialization, invalid values and CSS-wide keywords.
   {
@@ -9053,6 +9221,7 @@ int main() {
   test_css_clip_path_basic_shapes();
   test_css_box_and_text_shadows();
   test_css_transforms();
+  test_css_gradients();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

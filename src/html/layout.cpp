@@ -677,6 +677,45 @@ void overlay_line_content(PageLine& base, const PageLine& content, int col_shift
   glyphs_to_line(std::move(outg), base);
 }
 
+// Like overlay_line_content, but cells covered by content inherit the base
+// background colour (used to keep per-cell gradient backgrounds visible).
+void overlay_line_content_keep_bg(PageLine& base, const PageLine& content, int col_shift) {
+  if (content.runs.empty()) return;
+  std::vector<CellGlyph> bg;
+  line_to_glyphs(base, bg);
+  std::vector<CellGlyph> fg;
+  line_to_glyphs(content, fg);
+  auto bg_at = [&](int col) -> term::Color {
+    for (const CellGlyph& g : bg) {
+      const int gw = std::max(1, cells_of(g.text));
+      if (col >= g.col && col < g.col + gw) return g.style.bg;
+    }
+    return term::Color{-1};
+  };
+  std::vector<CellGlyph> outg;
+  outg.reserve(bg.size() + fg.size());
+  for (CellGlyph& g : bg) {
+    const int gw = std::max(1, cells_of(g.text));
+    bool hidden_by_content = false;
+    for (const CellGlyph& c : fg) {
+      const int cs = c.col + col_shift;
+      const int cw = std::max(1, cells_of(c.text));
+      if (g.col < cs + cw && g.col + gw > cs) {
+        hidden_by_content = true;
+        break;
+      }
+    }
+    if (!hidden_by_content) outg.push_back(std::move(g));
+  }
+  for (CellGlyph& c : fg) {
+    const int target = c.col + col_shift;
+    if (c.style.bg.v < 0) c.style.bg = bg_at(target);
+    c.col = target;
+    outg.push_back(std::move(c));
+  }
+  glyphs_to_line(std::move(outg), base);
+}
+
 void bidi_reorder_runs(std::vector<PageRun>& runs, bool base_rtl) {
   if (runs.empty()) return;
   if (!base_rtl) {
@@ -1578,10 +1617,323 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   };
   add_shadows(s.box_shadows);
   add_shadows(s.text_shadows);
+  add(s.has_bg_gradient ? 1u : 0u);
+  add(s.has_mask_gradient ? 1u : 0u);
+  for (char ch : detail::serialize_image_layers(s.bg_layers)) add(static_cast<unsigned char>(ch));
+  for (char ch : detail::serialize_image_layers(s.mask_layers)) add(static_cast<unsigned char>(ch));
   add_i(s.paint_bg.v);
   add_i(s.paint_backdrop.v);
   add(s.visible ? 1u : 0u);
   return h;
+}
+
+constexpr double kGradPi = 3.14159265358979323846;
+
+struct GradRgba {
+  double r = 0.0;
+  double g = 0.0;
+  double b = 0.0;
+  double a = 0.0;
+};
+
+GradRgba grad_rgba_from_color(term::Color c, double alpha) {
+  if (c.v < 0 || c.v >= 256) return GradRgba{0.0, 0.0, 0.0, 0.0};
+  const XtermRgb rgb = xterm_palette()[static_cast<size_t>(c.v)];
+  return GradRgba{static_cast<double>(rgb.r), static_cast<double>(rgb.g), static_cast<double>(rgb.b), alpha};
+}
+
+GradRgba grad_lerp(const GradRgba& a, const GradRgba& b, double u) {
+  u = std::clamp(u, 0.0, 1.0);
+  return GradRgba{a.r + (b.r - a.r) * u, a.g + (b.g - a.g) * u, a.b + (b.b - a.b) * u,
+                  a.a + (b.a - a.a) * u};
+}
+
+GradRgba grad_over(const GradRgba& src, const GradRgba& dst) {
+  const double out_a = src.a + dst.a * (1.0 - src.a);
+  if (out_a <= 1e-9) return GradRgba{src.r, src.g, src.b, 0.0};
+  const double inv = 1.0 / out_a;
+  return GradRgba{(src.r * src.a + dst.r * dst.a * (1.0 - src.a)) * inv,
+                  (src.g * src.a + dst.g * dst.a * (1.0 - src.a)) * inv,
+                  (src.b * src.a + dst.b * dst.a * (1.0 - src.a)) * inv, out_a};
+}
+
+struct PreparedGradStop {
+  GradRgba color;
+  double pos = 0.0;
+};
+
+struct PreparedGradient {
+  GradientKind kind = GradientKind::Linear;
+  bool repeating = false;
+  double w = 1.0;
+  double h = 1.0;
+  double dx = 0.0;
+  double dy = 1.0;
+  double line_len = 1.0;
+  double cx = 0.0;
+  double cy = 0.0;
+  double rx = 1.0;
+  double ry = 1.0;
+  double from_deg = 0.0;
+  std::vector<PreparedGradStop> stops;
+  std::vector<double> hint_pos;
+};
+
+GradRgba resolve_grad_color(const GradientColor& c, const ComputedStyle& st) {
+  if (!c.current_color) {
+    return GradRgba{c.r, c.g, c.b, std::clamp(c.a, 0.0, 1.0)};
+  }
+  if (st.fg_transparent) return GradRgba{0.0, 0.0, 0.0, 0.0};
+  if (st.fg.v >= 0 && st.fg.v < 256) return grad_rgba_from_color(st.fg, 1.0);
+  return GradRgba{255.0, 255.0, 255.0, 1.0};
+}
+
+double resolve_stop_pos(const GradientComponent& c, GradientKind kind, double scale) {
+  if (c.percent) return c.value / 100.0;
+  if (c.angle) return kind == GradientKind::Conic ? c.value / 360.0 : c.value / 100.0;
+  const double denom = scale > 1e-9 ? scale : 1.0;
+  return c.value / denom;
+}
+
+double resolve_radial_axis(const GradientPositionAxis& ax, double size) {
+  double base = ax.anchor * size;
+  if (!ax.has_offset) return base;
+  const double off = ax.offset.percent ? ax.offset.value / 100.0 * size : ax.offset.value;
+  return ax.subtract ? base - off : base + off;
+}
+
+PreparedGradient prepare_gradient(const Gradient& g, const ComputedStyle& st, double w, double h) {
+  PreparedGradient pg;
+  pg.kind = g.kind;
+  pg.repeating = g.repeating;
+  pg.w = w;
+  pg.h = h;
+  double scale = 1.0;
+  if (g.kind == GradientKind::Linear) {
+    double ux = 0.0, uy = 1.0;
+    switch (g.direction) {
+      case GradientDirection::Angle: {
+        const double rad = g.angle_deg * kGradPi / 180.0;
+        ux = std::sin(rad);
+        uy = -std::cos(rad);
+        break;
+      }
+      case GradientDirection::Top: ux = 0.0; uy = -1.0; break;
+      case GradientDirection::Right: ux = 1.0; uy = 0.0; break;
+      case GradientDirection::Bottom: ux = 0.0; uy = 1.0; break;
+      case GradientDirection::Left: ux = -1.0; uy = 0.0; break;
+      case GradientDirection::TopRight: ux = h; uy = -w; break;
+      case GradientDirection::TopLeft: ux = -h; uy = -w; break;
+      case GradientDirection::BottomRight: ux = h; uy = w; break;
+      case GradientDirection::BottomLeft: ux = -h; uy = w; break;
+    }
+    const double len = std::hypot(ux, uy);
+    if (len > 1e-9) {
+      ux /= len;
+      uy /= len;
+    } else {
+      ux = 0.0;
+      uy = 1.0;
+    }
+    pg.dx = ux;
+    pg.dy = uy;
+    pg.line_len = std::max(1e-6, std::fabs(ux) * w + std::fabs(uy) * h);
+    scale = pg.line_len;
+  } else if (g.kind == GradientKind::Radial) {
+    pg.cx = resolve_radial_axis(g.position.x, w);
+    pg.cy = resolve_radial_axis(g.position.y, h);
+    const double dxl = std::fabs(pg.cx);
+    const double dxr = std::fabs(w - pg.cx);
+    const double dyt = std::fabs(pg.cy);
+    const double dyb = std::fabs(h - pg.cy);
+    const double near_x = std::min(dxl, dxr);
+    const double far_x = std::max(dxl, dxr);
+    const double near_y = std::min(dyt, dyb);
+    const double far_y = std::max(dyt, dyb);
+    const bool circle = g.shape == GradientShape::Circle;
+    if (g.radial_size.kind == GradientExtent::Explicit) {
+      auto resolve_dim = [](const GradientComponent& comp, double denom) {
+        return comp.percent ? comp.value / 100.0 * denom : comp.value;
+      };
+      if (circle) {
+        const double r = resolve_dim(g.radial_size.rx, w);
+        pg.rx = r;
+        pg.ry = r;
+      } else {
+        pg.rx = resolve_dim(g.radial_size.rx, w);
+        pg.ry = g.radial_size.has_ry ? resolve_dim(g.radial_size.ry, h) : pg.rx;
+      }
+    } else if (circle) {
+      double r = 0.0;
+      switch (g.radial_size.kind) {
+        case GradientExtent::ClosestSide: r = std::min(near_x, near_y); break;
+        case GradientExtent::FarthestSide: r = std::max(far_x, far_y); break;
+        case GradientExtent::ClosestCorner: r = std::hypot(near_x, near_y); break;
+        case GradientExtent::FarthestCorner: r = std::hypot(far_x, far_y); break;
+        case GradientExtent::Explicit: break;
+      }
+      pg.rx = r;
+      pg.ry = r;
+    } else {
+      switch (g.radial_size.kind) {
+        case GradientExtent::ClosestSide:
+          pg.rx = near_x;
+          pg.ry = near_y;
+          break;
+        case GradientExtent::FarthestSide:
+          pg.rx = far_x;
+          pg.ry = far_y;
+          break;
+        case GradientExtent::ClosestCorner:
+        case GradientExtent::FarthestCorner: {
+          const bool far = g.radial_size.kind == GradientExtent::FarthestCorner;
+          const double dx = far ? far_x : near_x;
+          const double dy = far ? far_y : near_y;
+          if (w > 1e-9 && h > 1e-9) {
+            const double ratio = w / h;
+            pg.rx = std::sqrt(dx * dx + dy * dy * ratio * ratio);
+            pg.ry = pg.rx / ratio;
+          } else {
+            pg.rx = dx;
+            pg.ry = dy;
+          }
+          break;
+        }
+        case GradientExtent::Explicit: break;
+      }
+    }
+    if (!std::isfinite(pg.rx) || pg.rx < 0.0) pg.rx = 0.0;
+    if (!std::isfinite(pg.ry) || pg.ry < 0.0) pg.ry = 0.0;
+    scale = std::sqrt(std::max(0.0, pg.rx * pg.ry));
+    if (scale <= 1e-9) scale = std::max(pg.rx, pg.ry);
+  } else {
+    pg.cx = resolve_radial_axis(g.position.x, w);
+    pg.cy = resolve_radial_axis(g.position.y, h);
+    pg.from_deg = g.from_angle_deg;
+    scale = std::max(1.0, w + h);
+  }
+
+  const size_t n = g.stops.size();
+  std::vector<double> pos(n, 0.0);
+  std::vector<char> known(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    if (g.stops[i].has_pos) {
+      pos[i] = resolve_stop_pos(g.stops[i].pos, g.kind, scale);
+      known[i] = 1;
+    }
+  }
+  if (n > 0) {
+    if (!known[0]) {
+      pos[0] = 0.0;
+      known[0] = 1;
+    }
+    if (!known[n - 1]) {
+      pos[n - 1] = 1.0;
+      known[n - 1] = 1;
+    }
+  }
+  for (size_t i = 0; i < n; ++i) {
+    if (known[i]) continue;
+    size_t prev = i;
+    while (prev > 0 && !known[prev]) --prev;
+    size_t next = i + 1;
+    while (next < n && !known[next]) ++next;
+    if (next >= n) {
+      pos[i] = pos[prev];
+    } else {
+      const double span = static_cast<double>(next - prev);
+      const double frac = static_cast<double>(i - prev) / span;
+      pos[i] = pos[prev] + (pos[next] - pos[prev]) * frac;
+    }
+  }
+  for (size_t i = 1; i < n; ++i) {
+    if (pos[i] < pos[i - 1]) pos[i] = pos[i - 1];
+  }
+  pg.stops.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    PreparedGradStop ps;
+    ps.color = resolve_grad_color(g.stops[i].color, st);
+    ps.pos = pos[i];
+    pg.stops.push_back(ps);
+  }
+  pg.hint_pos.assign(n, 0.0);
+  for (size_t i = 1; i < n; ++i) pg.hint_pos[i] = (pg.stops[i - 1].pos + pg.stops[i].pos) * 0.5;
+  for (const GradientHint& hint : g.hints) {
+    if (hint.stop_index == 0 || hint.stop_index >= n) continue;
+    double hp = resolve_stop_pos(hint.pos, g.kind, scale);
+    const double a = pg.stops[hint.stop_index - 1].pos;
+    const double b = pg.stops[hint.stop_index].pos;
+    hp = std::clamp(hp, a, b);
+    pg.hint_pos[hint.stop_index] = hp;
+  }
+  return pg;
+}
+
+GradRgba sample_prepared_gradient(const PreparedGradient& pg, double x, double y) {
+  const size_t n = pg.stops.size();
+  if (n == 0) return GradRgba{0.0, 0.0, 0.0, 0.0};
+  if (n == 1) return pg.stops[0].color;
+  double t = 0.0;
+  if (pg.kind == GradientKind::Linear) {
+    const double px = x - pg.w * 0.5;
+    const double py = y - pg.h * 0.5;
+    t = (px * pg.dx + py * pg.dy) / pg.line_len + 0.5;
+  } else if (pg.kind == GradientKind::Radial) {
+    if (pg.rx <= 1e-9 || pg.ry <= 1e-9) return pg.stops.back().color;
+    const double ux = (x - pg.cx) / pg.rx;
+    const double uy = (y - pg.cy) / pg.ry;
+    t = std::sqrt(ux * ux + uy * uy);
+  } else {
+    const double ang = std::atan2(x - pg.cx, -(y - pg.cy)) * 180.0 / kGradPi - pg.from_deg;
+    t = ang / 360.0;
+    t -= std::floor(t);
+  }
+  const double first_pos = pg.stops.front().pos;
+  const double last_pos = pg.stops.back().pos;
+  if (pg.repeating) {
+    const double period = last_pos - first_pos;
+    if (period <= 1e-9) return pg.stops.front().color;
+    double rel = t - first_pos;
+    rel -= std::floor(rel / period) * period;
+    if (rel < 0.0) rel += period;
+    if (rel >= period) rel = 0.0;
+    t = first_pos + rel;
+  } else {
+    if (t <= first_pos) return pg.stops.front().color;
+    if (t >= last_pos) return pg.stops.back().color;
+  }
+  size_t i = 0;
+  while (i + 1 < n && pg.stops[i + 1].pos <= t) ++i;
+  if (i + 1 >= n) return pg.stops.back().color;
+  const PreparedGradStop& a = pg.stops[i];
+  const PreparedGradStop& b = pg.stops[i + 1];
+  const double span = b.pos - a.pos;
+  if (span <= 1e-12) return b.color;
+  if (t <= a.pos) return a.color;
+  if (t >= b.pos) return b.color;
+  double hint = pg.hint_pos[i + 1];
+  if (hint < a.pos) hint = a.pos;
+  if (hint > b.pos) hint = b.pos;
+  double u = 0.0;
+  if (hint <= a.pos + 1e-12) {
+    u = 0.5 + 0.5 * (t - a.pos) / span;
+  } else if (hint >= b.pos - 1e-12) {
+    u = 0.5 * (t - a.pos) / span;
+  } else if (t < hint) {
+    u = 0.5 * (t - a.pos) / (hint - a.pos);
+  } else {
+    u = 0.5 + 0.5 * (t - hint) / (b.pos - hint);
+  }
+  return grad_lerp(a.color, b.color, u);
+}
+
+GradRgba sample_gradient_layers(const std::vector<PreparedGradient>& layers, double x, double y, const GradRgba& base) {
+  GradRgba out = base;
+  for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+    const GradRgba src = sample_prepared_gradient(*it, x, y);
+    out = grad_over(src, out);
+  }
+  return out;
 }
 
 class Engine {
@@ -4118,8 +4470,8 @@ class Engine {
     }
     const bool clip_y = st.overflow_y != Overflow::Visible || st.overflow_x != Overflow::Visible;
     const bool simple_box = !bl && !br && !bt && !bb && pad_l == 0 && pad_r == 0 && pad_t == 0 && pad_b == 0 &&
-                            !own_bg && !st.has_bg_image && !st.has_mask && target_h < 0 && !clip_y &&
-                            !st.outline.painted() && (st.box_shadows.empty() || !st.visible) &&
+                            !own_bg && !st.has_bg_image && !st.has_bg_gradient && !st.has_mask && target_h < 0 &&
+                            !clip_y && !st.outline.painted() && (st.box_shadows.empty() || !st.visible) &&
                             (st.clip_path.kind == ClipPathKind::None || st.clip_path.kind == ClipPathKind::Path);
     if (simple_box) return content;
     if (st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible) {
@@ -4145,13 +4497,18 @@ class Engine {
     }
     const int content_rows = target_h >= 0 ? target_h : static_cast<int>(content.size());
 
+    const int bg_area_w = pad_l + content_w + pad_r;
+    const int bg_area_h = pad_t + content_rows + pad_b;
     std::vector<PageLine> bg_lines;
+    bool url_bg_painted = false;
     if (st.visible && st.has_bg_image && !st.has_mask) {
       if (const image::Image* bimg = find_bg_image(st)) {
-        bg_lines = background_art_lines(st, *bimg, pad_l + content_w + pad_r, pad_t + content_rows + pad_b, false,
-                                        cur_link_, -1, false);
+        bg_lines = background_art_lines(st, *bimg, bg_area_w, bg_area_h, false, cur_link_, -1, false);
+        url_bg_painted = !bg_lines.empty();
       }
     }
+    const bool gradient_bg_painted = !url_bg_painted && st.visible && st.has_bg_gradient && !st.has_mask;
+    if (gradient_bg_painted) bg_lines = gradient_background_lines(st, bg_area_w, bg_area_h);
 
     auto make_border_row = [&](const BorderSide& side, bool top, bool paint) -> PageLine {
       PageLine row;
@@ -4205,10 +4562,11 @@ class Engine {
         if (has_content) {
           PageLine content_line;
           for (PageRun r : content[static_cast<size_t>(ci)].runs) {
-            if (own_bg && r.style.bg.v < 0) r.style.bg = st.paint_bg;
+            if (own_bg && !gradient_bg_painted && r.style.bg.v < 0) r.style.bg = st.paint_bg;
             content_line.runs.push_back(std::move(r));
           }
-          overlay_line_content(body, content_line, pad_l);
+          if (gradient_bg_painted) overlay_line_content_keep_bg(body, content_line, pad_l);
+          else overlay_line_content(body, content_line, pad_l);
         }
         for (PageRun& r : body.runs) add_run_pl(line, r);
       } else {
@@ -4220,7 +4578,7 @@ class Engine {
         }
         if (has_content) {
           for (PageRun r : content[static_cast<size_t>(ci)].runs) {
-            if (own_bg && r.style.bg.v < 0) r.style.bg = st.paint_bg;
+            if (own_bg && !gradient_bg_painted && r.style.bg.v < 0) r.style.bg = st.paint_bg;
             add_run_pl(line, r);
           }
         }
@@ -5186,6 +5544,149 @@ class Engine {
     return lines;
   }
 
+  // Paints all gradient layers of background-image as per-cell background
+  // colours sampled at the cell centre (8x16 px cells). First layer is on top.
+  std::vector<PageLine> gradient_background_lines(const ComputedStyle& st, int area_w, int area_h) const {
+    std::vector<PageLine> lines;
+    if (area_w <= 0 || area_h <= 0) return lines;
+    const double w_px = static_cast<double>(area_w) * 8.0;
+    const double h_px = static_cast<double>(area_h) * 16.0;
+    std::vector<PreparedGradient> prepared;
+    prepared.reserve(st.bg_layers.size());
+    for (const ImageLayer& layer : st.bg_layers) {
+      if (layer.kind != ImageLayer::Kind::Gradient) continue;
+      prepared.push_back(prepare_gradient(layer.gradient, st, w_px, h_px));
+    }
+    if (prepared.empty()) return lines;
+    const bool own_bg = st.own_bg && st.bg.v >= 0;
+    const GradRgba own = own_bg ? grad_rgba_from_color(st.bg, 1.0) : GradRgba{0.0, 0.0, 0.0, 0.0};
+    const bool has_backdrop = st.paint_backdrop.v >= 0 && st.paint_backdrop.v < 256;
+    const GradRgba backdrop =
+        has_backdrop ? grad_rgba_from_color(st.paint_backdrop, 1.0) : GradRgba{0.0, 0.0, 0.0, 0.0};
+    lines.resize(static_cast<size_t>(area_h));
+    for (int row = 0; row < area_h; ++row) {
+      PageLine line;
+      for (int col = 0; col < area_w; ++col) {
+        const double px = (static_cast<double>(col) + 0.5) * 8.0;
+        const double py = (static_cast<double>(row) + 0.5) * 16.0;
+        GradRgba c = sample_gradient_layers(prepared, px, py, own);
+        if (c.a < 0.9999 && has_backdrop) c = grad_over(c, backdrop);
+        term::Style cell;
+        if (c.a > 1e-4) {
+          const int rr = static_cast<int>(std::lround(std::clamp(c.r, 0.0, 255.0)));
+          const int gg = static_cast<int>(std::lround(std::clamp(c.g, 0.0, 255.0)));
+          const int bb = static_cast<int>(std::lround(std::clamp(c.b, 0.0, 255.0)));
+          cell.bg = paint_color(st, term::Color{rgb_to_xterm(rr, gg, bb)}, st.paint_backdrop);
+        }
+        PageRun run;
+        run.text = " ";
+        run.style = cell;
+        add_run_pl(line, run);
+      }
+      lines[static_cast<size_t>(row)] = std::move(line);
+    }
+    return lines;
+  }
+
+  // Braille-art grid for a gradient mask: samples gradient alpha at 2x4 dot
+  // centres per cell and thresholds it at 0.5 (approximation of CSS masking).
+  void gradient_mask_grid(const ComputedStyle& st, int max_cols, int& cols, int& rows,
+                          std::vector<std::string>& out_rows) const {
+    cols = st.width >= 0 ? std::max(1, st.width) : std::max(1, max_cols);
+    rows = st.height >= 0 ? std::max(1, st.height) : 1;
+    cols = std::clamp(cols, 1, std::max(1, max_cols));
+    rows = std::max(1, rows);
+    out_rows.clear();
+    const double w_px = static_cast<double>(cols) * 8.0;
+    const double h_px = static_cast<double>(rows) * 16.0;
+    std::vector<PreparedGradient> prepared;
+    prepared.reserve(st.mask_layers.size());
+    for (const ImageLayer& layer : st.mask_layers) {
+      if (layer.kind != ImageLayer::Kind::Gradient) continue;
+      prepared.push_back(prepare_gradient(layer.gradient, st, w_px, h_px));
+    }
+    if (prepared.empty()) {
+      cols = 0;
+      rows = 0;
+      return;
+    }
+    out_rows.reserve(static_cast<size_t>(rows));
+    static const int kDx[8] = {0, 0, 0, 1, 1, 1, 0, 1};
+    static const int kDy[8] = {0, 1, 2, 0, 1, 2, 3, 3};
+    const GradRgba empty;
+    for (int ry = 0; ry < rows; ++ry) {
+      std::string line;
+      for (int rx = 0; rx < cols; ++rx) {
+        int bits = 0;
+        for (int d = 0; d < 8; ++d) {
+          const int px_i = rx * 2 + kDx[d];
+          const int py_i = ry * 4 + kDy[d];
+          const double u = (static_cast<double>(px_i) + 0.5) / (static_cast<double>(cols) * 2.0);
+          const double v = (static_cast<double>(py_i) + 0.5) / (static_cast<double>(rows) * 4.0);
+          const GradRgba c = sample_gradient_layers(prepared, u * w_px, v * h_px, empty);
+          if (c.a > 0.5) bits |= 1 << d;
+        }
+        if (bits == 0) line.push_back(' ');
+        else term::append_utf8(line, static_cast<char32_t>(0x2800 + bits));
+      }
+      while (!line.empty() && line.back() == ' ') line.pop_back();
+      out_rows.push_back(std::move(line));
+    }
+  }
+
+  std::vector<PageLine> gradient_mask_lines(const ComputedStyle& st, int avail, int base, TextAlign align) const {
+    std::vector<PageLine> lines;
+    int cols = 0, rows = 0;
+    std::vector<std::string> grid;
+    gradient_mask_grid(st, std::max(1, avail), cols, rows, grid);
+    if (cols <= 0) return lines;
+    const term::Style rs = mask_run_style(st);
+    for (size_t y = 0; y < grid.size() && y < static_cast<size_t>(rows); ++y) {
+      PageLine line;
+      int offset = 0;
+      if (align == TextAlign::Center) offset = std::max(0, (avail - cols) / 2);
+      else if (align == TextAlign::Right) offset = std::max(0, avail - cols);
+      const int pad_cols = base + offset;
+      if (pad_cols > 0) {
+        PageRun pad;
+        pad.text.assign(static_cast<size_t>(pad_cols), ' ');
+        pad.style.bg = st.paint_bg;
+        line.runs.push_back(std::move(pad));
+      }
+      if (!grid[y].empty()) {
+        PageRun run;
+        run.style = rs;
+        run.text = grid[y];
+        line.runs.push_back(std::move(run));
+      }
+      lines.push_back(std::move(line));
+    }
+    return lines;
+  }
+
+  void render_gradient_mask_art(const ComputedStyle& st, bool block) {
+    if (block) {
+      flush();
+      const std::vector<PageLine> lines = gradient_mask_lines(st, cur_flow_.avail, cur_flow_.base, cur_flow_.align);
+      for (const PageLine& line : lines) out_->push_back(line);
+      space_after(st.margin_after);
+    } else {
+      int cols = 0, rows = 0;
+      std::vector<std::string> grid;
+      gradient_mask_grid(st, std::max(1, cur_flow_.avail), cols, rows, grid);
+      const term::Style rs = mask_run_style(st);
+      if (rows == 1 && !grid.empty()) push_atom(grid[0], rs, -1, -1, false, false);
+      else {
+        const std::vector<PageLine> lines = gradient_mask_lines(st, cur_flow_.avail, cur_flow_.base, cur_flow_.align);
+        for (const PageLine& line : lines) out_->push_back(line);
+      }
+    }
+  }
+
+  std::vector<PageLine> layout_gradient_mask_content(const ComputedStyle& cs, int content_w) const {
+    return gradient_mask_lines(cs, std::max(1, content_w), 0, TextAlign::Left);
+  }
+
   // Braille-art grid for a CSS mask image: one foreground-coloured dot per
   // pixel sample (2x4 dots per cell), transparent background. Fills the
   // element's CSS box in cells (or the image's natural size when auto).
@@ -5346,6 +5847,17 @@ class Engine {
     const Node* node = it.node;
     const bool html = node != nullptr && node->ns == Namespace::Html;
     if (it.cs.has_mask) {
+      for (const ImageLayer& layer : it.cs.mask_layers) {
+        if (layer.kind == ImageLayer::Kind::Gradient) return layout_gradient_mask_content(it.cs, content_w);
+        if (layer.kind == ImageLayer::Kind::Url) {
+          if (const image::Image* img = find_image_url(layer.url)) {
+            return layout_mask_content(it.cs, content_w, *img);
+          }
+        }
+      }
+      if (it.cs.mask_layers.empty() && it.cs.has_mask_gradient) {
+        return layout_gradient_mask_content(it.cs, content_w);
+      }
       if (const image::Image* img = find_mask_image(it.cs)) {
         return layout_mask_content(it.cs, content_w, *img);
       }
@@ -9098,6 +9610,25 @@ class Engine {
     }
 
     if (st.has_mask && st.visible) {
+      bool any_layer = false;
+      for (const ImageLayer& layer : st.mask_layers) {
+        if (layer.kind == ImageLayer::Kind::None) continue;
+        any_layer = true;
+        if (layer.kind == ImageLayer::Kind::Gradient) {
+          render_gradient_mask_art(st, block_display(st.display));
+          return;
+        }
+        if (layer.kind == ImageLayer::Kind::Url) {
+          if (const image::Image* img = find_image_url(layer.url)) {
+            render_mask_art(*img, st, block_display(st.display));
+            return;
+          }
+        }
+      }
+      if (!any_layer && st.has_mask_gradient) {
+        render_gradient_mask_art(st, block_display(st.display));
+        return;
+      }
       if (const image::Image* img = find_mask_image(st)) {
         render_mask_art(*img, st, block_display(st.display));
         return;

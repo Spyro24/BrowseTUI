@@ -52,6 +52,12 @@ bool is_ident_char(char c);
 // Parses a CSS list-style-image value: none or url(...) (quoted/unquoted,
 // surrounding whitespace, case-insensitive none/url). Sets is_none or url.
 bool parse_css_url_or_none(std::string_view value, bool& is_none, std::string& url);
+// Parses a linear/radial/conic gradient (including repeating variants).
+// Returns false for invalid syntax without modifying out.
+bool parse_gradient(std::string_view text, const PropEnv& env, const ComputedStyle& st, Gradient& out);
+// Serializes a gradient or an image-layer list back to canonical CSS.
+std::string serialize_gradient(const Gradient& g);
+std::string serialize_image_layers(const std::vector<ImageLayer>& layers);
 
 // ------------------------------------------------------------------ colours
 

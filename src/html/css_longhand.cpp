@@ -1557,7 +1557,595 @@ bool parse_shadow_list(std::string_view value, bool text_shadow, const PropEnv& 
   return !out.empty();
 }
 
+std::string grad_format_num(double v) {
+  if (!std::isfinite(v) || std::fabs(v) < 1e-9) v = 0.0;
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.4g", v);
+  return buf;
+}
+
+bool parse_grad_angle(std::string_view tok, double& deg) {
+  tok = trim_sv(tok);
+  if (tok.empty()) return false;
+  const std::string lo = lower_str(tok);
+  double n = 0.0;
+  if (lo.size() > 3 && lo.compare(lo.size() - 3, 3, "deg") == 0) {
+    if (!parse_css_number(tok.substr(0, tok.size() - 3), n)) return false;
+    deg = n;
+  } else if (lo.size() > 4 && lo.compare(lo.size() - 4, 4, "grad") == 0) {
+    if (!parse_css_number(tok.substr(0, tok.size() - 4), n)) return false;
+    deg = n * 0.9;
+  } else if (lo.size() > 3 && lo.compare(lo.size() - 3, 3, "rad") == 0) {
+    if (!parse_css_number(tok.substr(0, tok.size() - 3), n)) return false;
+    deg = n * 180.0 / 3.14159265358979323846;
+  } else if (lo.size() > 4 && lo.compare(lo.size() - 4, 4, "turn") == 0) {
+    if (!parse_css_number(tok.substr(0, tok.size() - 4), n)) return false;
+    deg = n * 360.0;
+  } else {
+    if (!parse_css_number(tok, n)) return false;
+    deg = n;
+  }
+  return std::isfinite(deg);
+}
+
+bool parse_grad_component(std::string_view tok, const PropEnv& env, const ComputedStyle& st, bool allow_angle,
+                          bool allow_negative, GradientComponent& out) {
+  tok = trim_sv(tok);
+  if (tok.empty()) return false;
+  if (tok.back() == '%') {
+    double n = 0.0;
+    if (!parse_css_number(tok.substr(0, tok.size() - 1), n) || !std::isfinite(n)) return false;
+    if (!allow_negative && n < 0.0) return false;
+    out = GradientComponent{n, true, false};
+    return true;
+  }
+  if (allow_angle) {
+    double deg = 0.0;
+    if (parse_grad_angle(tok, deg)) {
+      out = GradientComponent{deg, false, true};
+      return true;
+    }
+  }
+  const double em_px = st.font_size_px > 0 ? static_cast<double>(st.font_size_px) : 16.0;
+  const auto px = eval_length_px(tok, em_px, 100.0, env.viewport_w_px, env.viewport_h_px,
+                                 static_cast<double>(env.root_font_px), env.container_w_px, env.container_h_px);
+  if (!px || !std::isfinite(*px)) return false;
+  if (!allow_negative && *px < 0.0) return false;
+  out = GradientComponent{*px, false, false};
+  return true;
+}
+
+bool parse_grad_color(std::string_view tok, GradientColor& out) {
+  tok = trim_sv(tok);
+  if (tok.empty()) return false;
+  if (ieq(tok, "currentcolor")) {
+    out = GradientColor{};
+    out.current_color = true;
+    return true;
+  }
+  double r = 0.0, g = 0.0, b = 0.0, a = 1.0;
+  if (!parse_color_rgb(tok, r, g, b, a)) return false;
+  if (r < 0.0 || g < 0.0 || b < 0.0) return false;
+  out = GradientColor{r, g, b, std::clamp(a, 0.0, 1.0), false};
+  return true;
+}
+
+bool grad_arg_starts_with_color(std::string_view arg) {
+  const auto toks = split_top_level_ws(trim_sv(arg));
+  if (toks.empty()) return false;
+  GradientColor c;
+  return parse_grad_color(toks[0], c);
+}
+
+bool parse_linear_direction(std::string_view arg, Gradient& g) {
+  const auto toks = split_top_level_ws(trim_sv(arg));
+  if (toks.empty()) return false;
+  const std::string first = lower_str(trim_sv(toks[0]));
+  if (first == "to") {
+    if (toks.size() != 2 && toks.size() != 3) return false;
+    const std::string a = lower_str(trim_sv(toks[1]));
+    if (toks.size() == 2) {
+      if (a == "top") g.direction = GradientDirection::Top;
+      else if (a == "right") g.direction = GradientDirection::Right;
+      else if (a == "bottom") g.direction = GradientDirection::Bottom;
+      else if (a == "left") g.direction = GradientDirection::Left;
+      else return false;
+      return true;
+    }
+    const std::string b = lower_str(trim_sv(toks[2]));
+    bool h1 = a == "left" || a == "right", v1 = a == "top" || a == "bottom";
+    bool h2 = b == "left" || b == "right", v2 = b == "top" || b == "bottom";
+    if (!((h1 && v2) || (v1 && h2))) return false;
+    const std::string h = h1 ? a : b;
+    const std::string v = v1 ? a : b;
+    if (h == "right" && v == "top") g.direction = GradientDirection::TopRight;
+    else if (h == "left" && v == "top") g.direction = GradientDirection::TopLeft;
+    else if (h == "right" && v == "bottom") g.direction = GradientDirection::BottomRight;
+    else if (h == "left" && v == "bottom") g.direction = GradientDirection::BottomLeft;
+    else return false;
+    return true;
+  }
+  if (toks.size() != 1) return false;
+  double deg = 0.0;
+  if (!parse_grad_angle(trim_sv(toks[0]), deg)) return false;
+  g.direction = GradientDirection::Angle;
+  g.angle_deg = deg;
+  return true;
+}
+
+bool radial_extent_keyword(std::string_view tok, GradientExtent& out) {
+  const std::string lo = lower_str(tok);
+  if (lo == "closest-side") out = GradientExtent::ClosestSide;
+  else if (lo == "farthest-side") out = GradientExtent::FarthestSide;
+  else if (lo == "closest-corner") out = GradientExtent::ClosestCorner;
+  else if (lo == "farthest-corner") out = GradientExtent::FarthestCorner;
+  else return false;
+  return true;
+}
+
+bool gradient_axis_from_object(const ObjectPositionAxis& src, const PropEnv& env, const ComputedStyle& st,
+                               GradientPositionAxis& out) {
+  out = GradientPositionAxis{};
+  out.anchor = src.anchor;
+  out.has_offset = src.has_offset;
+  out.subtract = src.subtract;
+  if (src.has_offset) {
+    if (!parse_grad_component(src.offset, env, st, false, true, out.offset)) return false;
+  }
+  return true;
+}
+
+bool parse_gradient_position_from_tokens(const std::vector<std::string_view>& toks, size_t start,
+                                         const PropEnv& env, const ComputedStyle& st, GradientPosition& out) {
+  if (start >= toks.size()) return false;
+  std::string pos;
+  for (size_t i = start; i < toks.size(); ++i) {
+    if (!pos.empty()) pos.push_back(' ');
+    pos.append(toks[i].data(), toks[i].size());
+  }
+  ObjectPosition op;
+  if (!parse_object_position(pos, env, st, op)) return false;
+  if (!gradient_axis_from_object(op.x, env, st, out.x)) return false;
+  if (!gradient_axis_from_object(op.y, env, st, out.y)) return false;
+  return true;
+}
+
+bool parse_radial_prelude(std::string_view arg, const PropEnv& env, const ComputedStyle& st, Gradient& g) {
+  const auto toks = split_top_level_ws(trim_sv(arg));
+  if (toks.empty()) return false;
+  size_t at_idx = toks.size();
+  for (size_t i = 0; i < toks.size(); ++i) {
+    if (ieq(trim_sv(toks[i]), "at")) {
+      if (at_idx != toks.size()) return false;
+      at_idx = i;
+    }
+  }
+  if (at_idx != toks.size()) {
+    if (at_idx == 0 || at_idx + 1 >= toks.size()) return false;
+    if (!parse_gradient_position_from_tokens(toks, at_idx + 1, env, st, g.position)) return false;
+  }
+  bool shape_set = false;
+  bool size_kw = false;
+  GradientShape shape = GradientShape::Ellipse;
+  GradientExtent extent = GradientExtent::FarthestCorner;
+  std::vector<GradientComponent> dims;
+  for (size_t i = 0; i < at_idx; ++i) {
+    const std::string lo = lower_str(trim_sv(toks[i]));
+    if (lo == "circle" || lo == "ellipse") {
+      if (shape_set) return false;
+      shape_set = true;
+      shape = lo == "circle" ? GradientShape::Circle : GradientShape::Ellipse;
+      continue;
+    }
+    GradientExtent ext;
+    if (radial_extent_keyword(lo, ext)) {
+      if (size_kw || !dims.empty()) return false;
+      size_kw = true;
+      extent = ext;
+      continue;
+    }
+    GradientComponent comp;
+    if (!parse_grad_component(toks[i], env, st, false, false, comp)) return false;
+    if (size_kw) return false;
+    dims.push_back(comp);
+  }
+  if (dims.size() > 2) return false;
+  g.shape = shape_set ? shape : (dims.size() == 1 ? GradientShape::Circle : GradientShape::Ellipse);
+  if (dims.size() == 1) {
+    if (shape_set && shape == GradientShape::Ellipse) return false;
+    g.radial_size.kind = GradientExtent::Explicit;
+    g.radial_size.rx = dims[0];
+    g.radial_size.has_ry = false;
+  } else if (dims.size() == 2) {
+    if (shape_set && shape == GradientShape::Circle) return false;
+    g.radial_size.kind = GradientExtent::Explicit;
+    g.radial_size.rx = dims[0];
+    g.radial_size.ry = dims[1];
+    g.radial_size.has_ry = true;
+  } else {
+    g.radial_size.kind = size_kw ? extent : GradientExtent::FarthestCorner;
+  }
+  return true;
+}
+
+bool parse_conic_prelude(std::string_view arg, const PropEnv& env, const ComputedStyle& st, Gradient& g) {
+  const auto toks = split_top_level_ws(trim_sv(arg));
+  if (toks.empty()) return false;
+  bool seen_from = false, seen_at = false;
+  for (size_t i = 0; i < toks.size();) {
+    const std::string lo = lower_str(trim_sv(toks[i]));
+    if (lo == "from") {
+      if (seen_from || i + 1 >= toks.size()) return false;
+      if (!parse_grad_angle(toks[i + 1], g.from_angle_deg)) return false;
+      seen_from = true;
+      i += 2;
+      continue;
+    }
+    if (lo == "at") {
+      if (seen_at || i + 1 >= toks.size()) return false;
+      size_t end = i + 1;
+      while (end < toks.size() && !ieq(trim_sv(toks[end]), "from")) ++end;
+      if (!parse_gradient_position_from_tokens(toks, i + 1, env, st, g.position)) return false;
+      seen_at = true;
+      i = end;
+      continue;
+    }
+    return false;
+  }
+  return seen_from || seen_at;
+}
+
+bool parse_gradient_stops(const std::vector<std::string_view>& args, size_t start, bool conic, const PropEnv& env,
+                          const ComputedStyle& st, Gradient& g) {
+  g.stops.clear();
+  g.hints.clear();
+  for (size_t i = start; i < args.size(); ++i) {
+    const std::string_view arg = trim_sv(args[i]);
+    if (arg.empty()) return false;
+    const auto toks = split_top_level_ws(arg);
+    if (toks.empty()) return false;
+    GradientStop stop;
+    const bool color = parse_grad_color(toks[0], stop.color);
+    if (color) {
+      if (toks.size() > 3) return false;
+      std::vector<GradientComponent> positions;
+      for (size_t j = 1; j < toks.size(); ++j) {
+        GradientComponent comp;
+        if (!parse_grad_component(toks[j], env, st, conic, true, comp)) return false;
+        positions.push_back(comp);
+      }
+      if (positions.empty()) {
+        stop.has_pos = false;
+        g.stops.push_back(stop);
+      } else if (positions.size() == 1) {
+        stop.has_pos = true;
+        stop.pos = positions[0];
+        g.stops.push_back(stop);
+      } else {
+        if (positions[0].percent == positions[1].percent && positions[0].angle == positions[1].angle &&
+            positions[1].value < positions[0].value) {
+          return false;
+        }
+        stop.has_pos = true;
+        stop.pos = positions[0];
+        g.stops.push_back(stop);
+        stop.pos = positions[1];
+        g.stops.push_back(stop);
+      }
+      continue;
+    }
+    if (toks.size() != 1) return false;
+    GradientComponent comp;
+    if (!parse_grad_component(toks[0], env, st, conic, true, comp)) return false;
+    if (g.stops.empty()) return false;
+    for (const GradientHint& h : g.hints) {
+      if (h.stop_index == g.stops.size()) return false;
+    }
+    GradientHint hint;
+    hint.stop_index = g.stops.size();
+    hint.pos = comp;
+    g.hints.push_back(hint);
+  }
+  if (g.stops.size() < 2) return false;
+  for (const GradientHint& h : g.hints) {
+    if (h.stop_index == 0 || h.stop_index >= g.stops.size()) return false;
+  }
+  return true;
+}
+
+bool parse_gradient_impl(std::string_view text, const PropEnv& env, const ComputedStyle& st, Gradient& out) {
+  text = trim_sv(text);
+  if (text.empty() || text.back() != ')') return false;
+  const size_t open = text.find('(');
+  if (open == std::string_view::npos || open == 0 || open + 1 >= text.size()) return false;
+  const std::string name = lower_str(trim_sv(text.substr(0, open)));
+  Gradient g;
+  if (name == "linear-gradient") g.kind = GradientKind::Linear;
+  else if (name == "repeating-linear-gradient") { g.kind = GradientKind::Linear; g.repeating = true; }
+  else if (name == "radial-gradient") g.kind = GradientKind::Radial;
+  else if (name == "repeating-radial-gradient") { g.kind = GradientKind::Radial; g.repeating = true; }
+  else if (name == "conic-gradient") g.kind = GradientKind::Conic;
+  else if (name == "repeating-conic-gradient") { g.kind = GradientKind::Conic; g.repeating = true; }
+  else return false;
+  const std::string_view inner = trim_sv(text.substr(open + 1, text.size() - open - 2));
+  if (inner.empty()) return false;
+  const auto args = split_top_level(inner, ',');
+  if (args.empty()) return false;
+  size_t start = 0;
+  if (!grad_arg_starts_with_color(args[0])) {
+    bool ok = false;
+    if (g.kind == GradientKind::Linear) ok = parse_linear_direction(args[0], g);
+    else if (g.kind == GradientKind::Radial) ok = parse_radial_prelude(args[0], env, st, g);
+    else ok = parse_conic_prelude(args[0], env, st, g);
+    if (!ok) return false;
+    start = 1;
+  }
+  if (!parse_gradient_stops(args, start, g.kind == GradientKind::Conic, env, st, g)) return false;
+  out = std::move(g);
+  return true;
+}
+
+std::string serialize_grad_component(const GradientComponent& c) {
+  std::string s = grad_format_num(c.value);
+  if (c.percent) s.push_back('%');
+  else if (c.angle) s += "deg";
+  else s += "px";
+  return s;
+}
+
+std::string serialize_grad_color(const GradientColor& c) {
+  if (c.current_color) return "currentcolor";
+  const std::string r = grad_format_num(std::round(c.r));
+  const std::string g = grad_format_num(std::round(c.g));
+  const std::string b = grad_format_num(std::round(c.b));
+  if (c.a >= 0.9999) return "rgb(" + r + ", " + g + ", " + b + ")";
+  return "rgba(" + r + ", " + g + ", " + b + ", " + grad_format_num(c.a) + ")";
+}
+
+std::string serialize_grad_axis_pair(const GradientPositionAxis& ax, bool horizontal) {
+  const char* lo = horizontal ? "left" : "top";
+  const char* hi = horizontal ? "right" : "bottom";
+  if (ax.has_offset) {
+    const std::string off = serialize_grad_component(ax.offset);
+    return std::string(ax.subtract ? hi : lo) + " " + off;
+  }
+  if (std::fabs(ax.anchor - 0.5) < 1e-6) return std::string(lo) + " 50%";
+  return std::string(ax.anchor >= 0.5 ? hi : lo) + " 0px";
+}
+
+std::string serialize_grad_position(const GradientPosition& pos) {
+  if (!pos.x.has_offset && !pos.y.has_offset) {
+    auto one = [](const GradientPositionAxis& ax, bool horizontal) -> std::string {
+      if (std::fabs(ax.anchor - 0.5) < 1e-6) return "center";
+      if (ax.anchor < 0.5) return horizontal ? "left" : "top";
+      return horizontal ? "right" : "bottom";
+    };
+    const std::string x = one(pos.x, true);
+    const std::string y = one(pos.y, false);
+    if (x == "center" && y == "center") return "center";
+    return x + " " + y;
+  }
+  return serialize_grad_axis_pair(pos.x, true) + " " + serialize_grad_axis_pair(pos.y, false);
+}
+
+std::string serialize_image_layer(const ImageLayer& layer) {
+  if (layer.kind == ImageLayer::Kind::None) return "none";
+  if (layer.kind == ImageLayer::Kind::Url) return "url(\"" + layer.url + "\")";
+  const Gradient& g = layer.gradient;
+  std::string name;
+  if (g.repeating) name = "repeating-";
+  if (g.kind == GradientKind::Linear) name += "linear-gradient(";
+  else if (g.kind == GradientKind::Radial) name += "radial-gradient(";
+  else name += "conic-gradient(";
+  std::string out = name;
+  if (g.kind == GradientKind::Linear) {
+    switch (g.direction) {
+      case GradientDirection::Angle: out += grad_format_num(g.angle_deg) + "deg"; break;
+      case GradientDirection::Top: out += "to top"; break;
+      case GradientDirection::Right: out += "to right"; break;
+      case GradientDirection::Bottom: out += "to bottom"; break;
+      case GradientDirection::Left: out += "to left"; break;
+      case GradientDirection::TopRight: out += "to top right"; break;
+      case GradientDirection::TopLeft: out += "to top left"; break;
+      case GradientDirection::BottomRight: out += "to bottom right"; break;
+      case GradientDirection::BottomLeft: out += "to bottom left"; break;
+    }
+    out += ", ";
+  } else if (g.kind == GradientKind::Radial) {
+    out += g.shape == GradientShape::Circle ? "circle" : "ellipse";
+    out += ' ';
+    if (g.radial_size.kind == GradientExtent::Explicit) {
+      out += serialize_grad_component(g.radial_size.rx);
+      if (g.radial_size.has_ry) {
+        out += ' ';
+        out += serialize_grad_component(g.radial_size.ry);
+      }
+    } else {
+      switch (g.radial_size.kind) {
+        case GradientExtent::ClosestSide: out += "closest-side"; break;
+        case GradientExtent::FarthestSide: out += "farthest-side"; break;
+        case GradientExtent::ClosestCorner: out += "closest-corner"; break;
+        case GradientExtent::FarthestCorner: out += "farthest-corner"; break;
+        case GradientExtent::Explicit: break;
+      }
+    }
+    out += " at ";
+    out += serialize_grad_position(g.position);
+    out += ", ";
+  } else {
+    out += "from " + grad_format_num(g.from_angle_deg) + "deg at ";
+    out += serialize_grad_position(g.position);
+    out += ", ";
+  }
+  auto emit_hint = [&](size_t before) {
+    for (const GradientHint& h : g.hints) {
+      if (h.stop_index == before) {
+        out += serialize_grad_component(h.pos);
+        out += ", ";
+      }
+    }
+  };
+  for (size_t i = 0; i < g.stops.size(); ++i) {
+    emit_hint(i);
+    const GradientStop& s = g.stops[i];
+    out += serialize_grad_color(s.color);
+    if (s.has_pos) {
+      out += ' ';
+      out += serialize_grad_component(s.pos);
+    }
+    if (i + 1 < g.stops.size()) out += ", ";
+  }
+  out.push_back(')');
+  return out;
+}
+
+std::string serialize_image_layers_impl(const std::vector<ImageLayer>& layers) {
+  if (layers.empty()) return "none";
+  std::string out;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    if (i != 0) out += ", ";
+    out += serialize_image_layer(layers[i]);
+  }
+  return out;
+}
+
+bool parse_image_layers_impl(std::string_view value, const PropEnv& env, const ComputedStyle& st,
+                             std::vector<ImageLayer>& out) {
+  value = trim_sv(value);
+  if (value.empty()) return false;
+  if (ieq(value, "none")) {
+    out.clear();
+    return true;
+  }
+  std::vector<ImageLayer> layers;
+  for (const std::string_view raw_part : split_top_level(value, ',')) {
+    const std::string_view part = trim_sv(raw_part);
+    if (part.empty()) return false;
+    ImageLayer layer;
+    if (ieq(part, "none")) {
+      layer.kind = ImageLayer::Kind::None;
+      layers.push_back(std::move(layer));
+      continue;
+    }
+    bool is_none = false;
+    std::string url;
+    if (parse_css_url_or_none(part, is_none, url)) {
+      if (is_none) layer.kind = ImageLayer::Kind::None;
+      else {
+        layer.kind = ImageLayer::Kind::Url;
+        layer.url = std::move(url);
+      }
+      layers.push_back(std::move(layer));
+      continue;
+    }
+    Gradient g;
+    if (parse_gradient_impl(part, env, st, g)) {
+      layer.kind = ImageLayer::Kind::Gradient;
+      layer.gradient = std::move(g);
+      layers.push_back(std::move(layer));
+      continue;
+    }
+    return false;
+  }
+  out = std::move(layers);
+  return true;
+}
+
+bool parse_mask_shorthand_layers(std::string_view value, const PropEnv& env, const ComputedStyle& st,
+                                 std::vector<ImageLayer>& out) {
+  std::vector<ImageLayer> layers;
+  bool any_image = false;
+  for (const std::string_view raw_part : split_top_level(trim_sv(value), ',')) {
+    const std::string_view part = trim_sv(raw_part);
+    if (part.empty()) return false;
+    bool layer_has_image = false;
+    for (const std::string_view raw_tok : split_top_level_ws(part)) {
+      const std::string_view tok = trim_sv(raw_tok);
+      if (tok.empty()) continue;
+      bool is_none = false;
+      std::string url;
+      if (parse_css_url_or_none(tok, is_none, url)) {
+        ImageLayer layer;
+        if (is_none) layer.kind = ImageLayer::Kind::None;
+        else {
+          layer.kind = ImageLayer::Kind::Url;
+          layer.url = std::move(url);
+        }
+        layers.push_back(std::move(layer));
+        layer_has_image = true;
+        any_image = true;
+        continue;
+      }
+      const std::string lo = lower_str(tok);
+      if (lo.rfind("linear-gradient(", 0) == 0 || lo.rfind("radial-gradient(", 0) == 0 ||
+          lo.rfind("conic-gradient(", 0) == 0 || lo.rfind("repeating-linear-gradient(", 0) == 0 ||
+          lo.rfind("repeating-radial-gradient(", 0) == 0 || lo.rfind("repeating-conic-gradient(", 0) == 0) {
+        Gradient g;
+        if (!parse_gradient_impl(tok, env, st, g)) return false;
+        ImageLayer layer;
+        layer.kind = ImageLayer::Kind::Gradient;
+        layer.gradient = std::move(g);
+        layers.push_back(std::move(layer));
+        layer_has_image = true;
+        any_image = true;
+        continue;
+      }
+    }
+    if (!layer_has_image) {
+      ImageLayer layer;
+      layer.kind = ImageLayer::Kind::None;
+      layers.push_back(std::move(layer));
+    }
+  }
+  if (!any_image) {
+    out.clear();
+    return true;
+  }
+  out = std::move(layers);
+  return true;
+}
+
+void assign_image_layer_flags(ComputedStyle& st, const std::vector<ImageLayer>& layers, bool mask) {
+  bool has_url = false;
+  bool has_gradient = false;
+  std::string first_url;
+  for (const ImageLayer& layer : layers) {
+    if (layer.kind == ImageLayer::Kind::Url) {
+      if (!has_url) first_url = layer.url;
+      has_url = true;
+    } else if (layer.kind == ImageLayer::Kind::Gradient) {
+      has_gradient = true;
+    }
+  }
+  if (mask) {
+    st.mask_layers = layers;
+    st.mask_url = first_url;
+    st.has_mask = has_url || has_gradient;
+    st.has_mask_gradient = has_gradient;
+  } else {
+    st.bg_layers = layers;
+    st.bg_image_url = first_url;
+    st.has_bg_image = has_url;
+    st.has_bg_gradient = has_gradient;
+  }
+}
+
 }  // namespace
+
+bool parse_gradient(std::string_view text, const PropEnv& env, const ComputedStyle& st, Gradient& out) {
+  return parse_gradient_impl(text, env, st, out);
+}
+
+std::string serialize_gradient(const Gradient& g) {
+  ImageLayer layer;
+  layer.kind = ImageLayer::Kind::Gradient;
+  layer.gradient = g;
+  return serialize_image_layer(layer);
+}
+
+std::string serialize_image_layers(const std::vector<ImageLayer>& layers) {
+  return serialize_image_layers_impl(layers);
+}
 
 bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view value, const PropEnv& env) {
   std::string nbuf;
@@ -1949,35 +2537,9 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "background-image") {
-    if (ieq(lo, "none")) {
-      st.has_bg_image = false;
-      st.bg_image_url.clear();
-      return true;
-    }
-    const size_t u = lo.find("url(");
-    if (u != std::string::npos) {
-      size_t a = u + 4;
-      while (a < v.size() && is_ws(v[a])) ++a;
-      size_t b = a;
-      if (b < v.size() && (v[b] == '"' || v[b] == '\'')) {
-        const char q = v[b++];
-        a = b;
-        while (b < v.size() && v[b] != q) ++b;
-      } else {
-        while (b < v.size() && v[b] != ')') ++b;
-      }
-      const std::string_view raw = trim_sv(v.substr(a, b - a));
-      if (!raw.empty() && !ieq(raw, "none")) {
-        st.bg_image_url = std::string(raw);
-        st.has_bg_image = true;
-      } else {
-        st.has_bg_image = false;
-        st.bg_image_url.clear();
-      }
-      return true;
-    }
-    st.has_bg_image = false;
-    st.bg_image_url.clear();
+    std::vector<ImageLayer> layers;
+    if (!parse_image_layers_impl(v, env, st, layers)) return false;
+    assign_image_layer_flags(st, layers, false);
     return true;
   }
   if (n == "background-position") {
@@ -2772,29 +3334,11 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "mask" || n == "mask-image") {
-    st.has_mask = false;
-    st.mask_url.clear();
-    const size_t u = lo.find("url(");
-    if (u != std::string::npos) {
-      size_t a = u + 4;
-      while (a < v.size() && is_ws(v[a])) ++a;
-      size_t b = a;
-      if (b < v.size() && (v[b] == '"' || v[b] == '\'')) {
-        const char q = v[b++];
-        a = b;
-        while (b < v.size() && v[b] != q) ++b;
-      } else {
-        while (b < v.size() && v[b] != ')') ++b;
-      }
-      std::string_view raw = trim_sv(v.substr(a, b - a));
-      if (raw.size() >= 2 && (raw.front() == '"' || raw.front() == '\'') && raw.back() == raw.front()) {
-        raw = raw.substr(1, raw.size() - 2);
-      }
-      if (!raw.empty() && !ieq(raw, "none")) {
-        st.mask_url = std::string(raw);
-        st.has_mask = true;
-      }
-    }
+    std::vector<ImageLayer> layers;
+    const bool ok = n == "mask" ? parse_mask_shorthand_layers(v, env, st, layers)
+                                : parse_image_layers_impl(v, env, st, layers);
+    if (!ok) return false;
+    assign_image_layer_flags(st, layers, true);
     return true;
   }
   if (n == "box-shadow" || n == "text-shadow") {

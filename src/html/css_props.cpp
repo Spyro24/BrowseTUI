@@ -78,7 +78,12 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
     dst.fg_transparent = src.fg_transparent;
     if (src.fg.v >= 0) dst.link = false;
   } else if (n == "background-color") { dst.bg = src.bg; dst.own_bg = src.own_bg; }
-  else if (n == "background-image") { dst.has_bg_image = src.has_bg_image; dst.bg_image_url = src.bg_image_url; }
+  else if (n == "background-image") {
+    dst.has_bg_image = src.has_bg_image;
+    dst.bg_image_url = src.bg_image_url;
+    dst.has_bg_gradient = src.has_bg_gradient;
+    dst.bg_layers = src.bg_layers;
+  }
   else if (n == "background-position") { dst.bg_position = src.bg_position; }
   else if (n == "background-size") { dst.bg_size = src.bg_size; }
   else if (n == "background-repeat") { dst.bg_repeat = src.bg_repeat; }
@@ -133,6 +138,8 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "mask" || n == "mask-image") {
     dst.has_mask = src.has_mask;
     dst.mask_url = src.mask_url;
+    dst.has_mask_gradient = src.has_mask_gradient;
+    dst.mask_layers = src.mask_layers;
   }
   else if (n == "text-overflow") dst.text_ellipsis = src.text_ellipsis;
   else if (n == "line-clamp") dst.line_clamp = src.line_clamp;
@@ -518,7 +525,7 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "border-bottom-width", "border-bottom-style", "border-bottom-color", "border-left-width", "border-left-style",
       "border-left-color", "outline-width", "outline-style", "outline-color", "outline-offset", "border-collapse",
       "border-spacing", "caption-side", "table-layout", "empty-cells", "vertical-align", "overflow-x", "overflow-y",
-      "text-overflow", "line-clamp", "clip-path", "clip", "clip-rule", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-underline-offset", "text-decoration-skip-ink", "letter-spacing",
+      "text-overflow", "line-clamp", "clip-path", "clip", "clip-rule", "mask", "mask-image", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-underline-offset", "text-decoration-skip-ink", "letter-spacing",
       "word-spacing", "line-height", "white-space", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens", "font-size",
       "font-weight", "font-style", "font-variant-caps", "font-family", "tab-size", "direction", "list-style-type",
       "list-style-position", "list-style-image", "flex-direction", "flex-wrap", "justify-content", "align-items",

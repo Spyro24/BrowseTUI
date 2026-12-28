@@ -305,6 +305,97 @@ struct FilterFunction {
   bool operator==(const FilterFunction&) const = default;
 };
 
+// Structured CSS gradient representation shared by background-image and
+// mask-image. Percentages are stored as 0..100, lengths as CSS pixels, angles
+// as degrees; the painter resolves them against the target box.
+struct GradientColor {
+  double r = 0.0;
+  double g = 0.0;
+  double b = 0.0;
+  double a = 1.0;
+  bool current_color = false;
+  bool operator==(const GradientColor&) const = default;
+};
+
+struct GradientComponent {
+  double value = 0.0;
+  bool percent = false;
+  bool angle = false;
+  bool operator==(const GradientComponent&) const = default;
+};
+
+struct GradientStop {
+  GradientColor color;
+  bool has_pos = false;
+  GradientComponent pos;
+  bool operator==(const GradientStop&) const = default;
+};
+
+struct GradientHint {
+  size_t stop_index = 0;  // sits between stop_index-1 and stop_index
+  GradientComponent pos;
+  bool operator==(const GradientHint&) const = default;
+};
+
+enum class GradientKind : uint8_t { Linear, Radial, Conic };
+enum class GradientDirection : uint8_t {
+  Angle,
+  Top,
+  Right,
+  Bottom,
+  Left,
+  TopRight,
+  TopLeft,
+  BottomRight,
+  BottomLeft,
+};
+enum class GradientShape : uint8_t { Circle, Ellipse };
+enum class GradientExtent : uint8_t { FarthestCorner, ClosestSide, FarthestSide, ClosestCorner, Explicit };
+
+struct GradientRadialSize {
+  GradientExtent kind = GradientExtent::FarthestCorner;
+  GradientComponent rx;
+  GradientComponent ry;
+  bool has_ry = false;
+  bool operator==(const GradientRadialSize&) const = default;
+};
+
+struct GradientPositionAxis {
+  double anchor = 0.5;
+  GradientComponent offset;
+  bool has_offset = false;
+  bool subtract = false;
+  bool operator==(const GradientPositionAxis&) const = default;
+};
+
+struct GradientPosition {
+  GradientPositionAxis x;
+  GradientPositionAxis y;
+  bool operator==(const GradientPosition&) const = default;
+};
+
+struct Gradient {
+  GradientKind kind = GradientKind::Linear;
+  bool repeating = false;
+  GradientDirection direction = GradientDirection::Angle;
+  double angle_deg = 180.0;
+  GradientShape shape = GradientShape::Ellipse;
+  GradientRadialSize radial_size;
+  GradientPosition position;
+  double from_angle_deg = 0.0;
+  std::vector<GradientStop> stops;
+  std::vector<GradientHint> hints;
+  bool operator==(const Gradient&) const = default;
+};
+
+struct ImageLayer {
+  enum class Kind : uint8_t { None, Url, Gradient };
+  Kind kind = Kind::None;
+  Gradient gradient;
+  std::string url;
+  bool operator==(const ImageLayer&) const = default;
+};
+
 // The computed style of one element for the parts of CSS btui renders.
 struct ComputedStyle {
   enum class ContainerType : uint8_t { None, InlineSize, Size };
@@ -426,10 +517,14 @@ struct ComputedStyle {
   bool clip_hidden = false;  // fully collapsed clip-path:inset(...)/clip:rect(...) hides the box
   ClipShape clip_path{};     // parsed clip-path basic shape / geometry box
   ClipFillRule clip_rule = ClipFillRule::NonZero;  // inherited clip-rule fill rule
-  bool has_mask = false;     // CSS mask image (rendered as image art, no bg fill)
-  std::string mask_url;      // resolved URL text from mask: url(...)
+  bool has_mask = false;     // CSS mask image (URL or gradient, no bg fill)
+  std::string mask_url;      // first mask url(...), if any
+  bool has_mask_gradient = false;  // mask-image contains a gradient layer
+  std::vector<ImageLayer> mask_layers;  // mask-image layers in CSS order (first on top)
   bool has_bg_image = false; // CSS background-image url(...)
-  std::string bg_image_url;  // resolved URL text from background(-image): url(...)
+  std::string bg_image_url;  // first background url(...), if any
+  bool has_bg_gradient = false;  // background-image contains a gradient layer
+  std::vector<ImageLayer> bg_layers;  // background-image layers in CSS order (first on top)
   std::string bg_position = "0% 0%";
   std::string bg_size = "auto";
   bool bg_repeat = true;
