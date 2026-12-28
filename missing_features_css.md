@@ -67,7 +67,7 @@ Missing or not honoured:
 
 ## Box model and painting
 
-- `border-radius` (all corners and elliptical radii) parsed but ignored: no rounded drawing in cell art.
+- `border-radius`: shorthand, four corner longhands, logical corner aliases, elliptical `x y` radii, `/` syntax, percentages (resolved against the border box at render time), clamping, CSS-wide keywords and computed style/CSSOM serialization are implemented. Cell-grid rendering clips cells outside the rounded border box via corner-ellipse tests at cell centres, shapes painted border corners with `╭╮╰╯`, and applies to background fills/image art, borders, outlines (expanded radii) and box-shadow shapes; sub-cell curvature and per-side glyph shaping beyond corner cells are approximate, and percentages inside math functions are rejected.
 - `box-shadow`, `text-shadow`: `none` and comma-separated shadow lists (inset for box-shadow, 2–4 / 2–3 lengths, optional colour defaulting to currentColor, negative blur and percentages rejected) are parsed, inherit through CSS-wide keywords/copying and are exposed in computed style/CSSOM. Rendering approximates them with cell background colours: offsets/spread map to terminal cells, blur uses a linear alpha falloff, first shadow paints on top, outer box shadows skip the element's border box, and inset shadows tint the padding-box interior behind glyphs. Outer shadows cannot extend above or left of the element frame (clipped at row/col 0) and blur is not pixel-accurate.
 - `background`: gradient layers and URL layers are recognised in `background`/`background-image` (first layer on top); per-layer repeat/position/size only partly honoured (the first layer drives colour/position/size/repeat), and `image-set()` is missing. `background-clip`, `background-origin`, `background-attachment`, `background-blend-mode` ignored. `background-repeat` collapses `space`/`round`/`repeat-x/y` to tiled/not-tiled. Background painting is coloured character art sampled at cell centres, not pixel-accurate.
 - `filter`: colour functions (`grayscale()`, `sepia()`, `saturate()`, `hue-rotate()`, `invert()`, `opacity()`, `brightness()`, `contrast()`) in lists are applied as colour matrices/transforms and inherit through descendants; `blur()`, `drop-shadow()` and `url()` are accepted but not rendered. `backdrop-filter` not supported; nested opacity/filter groups and default terminal colours are approximate.
@@ -130,5 +130,5 @@ Missing or not honoured:
 ## Non-CSS gaps that affect CSS fidelity
 
 - No real font stack, glyph metrics, or font loading: sizing/spacing for `ch`/`ex`/`cap`/`lh`, `line-height`, bold/italic synthesis is approximate.
-- Cell-grid rendering limits sub-cell positioning, sub-cell borders, fractional transforms, gradients, shadows, radius, and approximate opacity/group blending.
+- Cell-grid rendering limits sub-cell positioning, sub-cell borders and radius curvature, fractional transforms, gradients, shadows, and approximate opacity/group blending.
 - Scrolling is a whole-page line offset, so fixed/sticky/scroll-snap/anchor behaviour cannot match a scrolling viewport.

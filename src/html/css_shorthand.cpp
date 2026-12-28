@@ -154,6 +154,10 @@ std::string_view normalize_property_sv(std::string_view name, std::string& buf) 
       {"border-block-start-style", "border-top-style"},   {"border-block-end-style", "border-bottom-style"},
       {"border-inline-start-color", "border-left-color"}, {"border-inline-end-color", "border-right-color"},
       {"border-block-start-color", "border-top-color"},   {"border-block-end-color", "border-bottom-color"},
+      {"border-start-start-radius", "border-top-left-radius"},
+      {"border-start-end-radius", "border-top-right-radius"},
+      {"border-end-start-radius", "border-bottom-left-radius"},
+      {"border-end-end-radius", "border-bottom-right-radius"},
       {"inline-size", "width"},                   {"block-size", "height"},
       {"min-inline-size", "min-width"},           {"max-inline-size", "max-width"},
       {"min-block-size", "min-height"},           {"max-block-size", "max-height"},
@@ -225,7 +229,8 @@ bool known_property(std::string_view name) {
   return kKnown.count(std::string(normalize_property_sv(name, nbuf))) != 0;
 }
 
-bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
+bool expand_shorthand(std::string_view name, std::string_view value, const PropEnv& env, const ComputedStyle& st,
+                      Out& out) {
   std::string nbuf;
   std::string_view nm = lower_sv(trim_sv(name), nbuf);
   if (nm.size() > 1 && nm[0] == '-' && nm[1] != '-') {
@@ -247,6 +252,54 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
   const std::string_view v = trim_sv(value);
   if (v.empty()) return false;
   const int kw = wide_keyword(v);
+  if (nm == "border-radius") {
+    static const char* const kCorners[] = {"border-top-left-radius", "border-top-right-radius",
+                                           "border-bottom-right-radius", "border-bottom-left-radius"};
+    if (kw) {
+      emit_kw(out, {"border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius",
+                    "border-bottom-left-radius"}, v);
+      return true;
+    }
+    const auto parts = split_top_level(v, '/');
+    if (parts.size() > 2) return true;
+    const auto htoks = split_top_level_ws(trim_sv(parts[0]));
+    if (htoks.empty() || htoks.size() > 4) return true;
+    std::vector<std::string_view> vtoks;
+    if (parts.size() == 2) {
+      vtoks = split_top_level_ws(trim_sv(parts[1]));
+      if (vtoks.empty() || vtoks.size() > 4) return true;
+    }
+    auto valid_side = [&](const std::vector<std::string_view>& toks) {
+      for (const std::string_view tok : toks) {
+        RadiusLength rl;
+        if (!parse_radius_token(tok, env, st, rl)) return false;
+      }
+      return true;
+    };
+    if (!valid_side(htoks)) return true;
+    if (parts.size() == 2 && !valid_side(vtoks)) return true;
+    auto pick = [](const std::vector<std::string_view>& toks, size_t idx) -> std::string_view {
+      switch (toks.size()) {
+        case 1: return toks[0];
+        case 2: return idx % 2 == 0 ? toks[0] : toks[1];
+        case 3: return idx == 0 ? toks[0] : idx == 2 ? toks[2] : toks[1];
+        default: return toks[idx];
+      }
+    };
+    for (size_t i = 0; i < 4; ++i) {
+      const std::string_view h = pick(htoks, i);
+      std::string val(h);
+      if (parts.size() == 2) {
+        const std::string_view vv = pick(vtoks, i);
+        if (vv != h) {
+          val.push_back(' ');
+          val.append(vv);
+        }
+      }
+      out.emplace_back(kCorners[i], std::move(val));
+    }
+    return true;
+  }
   if (nm == "container") {
     if (kw) {
       emit_kw(out, {"container-name", "container-type"}, v);

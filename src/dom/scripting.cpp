@@ -1226,6 +1226,11 @@ struct ScriptSession::Impl {
       put("rotate", html::detail::rotate_property_string(st));
       put("scale", html::detail::scale_property_string(st));
       put("transform-origin", html::detail::transform_origin_string(st));
+      put("border-radius", html::detail::border_radius_shorthand_string(st.border_radius));
+      put("border-top-left-radius", html::detail::border_radius_corner_string(st.border_radius[0]));
+      put("border-top-right-radius", html::detail::border_radius_corner_string(st.border_radius[1]));
+      put("border-bottom-right-radius", html::detail::border_radius_corner_string(st.border_radius[2]));
+      put("border-bottom-left-radius", html::detail::border_radius_corner_string(st.border_radius[3]));
       put("text-align", st.align == html::TextAlign::Center ? "center" : st.align == html::TextAlign::Right ? "right" : st.align == html::TextAlign::Justify ? "justify" : "left");
       put("white-space", st.nowrap ? "nowrap" : st.pre_space ? "pre" : st.pre_line ? "pre-line" : "normal");
       put("overflow-x", "visible"); put("overflow-y", "visible");

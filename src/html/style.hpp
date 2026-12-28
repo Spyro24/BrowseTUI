@@ -90,6 +90,20 @@ struct BorderSide {
   bool painted() const { return visible() && (current_color || color.v >= 0); }
 };
 
+// One border-radius axis length: CSS pixels or an unresolved percentage.
+struct RadiusLength {
+  double value = 0.0;
+  bool percent = false;
+  bool operator==(const RadiusLength&) const = default;
+};
+
+// One corner radius (horizontal and vertical radii).
+struct CornerRadius {
+  RadiusLength x{};
+  RadiusLength y{};
+  bool operator==(const CornerRadius&) const = default;
+};
+
 // One CSS box-shadow or text-shadow item. Lengths are stored in CSS pixels.
 struct Shadow {
   bool inset = false;        // box-shadow only; always false for text-shadow
@@ -497,6 +511,8 @@ struct ComputedStyle {
   BorderSide border_left{};
   BorderSide outline{};
   int outline_offset = 0;
+  // Border radii in CSS order: top-left, top-right, bottom-right, bottom-left.
+  std::array<CornerRadius, 4> border_radius{};
 
   // positioning and floats
   Position position = Position::Static;

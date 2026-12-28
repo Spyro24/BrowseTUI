@@ -8472,6 +8472,201 @@ void test_css_clip_path_basic_shapes() {
   }
 }
 
+void test_css_border_radius() {
+  const PageContent pc = parse_page(
+      "<!doctype html><div class=\"parent\"><span class=\"child\">x</span></div>", "text/html");
+  const Node* el = find_first(pc.doc.root.get(), "div");
+  const Node* child = el != nullptr ? find_in(el, "span") : nullptr;
+  CHECK(el != nullptr && child != nullptr);
+  if (el != nullptr && child != nullptr) {
+    auto styled = [&](const std::string& css) {
+      ComputedStyle st = root_style();
+      StyleSheet sheet;
+      sheet.add_css(css);
+      sheet.apply(*el, st);
+      return st;
+    };
+    {
+      const ComputedStyle st = styled(
+          "div { border-top-left-radius: 10px 20px; border-top-right-radius: 4px;"
+          " border-bottom-right-radius: 15%; border-bottom-left-radius: 2em 3px; }");
+      CHECK(st.border_radius[0].x.value == 10.0 && !st.border_radius[0].x.percent);
+      CHECK(st.border_radius[0].y.value == 20.0 && !st.border_radius[0].y.percent);
+      CHECK(st.border_radius[1].x.value == 4.0 && st.border_radius[1].y.value == 4.0);
+      CHECK(st.border_radius[2].x.percent && st.border_radius[2].x.value == 15.0);
+      CHECK(st.border_radius[2].y.percent && st.border_radius[2].y.value == 15.0);
+      CHECK(st.border_radius[3].x.value == 32.0 && st.border_radius[3].y.value == 3.0);
+    }
+    {
+      const ComputedStyle st = styled("div { border-radius: 8px 16px 24px; }");
+      CHECK(st.border_radius[0].x.value == 8.0 && st.border_radius[0].y.value == 8.0);
+      CHECK(st.border_radius[1].x.value == 16.0 && st.border_radius[1].y.value == 16.0);
+      CHECK(st.border_radius[2].x.value == 24.0 && st.border_radius[2].y.value == 24.0);
+      CHECK(st.border_radius[3].x.value == 16.0 && st.border_radius[3].y.value == 16.0);
+    }
+    {
+      const ComputedStyle st = styled("div { border-radius: 8px 16px / 4px 12px; }");
+      CHECK(st.border_radius[0].x.value == 8.0 && st.border_radius[0].y.value == 4.0);
+      CHECK(st.border_radius[1].x.value == 16.0 && st.border_radius[1].y.value == 12.0);
+      CHECK(st.border_radius[2].x.value == 8.0 && st.border_radius[2].y.value == 4.0);
+      CHECK(st.border_radius[3].x.value == 16.0 && st.border_radius[3].y.value == 12.0);
+    }
+    {
+      const ComputedStyle st = styled(
+          "div { border-start-start-radius: 3px; border-start-end-radius: 4px;"
+          " border-end-start-radius: 5px; border-end-end-radius: 6px; }");
+      CHECK(st.border_radius[0].x.value == 3.0);
+      CHECK(st.border_radius[1].x.value == 4.0);
+      CHECK(st.border_radius[3].x.value == 5.0);
+      CHECK(st.border_radius[2].x.value == 6.0);
+    }
+    {
+      const ComputedStyle st = styled(
+          "div { border-radius: 6px; border-top-left-radius: -2px; border-radius: 9px / -4px;"
+          " border-bottom-right-radius: 10px -3px; border-top-right-radius: 12foo; }");
+      CHECK(st.border_radius[0].x.value == 6.0 && st.border_radius[0].y.value == 6.0);
+      CHECK(st.border_radius[1].x.value == 6.0);
+      CHECK(st.border_radius[2].x.value == 6.0);
+      CHECK(st.border_radius[3].x.value == 6.0);
+    }
+    {
+      ComputedStyle parent = root_style();
+      parent.border_radius[0] = CornerRadius{RadiusLength{12.0, false}, RadiusLength{12.0, false}};
+      detail::PropEnv env;
+      env.element = el;
+      ComputedStyle st = root_style();
+      CHECK(detail::apply_declaration(st, "border-top-left-radius", "inherit", env, root_style(), &parent, nullptr));
+      CHECK(st.border_radius[0].x.value == 12.0);
+      CHECK(detail::apply_declaration(st, "border-top-right-radius", "initial", env, root_style(), &parent, nullptr));
+      CHECK(st.border_radius[1].x.value == 0.0);
+      ComputedStyle st2 = root_style();
+      st2.border_radius[3].x = {7.0, false};
+      CHECK(detail::apply_declaration(st2, "border-radius", "unset", env, root_style(), &parent, nullptr));
+      CHECK(st2.border_radius[3].x.value == 0.0);
+      ComputedStyle st3 = root_style();
+      st3.border_radius[2].x = {7.0, false};
+      CHECK(detail::apply_declaration(st3, "all", "initial", env, root_style(), &parent, nullptr));
+      CHECK(st3.border_radius[2].x.value == 0.0);
+    }
+  }
+
+  auto cell_style = [](const RenderedPage& page, int li, int col) {
+    btui::term::Style out;
+    if (li < 0 || li >= static_cast<int>(page.lines.size()) || col < 0) return out;
+    int c = 0;
+    for (const PageRun& r : page.lines[static_cast<size_t>(li)].runs) {
+      size_t i = 0;
+      while (i < r.text.size()) {
+        const char32_t cp = btui::term::next_cp(r.text, i);
+        const int w = std::max(1, btui::term::char_width(cp));
+        if (col >= c && col < c + w) return r.style;
+        c += w;
+      }
+    }
+    return out;
+  };
+  const int RED = xterm_rgb(255, 0, 0);
+  const int BLUE = xterm_rgb(0, 0, 255);
+  // Rounded border glyphs and blanked corner cells.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"display:inline-block; width:4ch; height:2lh;"
+        " border:1px solid #ff0000; border-radius:16px / 32px\">abcd</div></body>", ps, 20);
+    CHECK(rp.lines.size() == 4);
+    if (rp.lines.size() == 4) {
+      EXPECT_STR(line_text(rp.lines[0]), " \xE2\x95\xAD\xE2\x94\x80\xE2\x94\x80\xE2\x95\xAE ");
+      EXPECT_STR(line_text(rp.lines[1]), "\xE2\x94\x82" "abcd" "\xE2\x94\x82");
+      EXPECT_STR(line_text(rp.lines[2]), "\xE2\x94\x82" "    " "\xE2\x94\x82");
+      EXPECT_STR(line_text(rp.lines[3]), " \xE2\x95\xB0\xE2\x94\x80\xE2\x94\x80\xE2\x95\xAF ");
+      CHECK(line_width(rp.lines[0]) == 6 && line_width(rp.lines[1]) == 6 && line_width(rp.lines[2]) == 6 &&
+            line_width(rp.lines[3]) == 6);
+      CHECK(cell_style(rp, 0, 0).fg.v == -1 && cell_style(rp, 0, 0).bg.v == -1);
+      CHECK(cell_style(rp, 0, 1).fg.v == RED);
+    }
+  }
+  // Background fill clipped by rounded corners with line widths preserved.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:10ch; height:4lh; background:#0000ff;"
+        " border-radius:32px\">x</div></body>", ps, 20);
+    CHECK(rp.lines.size() >= 4);
+    if (rp.lines.size() >= 4) {
+      CHECK(line_width(rp.lines[0]) == 10 && line_width(rp.lines[3]) == 10);
+      CHECK(cell_style(rp, 0, 0).bg.v == -1 && cell_style(rp, 0, 9).bg.v == -1);
+      CHECK(cell_style(rp, 0, 5).bg.v == BLUE);
+      CHECK(cell_style(rp, 3, 0).bg.v == -1 && cell_style(rp, 3, 9).bg.v == -1);
+      CHECK(cell_style(rp, 3, 5).bg.v == BLUE);
+    }
+  }
+  // Background-image art is clipped by rounded corners.
+  {
+    PageState ps;
+    const std::string png = base64_str(kPng4x2B64);
+    std::map<std::string, ImageResource> images;
+    images.emplace("http://e/pic.png", make_resource(png));
+    const PageContent bpc = parse_page(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:8ch;height:4lh;"
+        " background:url(pic.png) no-repeat center/100% 100%; border-radius:16px / 32px\"></div></body>",
+        "text/html");
+    const RenderedPage rp =
+        layout_document(bpc.doc, ps, "http://e/", 20, &images, ImageCellPixels{1, 2}, nullptr, 24);
+    CHECK(rp.lines.size() >= 4);
+    if (rp.lines.size() >= 4) {
+      const auto corner = cell_style(rp, 0, 0);
+      CHECK(corner.fg.v == -1 && corner.bg.v == -1);
+      bool art = false;
+      for (int li = 0; li < 4 && !art; ++li) {
+        for (int c = 0; c < 8; ++c) {
+          const auto cs = cell_style(rp, li, c);
+          if (cs.fg.v != -1 || cs.bg.v != -1) art = true;
+        }
+      }
+      CHECK(art);
+    }
+  }
+  // Percentage radii resolve against the border box.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:10ch; height:4lh; background:#0000ff;"
+        " border-radius:50%\">x</div></body>", ps, 20);
+    CHECK(rp.lines.size() >= 4);
+    if (rp.lines.size() >= 4) {
+      CHECK(cell_style(rp, 0, 0).bg.v == -1 && cell_style(rp, 0, 5).bg.v == BLUE);
+      CHECK(cell_style(rp, 1, 1).bg.v == BLUE);
+      CHECK(cell_style(rp, 3, 0).bg.v == -1 && cell_style(rp, 3, 5).bg.v == BLUE);
+      CHECK(line_width(rp.lines[0]) == 10);
+    }
+  }
+  // Oversized radii are clamped proportionally (pill shape).
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:6ch; height:3lh; background:#0000ff;"
+        " border-radius:999px\">x</div></body>", ps, 20);
+    CHECK(rp.lines.size() >= 3);
+    if (rp.lines.size() >= 3) {
+      CHECK(cell_style(rp, 0, 0).bg.v == -1 && cell_style(rp, 0, 5).bg.v == -1);
+      CHECK(cell_style(rp, 0, 3).bg.v == BLUE);
+      CHECK(cell_style(rp, 1, 0).bg.v == BLUE);
+    }
+  }
+  // Outer box shadow shows through cells clipped away by a rounded corner.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"width:6ch; height:3lh; background:#0000ff;"
+        " border-radius:32px; box-shadow:0 0 0 1px #ff0000\">x</div></body>", ps, 20);
+    CHECK(rp.lines.size() >= 3);
+    if (rp.lines.size() >= 3) {
+      CHECK(cell_style(rp, 0, 0).bg.v == RED);
+      CHECK(cell_style(rp, 0, 3).bg.v == BLUE);
+    }
+  }
+}
+
 void test_css_transforms() {
   constexpr double kPi = 3.14159265358979323846;
   constexpr double kHalfPi = kPi / 2.0;
@@ -9358,6 +9553,7 @@ int main() {
   test_css_animations_and_transitions();
   test_css_content_target_leader_string();
   test_css_clip_path_basic_shapes();
+  test_css_border_radius();
   test_css_box_and_text_shadows();
   test_css_transforms();
   test_css_gradients();

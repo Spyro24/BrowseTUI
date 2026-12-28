@@ -91,7 +91,13 @@ std::string_view lower_sv(std::string_view s, std::string& buf);
 bool known_property(std::string_view name);
 // Expands a shorthand into longhand (name, value) pairs. Returns false when
 // name is not a shorthand handled here.
-bool expand_shorthand(std::string_view name, std::string_view value, std::vector<std::pair<std::string, std::string>>& out);
+bool expand_shorthand(std::string_view name, std::string_view value, const PropEnv& env, const ComputedStyle& st,
+                      std::vector<std::pair<std::string, std::string>>& out);
+// Parses one border-radius <length-percentage> token (non-negative).
+bool parse_radius_token(std::string_view text, const PropEnv& env, const ComputedStyle& st, RadiusLength& out);
+// Serializes a corner radius or the four-corner shorthand for computed style.
+std::string border_radius_corner_string(const CornerRadius& r);
+std::string border_radius_shorthand_string(const std::array<CornerRadius, 4>& r);
 // Applies one longhand declaration value to st. Returns true when the property
 // is recognised and the value was valid/applied (ignored-but-known properties
 // return true as well).

@@ -700,6 +700,39 @@ int main() {
     const std::string erad = "radial-gradient(circle, red, blue)";
     CHECK(ev && *ev == elin + "|" + erad + "|" + elin + "|" + erad);
   }
+  {
+    // getComputedStyle exposes border-radius shorthand and corner longhands;
+    // invalid declarations are ignored while preserving earlier values.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "#r { border-radius: 8px 16px 24px; }"
+        "#e { border-radius: 50% 25%; border-bottom-left-radius: 10px 20px; }"
+        "#bad { border-top-left-radius: 8px; border-top-left-radius: -4px;"
+        " border-radius: 4px; border-radius: 4px / -2px; }"
+        "</style></head><body><div id='r'>r</div><div id='e'>e</div><div id='bad'>b</div>"
+        "<div id='i'></div><script>"
+        "function v(id){var c=getComputedStyle(document.getElementById(id));"
+        "return c.borderRadius+'|'+c.getPropertyValue('border-radius')+'|'+c.borderTopLeftRadius+'|'+c.borderTopRightRadius+'|'+c.borderBottomRightRadius+'|'+c.borderBottomLeftRadius+'|'+c.getPropertyValue('border-top-left-radius');}"
+        "document.getElementById('r').setAttribute('data-r', v('r'));"
+        "document.getElementById('e').setAttribute('data-e', v('e'));"
+        "document.getElementById('bad').setAttribute('data-b', v('bad'));"
+        "var s=document.getElementById('i').style;"
+        "s.borderRadius='10px 20px'; s.borderTopLeftRadius='5px 15px';"
+        "document.getElementById('i').setAttribute('data-i', s.getPropertyValue('border-radius')+'|'+s.getPropertyValue('border-top-left-radius')+'|'+v('i'));"
+        "</script></body></html>", "https://example.test/");
+    auto* r = by_id(sp->document()->root.get(), "r");
+    const std::string* rv = r ? r->attr("data-r") : nullptr;
+    CHECK(rv && *rv == "8px 16px 24px|8px 16px 24px|8px|16px|24px|16px|8px");
+    auto* e = by_id(sp->document()->root.get(), "e");
+    const std::string* ev = e ? e->attr("data-e") : nullptr;
+    CHECK(ev && *ev == "50% 25% 50% 10px / 50% 25% 50% 20px|50% 25% 50% 10px / 50% 25% 50% 20px|50%|25%|50%|10px 20px|50%");
+    auto* bad = by_id(sp->document()->root.get(), "bad");
+    const std::string* bv = bad ? bad->attr("data-b") : nullptr;
+    CHECK(bv && *bv == "4px|4px|4px|4px|4px|4px|4px");
+    auto* i = by_id(sp->document()->root.get(), "i");
+    const std::string* iv = i ? i->attr("data-i") : nullptr;
+    CHECK(iv && *iv == "10px 20px|5px 15px|5px 20px 10px / 15px 20px 10px|5px 20px 10px / 15px 20px 10px|5px 15px|20px|10px|20px|5px 15px");
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

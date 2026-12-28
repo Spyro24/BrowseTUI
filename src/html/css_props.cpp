@@ -128,6 +128,10 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "outline-style") dst.outline.style = src.outline.style;
   else if (n == "outline-color") { dst.outline.color = src.outline.color; dst.outline.current_color = src.outline.current_color; }
   else if (n == "outline-offset") dst.outline_offset = src.outline_offset;
+  else if (n == "border-top-left-radius") dst.border_radius[0] = src.border_radius[0];
+  else if (n == "border-top-right-radius") dst.border_radius[1] = src.border_radius[1];
+  else if (n == "border-bottom-right-radius") dst.border_radius[2] = src.border_radius[2];
+  else if (n == "border-bottom-left-radius") dst.border_radius[3] = src.border_radius[3];
   else if (n == "border-collapse") dst.border_collapse = src.border_collapse;
   else if (n == "border-spacing") { dst.border_spacing_x = src.border_spacing_x; dst.border_spacing_y = src.border_spacing_y; dst.border_spacing_explicit = src.border_spacing_explicit; }
   else if (n == "caption-side") dst.caption_bottom = src.caption_bottom;
@@ -528,7 +532,8 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "margin-left", "padding-top", "padding-right", "padding-bottom", "padding-left", "border-top-width",
       "border-top-style", "border-top-color", "border-right-width", "border-right-style", "border-right-color",
       "border-bottom-width", "border-bottom-style", "border-bottom-color", "border-left-width", "border-left-style",
-      "border-left-color", "outline-width", "outline-style", "outline-color", "outline-offset", "border-collapse",
+      "border-left-color", "outline-width", "outline-style", "outline-color", "outline-offset",
+      "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius", "border-collapse",
       "border-spacing", "caption-side", "table-layout", "empty-cells", "vertical-align", "overflow-x", "overflow-y",
       "text-overflow", "line-clamp", "clip-path", "clip", "clip-rule", "mask", "mask-image", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-underline-offset", "text-decoration-skip-ink", "letter-spacing",
       "word-spacing", "line-height", "white-space", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens", "font-size",
@@ -1163,7 +1168,7 @@ bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string
     return true;
   }
   std::vector<std::pair<std::string, std::string>> parts;
-  if (expand_shorthand(name, val, parts)) {
+  if (expand_shorthand(name, val, env, st, parts)) {
     for (const auto& part : parts) {
       apply_longhand_or_keyword(st, part.first, part.second, env, base, parent);
     }

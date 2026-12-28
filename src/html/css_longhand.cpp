@@ -929,6 +929,63 @@ std::string transform_function_text(const TransformFunction& fn) {
 }  // namespace
 }  // namespace
 
+bool parse_radius_token(std::string_view text, const PropEnv& env, const ComputedStyle& st, RadiusLength& out) {
+  const std::string_view tok = trim_sv(text);
+  if (tok.empty()) return false;
+  if (tok.back() == '%') {
+    double n = 0.0;
+    if (!parse_css_number(tok.substr(0, tok.size() - 1), n) || !std::isfinite(n) || n < 0.0) return false;
+    out = RadiusLength{n, true};
+    return true;
+  }
+  // Percentages inside math functions cannot stay unresolved; reject them.
+  if (tok.find('%') != std::string_view::npos) return false;
+  const double font_px = static_cast<double>(st.font_size_px > 0 ? st.font_size_px : 16);
+  const auto px = eval_length_px(tok, font_px, 0.0, env.viewport_w_px, env.viewport_h_px,
+                                 static_cast<double>(env.root_font_px), env.container_w_px, env.container_h_px);
+  if (!px || !std::isfinite(*px) || *px < 0.0) return false;
+  out = RadiusLength{*px, false};
+  return true;
+}
+
+namespace {
+
+std::string radius_length_text(const RadiusLength& l) {
+  double v = l.value == 0.0 ? 0.0 : l.value;
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.6g", v);
+  return std::string(buf) + (l.percent ? "%" : "px");
+}
+
+std::string collapse_radius_sequence(const std::array<std::string, 4>& t) {
+  if (t[0] == t[1] && t[1] == t[2] && t[2] == t[3]) return t[0];
+  if (t[0] == t[2] && t[1] == t[3]) return t[0] + " " + t[1];
+  if (t[1] == t[3]) return t[0] + " " + t[1] + " " + t[2];
+  return t[0] + " " + t[1] + " " + t[2] + " " + t[3];
+}
+
+}  // namespace
+
+std::string border_radius_corner_string(const CornerRadius& r) {
+  const std::string x = radius_length_text(r.x);
+  if (r.x == r.y) return x;
+  return x + " " + radius_length_text(r.y);
+}
+
+std::string border_radius_shorthand_string(const std::array<CornerRadius, 4>& r) {
+  std::array<std::string, 4> h;
+  std::array<std::string, 4> v;
+  bool square = true;
+  for (size_t i = 0; i < 4; ++i) {
+    h[i] = radius_length_text(r[i].x);
+    v[i] = radius_length_text(r[i].y);
+    if (!(r[i].x == r[i].y)) square = false;
+  }
+  const std::string hs = collapse_radius_sequence(h);
+  if (square) return hs;
+  return hs + " / " + collapse_radius_sequence(v);
+}
+
 bool apply_transform_property(ComputedStyle& st, std::string_view value, const PropEnv& env) {
   std::vector<TransformFunction> parsed;
   if (!parse_transform_functions(value, env, st, parsed)) return false;
@@ -2942,6 +2999,26 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   }
   if (n == "font-family") return true;
 
+  // Border radii (longhands).
+  if (n == "border-top-left-radius" || n == "border-top-right-radius" || n == "border-bottom-right-radius" ||
+      n == "border-bottom-left-radius") {
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty() || toks.size() > 2) return false;
+    RadiusLength rx, ry;
+    if (!parse_radius_token(toks[0], env, st, rx)) return false;
+    if (toks.size() == 2) {
+      if (!parse_radius_token(toks[1], env, st, ry)) return false;
+    } else {
+      ry = rx;
+    }
+    const size_t idx = n == "border-top-left-radius" ? 0
+                       : n == "border-top-right-radius" ? 1
+                       : n == "border-bottom-right-radius" ? 2
+                       : 3;
+    st.border_radius[idx] = CornerRadius{rx, ry};
+    return true;
+  }
+
   // Borders.
   if (n.rfind("border-", 0) == 0 && (n.size() > 15 || n == "border-top-width" || n == "border-top-style" ||
                                      n == "border-top-color")) {
@@ -2954,8 +3031,6 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
         return set_border_side(*sr.side, std::string_view(n).substr(plen));
       }
     }
-    if (n == "border-top-left-radius" || n == "border-top-right-radius" || n == "border-bottom-left-radius" ||
-        n == "border-bottom-right-radius") return true;
   }
   if (n == "outline-width" || n == "outline-style" || n == "outline-color") {
     const std::string_view which = n.substr(8);
@@ -3529,7 +3604,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else return false;
     return true;
   }
-  if (n == "background" || n == "border" || n == "outline" || n == "font" || n == "flex" || n == "gap" ||
+  if (n == "border-radius" || n == "background" || n == "border" || n == "outline" || n == "font" || n == "flex" || n == "gap" ||
       n == "inset" || n == "margin" || n == "padding" || n == "overflow" || n == "list-style" ||
       n == "text-decoration" || n == "place-items" || n == "place-content" || n == "place-self" ||
       n == "columns" || n == "column-rule" ||
@@ -3538,7 +3613,7 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   }
   // Recognised properties with no cell-grid effect (or a purely visual effect we ignore).
   static const std::set<std::string> kIgnored = {
-      "border-radius", "transition", "transition-property", "transition-duration",
+      "transition", "transition-property", "transition-duration",
       "transition-timing-function", "transition-delay", "animation", "animation-name", "animation-duration",
       "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction",
       "animation-fill-mode", "animation-play-state", "cursor", "user-select", "pointer-events", "resize",

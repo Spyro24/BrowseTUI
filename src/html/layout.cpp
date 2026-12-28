@@ -959,6 +959,126 @@ void clip_line_cells(PageLine& line, int max_cells, bool ellipsis) {
   line = std::move(out);
 }
 
+struct RoundedGeom {
+  bool active = false;
+  double rx[4] = {0.0, 0.0, 0.0, 0.0};  // TL, TR, BR, BL in cells
+  double ry[4] = {0.0, 0.0, 0.0, 0.0};  // TL, TR, BR, BL in rows
+  bool corner_rounded(int i) const { return rx[i] > 0.0 && ry[i] > 0.0; }
+};
+
+RoundedGeom make_clamped_rounded(const double in_rx[4], const double in_ry[4], double w, double h) {
+  RoundedGeom g;
+  if (!(w > 0.0) || !(h > 0.0)) return g;
+  double rx[4], ry[4];
+  for (int i = 0; i < 4; ++i) {
+    rx[i] = std::isfinite(in_rx[i]) ? std::max(0.0, in_rx[i]) : 0.0;
+    ry[i] = std::isfinite(in_ry[i]) ? std::max(0.0, in_ry[i]) : 0.0;
+  }
+  double f = 1.0;
+  auto limit = [&](double sum, double side) {
+    if (sum > 0.0) f = std::min(f, side / sum);
+  };
+  limit(rx[0] + rx[1], w);
+  limit(rx[3] + rx[2], w);
+  limit(ry[0] + ry[3], h);
+  limit(ry[1] + ry[2], h);
+  if (f < 0.0) f = 0.0;
+  for (int i = 0; i < 4; ++i) {
+    g.rx[i] = rx[i] * f;
+    g.ry[i] = ry[i] * f;
+    if (g.rx[i] > 0.0 && g.ry[i] > 0.0) g.active = true;
+  }
+  return g;
+}
+
+RoundedGeom make_rounded_geom(const ComputedStyle& st, int total_w, int box_h) {
+  double rx[4], ry[4];
+  for (int i = 0; i < 4; ++i) {
+    const CornerRadius& c = st.border_radius[static_cast<size_t>(i)];
+    rx[i] = c.x.percent ? c.x.value * 0.01 * static_cast<double>(total_w) : c.x.value / 8.0;
+    ry[i] = c.y.percent ? c.y.value * 0.01 * static_cast<double>(box_h) : c.y.value / 16.0;
+  }
+  return make_clamped_rounded(rx, ry, static_cast<double>(total_w), static_cast<double>(box_h));
+}
+
+RoundedGeom make_expanded_rounded_geom(const RoundedGeom& base, double add_x, double add_y, int w, int h) {
+  RoundedGeom g;
+  if (!base.active) return g;
+  double rx[4], ry[4];
+  for (int i = 0; i < 4; ++i) {
+    rx[i] = base.rx[i] + add_x;
+    ry[i] = base.ry[i] + add_y;
+  }
+  g = make_clamped_rounded(rx, ry, static_cast<double>(w), static_cast<double>(h));
+  return g;
+}
+
+bool style_has_border_radius(const ComputedStyle& st) {
+  for (const CornerRadius& c : st.border_radius) {
+    if (c.x.value > 0.0 || c.y.value > 0.0) return true;
+  }
+  return false;
+}
+
+bool rounded_contains(const RoundedGeom& g, double cx, double cy, double w, double h) {
+  if (!g.active) return true;
+  if (cx < 0.0 || cx > w || cy < 0.0 || cy > h) return false;
+  const double eps = 1e-9;
+  if (g.corner_rounded(0) && cx < g.rx[0] && cy < g.ry[0]) {
+    const double dx = (cx - g.rx[0]) / g.rx[0];
+    const double dy = (cy - g.ry[0]) / g.ry[0];
+    if (dx * dx + dy * dy > 1.0 + eps) return false;
+  }
+  if (g.corner_rounded(1) && cx > w - g.rx[1] && cy < g.ry[1]) {
+    const double dx = (cx - (w - g.rx[1])) / g.rx[1];
+    const double dy = (cy - g.ry[1]) / g.ry[1];
+    if (dx * dx + dy * dy > 1.0 + eps) return false;
+  }
+  if (g.corner_rounded(2) && cx > w - g.rx[2] && cy > h - g.ry[2]) {
+    const double dx = (cx - (w - g.rx[2])) / g.rx[2];
+    const double dy = (cy - (h - g.ry[2])) / g.ry[2];
+    if (dx * dx + dy * dy > 1.0 + eps) return false;
+  }
+  if (g.corner_rounded(3) && cx < g.rx[3] && cy > h - g.ry[3]) {
+    const double dx = (cx - g.rx[3]) / g.rx[3];
+    const double dy = (cy - (h - g.ry[3])) / g.ry[3];
+    if (dx * dx + dy * dy > 1.0 + eps) return false;
+  }
+  return true;
+}
+
+void apply_rounded_clip_to_line(PageLine& line, int y, const RoundedGeom& g, int total_w, int box_h) {
+  if (!g.active) return;
+  PageLine out;
+  int col = 0;
+  for (const PageRun& r : line.runs) {
+    if (r.text.empty()) continue;
+    size_t i = 0;
+    while (i < r.text.size()) {
+      const size_t s0 = i;
+      const char32_t cp = term::next_cp(r.text, i);
+      const int gw = std::max(1, term::char_width(cp));
+      bool inside = rounded_contains(g, col + 0.5, y + 0.5, static_cast<double>(total_w),
+                                     static_cast<double>(box_h));
+      if (gw > 1) {
+        inside = inside && rounded_contains(g, col + gw - 0.5, y + 0.5, static_cast<double>(total_w),
+                                            static_cast<double>(box_h));
+      }
+      if (inside) {
+        PageRun nr = r;
+        nr.text = r.text.substr(s0, i - s0);
+        add_run_pl(out, nr);
+      } else {
+        PageRun blank;
+        blank.text.assign(static_cast<size_t>(gw), ' ');
+        add_run_pl(out, blank);
+      }
+      col += gw;
+    }
+  }
+  line = std::move(out);
+}
+
 struct ClipTester {
   bool enabled = false;
   ClipPathKind kind = ClipPathKind::None;
@@ -1422,6 +1542,15 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add_border(s.border_left);
   add_border(s.outline);
   add_i(s.outline_offset);
+  for (const CornerRadius& cr : s.border_radius) {
+    uint64_t xb = 0, yb = 0;
+    std::memcpy(&xb, &cr.x.value, sizeof xb);
+    std::memcpy(&yb, &cr.y.value, sizeof yb);
+    add(xb);
+    add(cr.x.percent ? 1u : 0u);
+    add(yb);
+    add(cr.y.percent ? 1u : 0u);
+  }
   add(static_cast<uint64_t>(s.position));
   add_i(s.top);
   add_i(s.right);
@@ -4285,7 +4414,7 @@ class Engine {
   // element's border box so content, background and borders stay untouched;
   // inset shadows tint only the padding box interior, behind its glyphs.
   void paint_box_shadows(const ComputedStyle& st, std::vector<PageLine>& out, int total_w, int box_h, bool bl,
-                         bool br, bool bt, bool bb) const {
+                         bool br, bool bt, bool bb, const RoundedGeom& rg) const {
     if (!st.visible || st.box_shadows.empty() || total_w <= 0 || box_h <= 0) return;
     std::map<int, std::map<int, term::Color>> existing;
     for (size_t y = 0; y < out.size(); ++y) {
@@ -4353,7 +4482,10 @@ class Engine {
             if (fy <= 0.0) continue;
           }
           for (int c = c_lo; c <= c_hi; ++c) {
-            if (r < box_h && c < total_w) continue;
+            if (r >= 0 && r < box_h && c >= 0 && c < total_w &&
+                (!rg.active || rounded_contains(rg, c + 0.5, r + 0.5, static_cast<double>(total_w),
+                                               static_cast<double>(box_h))))
+              continue;
             int out_x = 0;
             if (c < left) out_x = left - c;
             else if (c >= right) out_x = c - right + 1;
@@ -4377,6 +4509,8 @@ class Engine {
         for (int r = in_t; r < in_b; ++r) {
           for (int c = in_l; c < in_r; ++c) {
             if (c < 0 || c >= 20000) continue;
+            if (rg.active && !rounded_contains(rg, c + 0.5, r + 0.5, static_cast<double>(total_w),
+                                              static_cast<double>(box_h))) continue;
             double falloff = 1.0;
             if (has_hole && c >= hole_l && c < hole_r && r >= hole_t && r < hole_b) {
               if (b <= 0) continue;
@@ -4469,9 +4603,11 @@ class Engine {
       }
     }
     const bool clip_y = st.overflow_y != Overflow::Visible || st.overflow_x != Overflow::Visible;
+    const bool has_radius = style_has_border_radius(st);
     const bool simple_box = !bl && !br && !bt && !bb && pad_l == 0 && pad_r == 0 && pad_t == 0 && pad_b == 0 &&
                             !own_bg && !st.has_bg_image && !st.has_bg_gradient && !st.has_mask && target_h < 0 &&
-                            !clip_y && !st.outline.painted() && (st.box_shadows.empty() || !st.visible) &&
+                            !clip_y && !has_radius &&
+                            !st.outline.painted() && (st.box_shadows.empty() || !st.visible) &&
                             (st.clip_path.kind == ClipPathKind::None || st.clip_path.kind == ClipPathKind::Path);
     if (simple_box) return content;
     if (st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible) {
@@ -4510,6 +4646,8 @@ class Engine {
     const bool gradient_bg_painted = !url_bg_painted && st.visible && st.has_bg_gradient && !st.has_mask;
     if (gradient_bg_painted) bg_lines = gradient_background_lines(st, bg_area_w, bg_area_h);
 
+    const int box_h = (bt ? 1 : 0) + pad_t + content_rows + pad_b + (bb ? 1 : 0);
+    RoundedGeom rg;
     auto make_border_row = [&](const BorderSide& side, bool top, bool paint) -> PageLine {
       PageLine row;
       if (total_w <= 0) return row;
@@ -4518,14 +4656,61 @@ class Engine {
         r.style = border_style(side, st);
         if (own_bg) r.style.bg = st.paint_bg;
         std::string s;
+        int first_inside = 0;
+        int last_inside = total_w - 1;
+        if (rg.active) {
+          first_inside = -1;
+          last_inside = -1;
+          const double cy = top ? 0.5 : static_cast<double>(box_h) - 0.5;
+          for (int x = 0; x < total_w; ++x) {
+            if (rounded_contains(rg, x + 0.5, cy, static_cast<double>(total_w), static_cast<double>(box_h))) {
+              if (first_inside < 0) first_inside = x;
+              last_inside = x;
+            }
+          }
+        }
         for (int x = 0; x < total_w; ++x) {
           char32_t ch = U'\x2500';
+          bool placed = false;
           if (top) {
-            if (x == 0 && bl_paint) ch = U'\x250C';
-            else if (x == total_w - 1 && br_paint) ch = U'\x2510';
+            if (x == first_inside && bl_paint) {
+              if (rg.corner_rounded(0) && x + 0.5 < rg.rx[0] && 0.5 < rg.ry[0]) {
+                ch = U'\x256D';
+                placed = true;
+              } else if (first_inside == 0) {
+                ch = U'\x250C';
+                placed = true;
+              }
+            }
+            if (!placed && x == last_inside && br_paint) {
+              if (rg.corner_rounded(1) && x + 0.5 > total_w - rg.rx[1] && 0.5 < rg.ry[1]) {
+                ch = U'\x256E';
+                placed = true;
+              } else if (last_inside == total_w - 1) {
+                ch = U'\x2510';
+                placed = true;
+              }
+            }
           } else {
-            if (x == 0 && bl_paint) ch = U'\x2514';
-            else if (x == total_w - 1 && br_paint) ch = U'\x2518';
+            const double cy = box_h - 0.5;
+            if (x == first_inside && bl_paint) {
+              if (rg.corner_rounded(3) && x + 0.5 < rg.rx[3] && cy > box_h - rg.ry[3]) {
+                ch = U'\x2570';
+                placed = true;
+              } else if (first_inside == 0) {
+                ch = U'\x2514';
+                placed = true;
+              }
+            }
+            if (!placed && x == last_inside && br_paint) {
+              if (rg.corner_rounded(2) && x + 0.5 > total_w - rg.rx[2] && cy > box_h - rg.ry[2]) {
+                ch = U'\x256F';
+                placed = true;
+              } else if (last_inside == total_w - 1) {
+                ch = U'\x2518';
+                placed = true;
+              }
+            }
           }
           term::append_utf8(s, ch);
         }
@@ -4538,7 +4723,7 @@ class Engine {
       return row;
     };
 
-    const int box_h = (bt ? 1 : 0) + pad_t + content_rows + pad_b + (bb ? 1 : 0);
+    rg = make_rounded_geom(st, total_w, box_h);
     std::vector<PageLine> out;
     if (bt) out.push_back(make_border_row(st.border_top, true, bt_paint));
     const int interior_rows = pad_t + content_rows + pad_b;
@@ -4625,8 +4810,13 @@ class Engine {
         out.push_back(std::move(over));
       }
     }
+    if (rg.active) {
+      for (size_t yi = 0; yi < out.size() && static_cast<int>(yi) < box_h; ++yi) {
+        apply_rounded_clip_to_line(out[yi], static_cast<int>(yi), rg, total_w, box_h);
+      }
+    }
     if (st.visible && !st.box_shadows.empty()) {
-      paint_box_shadows(st, out, total_w, box_h, bl, br, bt, bb);
+      paint_box_shadows(st, out, total_w, box_h, bl, br, bt, bb, rg);
     }
     if (st.clip_path.kind != ClipPathKind::None && st.clip_path.kind != ClipPathKind::Path) {
       const ClipTester ct = make_clip_tester(st, total_w, box_h, content_w, content_rows);
@@ -4634,14 +4824,46 @@ class Engine {
     }
     if (st.outline.painted() && total_w > 0 && !out.empty()) {
       const term::Style os = border_style(st.outline, st);
+      const int ow = total_w + 2;
+      const int oh = box_h + 2;
+      const RoundedGeom org = rg.active ? make_expanded_rounded_geom(rg, 1.0, 1.0, ow, oh) : RoundedGeom{};
       auto outline_row = [&](bool top) {
         PageLine row;
         PageRun r;
         r.style = os;
         std::string s;
-        term::append_utf8(s, top ? U'\x250C' : U'\x2514');
-        for (int x = 0; x < total_w; ++x) term::append_utf8(s, U'\x2500');
-        term::append_utf8(s, top ? U'\x2510' : U'\x2518');
+        int first_inside = 0;
+        int last_inside = ow - 1;
+        if (org.active) {
+          first_inside = -1;
+          last_inside = -1;
+          const double cy = top ? 0.5 : static_cast<double>(oh) - 0.5;
+          for (int x = 0; x < ow; ++x) {
+            if (rounded_contains(org, x + 0.5, cy, static_cast<double>(ow), static_cast<double>(oh))) {
+              if (first_inside < 0) first_inside = x;
+              last_inside = x;
+            }
+          }
+        }
+        for (int x = 0; x < ow; ++x) {
+          char32_t ch = U'\x2500';
+          if (x == first_inside) {
+            if (top) {
+              ch = (org.corner_rounded(0) && x + 0.5 < org.rx[0] && 0.5 < org.ry[0]) ? U'\x256D' : U'\x250C';
+            } else {
+              const double cy = oh - 0.5;
+              ch = (org.corner_rounded(3) && x + 0.5 < org.rx[3] && cy > oh - org.ry[3]) ? U'\x2570' : U'\x2514';
+            }
+          } else if (x == last_inside) {
+            if (top) {
+              ch = (org.corner_rounded(1) && x + 0.5 > ow - org.rx[1] && 0.5 < org.ry[1]) ? U'\x256E' : U'\x2510';
+            } else {
+              const double cy = oh - 0.5;
+              ch = (org.corner_rounded(2) && x + 0.5 > ow - org.rx[2] && cy > oh - org.ry[2]) ? U'\x256F' : U'\x2518';
+            }
+          }
+          term::append_utf8(s, ch);
+        }
         r.text = std::move(s);
         row.runs.push_back(std::move(r));
         return row;
@@ -4673,6 +4895,11 @@ class Engine {
         framed.push_back(std::move(nl));
       }
       framed.push_back(outline_row(false));
+      if (org.active) {
+        for (size_t yi = 0; yi < framed.size() && static_cast<int>(yi) < oh; ++yi) {
+          apply_rounded_clip_to_line(framed[yi], static_cast<int>(yi), org, ow, oh);
+        }
+      }
       out = std::move(framed);
     }
     return out;
@@ -5153,6 +5380,7 @@ class Engine {
     s.border_left = BorderSide{};
     s.outline = BorderSide{};
     s.outline_offset = 0;
+    s.border_radius = {};
     s.position = Position::Static;
     s.top = s.right = s.bottom = s.left = 0;
     s.has_top = s.has_right = s.has_bottom = s.has_left = false;
