@@ -186,7 +186,7 @@ bool known_property(std::string_view name) {
       "border-top-right-radius", "border-bottom-left-radius", "border-bottom-right-radius", "border-collapse",
       "border-spacing", "caption-side", "table-layout", "empty-cells", "vertical-align", "overflow-x", "overflow-y",
       "text-overflow", "text-align", "text-indent", "text-transform", "text-decoration-line", "text-decoration-color",
-      "text-decoration-style", "text-decoration-thickness", "letter-spacing", "word-spacing", "line-height",
+      "text-decoration-style", "text-decoration-thickness", "text-underline-offset", "text-decoration-skip-ink", "letter-spacing", "word-spacing", "line-height",
       "white-space", "white-space-collapse", "text-wrap", "word-break", "overflow-wrap", "hyphens", "font-size",
       "font-weight", "font-style", "font-variant-caps", "font-family", "font-feature-settings", "font-kerning",
       "tab-size", "list-style-type", "list-style-position", "list-style-image", "flex-direction", "flex-wrap",
@@ -688,19 +688,61 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
   }
   if (nm == "text-decoration") {
     if (kw) {
-      out.emplace_back("text-decoration-line", std::string(v));
+      emit_kw(out, {"text-decoration-line", "text-decoration-color", "text-decoration-style",
+                    "text-decoration-thickness"}, v);
       return true;
     }
     std::vector<std::string> lines;
-    for (const std::string_view tok : split_top_level_ws(v)) {
+    bool has_line = false;
+    bool has_color = false;
+    bool has_style = false;
+    bool has_thickness = false;
+    std::string color = "currentcolor";
+    std::string style = "solid";
+    std::string thickness = "auto";
+    bool valid = true;
+    for (const std::string_view raw_tok : split_top_level_ws(v)) {
+      const std::string_view tok = trim_sv(raw_tok);
+      if (tok.empty()) continue;
       const std::string lo = lower_str(tok);
       if (lo == "underline" || lo == "overline" || lo == "line-through" || lo == "blink") {
         if (std::find(lines.begin(), lines.end(), lo) == lines.end()) lines.push_back(lo);
-      } else if (lo == "none") {
+        has_line = true;
+        continue;
+      }
+      if (lo == "none") {
         lines.clear();
         lines.push_back("none");
+        has_line = true;
+        continue;
       }
+      if (lo == "solid" || lo == "double" || lo == "dotted" || lo == "dashed" || lo == "wavy") {
+        if (has_style) { valid = false; break; }
+        style = lo;
+        has_style = true;
+        continue;
+      }
+      if (lo == "auto" || lo == "from-font") {
+        if (has_thickness) { valid = false; break; }
+        thickness = lo;
+        has_thickness = true;
+        continue;
+      }
+      if (!has_color && looks_like_color(tok)) {
+        color = std::string(tok);
+        has_color = true;
+        continue;
+      }
+      if (!has_thickness && eval_length_px(tok, 16.0, 16.0, 640, 384).has_value()) {
+        thickness = std::string(tok);
+        has_thickness = true;
+        continue;
+      }
+      valid = false;
+      break;
     }
+    if (!valid) return true;
+    (void)has_line;
     std::string joined;
     for (const std::string& l : lines) {
       if (!joined.empty()) joined.push_back(' ');
@@ -708,6 +750,9 @@ bool expand_shorthand(std::string_view name, std::string_view value, Out& out) {
     }
     if (joined.empty()) joined = "none";
     out.emplace_back("text-decoration-line", joined);
+    out.emplace_back("text-decoration-color", color);
+    out.emplace_back("text-decoration-style", style);
+    out.emplace_back("text-decoration-thickness", thickness);
     return true;
   }
   if (nm == "outline") {

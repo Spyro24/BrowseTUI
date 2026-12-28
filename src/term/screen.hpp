@@ -13,6 +13,9 @@ struct Color {
   bool operator==(const Color&) const = default;
 };
 
+enum class DecorationStyle : uint8_t { Solid, Double, Dotted, Dashed, Wavy };
+enum class DecorationSkipInk : uint8_t { Auto, None, All };
+
 struct Style {
   Color fg{};
   Color bg{};
@@ -22,6 +25,12 @@ struct Style {
   bool reverse = false;
   bool strike = false;
   bool overline = false;
+  // Text decoration attributes. decoration_color -1 uses the text colour.
+  Color decoration_color{};
+  DecorationStyle decoration_style = DecorationStyle::Solid;
+  int decoration_thickness = 1;  // approximate cells; terminal paints one row
+  int underline_offset = 0;      // approximate cells; terminal paints one row
+  DecorationSkipInk decoration_skip_ink = DecorationSkipInk::Auto;
   bool operator==(const Style&) const = default;
 };
 

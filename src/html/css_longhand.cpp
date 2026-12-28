@@ -2287,23 +2287,101 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "text-decoration-line") {
-    if (lo == "none") {
-      st.underline = st.overline = st.strike = false;
-      return true;
-    }
     const auto toks = split_top_level_ws(v);
+    bool underline = false;
+    bool overline = false;
+    bool strike = false;
     bool any = false;
     for (const std::string_view t : toks) {
       const std::string tl = lower_str(t);
-      if (tl == "underline") { st.underline = true; any = true; }
-      else if (tl == "overline") { st.overline = true; any = true; }
-      else if (tl == "line-through") { st.strike = true; any = true; }
+      if (tl == "underline") { underline = true; any = true; }
+      else if (tl == "overline") { overline = true; any = true; }
+      else if (tl == "line-through") { strike = true; any = true; }
       else if (tl == "blink") { any = true; }
-      else if (tl == "none") { st.underline = st.overline = st.strike = false; any = true; }
+      else if (tl == "none") { underline = overline = strike = false; any = true; }
+      else return false;
     }
-    return any;
+    if (!any) return false;
+    st.underline = underline;
+    st.overline = overline;
+    st.strike = strike;
+    return true;
   }
-  if (n == "text-decoration-color" || n == "text-decoration-style" || n == "text-decoration-thickness") return true;
+  if (n == "text-decoration-color") {
+    if (lo == "currentcolor") {
+      st.deco_color = term::Color{-1};
+      st.deco_color_current = true;
+      st.deco_color_transparent = false;
+      return true;
+    }
+    const term::Color base = env.parent != nullptr ? env.parent->fg : st.fg;
+    const auto c = resolve_color(v, env, base);
+    if (!c) return false;
+    bool transparent = ieq(v, "transparent");
+    double cr = 0, cg = 0, cb = 0, ca = 1;
+    if (!transparent && parse_color_rgb(v, cr, cg, cb, ca) && ca <= 0.0) transparent = true;
+    if (!transparent && v.size() > 11 && ieq(v.substr(0, 11), "light-dark(") && v.back() == ')') {
+      const auto parts = split_top_level(v.substr(11, v.size() - 12), ',');
+      if (parts.size() == 2) {
+        const std::string_view pick = trim_sv(env.prefers_dark ? parts[1] : parts[0]);
+        transparent = ieq(pick, "transparent");
+        if (!transparent && parse_color_rgb(pick, cr, cg, cb, ca) && ca <= 0.0) transparent = true;
+      }
+    }
+    st.deco_color = *c;
+    st.deco_color_current = false;
+    st.deco_color_transparent = transparent;
+    return true;
+  }
+  if (n == "text-decoration-style") {
+    if (lo == "solid") st.deco_style = TextDecorationStyle::Solid;
+    else if (lo == "double") st.deco_style = TextDecorationStyle::Double;
+    else if (lo == "dotted") st.deco_style = TextDecorationStyle::Dotted;
+    else if (lo == "dashed") st.deco_style = TextDecorationStyle::Dashed;
+    else if (lo == "wavy") st.deco_style = TextDecorationStyle::Wavy;
+    else return false;
+    return true;
+  }
+  if (n == "text-decoration-thickness") {
+    if (lo == "auto") {
+      st.deco_thickness_kind = TextDecorationThicknessKind::Auto;
+      st.deco_thickness_px = 0.0;
+      return true;
+    }
+    if (lo == "from-font") {
+      st.deco_thickness_kind = TextDecorationThicknessKind::FromFont;
+      st.deco_thickness_px = 0.0;
+      return true;
+    }
+    const double font_px = static_cast<double>(st.font_size_px > 0 ? st.font_size_px : 16);
+    const auto px = eval_length_px(v, font_px, font_px, env.viewport_w_px, env.viewport_h_px,
+                                   static_cast<double>(env.root_font_px), env.container_w_px, env.container_h_px);
+    if (!px || *px < 0.0) return false;
+    st.deco_thickness_kind = TextDecorationThicknessKind::Length;
+    st.deco_thickness_px = *px;
+    return true;
+  }
+  if (n == "text-underline-offset") {
+    if (lo == "auto") {
+      st.underline_offset_auto = true;
+      st.underline_offset_px = 0.0;
+      return true;
+    }
+    const double font_px = static_cast<double>(st.font_size_px > 0 ? st.font_size_px : 16);
+    const auto px = eval_length_px(v, font_px, font_px, env.viewport_w_px, env.viewport_h_px,
+                                   static_cast<double>(env.root_font_px), env.container_w_px, env.container_h_px);
+    if (!px || *px < 0.0) return false;
+    st.underline_offset_auto = false;
+    st.underline_offset_px = *px;
+    return true;
+  }
+  if (n == "text-decoration-skip-ink") {
+    if (lo == "auto") st.deco_skip_ink = TextDecorationSkipInk::Auto;
+    else if (lo == "none") st.deco_skip_ink = TextDecorationSkipInk::None;
+    else if (lo == "all") st.deco_skip_ink = TextDecorationSkipInk::All;
+    else return false;
+    return true;
+  }
   if (n == "background" || n == "border" || n == "outline" || n == "font" || n == "flex" || n == "gap" ||
       n == "inset" || n == "margin" || n == "padding" || n == "overflow" || n == "list-style" ||
       n == "text-decoration" || n == "place-items" || n == "place-content" || n == "place-self" ||

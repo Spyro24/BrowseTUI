@@ -202,10 +202,22 @@ void append_style(std::string& out, const Style& st) {
   out += "\x1b[0";
   if (st.bold) out += ";1";
   if (st.dim) out += ";2";
-  if (st.underline) out += ";4";
+  if (st.underline) {
+    switch (st.decoration_style) {
+      case DecorationStyle::Solid: out += ";4"; break;
+      case DecorationStyle::Double: out += ";4:2"; break;
+      case DecorationStyle::Dotted: out += ";4:4"; break;
+      case DecorationStyle::Dashed: out += ";4:5"; break;
+      case DecorationStyle::Wavy: out += ";4:3"; break;
+    }
+  }
   if (st.reverse) out += ";7";
   if (st.strike) out += ";9";
   if (st.overline) out += ";53";
+  if ((st.underline || st.strike || st.overline) && st.decoration_color.v >= 0) {
+    out += ";58;5;";
+    out += std::to_string(st.decoration_color.v);
+  }
   if (st.fg.v >= 0) {
     out += ";38;5;";
     out += std::to_string(st.fg.v);

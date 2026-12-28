@@ -57,6 +57,9 @@ enum class AlignContent { Stretch, FlexStart, FlexEnd, Center, SpaceBetween, Spa
 enum class SelfAlign { Auto, Stretch, FlexStart, FlexEnd, Center, Baseline };
 enum class Overflow { Visible, Hidden, Clip, Scroll, Auto };
 enum class TextTransform { None, Uppercase, Lowercase, Capitalize };
+enum class TextDecorationStyle : uint8_t { Solid, Double, Dotted, Dashed, Wavy };
+enum class TextDecorationThicknessKind : uint8_t { Auto, FromFont, Length };
+enum class TextDecorationSkipInk : uint8_t { Auto, None, All };
 struct CounterStyle;
 
 enum class ListStyleType {
@@ -283,6 +286,16 @@ struct ComputedStyle {
   bool underline = false;
   bool strike = false;
   bool overline = false;
+  // text-decoration longhands (own; propagated to in-flow descendants by ua_style)
+  term::Color deco_color{-1};
+  bool deco_color_current = true;
+  bool deco_color_transparent = false;
+  TextDecorationStyle deco_style = TextDecorationStyle::Solid;
+  TextDecorationThicknessKind deco_thickness_kind = TextDecorationThicknessKind::Auto;
+  double deco_thickness_px = 0.0;
+  bool underline_offset_auto = true;
+  double underline_offset_px = 0.0;
+  TextDecorationSkipInk deco_skip_ink = TextDecorationSkipInk::Auto;
   term::Color fg{-1};  // -1 = terminal default
   bool fg_transparent = false;  // color: transparent / rgba(...,0): text paints nothing
   term::Color bg{-1};

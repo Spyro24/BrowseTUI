@@ -1171,7 +1171,47 @@ struct ScriptSession::Impl {
       put("top", st.has_top ? px(st.top) : "auto"); put("right", st.has_right ? px(st.right) : "auto"); put("bottom", st.has_bottom ? px(st.bottom) : "auto"); put("left", st.has_left ? px(st.left) : "auto");
       put("width", st.width < 0 ? "auto" : px(st.width)); put("height", st.height < 0 ? "auto" : px(st.height));
       put("font-size", std::to_string(st.font_size_px) + "px"); put("font-weight", st.bold ? "bold" : "normal"); put("font-style", st.italic ? "italic" : "normal");
-      put("text-decoration", st.underline ? "underline" : st.strike ? "line-through" : "none");
+      {
+        std::string line;
+        if (st.underline) line += "underline";
+        if (st.overline) { if (!line.empty()) line += ' '; line += "overline"; }
+        if (st.strike) { if (!line.empty()) line += ' '; line += "line-through"; }
+        if (line.empty()) line = "none";
+        put("text-decoration-line", line);
+        put("text-decoration", line);
+      }
+      put("text-decoration-color", st.deco_color_transparent
+                                       ? std::string("rgba(0, 0, 0, 0)")
+                                       : color(st.deco_color_current ? st.fg : st.deco_color));
+      {
+        static const char* styles[] = {"solid", "double", "dotted", "dashed", "wavy"};
+        put("text-decoration-style", styles[static_cast<int>(st.deco_style)]);
+      }
+      {
+        std::string thick;
+        if (st.deco_thickness_kind == html::TextDecorationThicknessKind::Auto) thick = "auto";
+        else if (st.deco_thickness_kind == html::TextDecorationThicknessKind::FromFont) thick = "from-font";
+        else {
+          char buf[48];
+          std::snprintf(buf, sizeof(buf), "%gpx", st.deco_thickness_px);
+          thick = buf;
+        }
+        put("text-decoration-thickness", thick);
+      }
+      {
+        std::string off;
+        if (st.underline_offset_auto) off = "auto";
+        else {
+          char buf[48];
+          std::snprintf(buf, sizeof(buf), "%gpx", st.underline_offset_px);
+          off = buf;
+        }
+        put("text-underline-offset", off);
+      }
+      {
+        static const char* skip[] = {"auto", "none", "all"};
+        put("text-decoration-skip-ink", skip[static_cast<int>(st.deco_skip_ink)]);
+      }
       put("visibility", st.visible ? "visible" : "hidden");
       {
         char obuf[32];

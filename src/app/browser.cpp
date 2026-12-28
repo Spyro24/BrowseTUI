@@ -343,6 +343,7 @@ void draw_page_runs(term::Screen& s, const Palette& p, int x, int y, int tw, con
     if (mono) {
       base.fg.v = -1;
       base.bg.v = -1;
+      base.decoration_color.v = -1;
     }
     size_t i = 0;
     while (i < run.text.size()) {

@@ -527,6 +527,32 @@ int main() {
     const std::string* lv = li ? li->attr("data-li") : nullptr;
     CHECK(lv && *lv == "symbols(cyclic \"*\" \"+\")");
   }
+  {
+    // getComputedStyle exposes text-decoration longhands and inline style
+    // camelCase properties accept them.
+    auto sp = make_session(
+        "<!doctype html><html><head><style>"
+        "#d { color: blue; text-decoration: underline #ff0000 wavy 2px; text-underline-offset: 4px; text-decoration-skip-ink: none; }"
+        "#plain { color: blue; }"
+        "</style></head><body><div id='d'>x</div><div id='plain'>y</div><div id='empty'></div><script>"
+        "var d=getComputedStyle(document.getElementById('d'));"
+        "document.getElementById('d').setAttribute('data-d', d.textDecorationLine+'|'+d.textDecorationColor+'|'+d.textDecorationStyle+'|'+d.textDecorationThickness+'|'+d.textUnderlineOffset+'|'+d.textDecorationSkipInk+'|'+d.getPropertyValue('text-decoration-color')+'|'+d.getPropertyValue('text-decoration-thickness'));"
+        "var p=getComputedStyle(document.getElementById('plain'));"
+        "document.getElementById('plain').setAttribute('data-p', p.textDecorationLine+'|'+p.textDecorationColor+'|'+p.textDecorationStyle+'|'+p.textDecorationThickness+'|'+p.textUnderlineOffset+'|'+p.textDecorationSkipInk);"
+        "var s=document.getElementById('empty').style;"
+        "s.textDecorationColor='red'; s.textDecorationStyle='dotted'; s.textDecorationThickness='3px'; s.textUnderlineOffset='2px'; s.textDecorationSkipInk='all';"
+        "document.getElementById('empty').setAttribute('data-s', s.getPropertyValue('text-decoration-color')+'|'+s.getPropertyValue('text-decoration-style')+'|'+s.getPropertyValue('text-decoration-thickness')+'|'+s.getPropertyValue('text-underline-offset')+'|'+s.getPropertyValue('text-decoration-skip-ink'));"
+        "</script></body></html>", "https://example.test/");
+    auto* d = by_id(sp->document()->root.get(), "d");
+    const std::string* dv = d ? d->attr("data-d") : nullptr;
+    CHECK(dv && *dv == "underline|rgb(128,0,0)|wavy|2px|4px|none|rgb(128,0,0)|2px");
+    auto* p = by_id(sp->document()->root.get(), "plain");
+    const std::string* pv = p ? p->attr("data-p") : nullptr;
+    CHECK(pv && *pv == "none|rgb(0,0,128)|solid|auto|auto|auto");
+    auto* e = by_id(sp->document()->root.get(), "empty");
+    const std::string* ev = e ? e->attr("data-s") : nullptr;
+    CHECK(ev && *ev == "red|dotted|3px|2px|all");
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

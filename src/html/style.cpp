@@ -2754,6 +2754,20 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   st.underline = parent.underline;
   st.strike = parent.strike;
   st.overline = parent.overline;
+  if (parent.underline || parent.strike || parent.overline) {
+    // Decoration propagates to in-flow descendants; the decoration colour is
+    // resolved at its originating element (currentColor uses that element's
+    // text colour, not the descendant's).
+    st.deco_color_current = false;
+    st.deco_color = parent.deco_color_current ? parent.fg : parent.deco_color;
+    st.deco_color_transparent = parent.deco_color_transparent;
+    st.deco_style = parent.deco_style;
+    st.deco_thickness_kind = parent.deco_thickness_kind;
+    st.deco_thickness_px = parent.deco_thickness_px;
+    st.underline_offset_auto = parent.underline_offset_auto;
+    st.underline_offset_px = parent.underline_offset_px;
+    st.deco_skip_ink = parent.deco_skip_ink;
+  }
   st.visible = parent.visible;
   st.dim = parent.dim;
   st.align = parent.align;

@@ -947,6 +947,15 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(s.underline ? 1u : 0u);
   add(s.strike ? 1u : 0u);
   add(s.overline ? 1u : 0u);
+  add_i(s.deco_color.v);
+  add(s.deco_color_current ? 1u : 0u);
+  add(s.deco_color_transparent ? 1u : 0u);
+  add(static_cast<uint64_t>(s.deco_style));
+  add(static_cast<uint64_t>(s.deco_thickness_kind));
+  add(static_cast<uint64_t>(std::llround(s.deco_thickness_px * 100.0)));
+  add(s.underline_offset_auto ? 1u : 0u);
+  add(static_cast<uint64_t>(std::llround(s.underline_offset_px * 100.0)));
+  add(static_cast<uint64_t>(s.deco_skip_ink));
   add_i(s.fg.v);
   add_i(s.bg.v);
   add(static_cast<uint64_t>(s.align));
@@ -1435,9 +1444,43 @@ class Engine {
     const term::Color content_backdrop = st.own_bg ? st.paint_backdrop : st.paint_bg;
     s.fg = raw_fg.v >= 0 ? apply_color_filters(raw_fg, st.eff_filters, content_backdrop, st.eff_opacity) : raw_fg;
     s.dim = st.dim && !(raw_fg.v >= 0 && content_backdrop.v >= 0);
-    s.underline = st.underline;
-    s.strike = st.strike;
-    s.overline = st.overline;
+    if (!st.deco_color_transparent && !(st.deco_thickness_kind == TextDecorationThicknessKind::Length &&
+                                        st.deco_thickness_px <= 0.0)) {
+      s.underline = st.underline;
+      s.strike = st.strike;
+      s.overline = st.overline;
+    }
+    if (st.deco_color_current) {
+      s.decoration_color = s.fg;
+    } else if (st.deco_color.v >= 0) {
+      s.decoration_color = paint_color(st, st.deco_color, content_backdrop);
+    } else {
+      s.decoration_color = st.deco_color;
+    }
+    switch (st.deco_style) {
+      case TextDecorationStyle::Solid: s.decoration_style = term::DecorationStyle::Solid; break;
+      case TextDecorationStyle::Double: s.decoration_style = term::DecorationStyle::Double; break;
+      case TextDecorationStyle::Dotted: s.decoration_style = term::DecorationStyle::Dotted; break;
+      case TextDecorationStyle::Dashed: s.decoration_style = term::DecorationStyle::Dashed; break;
+      case TextDecorationStyle::Wavy: s.decoration_style = term::DecorationStyle::Wavy; break;
+    }
+    if (st.deco_thickness_kind == TextDecorationThicknessKind::Length) {
+      const int cells = static_cast<int>(std::lround(st.deco_thickness_px / 8.0));
+      s.decoration_thickness = std::clamp(cells < 1 ? 1 : cells, 1, 4);
+    } else {
+      s.decoration_thickness = 1;
+    }
+    if (!st.underline_offset_auto) {
+      const int cells = static_cast<int>(std::lround(st.underline_offset_px / 8.0));
+      s.underline_offset = std::clamp(cells, -8, 8);
+    } else {
+      s.underline_offset = 0;
+    }
+    switch (st.deco_skip_ink) {
+      case TextDecorationSkipInk::Auto: s.decoration_skip_ink = term::DecorationSkipInk::Auto; break;
+      case TextDecorationSkipInk::None: s.decoration_skip_ink = term::DecorationSkipInk::None; break;
+      case TextDecorationSkipInk::All: s.decoration_skip_ink = term::DecorationSkipInk::All; break;
+    }
     s.bg = st.paint_bg;
     return s;
   }
@@ -3027,6 +3070,36 @@ class Engine {
     if (ps.underline != base.underline) s.underline = ps.underline;
     if (ps.strike != base.strike) s.strike = ps.strike;
     if (ps.overline != base.overline) s.overline = ps.overline;
+    if (ps.deco_color_current != base.deco_color_current || ps.deco_color.v != base.deco_color.v) {
+      s.decoration_color = ps.deco_color_current ? s.fg : ps.deco_color;
+    }
+    if (ps.deco_style != base.deco_style) {
+      switch (ps.deco_style) {
+        case TextDecorationStyle::Solid: s.decoration_style = term::DecorationStyle::Solid; break;
+        case TextDecorationStyle::Double: s.decoration_style = term::DecorationStyle::Double; break;
+        case TextDecorationStyle::Dotted: s.decoration_style = term::DecorationStyle::Dotted; break;
+        case TextDecorationStyle::Dashed: s.decoration_style = term::DecorationStyle::Dashed; break;
+        case TextDecorationStyle::Wavy: s.decoration_style = term::DecorationStyle::Wavy; break;
+      }
+    }
+    if (ps.deco_thickness_kind != base.deco_thickness_kind || ps.deco_thickness_px != base.deco_thickness_px) {
+      if (ps.deco_thickness_kind == TextDecorationThicknessKind::Length) {
+        const int cells = static_cast<int>(std::lround(ps.deco_thickness_px / 8.0));
+        s.decoration_thickness = std::clamp(cells < 1 ? 1 : cells, 1, 4);
+      } else {
+        s.decoration_thickness = 1;
+      }
+    }
+    if (ps.underline_offset_auto != base.underline_offset_auto || ps.underline_offset_px != base.underline_offset_px) {
+      s.underline_offset = ps.underline_offset_auto ? 0 : std::clamp(static_cast<int>(std::lround(ps.underline_offset_px / 8.0)), -8, 8);
+    }
+    if (ps.deco_skip_ink != base.deco_skip_ink) {
+      switch (ps.deco_skip_ink) {
+        case TextDecorationSkipInk::Auto: s.decoration_skip_ink = term::DecorationSkipInk::Auto; break;
+        case TextDecorationSkipInk::None: s.decoration_skip_ink = term::DecorationSkipInk::None; break;
+        case TextDecorationSkipInk::All: s.decoration_skip_ink = term::DecorationSkipInk::All; break;
+      }
+    }
     return s;
   }
 

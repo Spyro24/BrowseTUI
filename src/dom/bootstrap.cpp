@@ -532,7 +532,7 @@ const char* bootstrap_js() {
     'gridAutoRows','gridAutoFlow','gridColumnStart','gridColumnEnd','gridRowStart','gridRowEnd','gridArea','placeItems','placeContent',
     'placeSelf','justifyItems','justifySelf','flexFlow','alignContent','alignSelf','order','rowGap','columnGap','gap',
     'textOverflow','textWrap','whiteSpaceCollapse','hyphens','tabSize','fontKerning','fontFeatureSettings','fontVariationSettings',
-    'fontStretch','fontSynthesis','fontOpticalSizing','textDecorationColor','textDecorationStyle','textDecorationThickness',
+    'fontStretch','fontSynthesis','fontOpticalSizing','textDecorationLine','textDecorationColor','textDecorationStyle','textDecorationThickness','textDecorationSkipInk',
     'textUnderlineOffset','textEmphasis','textEmphasisColor','textEmphasisStyle','writingMode','textOrientation','unicodeBidi',
     'contain','contentVisibility','willChange','zoom','scrollBehavior','scrollMargin','scrollPadding','scrollSnapType',
     'scrollSnapAlign','overscrollBehavior','clipRule','transformOrigin','transformStyle','backfaceVisibility','perspective',

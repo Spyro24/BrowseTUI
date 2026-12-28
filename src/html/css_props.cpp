@@ -156,6 +156,21 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "text-indent") dst.text_indent = src.text_indent;
   else if (n == "text-transform") dst.transform = src.transform;
   else if (n == "text-decoration-line") { dst.underline = src.underline; dst.strike = src.strike; dst.overline = src.overline; }
+  else if (n == "text-decoration-color") {
+    dst.deco_color = src.deco_color;
+    dst.deco_color_current = src.deco_color_current;
+    dst.deco_color_transparent = src.deco_color_transparent;
+  }
+  else if (n == "text-decoration-style") dst.deco_style = src.deco_style;
+  else if (n == "text-decoration-thickness") {
+    dst.deco_thickness_kind = src.deco_thickness_kind;
+    dst.deco_thickness_px = src.deco_thickness_px;
+  }
+  else if (n == "text-underline-offset") {
+    dst.underline_offset_auto = src.underline_offset_auto;
+    dst.underline_offset_px = src.underline_offset_px;
+  }
+  else if (n == "text-decoration-skip-ink") dst.deco_skip_ink = src.deco_skip_ink;
   else if (n == "letter-spacing") dst.letter_spacing = src.letter_spacing;
   else if (n == "word-spacing") dst.word_spacing = src.word_spacing;
   else if (n == "line-height") dst.line_height = src.line_height;
@@ -488,7 +503,7 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "border-bottom-width", "border-bottom-style", "border-bottom-color", "border-left-width", "border-left-style",
       "border-left-color", "outline-width", "outline-style", "outline-color", "outline-offset", "border-collapse",
       "border-spacing", "caption-side", "table-layout", "empty-cells", "vertical-align", "overflow-x", "overflow-y",
-      "text-overflow", "line-clamp", "clip-path", "clip", "clip-rule", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "letter-spacing",
+      "text-overflow", "line-clamp", "clip-path", "clip", "clip-rule", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-underline-offset", "text-decoration-skip-ink", "letter-spacing",
       "word-spacing", "line-height", "white-space", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens", "font-size",
       "font-weight", "font-style", "font-variant-caps", "font-family", "tab-size", "direction", "list-style-type",
       "list-style-position", "list-style-image", "flex-direction", "flex-wrap", "justify-content", "align-items",

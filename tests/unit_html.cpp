@@ -19,6 +19,7 @@
 #include "html/dom.hpp"
 #include "html/entities.hpp"
 #include "html/layout.hpp"
+#include "term/screen.hpp"
 #include "html/page.hpp"
 #include "html/parser.hpp"
 #include "html/style.hpp"
@@ -7650,6 +7651,153 @@ void test_css_content_url_typed_attr_alt() {
   }
 }
 
+void test_css_text_decoration_longhands() {
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><p style=\"color:#0000ff; text-decoration-line: underline; "
+        "text-decoration-color:#ff0000; text-decoration-style:wavy; text-decoration-thickness:16px; "
+        "text-underline-offset:8px; text-decoration-skip-ink:none\">deco</p></body>",
+        ps, 40);
+    const PageRun* r = find_run(rp, "deco");
+    CHECK(r && r->style.underline);
+    if (r) {
+      CHECK(r->style.fg.v == xterm_rgb(0, 0, 255));
+      CHECK(r->style.decoration_color.v == xterm_rgb(255, 0, 0));
+      CHECK(r->style.decoration_style == btui::term::DecorationStyle::Wavy);
+      CHECK(r->style.decoration_thickness == 2);
+      CHECK(r->style.underline_offset == 1);
+      CHECK(r->style.decoration_skip_ink == btui::term::DecorationSkipInk::None);
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><p style=\"color:#0000ff; text-decoration-line: underline\">cur</p></body>", ps, 40);
+    const PageRun* r = find_run(rp, "cur");
+    CHECK(r && r->style.underline);
+    if (r) CHECK(r->style.decoration_color.v == r->style.fg.v);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><p style=\"text-decoration: dotted 4px #ff0000; text-decoration-line: underline; "
+        "text-decoration-style: bogus; text-decoration-color: notacolor; text-decoration-thickness: -2px; "
+        "text-underline-offset: nope; text-decoration-skip-ink: sideways\">keep</p></body>",
+        ps, 40);
+    const PageRun* r = find_run(rp, "keep");
+    CHECK(r && r->style.underline);
+    if (r) {
+      CHECK(r->style.decoration_style == btui::term::DecorationStyle::Dotted);
+      CHECK(r->style.decoration_color.v == xterm_rgb(255, 0, 0));
+      CHECK(r->style.decoration_thickness == 1);
+      CHECK(r->style.underline_offset == 0);
+      CHECK(r->style.decoration_skip_ink == btui::term::DecorationSkipInk::Auto);
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body>"
+        "<p style=\"text-decoration: underline red wavy 8px; text-decoration-skip-ink:none; text-decoration: overline line-through #00ff00 dashed 4px\">sh</p>"
+        "<p style=\"text-decoration: dotted 9px #ff0000; text-decoration: underline\">reset</p></body>",
+        ps, 40);
+    const PageRun* sh = find_run(rp, "sh");
+    CHECK(sh && sh->style.overline && sh->style.strike && !sh->style.underline);
+    if (sh) {
+      CHECK(sh->style.decoration_color.v == xterm_rgb(0, 255, 0));
+      CHECK(sh->style.decoration_style == btui::term::DecorationStyle::Dashed);
+      CHECK(sh->style.decoration_thickness == 1);
+      CHECK(sh->style.decoration_skip_ink == btui::term::DecorationSkipInk::None);
+    }
+    const PageRun* rs = find_run(rp, "reset");
+    CHECK(rs && rs->style.underline && !rs->style.overline && !rs->style.strike);
+    if (rs) {
+      CHECK(rs->style.decoration_color.v == rs->style.fg.v);
+      CHECK(rs->style.decoration_style == btui::term::DecorationStyle::Solid);
+      CHECK(rs->style.decoration_thickness == 1);
+      CHECK(rs->style.decoration_skip_ink == btui::term::DecorationSkipInk::Auto);
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><p style=\"text-decoration: underline dashed #ff0000; text-decoration: underline bogus\">bad</p></body>",
+        ps, 40);
+    const PageRun* r = find_run(rp, "bad");
+    CHECK(r && r->style.underline);
+    if (r) {
+      CHECK(r->style.decoration_style == btui::term::DecorationStyle::Dashed);
+      CHECK(r->style.decoration_color.v == xterm_rgb(255, 0, 0));
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body>"
+        "<div style=\"color:#0000ff; text-decoration: underline #ff0000 double 16px; text-decoration-skip-ink:all\">"
+        "<span style=\"color:#00ff00\">child</span></div>"
+        "<div style=\"color:#ff0000; text-decoration: underline\"><span style=\"color:#0000ff\">cur</span></div>"
+        "</body>", ps, 40);
+    const PageRun* child = find_run(rp, "child");
+    CHECK(child && child->style.underline);
+    if (child) {
+      CHECK(child->style.fg.v == xterm_rgb(0, 255, 0));
+      CHECK(child->style.decoration_color.v == xterm_rgb(255, 0, 0));
+      CHECK(child->style.decoration_style == btui::term::DecorationStyle::Double);
+      CHECK(child->style.decoration_thickness == 2);
+      CHECK(child->style.decoration_skip_ink == btui::term::DecorationSkipInk::All);
+    }
+    const PageRun* cur = find_run(rp, "cur");
+    CHECK(cur && cur->style.underline);
+    if (cur) {
+      CHECK(cur->style.fg.v == xterm_rgb(0, 0, 255));
+      CHECK(cur->style.decoration_color.v == xterm_rgb(255, 0, 0));
+    }
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body>"
+        "<div style=\"text-decoration: underline #ff0000 wavy 8px; text-decoration-skip-ink:none\">"
+        "<p style=\"text-decoration-color: initial; text-decoration-style: unset; text-decoration-skip-ink: none\">init</p>"
+        "<p style=\"text-decoration-color: inherit; text-decoration-style: inherit\">inh</p>"
+        "<p style=\"text-decoration: underline; text-decoration: initial\">allinit</p>"
+        "</div></body>", ps, 40);
+    const PageRun* ini = find_run(rp, "init");
+    CHECK(ini && ini->style.underline);
+    if (ini) {
+      CHECK(ini->style.decoration_color.v == ini->style.fg.v);
+      CHECK(ini->style.decoration_style == btui::term::DecorationStyle::Solid);
+      CHECK(ini->style.decoration_skip_ink == btui::term::DecorationSkipInk::None);
+    }
+    const PageRun* inh = find_run(rp, "inh");
+    CHECK(inh && inh->style.underline);
+    if (inh) {
+      CHECK(inh->style.decoration_color.v == xterm_rgb(255, 0, 0));
+      CHECK(inh->style.decoration_style == btui::term::DecorationStyle::Wavy);
+    }
+    const PageRun* ai = find_run(rp, "allinit");
+    CHECK(ai && !ai->style.underline && !ai->style.strike && !ai->style.overline);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body>"
+        "<p style=\"font-size:32px; text-decoration: underline; text-decoration-thickness:50%; text-underline-offset:25%\">pct</p>"
+        "<p style=\"text-decoration: underline; text-decoration-color: transparent\">gone</p></body>",
+        ps, 40);
+    const PageRun* pct = find_run(rp, "pct");
+    CHECK(pct && pct->style.underline);
+    if (pct) {
+      CHECK(pct->style.decoration_thickness == 2);
+      CHECK(pct->style.underline_offset == 1);
+    }
+    const PageRun* gone = find_run(rp, "gone");
+    CHECK(gone && !gone->style.underline && !gone->style.strike && !gone->style.overline);
+  }
+}
+
 void test_css_content_target_leader_string() {
   {
     PageState ps;
@@ -8151,6 +8299,7 @@ int main() {
   test_css_filter_opacity();
   test_css_layout_flex_grid();
   test_css_boxes_text_visual();
+  test_css_text_decoration_longhands();
   test_css_pseudo_lists_forms();
   test_css_content_url_typed_attr_alt();
   test_css_layout_extras();
