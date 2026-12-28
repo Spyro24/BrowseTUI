@@ -34,7 +34,7 @@ std::string resolve_ref(std::string_view base, std::string_view rel) {
   }
   auto res = btui::net::parse_url(r, bp);
   if (!res) return std::string(r);
-  return res->serialize(false);
+  return res->serialize(true);
 }
 
 // Rewrites every url(...) reference in a declaration value to an absolute URL
@@ -2385,12 +2385,14 @@ std::vector<std::string> StyleSheet::used_content_urls(const Document& doc) cons
   std::vector<std::string> out;
   if (doc.root == nullptr) return out;
   auto scan_value = [&](std::string_view value) {
-    ContentDecl decl;
-    if (!parse_content_declaration(value, decl)) return;
-    for (const ContentToken& t : decl.tokens) {
-      if (t.kind != ContentToken::Kind::Url) continue;
-      if (t.text.rfind("http://", 0) != 0 && t.text.rfind("https://", 0) != 0) continue;
-      if (std::find(out.begin(), out.end(), t.text) == out.end()) out.push_back(t.text);
+    std::vector<ContentItem> items;
+    std::string main_out, alt;
+    bool has_alt = false;
+    if (!parse_content_value(value, items, main_out, alt, has_alt)) return;
+    for (const ContentItem& t : items) {
+      if (t.kind != ContentItemKind::Url) continue;
+      if (t.value.rfind("http://", 0) != 0 && t.value.rfind("https://", 0) != 0) continue;
+      if (std::find(out.begin(), out.end(), t.value) == out.end()) out.push_back(t.value);
     }
   };
   const MatchState state;
@@ -2591,11 +2593,13 @@ static std::vector<std::string> collect_decl_urls(std::string_view css, std::str
     if (kind == UrlDeclKind::Content) {
       bool important = false;
       const std::string_view val = strip_important(decl, important);
-      ContentDecl cd;
-      if (parse_content_declaration(val, cd)) {
-        for (const ContentToken& t : cd.tokens) {
-          if (t.kind != ContentToken::Kind::Url) continue;
-          const std::string url = resolve_ref(base_url, t.text);
+      std::vector<ContentItem> items;
+      std::string main_out, alt;
+      bool has_alt = false;
+      if (parse_content_value(val, items, main_out, alt, has_alt)) {
+        for (const ContentItem& t : items) {
+          if (t.kind != ContentItemKind::Url) continue;
+          const std::string url = resolve_ref(base_url, t.value);
           if (!url.empty() && std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
         }
       }

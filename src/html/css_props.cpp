@@ -213,7 +213,13 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "grid-row-end") dst.grid_row_end = src.grid_row_end;
   else if (n == "grid-area-name") dst.grid_area_name = src.grid_area_name;
   else if (n == "transform" || n == "translate") { dst.translate_x = src.translate_x; dst.translate_y = src.translate_y; }
-  else if (n == "content") { dst.has_content = src.has_content; dst.content = src.content; dst.content_alt = src.content_alt; }
+  else if (n == "content") {
+    dst.has_content = src.has_content;
+    dst.content = src.content;
+    dst.content_alt = src.content_alt;
+    dst.content_items = src.content_items;
+  }
+  else if (n == "string-set") dst.string_set = src.string_set;
   else if (n == "quotes") dst.quotes = src.quotes;
   else if (n == "counter-reset") dst.counter_reset = src.counter_reset;
   else if (n == "counter-increment") dst.counter_increment = src.counter_increment;
@@ -489,7 +495,7 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "order", "row-gap", "column-gap", "column-count", "column-width", "column-span", "column-rule-width",
       "column-rule-style", "column-rule-color", "grid-template-columns", "grid-template-rows", "grid-template-areas",
       "grid-auto-flow", "grid-auto-columns", "grid-auto-rows", "grid-column-start", "grid-column-end",
-      "grid-row-start", "grid-row-end", "transform", "content", "quotes", "counter-reset", "counter-increment",
+      "grid-row-start", "grid-row-end", "transform", "content", "string-set", "quotes", "counter-reset", "counter-increment",
       "counter-set", "filter", "animation-name", "animation-duration", "animation-timing-function",
       "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode",
       "animation-play-state", "animation-timeline", "animation-range-start", "animation-range-end",
@@ -518,7 +524,7 @@ bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string
   name = lower_sv(name, nbuf);
   std::string_view val = trim_sv(value);
   std::string resolved_storage;
-  if (val.find("env(") != std::string_view::npos || (name != "content" && val.find("attr(") != std::string_view::npos)) {
+  if (val.find("env(") != std::string_view::npos || (name != "content" && name != "string-set" && val.find("attr(") != std::string_view::npos)) {
     std::string expanded;
     expanded.reserve(val.size());
     for (size_t i = 0; i < val.size();) {

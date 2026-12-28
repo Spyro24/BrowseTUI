@@ -1814,13 +1814,27 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       st.has_content = false;
       st.content.clear();
       st.content_alt.clear();
+      st.content_items.clear();
       return true;
     }
-    detail::ContentDecl decl;
-    if (!detail::parse_content_declaration(v, decl)) return false;
+    std::vector<ContentItem> items;
+    std::string main_out, alt;
+    bool has_alt = false;
+    if (!detail::parse_content_value(v, items, main_out, alt, has_alt)) return false;
     st.has_content = true;
-    st.content = std::move(decl.main);
-    st.content_alt = decl.has_alt ? std::move(decl.alt) : std::string();
+    st.content = std::move(main_out);
+    st.content_alt = has_alt ? std::move(alt) : std::string();
+    st.content_items = std::move(items);
+    return true;
+  }
+  if (n == "string-set") {
+    if (lo == "none") {
+      st.string_set.clear();
+      return true;
+    }
+    std::vector<StringSetEntry> entries;
+    if (!parse_string_set_value(v, entries)) return false;
+    st.string_set = std::move(entries);
     return true;
   }
   if (n == "quotes") {

@@ -96,6 +96,14 @@ bool is_inherited(std::string_view prop);
 // 0 none, 1 inherit, 2 initial, 3 unset, 4 revert, 5 revert-layer.
 int wide_keyword(std::string_view value);
 void recompute_indent(ComputedStyle& st);
+// Parses a content property value (none/normal handled by the caller).
+// Returns false for malformed values without modifying out.
+bool parse_content_list(std::string_view value, std::vector<ContentItem>& out);
+// Parses a full content value including an optional top-level / "alt" suffix.
+bool parse_content_value(std::string_view value, std::vector<ContentItem>& out, std::string& main_out,
+                         std::string& alt, bool& has_alt);
+// Parses a string-set property value into named-string assignments.
+bool parse_string_set_value(std::string_view value, std::vector<StringSetEntry>& out);
 // Computes effective opacity/filter/painted-background values for an element
 // whose own properties have been cascaded, relative to its parent style.
 void finalize_style(ComputedStyle& st, const ComputedStyle& parent);
@@ -143,7 +151,7 @@ bool parse_animation_range_token(std::string_view token, std::string& out);
 
 // ------------------------------------------------------------ content/attr
 
-enum class ContentAttrKind : uint8_t { Plain, String, Url, Integer, Number };
+using ContentAttrKind = btui::html::ContentAttrKind;
 struct ContentAttrRef {
   std::string name;
   ContentAttrKind kind = ContentAttrKind::Plain;

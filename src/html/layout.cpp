@@ -623,7 +623,7 @@ std::string fit_cells(std::string_view s, int want) {
 }
 
 struct InlineItem {
-  enum class Kind { Text, Atom, Break };
+  enum class Kind { Text, Atom, Break, Leader };
   Kind kind = Kind::Text;
   std::string text;
   term::Style st;
@@ -818,6 +818,18 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(s.has_content ? 1u : 0u);
   for (char c : s.content) add(static_cast<unsigned char>(c));
   for (char c : s.content_alt) add(static_cast<unsigned char>(c));
+  add(s.string_set.size());
+  for (const auto& entry : s.string_set) {
+    for (char c : entry.name) add(static_cast<unsigned char>(c));
+    add(static_cast<unsigned char>(entry.items.size()));
+    for (const auto& ci : entry.items) {
+      add(static_cast<unsigned char>(ci.kind));
+      for (char c : ci.value) add(static_cast<unsigned char>(c));
+      for (char c : ci.separator) add(static_cast<unsigned char>(c));
+      for (char c : ci.style) add(static_cast<unsigned char>(c));
+      for (char c : ci.mode) add(static_cast<unsigned char>(c));
+    }
+  }
   add(s.quotes.size());
   for (const auto& q : s.quotes) {
     add(q.size());
@@ -910,6 +922,13 @@ class Engine {
   void run_pass() {
     match_cache_.clear();
     style_cache_.clear();
+    counters_.clear();
+    quote_depth_ = 0;
+    named_strings_.clear();
+    named_first_.clear();
+    node_string_start_.clear();
+    node_string_assigned_.clear();
+    collect_target_counters();
     out_ = &top_;
     hidden_nodes_.clear();
     summary_markers_.clear();
@@ -1245,6 +1264,20 @@ class Engine {
     pend_.push_back(std::move(it));
   }
 
+  void push_leader(std::string pattern, const term::Style& st, int link, int control, bool widget, bool field) {
+    if (pattern.empty()) return;
+    if (link < 0 && control < 0) link = cur_link_;
+    InlineItem it;
+    it.kind = InlineItem::Kind::Leader;
+    it.text = std::move(pattern);
+    it.st = st;
+    it.link = link;
+    it.control = control;
+    it.widget = widget;
+    it.field = field;
+    pend_.push_back(std::move(it));
+  }
+
   // ------------------------------------------------------------ text nodes
   void add_text(const std::string& raw, const ComputedStyle& st) {
     if (raw.empty()) return;
@@ -1366,15 +1399,65 @@ class Engine {
 
   static void append_run(LineBuild& lb, const PageRun& run) {
     if (run.text.empty()) return;
-    if (!lb.runs.empty() && lb.runs.back().style == run.style && lb.runs.back().link == run.link &&
-        lb.runs.back().control == run.control && lb.runs.back().widget == run.widget &&
-        lb.runs.back().field_text == run.field_text && lb.runs.back().caret == run.caret) {
+    if (!run.leader && !lb.runs.empty() && !lb.runs.back().leader && lb.runs.back().style == run.style &&
+        lb.runs.back().link == run.link && lb.runs.back().control == run.control &&
+        lb.runs.back().widget == run.widget && lb.runs.back().field_text == run.field_text &&
+        lb.runs.back().caret == run.caret) {
       lb.runs.back().text += run.text;
       lb.runs.back().field_text = lb.runs.back().field_text || run.field_text;
     } else {
       lb.runs.push_back(run);
     }
-    lb.width += cells_of(run.text);
+    if (!run.leader) lb.width += cells_of(run.text);
+  }
+
+  static std::string leader_fill(std::string_view pattern, int want) {
+    if (want <= 0 || pattern.empty()) return {};
+    std::string out;
+    int w = 0;
+    while (w < want) {
+      size_t i = 0;
+      bool progressed = false;
+      while (i < pattern.size()) {
+        const size_t s0 = i;
+        const char32_t cp = term::next_cp(pattern, i);
+        const int cw = term::char_width(cp);
+        if (cw <= 0) continue;
+        if (w + cw > want) break;
+        out.append(pattern.substr(s0, i - s0));
+        w += cw;
+        progressed = true;
+      }
+      if (!progressed) break;
+    }
+    return out;
+  }
+
+  static void expand_leaders(LineBuild& lb, int line_avail) {
+    size_t count = 0;
+    for (const PageRun& r : lb.runs) {
+      if (r.leader) ++count;
+    }
+    if (count == 0) return;
+    const int room = std::max(0, line_avail - lb.width);
+    const int base = room / static_cast<int>(count);
+    const int rem = room % static_cast<int>(count);
+    size_t idx = 0;
+    for (auto it = lb.runs.begin(); it != lb.runs.end();) {
+      if (!it->leader) {
+        ++it;
+        continue;
+      }
+      const int want = base + (static_cast<int>(idx) < rem ? 1 : 0);
+      ++idx;
+      it->text = leader_fill(it->text, want);
+      if (it->text.empty()) {
+        it = lb.runs.erase(it);
+        continue;
+      }
+      lb.width += cells_of(it->text);
+      ++it;
+    }
   }
 
   int scope_base_y() const {
@@ -1763,6 +1846,20 @@ class Engine {
           }
           continue;
         }
+        if (it.kind == InlineItem::Kind::Leader) {
+          space.active = false;
+          PageRun r;
+          r.text = it.text;
+          r.style = it.st;
+          r.link = it.link;
+          r.control = it.control;
+          r.widget = it.widget;
+          r.field_text = it.field;
+          r.caret = it.caret;
+          r.leader = true;
+          append_run(lb, r);
+          continue;
+        }
         // Atom: unbreakable, but a pending collapsed space before it is kept
         // when it fits on the current line.
         const int w = cells_of(it.text);
@@ -1832,7 +1929,7 @@ class Engine {
             min_w = std::max(min_w, cur_word_w);
             i = j;
           }
-        } else {
+        } else if (it.kind != InlineItem::Kind::Leader) {
           cur_word_w += cells_of(it.text);
           min_w = std::max(min_w, cur_word_w);
         }
@@ -1863,6 +1960,8 @@ class Engine {
       const int line_left = wl.line_left;
       const int line_avail = wl.line_avail;
       const bool last = wl.last;
+      const int leader_avail = flow.nowrap ? std::max(1, flow.avail - (line_left - flow.base)) : line_avail;
+      expand_leaders(lb, leader_avail);
       if (flow.align == TextAlign::Justify && !last && flow.text_justify != TextJustify::None && lb.width > 0) {
         const int room = line_avail - lb.width;
         if (room > 0) {
@@ -2000,6 +2099,7 @@ class Engine {
     gst.counter_reset.clear();
     gst.counter_set.clear();
     gst.counter_increment.clear();
+    gst.string_set.clear();
     CascadeContext ctx;
     ctx.parent = &elst;
     ctx.state = &match_state_;
@@ -2011,6 +2111,247 @@ class Engine {
     ctx.query_containers = elst.query_containers;
     sheet_.apply_pseudo(el, gst, pe, ctx, &matched);
     return gst;
+  }
+
+  struct TargetCounterSnapshot {
+    std::map<std::string, int> values;
+    std::map<std::string, std::vector<int>> stacks;
+  };
+
+  const Node* find_element_by_id(std::string_view id) const {
+    if (id.empty() || doc_.root == nullptr) return nullptr;
+    std::vector<const Node*> stack;
+    stack.push_back(doc_.root.get());
+    while (!stack.empty()) {
+      const Node* n = stack.back();
+      stack.pop_back();
+      if (n == nullptr) continue;
+      if (n->type == NodeType::Element) {
+        if (const std::string* v = n->attr("id"); v != nullptr && *v == id) return n;
+      }
+      for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) {
+        if (*it) stack.push_back(it->get());
+      }
+    }
+    return nullptr;
+  }
+
+  std::string target_fragment(std::string_view raw) const {
+    if (raw.empty()) return {};
+    if (base_ok_) {
+      if (const auto u = net::parse_url(raw, &base_obj_); u && u->has_fragment && !u->fragment.empty()) {
+        net::Url a = *u;
+        a.has_fragment = false;
+        a.fragment.clear();
+        net::Url b = base_obj_;
+        b.has_fragment = false;
+        b.fragment.clear();
+        if (a.serialize(false) == b.serialize(false)) return u->fragment;
+        return {};
+      }
+    }
+    const size_t hash = raw.find('#');
+    if (hash == std::string_view::npos || hash + 1 >= raw.size()) return {};
+    const std::string_view prefix = trim_view(raw.substr(0, hash));
+    if (!prefix.empty() && base_ok_) return {};
+    return std::string(raw.substr(hash + 1));
+  }
+
+  const TargetCounterSnapshot* target_counter_snapshot(std::string_view raw_url) const {
+    std::string frag = target_fragment(raw_url);
+    if (frag.empty()) return nullptr;
+    auto find_snapshot = [&](const std::string& key) -> const TargetCounterSnapshot* {
+      if (find_element_by_id(key) == nullptr) return nullptr;
+      const auto it = target_counters_.find(key);
+      return it == target_counters_.end() ? nullptr : &it->second;
+    };
+    if (const TargetCounterSnapshot* s = find_snapshot(frag)) return s;
+    const std::string decoded = net::percent_decode(frag);
+    if (decoded != frag) return find_snapshot(decoded);
+    return nullptr;
+  }
+
+  struct CounterInstance {
+    int value = 0;
+    int depth = 0;
+  };
+  using CounterStacks = std::map<std::string, std::vector<CounterInstance>>;
+
+  static void prune_counter_stacks(CounterStacks& cs, int depth) {
+    for (auto& kv : cs) {
+      auto& stack = kv.second;
+      while (!stack.empty() && stack.back().depth > depth) stack.pop_back();
+    }
+  }
+
+  static void counter_reset_op(CounterStacks& cs, const std::string& name, int value, int depth) {
+    auto& stack = cs[name];
+    while (!stack.empty() && stack.back().depth >= depth) stack.pop_back();
+    stack.push_back(CounterInstance{value, depth});
+  }
+
+  static int implicit_counter_depth(int depth) { return depth; }
+
+  static void counter_set_op(CounterStacks& cs, const std::string& name, int value, int depth) {
+    auto& stack = cs[name];
+    if (stack.empty()) stack.push_back(CounterInstance{0, implicit_counter_depth(depth)});
+    stack.back().value = value;
+  }
+
+  static void counter_increment_op(CounterStacks& cs, const std::string& name, int delta, int depth) {
+    auto& stack = cs[name];
+    if (stack.empty()) stack.push_back(CounterInstance{0, implicit_counter_depth(depth)});
+    stack.back().value += delta;
+  }
+
+  static bool has_counter_op(const std::vector<CounterOp>& ops, std::string_view name) {
+    for (const CounterOp& op : ops) {
+      if (op.name == name) return true;
+    }
+    return false;
+  }
+
+  static int attr_int(const Node& n, const char* name, int def) {
+    const std::string* v = n.attr(name);
+    if (v == nullptr) return def;
+    std::string_view s = trim_view(*v);
+    if (s.empty()) return def;
+    bool neg = false;
+    size_t i = 0;
+    if (s[i] == '-' || s[i] == '+') {
+      neg = s[i] == '-';
+      ++i;
+    }
+    if (i >= s.size()) return def;
+    long long val = 0;
+    bool any = false;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+      any = true;
+      if (val < 1000000) val = val * 10 + (s[i] - '0');
+      ++i;
+    }
+    if (!any || i != s.size()) return def;
+    return static_cast<int>(neg ? -val : val);
+  }
+
+  static int count_direct_list_items(const Node& n) {
+    int count = 0;
+    for (const auto& c : n.children) {
+      if (c && c->is_html("li")) ++count;
+    }
+    return count;
+  }
+
+  void collect_target_counters_walk(const Node* n, const ComputedStyle& pst, int depth, CounterStacks& cs,
+                                    int list_step) {
+    if (n == nullptr || depth > kMaxDepth) return;
+    if (n->type == NodeType::Document || n->type == NodeType::Fragment) {
+      for (const auto& c : n->children) collect_target_counters_walk(c.get(), pst, depth, cs, list_step);
+      return;
+    }
+    if (n->type != NodeType::Element) return;
+    const bool html = n->ns == Namespace::Html;
+    const bool root = n->parent != nullptr && n->parent->type == NodeType::Document;
+    ComputedStyle st = compute_style(*n, pst, width_, root ? viewport_rows_ : (pst.height >= 0 ? pst.height : -1));
+    if (st.display == Display::None) return;
+    prune_counter_stacks(cs, depth);
+    for (const CounterOp& op : st.counter_reset) counter_reset_op(cs, op.name, op.value, depth);
+    for (const CounterOp& op : st.counter_set) counter_set_op(cs, op.name, op.value, depth);
+    for (const CounterOp& op : st.counter_increment) counter_increment_op(cs, op.name, op.value, depth);
+    int child_list_step = list_step;
+    const std::string& tag = n->name;
+    const bool list_container = html && (tag == "ol" || tag == "ul" || tag == "menu" || tag == "dir");
+    if (list_container) {
+      const bool reversed = tag == "ol" && n->has_attr("reversed");
+      child_list_step = reversed ? -1 : 1;
+      const int start_default = reversed ? count_direct_list_items(*n) : (tag == "ol" ? 1 : 1);
+      const int start = tag == "ol" ? attr_int(*n, "start", start_default) : 1;
+      if (!has_counter_op(st.counter_reset, "list-item")) {
+        counter_reset_op(cs, "list-item", start - child_list_step, depth);
+      }
+    }
+    if (html && tag == "li") {
+      if (!has_counter_op(st.counter_set, "list-item")) {
+        const int value_attr = attr_int(*n, "value", INT_MIN);
+        if (value_attr != INT_MIN) {
+          counter_set_op(cs, "list-item", value_attr, depth);
+        } else if (!has_counter_op(st.counter_increment, "list-item")) {
+          counter_increment_op(cs, "list-item", child_list_step, depth);
+        }
+      }
+    }
+    if (const std::string* id = n->attr("id"); id != nullptr && !id->empty()) {
+      if (target_counters_.find(*id) == target_counters_.end()) {
+        TargetCounterSnapshot snap;
+        for (const auto& kv : cs) {
+          if (kv.second.empty()) continue;
+          snap.values[kv.first] = kv.second.back().value;
+          std::vector<int> vals;
+          vals.reserve(kv.second.size());
+          for (const CounterInstance& ci : kv.second) vals.push_back(ci.value);
+          snap.stacks[kv.first] = std::move(vals);
+        }
+        target_counters_[*id] = std::move(snap);
+      }
+    }
+    for (const auto& c : n->children) {
+      collect_target_counters_walk(c.get(), st, depth + 1, cs, child_list_step);
+    }
+  }
+
+  void collect_target_counters() {
+    target_counters_.clear();
+    if (doc_.root == nullptr) return;
+    CounterStacks cs;
+    const ComputedStyle root = root_style();
+    collect_target_counters_walk(doc_.root.get(), root, 0, cs, 1);
+  }
+
+  std::string lookup_named_string(const Node& el, const std::string& name, const std::string& mode) {
+    auto assigned_it = node_string_assigned_.find(&el);
+    const bool self_assigned = assigned_it != node_string_assigned_.end() && assigned_it->second.count(name) != 0;
+    if (mode == "last") {
+      const auto it = named_strings_.find(name);
+      return it == named_strings_.end() ? std::string() : it->second;
+    }
+    if (mode == "start") {
+      if (self_assigned) {
+        const auto sit = node_string_start_.find(&el);
+        if (sit != node_string_start_.end()) {
+          const auto vit = sit->second.find(name);
+          if (vit != sit->second.end()) return vit->second;
+        }
+      }
+      const auto it = named_strings_.find(name);
+      return it == named_strings_.end() ? std::string() : it->second;
+    }
+    if (mode == "first-except") {
+      if (self_assigned) return {};
+      const auto it = named_first_.find(name);
+      return it == named_first_.end() ? std::string() : it->second;
+    }
+    const auto it = named_first_.find(name);
+    return it == named_first_.end() ? std::string() : it->second;
+  }
+
+  void apply_string_set(const Node& el, const ComputedStyle& st) {
+    if (st.string_set.empty()) return;
+    auto& starts = node_string_start_[&el];
+    auto& assigned = node_string_assigned_[&el];
+    for (const StringSetEntry& entry : st.string_set) {
+      std::string value;
+      for (const ContentItem& item : entry.items) {
+        if (item.kind == ContentItemKind::ContentText) value += text_content(&el);
+        else append_content_item_text(value, el, st, item);
+      }
+      if (assigned.count(entry.name) == 0) {
+        const auto it = named_strings_.find(entry.name);
+        starts[entry.name] = it == named_strings_.end() ? std::string() : it->second;
+      }
+      assigned.insert(entry.name);
+      named_strings_[entry.name] = value;
+      if (named_first_.find(entry.name) == named_first_.end()) named_first_[entry.name] = value;
+    }
   }
 
   std::string format_counter_argument(std::string_view style_text, int value) {
@@ -2053,6 +2394,85 @@ class Engine {
     if (neg) out = std::to_string(v == LLONG_MAX ? LLONG_MIN : -v);
     else out = std::to_string(v);
     return true;
+  }
+
+  void append_content_item_text(std::string& out, const Node& el, const ComputedStyle& gst, const ContentItem& item) {
+    switch (item.kind) {
+      case ContentItemKind::String:
+        out += item.value;
+        break;
+      case ContentItemKind::Url:
+        break;
+      case ContentItemKind::Attr: {
+        detail::ContentAttrRef ref;
+        ref.name = item.value;
+        ref.kind = item.attr_kind;
+        ref.has_fallback = item.has_fallback;
+        ref.fallback = item.fallback;
+        ContentPart p;
+        if (resolve_attr_part(el, ref, p) && !p.image) out += p.text;
+        break;
+      }
+      case ContentItemKind::Counter:
+      case ContentItemKind::Counters: {
+        const auto it = counters_.find(item.value);
+        const std::string style = item.style.empty() ? std::string("decimal") : item.style;
+        out += format_counter_argument(style, it != counters_.end() ? it->second : 0);
+        break;
+      }
+      case ContentItemKind::TargetCounter: {
+        const TargetCounterSnapshot* snap = target_counter_snapshot(item.value);
+        if (snap == nullptr) break;
+        const auto it = snap->values.find(item.separator);
+        if (it == snap->values.end()) break;
+        const std::string style = item.style.empty() ? std::string("decimal") : item.style;
+        out += format_counter_argument(style, it->second);
+        break;
+      }
+      case ContentItemKind::TargetCounters: {
+        const TargetCounterSnapshot* snap = target_counter_snapshot(item.value);
+        if (snap == nullptr) break;
+        const auto it = snap->stacks.find(item.mode);
+        if (it == snap->stacks.end() || it->second.empty()) break;
+        const std::string style = item.style.empty() ? std::string("decimal") : item.style;
+        for (size_t i = 0; i < it->second.size(); ++i) {
+          if (i > 0) out += item.separator;
+          out += format_counter_argument(style, it->second[i]);
+        }
+        break;
+      }
+      case ContentItemKind::Leader:
+        break;
+      case ContentItemKind::StringRef:
+        out += lookup_named_string(el, item.value, item.mode);
+        break;
+      case ContentItemKind::OpenQuote:
+        out += quote_mark_for(gst, true);
+        ++quote_depth_;
+        break;
+      case ContentItemKind::CloseQuote:
+        out += quote_mark_for(gst, false);
+        if (quote_depth_ > 0) --quote_depth_;
+        break;
+      case ContentItemKind::NoOpenQuote:
+        ++quote_depth_;
+        break;
+      case ContentItemKind::NoCloseQuote:
+        if (quote_depth_ > 0) --quote_depth_;
+        break;
+      case ContentItemKind::ContentText:
+        out += text_content(&el);
+        break;
+    }
+  }
+
+  std::string resolve_content(const Node& el, const ComputedStyle& gst) {
+    if (!gst.content_items.empty()) {
+      std::string out;
+      for (const ContentItem& item : gst.content_items) append_content_item_text(out, el, gst, item);
+      return out;
+    }
+    return gst.content;
   }
 
   static bool format_typed_number(std::string_view raw_in, std::string& out) {
@@ -2217,14 +2637,6 @@ class Engine {
     return parts;
   }
 
-  std::string resolve_content(const Node& el, const ComputedStyle& gst) {
-    std::string out;
-    for (const ContentPart& p : resolve_content_parts(el, gst)) {
-      if (!p.image) out += p.text;
-    }
-    return out;
-  }
-
   const image::Image* find_content_image(std::string_view url) const {
     if (images_ == nullptr) return nullptr;
     const std::string_view sv = detail::trim_sv(url);
@@ -2260,7 +2672,7 @@ class Engine {
     for (const CounterOp& op : st.counter_increment) counters_[op.name] += op.value;
   }
 
-  bool generated_content(const Node& el, const ComputedStyle& elst, PseudoElement pe, ComputedStyle& gst) {
+  bool resolve_generated_style(const Node& el, const ComputedStyle& elst, PseudoElement pe, ComputedStyle& gst) {
     if (!sheet_.has_pseudo_rules(pe)) return false;
     const MatchedRules& matched = matched_rules(el, pe);
     if (matched.empty() && !elst.has_content) return false;
@@ -2270,39 +2682,62 @@ class Engine {
       gst = pseudo_style(el, elst, pe, &matched);
       apply_counters(gst);
     }
-    if (!gst.has_content || gst.display == Display::None || !gst.visible) return false;
-    const std::vector<ContentPart> parts = resolve_content_parts(el, gst);
-    bool any = false;
-    for (const ContentPart& p : parts) {
-      if (p.image) {
-        if (render_content_image(p.url, gst)) {
-          any = true;
-        } else if (!gst.content_alt.empty()) {
-          add_text(gst.content_alt, gst);
-          any = true;
+    return gst.has_content && gst.display != Display::None && gst.visible;
+  }
+
+  void emit_content(const Node& el, const ComputedStyle& gst) {
+    if (!gst.content_items.empty()) {
+      std::string acc;
+      auto flush_acc = [&]() {
+        if (!acc.empty()) {
+          add_text(acc, gst);
+          acc.clear();
         }
-      } else if (!p.text.empty()) {
-        add_text(p.text, gst);
-        any = true;
+      };
+      auto emit_image = [&](const std::string& url) {
+        flush_acc();
+        if (!render_content_image(url, gst) && !gst.content_alt.empty()) add_text(gst.content_alt, gst);
+      };
+      for (const ContentItem& item : gst.content_items) {
+        if (item.kind == ContentItemKind::Leader) {
+          flush_acc();
+          push_leader(item.value, run_style(gst), -1, -1, false, false);
+        } else if (item.kind == ContentItemKind::Url) {
+          emit_image(item.value);
+        } else if (item.kind == ContentItemKind::Attr) {
+          detail::ContentAttrRef ref;
+          ref.name = item.value;
+          ref.kind = item.attr_kind;
+          ref.has_fallback = item.has_fallback;
+          ref.fallback = item.fallback;
+          ContentPart p;
+          if (resolve_attr_part(el, ref, p)) {
+            if (p.image) emit_image(p.url);
+            else acc += p.text;
+          }
+        } else {
+          append_content_item_text(acc, el, gst, item);
+        }
       }
+      flush_acc();
+      return;
     }
-    return any;
+    const std::string text = resolve_content(el, gst);
+    if (!text.empty()) add_text(text, gst);
   }
 
   bool generated_text(const Node& el, const ComputedStyle& elst, PseudoElement pe, std::string& text,
                       ComputedStyle& gst) {
-    if (!sheet_.has_pseudo_rules(pe)) return false;
-    const MatchedRules& matched = matched_rules(el, pe);
-    if (matched.empty() && !elst.has_content) return false;
-    if (matched.empty()) {
-      gst = elst;
-    } else {
-      gst = pseudo_style(el, elst, pe, &matched);
-      apply_counters(gst);
-    }
-    if (!gst.has_content || gst.display == Display::None) return false;
+    if (!resolve_generated_style(el, elst, pe, gst)) return false;
     text = resolve_content(el, gst);
     return !text.empty();
+  }
+
+  bool emit_generated(const Node& el, const ComputedStyle& elst, PseudoElement pe) {
+    ComputedStyle gst;
+    if (!resolve_generated_style(el, elst, pe, gst)) return false;
+    emit_content(el, gst);
+    return true;
   }
 
 
@@ -2508,8 +2943,7 @@ class Engine {
     cf.bg = st.paint_bg;
     cur_flow_ = cf;
     pend_.clear();
-    ComputedStyle gst;
-    generated_content(*n, st, PseudoElement::Before, gst);
+    emit_generated(*n, st, PseudoElement::Before);
     std::vector<std::pair<const Node*, ComputedStyle>> deferred_abs;
     for (const auto& ch : n->children) {
       const Node* child = ch.get();
@@ -2525,7 +2959,7 @@ class Engine {
       }
       walk_node(child, st, depth + 1);
     }
-    generated_content(*n, st, PseudoElement::After, gst);
+    emit_generated(*n, st, PseudoElement::After);
     flush();
     if (!deferred_abs.empty()) {
       const int target_h = explicit_content_height(st, content_w);
@@ -2973,8 +3407,7 @@ class Engine {
     cf.bg = st.paint_bg;
     cur_flow_ = cf;
     pend_.clear();
-    ComputedStyle gst;
-    if (gen_before) generated_content(*n, st, PseudoElement::Before, gst);
+    if (gen_before) emit_generated(*n, st, PseudoElement::Before);
     std::vector<std::pair<const Node*, ComputedStyle>> deferred_abs;
     for (const Node* child : kids) {
       if (child != nullptr && child->type == NodeType::Element && child->ns == Namespace::Html &&
@@ -2989,7 +3422,7 @@ class Engine {
       }
       walk_node(child, st, depth + 1);
     }
-    if (gen_after) generated_content(*n, st, PseudoElement::After, gst);
+    if (gen_after) emit_generated(*n, st, PseudoElement::After);
     flush();
     if (!deferred_abs.empty()) {
       const int target_h = explicit_content_height(st, content_w);
@@ -5839,13 +6272,14 @@ class Engine {
       if (child->ns == Namespace::Html && child->name == "li" && cs.display == Display::Inline) {
         // Inline list items (hlist navbars) flow together on one line and
         // have no list marker; their ::before/::after separators still apply.
-        ComputedStyle gst;
-        generated_content(*child, cs, PseudoElement::Before, gst);
+        apply_string_set(*child, cs);
+        emit_generated(*child, cs, PseudoElement::Before);
         walk_children(child, cs, depth + 1);
-        generated_content(*child, cs, PseudoElement::After, gst);
+        emit_generated(*child, cs, PseudoElement::After);
         continue;
       }
       if (child->ns == Namespace::Html && (cs.display == Display::ListItem || child->name == "li")) {
+        apply_string_set(*child, cs);
         if (const std::string* lv = child->attr("value"); lv != nullptr) {
           bool ok = !lv->empty();
           int v = 0;
@@ -7395,6 +7829,7 @@ class Engine {
       return;
     }
     apply_counters(st);
+    apply_string_set(*n, st);
 
     const std::string& tag = n->name;
 
@@ -7419,14 +7854,13 @@ class Engine {
 
     if (tag == "details") setup_details(n);
     if (tag == "summary" && summary_markers_.count(n) != 0) {
-      ComputedStyle gst;
-      generated_content(*n, st, PseudoElement::Before, gst);
+      emit_generated(*n, st, PseudoElement::Before);
       std::string marker = summary_markers_[n];
       ComputedStyle mst = pseudo_style(*n, st, PseudoElement::Marker);
       if (mst.has_content) marker = mst.display == Display::None ? std::string() : resolve_content(*n, mst);
       if (!marker.empty() && mst.visible && st.visible) push_atom(marker, run_style(mst), -1, -1, false, false);
       walk_children(n, st, depth + 1);
-      generated_content(*n, st, PseudoElement::After, gst);
+      emit_generated(*n, st, PseudoElement::After);
       return;
     }
 
@@ -7492,10 +7926,9 @@ class Engine {
       if (link >= 0) {
         if (st.display == Display::Inline || st.display == Display::Contents) {
           const size_t mark = pend_.size();
-          ComputedStyle gst;
-          generated_content(*n, st, PseudoElement::Before, gst);
+          emit_generated(*n, st, PseudoElement::Before);
           walk_children(n, st, depth + 1);
-          generated_content(*n, st, PseudoElement::After, gst);
+          emit_generated(*n, st, PseudoElement::After);
           for (size_t i = mark; i < pend_.size(); ++i) {
             if (pend_[i].link < 0 && pend_[i].control < 0) pend_[i].link = link;
           }
@@ -7539,10 +7972,9 @@ class Engine {
       if (st.visible && left_x > 0) {
         push_atom(std::string(static_cast<size_t>(left_x), ' '), box_space, -1, -1, false, false);
       }
-      ComputedStyle gst;
-      generated_content(*n, st, PseudoElement::Before, gst);
+      emit_generated(*n, st, PseudoElement::Before);
       walk_children(n, st, depth + 1);
-      generated_content(*n, st, PseudoElement::After, gst);
+      emit_generated(*n, st, PseudoElement::After);
       if (st.visible && right_x > 0) {
         push_atom(std::string(static_cast<size_t>(right_x), ' '), box_space, -1, -1, false, false);
       }
@@ -7604,8 +8036,7 @@ class Engine {
   // <ruby>base<rt>annotation</rt></ruby>: annotations follow their base in
   // parentheses; <rp> fallback parentheses are hidden.
   void render_ruby(const Node* n, const ComputedStyle& st, int depth) {
-    ComputedStyle gst;
-    generated_content(*n, st, PseudoElement::Before, gst);
+    emit_generated(*n, st, PseudoElement::Before);
     for (const auto& c : n->children) {
       if (!c || hidden_nodes_.count(c.get()) != 0) continue;
       if (c->is_html("rt") || c->is_html("rtc")) {
@@ -7622,7 +8053,7 @@ class Engine {
       if (c->is_html("rp")) continue;
       walk_node(c.get(), st, depth + 1);
     }
-    generated_content(*n, st, PseudoElement::After, gst);
+    emit_generated(*n, st, PseudoElement::After);
   }
 
   // <q>: inline quotation marks from the CSS quotes property (default
@@ -7642,8 +8073,7 @@ class Engine {
       return open ? kOpen[level & 1] : kClose[level & 1];
     };
     const term::Style rs = run_style(st);
-    ComputedStyle gst;
-    const bool has_before = generated_content(*n, st, PseudoElement::Before, gst);
+    const bool has_before = emit_generated(*n, st, PseudoElement::Before);
     if (!has_before) {
       const std::string open = pick(true, quote_depth_);
       if (!open.empty()) push_atom(open, rs, -1, -1, false, false);
@@ -7651,7 +8081,7 @@ class Engine {
     }
     walk_children(n, st, depth + 1);
     if (!has_before) --quote_depth_;
-    if (!generated_content(*n, st, PseudoElement::After, gst)) {
+    if (!emit_generated(*n, st, PseudoElement::After)) {
       const std::string close = pick(false, quote_depth_);
       if (!close.empty()) push_atom(close, rs, -1, -1, false, false);
     }
@@ -7685,6 +8115,11 @@ class Engine {
   std::map<const Node*, std::pair<int, int>> option_select_;
   std::map<std::string, int> counters_;
   int quote_depth_ = 0;
+  std::map<std::string, TargetCounterSnapshot> target_counters_;
+  std::map<std::string, std::string> named_strings_;
+  std::map<std::string, std::string> named_first_;
+  std::map<const Node*, std::map<std::string, std::string>> node_string_start_;
+  std::map<const Node*, std::set<std::string>> node_string_assigned_;
   std::set<const Node*> hidden_nodes_;
   std::map<const Node*, std::string> summary_markers_;
   BfcCtx page_bfc_;

@@ -21,6 +21,7 @@ struct PageRun {
   bool widget = false;      // part of an interactive control's box
   bool field_text = false;  // the editable text part of a text control
   bool caret = false;       // the one-cell caret inside a focused text control
+  bool leader = false;      // content leader pattern, expanded to the line edge
 };
 
 struct PageLine {

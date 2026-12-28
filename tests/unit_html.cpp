@@ -7650,6 +7650,141 @@ void test_css_content_url_typed_attr_alt() {
   }
 }
 
+void test_css_content_target_leader_string() {
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "@counter-style bin { system: numeric; symbols: \"0\" \"1\"; }"
+        "body { counter-reset: fig; }"
+        ".fig { counter-increment: fig; }"
+        "p::before { content: 'see ' target-counter(#f2, fig) ' ' "
+        "target-counter(url(#f2), fig, upper-roman) ' ' "
+        "target-counter(\"#f2\", fig, symbols(numeric \"0\" \"1\")) ' ' "
+        "target-counter(#f2, fig, bin); }"
+        "</style></head><body>"
+        "<div id=f1 class=fig>one</div><div id=f2 class=fig>two</div><p>x</p></body>",
+        ps, 60);
+    CHECK(line_with(rp, "see 2 II 10 10x") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>body { counter-reset: c 3; }"
+        "p::before { content: '[' target-counter(#missing, c) '|' target-counter(#t, nope) '|' "
+        "target-counter('http://other/#t', c) ']'; }"
+        "</style></head><body><div id=t></div><p>x</p></body>",
+        ps, 40);
+    CHECK(line_with(rp, "[||]x") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "p::before { content: target-counter(#a, c) ':' target-counter(#b, c) ':' target-counter(#c, c) ' '; }"
+        "</style></head><body>"
+        "<div id=a style='counter-reset: c 5'></div>"
+        "<div id=b style='counter-set: c 9'></div>"
+        "<div id=c style='counter-increment: c 2'></div><p>x</p></body>",
+        ps, 40);
+    CHECK(line_with(rp, "5:9:11 x") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "body { counter-reset: sec 1; }"
+        ".a { counter-reset: sec 0; counter-increment: sec; }"
+        ".b { counter-increment: sec; }"
+        "p::before { content: target-counter(#t, sec) '/' target-counters(#t, sec, '.') '/' "
+        "target-counters(#t, sec, '-', upper-roman); }"
+        "</style></head><body>"
+        "<div class=a><div id=t class=b></div></div><p>x</p></body>",
+        ps, 40);
+    CHECK(line_with(rp, "2/1.2/I-IIx") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>p::before { content: target-counter(#li2, list-item) ' '; }</style></head>"
+        "<body><ol><li id=li1>one</li><li id=li2>two</li></ol><p>x</p></body>",
+        ps, 40);
+    CHECK(line_with(rp, "2 x") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "p::before { content: 'OK'; }"
+        "p::before { content: leader(; }"
+        "p::before { content: string(missing, bogus); }"
+        "p::before { content: target-counter(#x); }"
+        "</style></head><body><p>x</p></body>",
+        ps, 40);
+    CHECK(line_with(rp, "OKx") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "p::before { content: 'A' leader(solid) 'B'; }"
+        "div.t::before { content: 'T' leader(dotted) ' 1'; }"
+        "div.s::before { content: 'L' leader(space) 'R'; }"
+        "div.c::before { content: 'X' leader('=') 'Y'; }"
+        "</style></head><body><p></p><div class=t></div><div class=s></div><div class=c></div></body>",
+        ps, 10);
+    CHECK(line_with(rp, "A________B") >= 0);
+    CHECK(line_with(rp, "T. . . . 1") >= 0);
+    CHECK(line_with(rp, "L        R") >= 0);
+    CHECK(line_with(rp, "X========Y") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>div::before { content: 'Title ' leader(dotted) ' 1'; }</style></head>"
+        "<body><div></div></body>",
+        ps, 20);
+    CHECK(line_with(rp, "Title. . . . . . . 1") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "h1 { string-set: t content(); }"
+        "h1::after { content: '[' string(t, start) '|' string(t, first-except) ']'; }"
+        "p::before { content: string(t, first) '/' string(t) '/' string(t, start) '/' "
+        "string(t, last) '/' string(t, first-except) ' '; }"
+        "</style></head><body><h1>One</h1><p>a</p><h1>Two</h1><p>b</p></body>",
+        ps, 60);
+    CHECK(line_with(rp, "One[|]") >= 0);
+    CHECK(line_with(rp, "One/One/One/One/One a") >= 0);
+    CHECK(line_with(rp, "Two[One|]") >= 0);
+    CHECK(line_with(rp, "One/One/Two/Two/One b") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>"
+        "body { counter-reset: c; }"
+        "h2 { counter-increment: c; string-set: label attr(data-label), num counter(c); }"
+        "p::before { content: '[' string(label, last) ':' string(num, last) '] '; }"
+        "</style></head><body>"
+        "<h2 data-label=first>A</h2><p>a</p><h2 data-label=second>B</h2><p>b</p></body>",
+        ps, 40);
+    CHECK(line_with(rp, "[first:1] a") >= 0);
+    CHECK(line_with(rp, "[second:2] b") >= 0);
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><head><style>div { string-set: t content(); } "
+        "p::before { content: '<' string(t, last) '> '; }</style></head>"
+        "<body><div>A<span>B</span></div><p>x</p></body>",
+        ps, 40);
+    CHECK(line_with(rp, "<A B> x") >= 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -7714,6 +7849,7 @@ int main() {
   test_css_background_images_and_shorthands();
   test_css_container_queries_and_units();
   test_css_animations_and_transitions();
+  test_css_content_target_leader_string();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

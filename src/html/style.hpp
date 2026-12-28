@@ -122,6 +122,42 @@ struct CounterOp {
   int value = 0;
 };
 
+// One item of a CSS content list (content and string-set).
+enum class ContentItemKind : uint8_t {
+  String,
+  Url,
+  Attr,
+  Counter,
+  Counters,
+  TargetCounter,
+  TargetCounters,
+  Leader,
+  StringRef,
+  OpenQuote,
+  CloseQuote,
+  NoOpenQuote,
+  NoCloseQuote,
+  ContentText,
+};
+
+enum class ContentAttrKind : uint8_t { Plain, String, Url, Integer, Number };
+
+struct ContentItem {
+  ContentItemKind kind = ContentItemKind::String;
+  std::string value;      // literal string, attr name, counter/string name, url or leader pattern
+  std::string separator;  // counters()/target-counters() separator
+  std::string style;      // counter style name or symbols() text
+  std::string mode;       // string() selection mode
+  ContentAttrKind attr_kind = ContentAttrKind::Plain;
+  bool has_fallback = false;
+  std::string fallback;
+};
+
+struct StringSetEntry {
+  std::string name;
+  std::vector<ContentItem> items;
+};
+
 struct TimingFunction {
   enum class Kind : uint8_t { Ease, Linear, EaseIn, EaseOut, EaseInOut, StepStart, StepEnd, Steps, CubicBezier };
   enum class StepPosition : uint8_t { JumpStart, JumpEnd, JumpNone, JumpBoth, Start, End };
@@ -323,6 +359,8 @@ struct ComputedStyle {
   bool has_content = false;
   std::string content;
   std::string content_alt;
+  std::vector<ContentItem> content_items;
+  std::vector<StringSetEntry> string_set;
   std::vector<std::string> quotes;
   std::vector<CounterOp> counter_reset;
   std::vector<CounterOp> counter_increment;
