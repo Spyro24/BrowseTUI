@@ -188,6 +188,70 @@ struct ObjectPosition {
   ObjectPositionAxis y{};
 };
 
+// CSS clip-path basic shapes and geometry boxes. Lengths are stored either as
+// a raw percentage (0..100) or as CSS pixels resolved at style time.
+enum class ClipPathKind : uint8_t { None, Inset, Circle, Ellipse, Polygon, Xywh, Rect, Box, Path };
+enum class ClipBox : uint8_t { BorderBox, PaddingBox, ContentBox, MarginBox, FillBox, StrokeBox, ViewBox };
+enum class ClipFillRule : uint8_t { NonZero, EvenOdd };
+enum class ClipRadiusKind : uint8_t { Length, ClosestSide, FarthestSide };
+
+struct ClipLength {
+  double value = 0.0;
+  bool percent = false;
+  bool is_auto = false;
+  bool operator==(const ClipLength&) const = default;
+};
+
+struct ClipPoint {
+  ClipLength x{};
+  ClipLength y{};
+  bool operator==(const ClipPoint&) const = default;
+};
+
+struct ClipRadius {
+  ClipRadiusKind kind = ClipRadiusKind::ClosestSide;
+  ClipLength length{};
+  bool operator==(const ClipRadius&) const = default;
+};
+
+struct ClipPositionAxis {
+  double anchor = 0.5;  // 0 = left/top, 0.5 = center, 1 = right/bottom
+  ClipLength offset{};
+  bool has_offset = false;
+  bool subtract = false;
+  bool operator==(const ClipPositionAxis&) const = default;
+};
+
+struct ClipPosition {
+  ClipPositionAxis x{};
+  ClipPositionAxis y{};
+  bool operator==(const ClipPosition&) const = default;
+};
+
+struct ClipShape {
+  ClipPathKind kind = ClipPathKind::None;
+  ClipBox box = ClipBox::BorderBox;
+  // Inset: top, right, bottom, left offsets from the reference box edges.
+  std::array<ClipLength, 4> inset{};
+  // Rect: top, right, bottom, left absolute edge coordinates (auto = far edge
+  // for right/bottom and 0 for top/left).
+  std::array<ClipLength, 4> rect_edges{};
+  ClipRadius radius_x{};
+  ClipRadius radius_y{};
+  ClipPosition position{};
+  std::vector<ClipPoint> points;
+  ClipFillRule fill_rule = ClipFillRule::NonZero;
+  bool has_fill_rule = false;
+  ClipLength x{};
+  ClipLength y{};
+  ClipLength w{};
+  ClipLength h{};
+  bool has_round = false;
+  ClipLength round{};
+  std::string path_data;
+  bool operator==(const ClipShape&) const = default;
+};
+
 // One CSS filter function. Only deterministic colour-affecting functions are
 // represented; blur()/drop-shadow()/url() are accepted but have no effect.
 enum class FilterKind : uint8_t { Grayscale, Sepia, Saturate, HueRotate, Invert, Opacity, Brightness, Contrast };
@@ -303,7 +367,9 @@ struct ComputedStyle {
   bool z_index_auto = true;
   Overflow overflow_x = Overflow::Visible;
   Overflow overflow_y = Overflow::Visible;
-  bool clip_hidden = false;  // clip-path:inset(...)/clip:rect(...) collapses the box
+  bool clip_hidden = false;  // fully collapsed clip-path:inset(...)/clip:rect(...) hides the box
+  ClipShape clip_path{};     // parsed clip-path basic shape / geometry box
+  ClipFillRule clip_rule = ClipFillRule::NonZero;  // inherited clip-rule fill rule
   bool has_mask = false;     // CSS mask image (rendered as image art, no bg fill)
   std::string mask_url;      // resolved URL text from mask: url(...)
   bool has_bg_image = false; // CSS background-image url(...)

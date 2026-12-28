@@ -696,6 +696,277 @@ bool parse_object_position(std::string_view value, const PropEnv& env, const Com
   return true;
 }
 
+bool parse_clip_length_token(std::string_view tok, const PropEnv& env, const ComputedStyle& st, ClipLength& out,
+                             bool allow_negative) {
+  tok = trim_sv(tok);
+  out = ClipLength{};
+  if (tok.empty()) return false;
+  if (tok.back() == '%') {
+    double n = 0.0;
+    if (!parse_css_number(tok.substr(0, tok.size() - 1), n) || !std::isfinite(n)) return false;
+    out.value = n;
+    out.percent = true;
+  } else {
+    const double em_px = st.font_size_px > 0 ? static_cast<double>(st.font_size_px) : 16.0;
+    const auto px = eval_length_px(tok, em_px, 100.0, env.viewport_w_px, env.viewport_h_px,
+                                   static_cast<double>(env.root_font_px), env.container_w_px, env.container_h_px);
+    if (!px || !std::isfinite(*px)) return false;
+    out.value = *px;
+    out.percent = false;
+  }
+  if (!allow_negative && out.value < 0.0) return false;
+  return true;
+}
+
+bool parse_clip_radius_token(std::string_view tok, const PropEnv& env, const ComputedStyle& st, ClipRadius& out) {
+  const std::string lo = lower_str(trim_sv(tok));
+  if (lo == "closest-side") {
+    out.kind = ClipRadiusKind::ClosestSide;
+    out.length = ClipLength{};
+    return true;
+  }
+  if (lo == "farthest-side") {
+    out.kind = ClipRadiusKind::FarthestSide;
+    out.length = ClipLength{};
+    return true;
+  }
+  out.kind = ClipRadiusKind::Length;
+  return parse_clip_length_token(tok, env, st, out.length, false);
+}
+
+bool parse_clip_position_value(std::string_view text, const PropEnv& env, const ComputedStyle& st,
+                               ClipPosition& out) {
+  ObjectPosition op;
+  if (!parse_object_position(text, env, st, op)) return false;
+  out = ClipPosition{};
+  out.x.anchor = op.x.anchor;
+  out.x.subtract = op.x.subtract;
+  if (op.x.has_offset) {
+    if (!parse_clip_length_token(op.x.offset, env, st, out.x.offset, true)) return false;
+    out.x.has_offset = true;
+  }
+  out.y.anchor = op.y.anchor;
+  out.y.subtract = op.y.subtract;
+  if (op.y.has_offset) {
+    if (!parse_clip_length_token(op.y.offset, env, st, out.y.offset, true)) return false;
+    out.y.has_offset = true;
+  }
+  return true;
+}
+
+bool clip_box_keyword(std::string_view tok, ClipBox& out) {
+  const std::string lo = lower_str(trim_sv(tok));
+  if (lo == "border-box") out = ClipBox::BorderBox;
+  else if (lo == "padding-box") out = ClipBox::PaddingBox;
+  else if (lo == "content-box") out = ClipBox::ContentBox;
+  else if (lo == "margin-box") out = ClipBox::MarginBox;
+  else if (lo == "fill-box") out = ClipBox::FillBox;
+  else if (lo == "stroke-box") out = ClipBox::StrokeBox;
+  else if (lo == "view-box") out = ClipBox::ViewBox;
+  else return false;
+  return true;
+}
+
+bool split_clip_shape_at(std::string_view inner, std::vector<std::string_view>& before,
+                         std::vector<std::string_view>& after, bool& has_at) {
+  const auto toks = split_top_level_ws(inner);
+  before.clear();
+  after.clear();
+  has_at = false;
+  for (std::string_view t : toks) {
+    if (!has_at && ieq(trim_sv(t), "at")) {
+      has_at = true;
+      continue;
+    }
+    if (has_at) after.push_back(t);
+    else before.push_back(t);
+  }
+  if (has_at && after.empty()) return false;
+  return true;
+}
+
+bool parse_clip_shape_function(std::string_view tok, const PropEnv& env, const ComputedStyle& st, ClipShape& out) {
+  tok = trim_sv(tok);
+  if (tok.empty() || tok.back() != ')') return false;
+  const size_t open = tok.find('(');
+  if (open == std::string_view::npos || open == 0) return false;
+  const std::string name = lower_str(trim_sv(tok.substr(0, open)));
+  const std::string_view inner = trim_sv(tok.substr(open + 1, tok.size() - open - 2));
+  auto split_round = [&](std::vector<std::string_view>& geom, bool& has_round) -> bool {
+    const auto toks = split_top_level_ws(inner);
+    geom.clear();
+    has_round = false;
+    bool seen_round = false;
+    int after_count = 0;
+    for (std::string_view t : toks) {
+      if (!seen_round && ieq(trim_sv(t), "round")) {
+        seen_round = true;
+        has_round = true;
+        continue;
+      }
+      if (seen_round) {
+        ++after_count;
+      } else {
+        geom.push_back(t);
+      }
+    }
+    if (seen_round && after_count == 0) return false;
+    return true;
+  };
+
+  if (name == "inset") {
+    std::vector<std::string_view> toks;
+    bool has_round = false;
+    if (!split_round(toks, has_round)) return false;
+    if (toks.empty() || toks.size() > 4) return false;
+    ClipLength vals[4];
+    for (size_t i = 0; i < toks.size(); ++i) {
+      if (!parse_clip_length_token(toks[i], env, st, vals[i], true)) return false;
+    }
+    ClipLength top, right, bottom, left;
+    if (toks.size() == 1) {
+      top = right = bottom = left = vals[0];
+    } else if (toks.size() == 2) {
+      top = bottom = vals[0];
+      right = left = vals[1];
+    } else if (toks.size() == 3) {
+      top = vals[0];
+      right = left = vals[1];
+      bottom = vals[2];
+    } else {
+      top = vals[0];
+      right = vals[1];
+      bottom = vals[2];
+      left = vals[3];
+    }
+    out.kind = ClipPathKind::Inset;
+    out.inset = {top, right, bottom, left};
+    out.has_round = has_round;
+    return true;
+  }
+  if (name == "rect") {
+    std::vector<std::string_view> parts;
+    bool has_round = false;
+    const auto comma_parts = split_top_level(inner, ',');
+    if (comma_parts.size() > 1) {
+      if (comma_parts.size() != 4) return false;
+      parts.assign(comma_parts.begin(), comma_parts.end());
+    } else {
+      std::vector<std::string_view> toks;
+      if (!split_round(toks, has_round)) return false;
+      if (toks.size() != 4) return false;
+      parts = std::move(toks);
+    }
+    out.kind = ClipPathKind::Rect;
+    for (size_t i = 0; i < 4; ++i) {
+      const std::string_view t = trim_sv(parts[i]);
+      if (ieq(t, "auto")) {
+        out.rect_edges[i] = ClipLength{};
+        out.rect_edges[i].is_auto = true;
+      } else if (!parse_clip_length_token(t, env, st, out.rect_edges[i], true)) {
+        return false;
+      }
+    }
+    out.has_round = has_round;
+    return true;
+  }
+  if (name == "circle" || name == "ellipse") {
+    std::vector<std::string_view> geom;
+    std::vector<std::string_view> pos;
+    bool has_at = false;
+    if (!split_clip_shape_at(inner, geom, pos, has_at)) return false;
+    out.kind = name == "circle" ? ClipPathKind::Circle : ClipPathKind::Ellipse;
+    if (has_at) {
+      std::string pos_text;
+      for (std::string_view t : pos) {
+        if (!pos_text.empty()) pos_text.push_back(' ');
+        pos_text.append(t.data(), t.size());
+      }
+      if (!parse_clip_position_value(pos_text, env, st, out.position)) return false;
+    }
+    if (name == "circle") {
+      if (geom.empty()) {
+        out.radius_x.kind = ClipRadiusKind::ClosestSide;
+      } else if (geom.size() == 1) {
+        if (!parse_clip_radius_token(geom[0], env, st, out.radius_x)) return false;
+      } else {
+        return false;
+      }
+    } else {
+      if (geom.empty()) {
+        out.radius_x.kind = ClipRadiusKind::ClosestSide;
+        out.radius_y.kind = ClipRadiusKind::ClosestSide;
+      } else if (geom.size() == 2) {
+        if (!parse_clip_radius_token(geom[0], env, st, out.radius_x)) return false;
+        if (!parse_clip_radius_token(geom[1], env, st, out.radius_y)) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (name == "polygon") {
+    if (inner.empty()) return false;
+    const auto parts = split_top_level(inner, ',');
+    if (parts.empty()) return false;
+    size_t start = 0;
+    const std::string first = lower_str(trim_sv(parts[0]));
+    if (first == "nonzero" || first == "evenodd") {
+      out.fill_rule = first == "evenodd" ? ClipFillRule::EvenOdd : ClipFillRule::NonZero;
+      out.has_fill_rule = true;
+      start = 1;
+    }
+    if (parts.size() - start < 3) return false;
+    out.kind = ClipPathKind::Polygon;
+    out.points.clear();
+    for (size_t i = start; i < parts.size(); ++i) {
+      const auto toks = split_top_level_ws(parts[i]);
+      if (toks.size() != 2) return false;
+      ClipPoint pt;
+      if (!parse_clip_length_token(toks[0], env, st, pt.x, true)) return false;
+      if (!parse_clip_length_token(toks[1], env, st, pt.y, true)) return false;
+      out.points.push_back(pt);
+    }
+    return true;
+  }
+  if (name == "xywh") {
+    std::vector<std::string_view> toks;
+    bool has_round = false;
+    if (!split_round(toks, has_round)) return false;
+    if (toks.size() != 4) return false;
+    if (!parse_clip_length_token(toks[0], env, st, out.x, true)) return false;
+    if (!parse_clip_length_token(toks[1], env, st, out.y, true)) return false;
+    if (!parse_clip_length_token(toks[2], env, st, out.w, false)) return false;
+    if (!parse_clip_length_token(toks[3], env, st, out.h, false)) return false;
+    out.kind = ClipPathKind::Xywh;
+    out.has_round = has_round;
+    return true;
+  }
+  if (name == "path") {
+    // Optional fill-rule followed by a quoted SVG path string. The path
+    // geometry is stored but not rasterised yet (see missing_features_css.md).
+    std::string_view rest = inner;
+    size_t i = 0;
+    while (i < rest.size() && is_ws(rest[i])) ++i;
+    const size_t ws_start = i;
+    while (i < rest.size() && !is_ws(rest[i]) && rest[i] != ',') ++i;
+    const std::string head = lower_str(rest.substr(ws_start, i - ws_start));
+    if (head == "nonzero" || head == "evenodd") {
+      out.fill_rule = head == "evenodd" ? ClipFillRule::EvenOdd : ClipFillRule::NonZero;
+      out.has_fill_rule = true;
+      while (i < rest.size() && (is_ws(rest[i]) || rest[i] == ',')) ++i;
+      rest = trim_sv(rest.substr(i));
+    }
+    if (rest.size() < 2 || (rest.front() != '"' && rest.front() != '\'') || rest.back() != rest.front()) {
+      return false;
+    }
+    out.kind = ClipPathKind::Path;
+    out.path_data = std::string(rest.substr(1, rest.size() - 2));
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view value, const PropEnv& env) {
@@ -1937,85 +2208,74 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     return true;
   }
   if (n == "clip-path") {
-    if (lo == "none") {
+    if (ieq(v, "none")) {
+      st.clip_path = ClipShape{};
       st.clip_hidden = false;
       return true;
     }
-    const std::string l = lower_str(v);
-    const size_t lp = l.find("inset(");
-    if (lp != std::string::npos) {
-      const size_t open = l.find('(', lp);
-      size_t close = open + 1;
-      int depth = 1;
-      while (close < l.size() && depth > 0) {
-        if (l[close] == '(') ++depth;
-        else if (l[close] == ')') --depth;
-        ++close;
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty()) return false;
+    ClipShape parsed;
+    bool have_shape = false;
+    bool have_box = false;
+    ClipBox box = ClipBox::BorderBox;
+    for (std::string_view tok : toks) {
+      ClipBox bw;
+      if (clip_box_keyword(tok, bw)) {
+        if (have_box) return false;
+        have_box = true;
+        box = bw;
+        continue;
       }
-      std::string_view inner(l.data() + open + 1, (close > open + 2 ? close - open - 2 : 0));
-      const size_t round_pos = inner.find(" round ");
-      if (round_pos != std::string_view::npos) inner = inner.substr(0, round_pos);
-      auto toks = split_top_level_ws(inner);
-      auto pct_of = [](std::string_view t) -> double {
-        t = trim_sv(t);
-        if (t.empty() || t.back() != '%') return t == "0" ? 0.0 : -1.0;
-        double num = 0.0;
-        if (!parse_plain_number(t.substr(0, t.size() - 1), num)) return -1.0;
-        return num;
-      };
-      double top = 0, right = 0, bottom = 0, left = 0;
-      if (!toks.empty() && toks.size() <= 4) {
-        double vals[4] = {0, 0, 0, 0};
-        bool ok = true;
-        for (size_t i = 0; i < toks.size(); ++i) {
-          vals[i] = pct_of(toks[i]);
-          if (vals[i] < 0) ok = false;
-        }
-        if (ok) {
-          if (toks.size() == 1) { top = right = bottom = left = vals[0]; }
-          else if (toks.size() == 2) { top = bottom = vals[0]; right = left = vals[1]; }
-          else if (toks.size() == 3) { top = vals[0]; right = left = vals[1]; bottom = vals[2]; }
-          else { top = vals[0]; right = vals[1]; bottom = vals[2]; left = vals[3]; }
-          st.clip_hidden = (top + bottom >= 100.0 - 1e-6) || (left + right >= 100.0 - 1e-6);
-        }
-      }
-    } else {
-      st.clip_hidden = false;
+      if (tok.find('(') == std::string_view::npos) return false;
+      if (have_shape) return false;
+      if (!parse_clip_shape_function(tok, env, st, parsed)) return false;
+      have_shape = true;
     }
+    if (!have_shape && !have_box) return false;
+    if (!have_shape) {
+      parsed = ClipShape{};
+      parsed.kind = ClipPathKind::Box;
+    }
+    parsed.box = box;
+    bool hide = false;
+    if (parsed.kind == ClipPathKind::Inset) {
+      const auto& in = parsed.inset;
+      const bool all_pct = in[0].percent && in[1].percent && in[2].percent && in[3].percent;
+      if (all_pct &&
+          (in[0].value + in[2].value >= 100.0 - 1e-6 || in[1].value + in[3].value >= 100.0 - 1e-6)) {
+        hide = true;
+      }
+    }
+    st.clip_path = std::move(parsed);
+    st.clip_hidden = hide;
+    return true;
+  }
+  if (n == "clip-rule") {
+    if (lo == "nonzero") st.clip_rule = ClipFillRule::NonZero;
+    else if (lo == "evenodd") st.clip_rule = ClipFillRule::EvenOdd;
+    else return false;
     return true;
   }
   if (n == "clip") {
     if (lo == "auto") {
+      st.clip_path = ClipShape{};
       st.clip_hidden = false;
       return true;
     }
-    const std::string l = lower_str(v);
-    if (l.rfind("rect(", 0) == 0) {
-      const size_t open = l.find('(');
-      const size_t close = l.rfind(')');
-      if (close != std::string::npos && close > open) {
-        const std::string_view inner(l.data() + open + 1, close - open - 1);
-        auto args = split_top_level(inner, ',');
-        auto px_or_auto = [](std::string_view t) -> double {
-          t = trim_sv(t);
-          if (t == "auto") return 0.0;
-          double num = 0.0;
-          if (t.size() > 2 && t.substr(t.size() - 2) == "px" &&
-              parse_plain_number(t.substr(0, t.size() - 2), num)) return num;
-          if (parse_plain_number(t, num)) return num;
-          return 0.0;
-        };
-        if (args.size() == 4) {
-          const double top = px_or_auto(args[0]);
-          const double right = px_or_auto(args[1]);
-          const double bottom = px_or_auto(args[2]);
-          const double left = px_or_auto(args[3]);
-          st.clip_hidden = (bottom <= top) || (right <= left);
-          return true;
-        }
-      }
+    if (lo.rfind("rect(", 0) != 0) return false;
+    ClipShape parsed;
+    if (!parse_clip_shape_function(v, env, st, parsed) || parsed.kind != ClipPathKind::Rect) return false;
+    bool hide = false;
+    const auto& e = parsed.rect_edges;
+    bool any_auto = false;
+    for (const ClipLength& l : e) any_auto = any_auto || l.is_auto;
+    if (!any_auto && e[0].percent == e[2].percent && e[1].percent == e[3].percent &&
+        (e[2].value <= e[0].value || e[1].value <= e[3].value)) {
+      hide = true;
     }
-    st.clip_hidden = false;
+    st.clip_path = std::move(parsed);
+    st.clip_hidden = hide;
     return true;
   }
   if (n == "list-style-image") {

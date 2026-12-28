@@ -565,6 +565,236 @@ void clip_line_cells(PageLine& line, int max_cells, bool ellipsis) {
   line = std::move(out);
 }
 
+struct ClipTester {
+  bool enabled = false;
+  ClipPathKind kind = ClipPathKind::None;
+  double bx = 0.0, by = 0.0, bw = 0.0, bh = 0.0;
+  double l = 0.0, t = 0.0, r = 0.0, b = 0.0;
+  double cx = 0.0, cy = 0.0, rx = 0.0, ry = 0.0;
+  ClipFillRule rule = ClipFillRule::NonZero;
+  std::vector<std::pair<double, double>> pts;
+
+  bool contains(double px, double py) const {
+    if (!enabled) return true;
+    switch (kind) {
+      case ClipPathKind::Inset:
+      case ClipPathKind::Rect:
+      case ClipPathKind::Xywh:
+      case ClipPathKind::Box:
+        return px >= l && px < r && py >= t && py < b;
+      case ClipPathKind::Circle:
+      case ClipPathKind::Ellipse: {
+        if (!(rx > 0.0) || !(ry > 0.0)) return false;
+        const double dx = (px - cx) / rx;
+        const double dy = (py - cy) / ry;
+        return dx * dx + dy * dy <= 1.0;
+      }
+      case ClipPathKind::Polygon: {
+        if (pts.size() < 3) return false;
+        int winding = 0;
+        bool even = false;
+        const size_t n = pts.size();
+        for (size_t i = 0; i < n; ++i) {
+          const auto& a = pts[i];
+          const auto& c = pts[(i + 1) % n];
+          const double cross = (c.first - a.first) * (py - a.second) - (px - a.first) * (c.second - a.second);
+          if (a.second <= py) {
+            if (c.second > py && cross > 0.0) ++winding;
+          } else {
+            if (c.second <= py && cross < 0.0) --winding;
+          }
+          if ((a.second > py) != (c.second > py)) {
+            const double xint = a.first + (py - a.second) * (c.first - a.first) / (c.second - a.second);
+            if (px < xint) even = !even;
+          }
+        }
+        return rule == ClipFillRule::EvenOdd ? even : winding != 0;
+      }
+      case ClipPathKind::Path:
+      case ClipPathKind::None:
+      default:
+        return true;
+    }
+  }
+};
+
+double clip_len_x(const ClipLength& l, double ref_w) {
+  return l.percent ? l.value * 0.01 * ref_w : l.value / 8.0;
+}
+
+double clip_len_y(const ClipLength& l, double ref_h) {
+  return l.percent ? l.value * 0.01 * ref_h : l.value / 16.0;
+}
+
+double clip_axis_pos(const ClipPositionAxis& ax, double ref_extent, bool vertical) {
+  double off = 0.0;
+  if (ax.has_offset) {
+    off = vertical ? clip_len_y(ax.offset, ref_extent) : clip_len_x(ax.offset, ref_extent);
+    if (ax.subtract) off = -off;
+  }
+  return ax.anchor * ref_extent + off;
+}
+
+ClipTester make_clip_tester(const ComputedStyle& st, int total_w, int box_h, int content_w, int content_rows) {
+  ClipTester ct;
+  const ClipShape& sh = st.clip_path;
+  if (sh.kind == ClipPathKind::None || sh.kind == ClipPathKind::Path) return ct;
+  const bool bl = st.border_left.visible();
+  const bool br = st.border_right.visible();
+  const bool bt = st.border_top.visible();
+  const bool bb = st.border_bottom.visible();
+  double x0 = 0.0, y0 = 0.0;
+  double w = static_cast<double>(std::max(1, total_w));
+  double h = static_cast<double>(std::max(1, box_h));
+  switch (sh.box) {
+    case ClipBox::PaddingBox:
+      x0 = bl ? 1.0 : 0.0;
+      y0 = bt ? 1.0 : 0.0;
+      w = static_cast<double>(std::max(1, total_w - (bl ? 1 : 0) - (br ? 1 : 0)));
+      h = static_cast<double>(std::max(1, box_h - (bt ? 1 : 0) - (bb ? 1 : 0)));
+      break;
+    case ClipBox::ContentBox:
+    case ClipBox::FillBox:
+      x0 = static_cast<double>((bl ? 1 : 0) + std::max(0, st.padding_left));
+      y0 = static_cast<double>((bt ? 1 : 0) + std::max(0, st.padding_top));
+      w = static_cast<double>(std::max(1, content_w));
+      h = static_cast<double>(std::max(1, content_rows));
+      break;
+    case ClipBox::MarginBox:
+      x0 = static_cast<double>(-st.margin_left);
+      y0 = static_cast<double>(-st.margin_before);
+      w = static_cast<double>(std::max(1, total_w + st.margin_left + std::max(0, st.margin_right)));
+      h = static_cast<double>(std::max(1, box_h + st.margin_before + std::max(0, st.margin_after)));
+      break;
+    case ClipBox::StrokeBox:
+    case ClipBox::ViewBox:
+    case ClipBox::BorderBox:
+    default:
+      break;
+  }
+  ct.enabled = true;
+  ct.kind = sh.kind;
+  ct.bx = x0;
+  ct.by = y0;
+  ct.bw = w;
+  ct.bh = h;
+  ct.rule = sh.has_fill_rule ? sh.fill_rule : st.clip_rule;
+  switch (sh.kind) {
+    case ClipPathKind::Inset: {
+      const double top = clip_len_y(sh.inset[0], h);
+      const double right = clip_len_x(sh.inset[1], w);
+      const double bottom = clip_len_y(sh.inset[2], h);
+      const double left = clip_len_x(sh.inset[3], w);
+      ct.l = x0 + left;
+      ct.t = y0 + top;
+      ct.r = x0 + w - right;
+      ct.b = y0 + h - bottom;
+      break;
+    }
+    case ClipPathKind::Rect: {
+      auto edge = [&](int idx, bool vertical, bool is_far) -> double {
+        const ClipLength& e = sh.rect_edges[static_cast<size_t>(idx)];
+        if (e.is_auto) return is_far ? (vertical ? y0 + h : x0 + w) : (vertical ? y0 : x0);
+        return vertical ? y0 + clip_len_y(e, h) : x0 + clip_len_x(e, w);
+      };
+      ct.t = edge(0, true, false);
+      ct.r = edge(1, false, true);
+      ct.b = edge(2, true, true);
+      ct.l = edge(3, false, false);
+      break;
+    }
+    case ClipPathKind::Xywh: {
+      const double x = x0 + clip_len_x(sh.x, w);
+      const double y = y0 + clip_len_y(sh.y, h);
+      ct.l = x;
+      ct.t = y;
+      ct.r = x + clip_len_x(sh.w, w);
+      ct.b = y + clip_len_y(sh.h, h);
+      break;
+    }
+    case ClipPathKind::Box:
+      ct.l = x0;
+      ct.t = y0;
+      ct.r = x0 + w;
+      ct.b = y0 + h;
+      break;
+    case ClipPathKind::Circle:
+    case ClipPathKind::Ellipse: {
+      ct.cx = x0 + clip_axis_pos(sh.position.x, w, false);
+      ct.cy = y0 + clip_axis_pos(sh.position.y, h, true);
+      const double side_x_min = std::min(ct.cx - x0, x0 + w - ct.cx);
+      const double side_x_max = std::max(ct.cx - x0, x0 + w - ct.cx);
+      const double side_y_min = std::min(ct.cy - y0, y0 + h - ct.cy);
+      const double side_y_max = std::max(ct.cy - y0, y0 + h - ct.cy);
+      auto rad_x = [&](const ClipRadius& rr) -> double {
+        if (rr.kind == ClipRadiusKind::ClosestSide) return std::max(0.0, side_x_min);
+        if (rr.kind == ClipRadiusKind::FarthestSide) return std::max(0.0, side_x_max);
+        if (rr.length.percent) return rr.length.value * 0.01 * w;
+        return rr.length.value / 8.0;
+      };
+      auto rad_y = [&](const ClipRadius& rr) -> double {
+        if (rr.kind == ClipRadiusKind::ClosestSide) return std::max(0.0, side_y_min);
+        if (rr.kind == ClipRadiusKind::FarthestSide) return std::max(0.0, side_y_max);
+        if (rr.length.percent) return rr.length.value * 0.01 * h;
+        return rr.length.value / 16.0;
+      };
+      if (sh.kind == ClipPathKind::Circle) {
+        const ClipRadius& rr = sh.radius_x;
+        if (rr.kind == ClipRadiusKind::Length && rr.length.percent) {
+          const double rad = rr.length.value * 0.01 * std::sqrt(w * w + h * h) / std::sqrt(2.0);
+          ct.rx = ct.ry = rad;
+        } else if (rr.kind == ClipRadiusKind::ClosestSide) {
+          ct.rx = ct.ry = std::max(0.0, std::min(side_x_min, side_y_min));
+        } else if (rr.kind == ClipRadiusKind::FarthestSide) {
+          ct.rx = ct.ry = std::max(0.0, std::max(side_x_max, side_y_max));
+        } else {
+          ct.rx = rad_x(rr);
+          ct.ry = rad_y(rr);
+        }
+      } else {
+        ct.rx = rad_x(sh.radius_x);
+        ct.ry = rad_y(sh.radius_y);
+      }
+      break;
+    }
+    case ClipPathKind::Polygon: {
+      ct.pts.reserve(sh.points.size());
+      for (const ClipPoint& p : sh.points)
+        ct.pts.emplace_back(x0 + clip_len_x(p.x, w), y0 + clip_len_y(p.y, h));
+      break;
+    }
+    default:
+      break;
+  }
+  return ct;
+}
+
+void apply_clip_to_line(PageLine& line, int y, const ClipTester& ct) {
+  if (!ct.enabled) return;
+  PageLine out;
+  int col = 0;
+  for (const PageRun& r : line.runs) {
+    if (r.text.empty()) continue;
+    size_t i = 0;
+    while (i < r.text.size()) {
+      const size_t s0 = i;
+      const char32_t cp = term::next_cp(r.text, i);
+      const int gw = std::max(1, term::char_width(cp));
+      if (ct.contains(static_cast<double>(col) + 0.5, static_cast<double>(y) + 0.5)) {
+        PageRun nr = r;
+        nr.text = r.text.substr(s0, i - s0);
+        add_run_pl(out, nr);
+      } else {
+        PageRun blank;
+        blank.text.assign(static_cast<size_t>(gw), ' ');
+        add_run_pl(out, blank);
+      }
+      col += gw;
+    }
+  }
+  line = std::move(out);
+}
+
 // Truncates line so visible text plus U+2026 fits within max_cells, always
 // appending the ellipsis when called (used by line-clamp when lines overflow).
 void clamp_line_ellipsis(PageLine& line, int max_cells, const term::Style& fallback_style) {
@@ -802,6 +1032,50 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(static_cast<uint64_t>(s.overflow_y));
   add_i(s.line_clamp);
   add(s.clip_hidden ? 1u : 0u);
+  add(static_cast<uint64_t>(s.clip_path.kind));
+  add(static_cast<uint64_t>(s.clip_path.box));
+  add(static_cast<uint64_t>(s.clip_path.fill_rule));
+  add(s.clip_path.has_fill_rule ? 1u : 0u);
+  add(s.clip_path.has_round ? 1u : 0u);
+  add(static_cast<uint64_t>(s.clip_rule));
+  auto add_clip_len = [&](const ClipLength& l) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &l.value, sizeof bits);
+    add(bits);
+    add(l.percent ? 1u : 0u);
+    add(l.is_auto ? 1u : 0u);
+  };
+  auto add_clip_double = [&](double d) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &d, sizeof bits);
+    add(bits);
+  };
+  for (const ClipLength& l : s.clip_path.inset) add_clip_len(l);
+  for (const ClipLength& l : s.clip_path.rect_edges) add_clip_len(l);
+  add(static_cast<uint64_t>(s.clip_path.radius_x.kind));
+  add_clip_len(s.clip_path.radius_x.length);
+  add(static_cast<uint64_t>(s.clip_path.radius_y.kind));
+  add_clip_len(s.clip_path.radius_y.length);
+  add_clip_double(s.clip_path.position.x.anchor);
+  add_clip_len(s.clip_path.position.x.offset);
+  add(s.clip_path.position.x.has_offset ? 1u : 0u);
+  add(s.clip_path.position.x.subtract ? 1u : 0u);
+  add_clip_double(s.clip_path.position.y.anchor);
+  add_clip_len(s.clip_path.position.y.offset);
+  add(s.clip_path.position.y.has_offset ? 1u : 0u);
+  add(s.clip_path.position.y.subtract ? 1u : 0u);
+  add(s.clip_path.points.size());
+  for (const ClipPoint& p : s.clip_path.points) {
+    add_clip_len(p.x);
+    add_clip_len(p.y);
+  }
+  add_clip_len(s.clip_path.x);
+  add_clip_len(s.clip_path.y);
+  add_clip_len(s.clip_path.w);
+  add_clip_len(s.clip_path.h);
+  add_clip_len(s.clip_path.round);
+  add(s.clip_path.path_data.size());
+  for (char ch : s.clip_path.path_data) add(static_cast<unsigned char>(ch));
   add(s.has_mask ? 1u : 0u);
   for (char ch : s.mask_url) add(static_cast<unsigned char>(ch));
   add(s.has_bg_image ? 1u : 0u);
@@ -3093,7 +3367,9 @@ class Engine {
     }
     const bool clip_y = st.overflow_y != Overflow::Visible || st.overflow_x != Overflow::Visible;
     const bool simple_box = !bl && !br && !bt && !bb && pad_l == 0 && pad_r == 0 && pad_t == 0 && pad_b == 0 &&
-                            !own_bg && !st.has_bg_image && !st.has_mask && target_h < 0 && !clip_y && !st.outline.painted();
+                            !own_bg && !st.has_bg_image && !st.has_mask && target_h < 0 && !clip_y &&
+                            !st.outline.painted() &&
+                            (st.clip_path.kind == ClipPathKind::None || st.clip_path.kind == ClipPathKind::Path);
     if (simple_box) return content;
     if (st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible) {
       for (PageLine& ln : content) clip_line_cells(ln, content_w, st.text_ellipsis);
@@ -3154,6 +3430,7 @@ class Engine {
       return row;
     };
 
+    const int box_h = (bt ? 1 : 0) + pad_t + content_rows + pad_b + (bb ? 1 : 0);
     std::vector<PageLine> out;
     if (bt) out.push_back(make_border_row(st.border_top, true, bt_paint));
     const int interior_rows = pad_t + content_rows + pad_b;
@@ -3238,6 +3515,10 @@ class Engine {
         }
         out.push_back(std::move(over));
       }
+    }
+    if (st.clip_path.kind != ClipPathKind::None && st.clip_path.kind != ClipPathKind::Path) {
+      const ClipTester ct = make_clip_tester(st, total_w, box_h, content_w, content_rows);
+      for (size_t yi = 0; yi < out.size(); ++yi) apply_clip_to_line(out[yi], static_cast<int>(yi), ct);
     }
     if (st.outline.painted() && total_w > 0 && !out.empty()) {
       const term::Style os = border_style(st.outline, st);
@@ -5390,6 +5671,17 @@ class Engine {
         if (tx < 0 || tx >= box_cols) continue;
         art.cells[static_cast<size_t>(ty) * static_cast<size_t>(box_cols) + static_cast<size_t>(tx)] =
             content.at(x, y);
+      }
+    }
+    if (st.clip_path.kind != ClipPathKind::None && st.clip_path.kind != ClipPathKind::Path) {
+      const ClipTester ct = make_clip_tester(st, art.cols, art.rows, art.cols, art.rows);
+      for (int y = 0; y < art.rows; ++y) {
+        for (int x = 0; x < art.cols; ++x) {
+          if (!ct.contains(static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5)) {
+            art.cells[static_cast<size_t>(y) * static_cast<size_t>(art.cols) + static_cast<size_t>(x)] =
+                image::ArtCell{};
+          }
+        }
       }
     }
     const term::Style base = run_style(st);

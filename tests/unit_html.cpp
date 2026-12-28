@@ -7785,6 +7785,319 @@ void test_css_content_target_leader_string() {
   }
 }
 
+void test_css_clip_path_basic_shapes() {
+  // Parsing, copying, CSS-wide keywords and clip-rule inheritance.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><div class=\"parent\"><span class=\"child\">x</span></div>", "text/html");
+    const Node* el = find_first(pc.doc.root.get(), "div");
+    const Node* child = el != nullptr ? find_in(el, "span") : nullptr;
+    CHECK(el != nullptr && child != nullptr);
+    if (el != nullptr && child != nullptr) {
+      auto styled = [&](const std::string& css) {
+        ComputedStyle st = root_style();
+        StyleSheet sheet;
+        sheet.add_css(css);
+        sheet.apply(*el, st);
+        return st;
+      };
+      const ComputedStyle def = styled("div { color: red; }");
+      CHECK(def.clip_path.kind == ClipPathKind::None);
+      CHECK(def.clip_rule == ClipFillRule::NonZero);
+      {
+        const ComputedStyle st = styled("div { clip-path: circle(50% at 25% 75%); }");
+        CHECK(st.clip_path.kind == ClipPathKind::Circle);
+        CHECK(st.clip_path.box == ClipBox::BorderBox);
+        CHECK(st.clip_path.radius_x.kind == ClipRadiusKind::Length);
+        CHECK(st.clip_path.radius_x.length.percent && st.clip_path.radius_x.length.value == 50.0);
+        CHECK(st.clip_path.position.x.anchor == 0.25 && st.clip_path.position.y.anchor == 0.75);
+        CHECK(!st.clip_path.position.x.has_offset && !st.clip_path.position.y.has_offset);
+      }
+      {
+        const ComputedStyle st = styled("div { clip-path: ellipse(closest-side farthest-side at center); }");
+        CHECK(st.clip_path.kind == ClipPathKind::Ellipse);
+        CHECK(st.clip_path.radius_x.kind == ClipRadiusKind::ClosestSide);
+        CHECK(st.clip_path.radius_y.kind == ClipRadiusKind::FarthestSide);
+        CHECK(st.clip_path.position.x.anchor == 0.5 && st.clip_path.position.y.anchor == 0.5);
+      }
+      {
+        const ComputedStyle st = styled("div { clip-path: polygon(evenodd, 0% 10%, 100% 20%, 50% 100%); }");
+        CHECK(st.clip_path.kind == ClipPathKind::Polygon);
+        CHECK(st.clip_path.has_fill_rule && st.clip_path.fill_rule == ClipFillRule::EvenOdd);
+        CHECK(st.clip_path.points.size() == 3);
+        if (st.clip_path.points.size() == 3) {
+          CHECK(st.clip_path.points[0].x.percent && st.clip_path.points[0].x.value == 0.0);
+          CHECK(st.clip_path.points[1].x.percent && st.clip_path.points[1].x.value == 100.0);
+          CHECK(st.clip_path.points[2].y.percent && st.clip_path.points[2].y.value == 100.0);
+        }
+      }
+      {
+        const ComputedStyle st = styled("div { clip-path: inset(1px 2px 3px 4px round 5px); }");
+        CHECK(st.clip_path.kind == ClipPathKind::Inset);
+        CHECK(st.clip_path.has_round);
+        CHECK(!st.clip_path.inset[0].percent && st.clip_path.inset[0].value == 1.0);
+        CHECK(st.clip_path.inset[1].value == 2.0 && st.clip_path.inset[2].value == 3.0 &&
+              st.clip_path.inset[3].value == 4.0);
+      }
+      {
+        const ComputedStyle st = styled("div { clip-path: rect(10% auto 90% 20%); }");
+        CHECK(st.clip_path.kind == ClipPathKind::Rect);
+        CHECK(st.clip_path.rect_edges[0].percent && st.clip_path.rect_edges[0].value == 10.0);
+        CHECK(st.clip_path.rect_edges[1].is_auto && st.clip_path.rect_edges[3].value == 20.0);
+        const ComputedStyle legacy = styled("div { clip: rect(0px, 10px, 20px, 0px); }");
+        CHECK(legacy.clip_path.kind == ClipPathKind::Rect);
+        CHECK(legacy.clip_path.rect_edges[1].value == 10.0 && legacy.clip_path.rect_edges[2].value == 20.0);
+      }
+      {
+        const ComputedStyle st = styled("div { clip-path: xywh(10% 20px 30% 40px); }");
+        CHECK(st.clip_path.kind == ClipPathKind::Xywh);
+        CHECK(st.clip_path.x.percent && st.clip_path.x.value == 10.0);
+        CHECK(!st.clip_path.y.percent && st.clip_path.y.value == 20.0);
+        CHECK(st.clip_path.w.percent && st.clip_path.w.value == 30.0);
+        CHECK(!st.clip_path.h.percent && st.clip_path.h.value == 40.0);
+      }
+      {
+        const ComputedStyle st = styled("div { clip-path: path(evenodd, \"M0 0 L10 0 Z\"); }");
+        CHECK(st.clip_path.kind == ClipPathKind::Path);
+        CHECK(st.clip_path.has_fill_rule && st.clip_path.fill_rule == ClipFillRule::EvenOdd);
+        CHECK(st.clip_path.path_data == "M0 0 L10 0 Z");
+      }
+      // Box keywords alone and combined with a shape.
+      {
+        const ComputedStyle st = styled("div { clip-path: margin-box; }");
+        CHECK(st.clip_path.kind == ClipPathKind::Box && st.clip_path.box == ClipBox::MarginBox);
+        const ComputedStyle st2 = styled("div { clip-path: padding-box circle(10px); }");
+        CHECK(st2.clip_path.kind == ClipPathKind::Circle && st2.clip_path.box == ClipBox::PaddingBox);
+        const ComputedStyle st3 = styled("div { clip-path: content-box; }");
+        CHECK(st3.clip_path.kind == ClipPathKind::Box && st3.clip_path.box == ClipBox::ContentBox);
+        const ComputedStyle st4 = styled("div { clip-path: fill-box; }");
+        CHECK(st4.clip_path.kind == ClipPathKind::Box && st4.clip_path.box == ClipBox::FillBox);
+        const ComputedStyle st5 = styled("div { clip-path: stroke-box; }");
+        CHECK(st5.clip_path.kind == ClipPathKind::Box && st5.clip_path.box == ClipBox::StrokeBox);
+        const ComputedStyle st6 = styled("div { clip-path: view-box; }");
+        CHECK(st6.clip_path.kind == ClipPathKind::Box && st6.clip_path.box == ClipBox::ViewBox);
+        const ComputedStyle st7 = styled("div { clip-path: circle(20px); clip-path: none; }");
+        CHECK(st7.clip_path.kind == ClipPathKind::None && !st7.clip_hidden);
+      }
+      // Invalid values are ignored and keep the previous declaration.
+      {
+        const ComputedStyle st = styled(
+            "div { clip-path: circle(25%); clip-path: circle(10% 20%); clip-path: polygon(0 0, 10 10);"
+            " clip-path: url(#x); clip-path: shape(from 0 0, line to 10px 10px); clip-path: inset(); }");
+        CHECK(st.clip_path.kind == ClipPathKind::Circle);
+        CHECK(st.clip_path.radius_x.length.value == 25.0);
+      }
+      {
+        const ComputedStyle st = styled("div { clip-rule: evenodd; clip-rule: bogus; }");
+        CHECK(st.clip_rule == ClipFillRule::EvenOdd);
+        const ComputedStyle st2 = styled("div { clip-rule: evenodd; clip-rule: nonzero; }");
+        CHECK(st2.clip_rule == ClipFillRule::NonZero);
+      }
+      // clip-rule inherits; clip-path does not (unless explicitly inherited).
+      {
+        StyleSheet sheet;
+        sheet.add_css(".parent { clip-rule: evenodd; clip-path: circle(10px); }");
+        ComputedStyle parent = root_style();
+        sheet.apply_cascade(*el, parent, CascadeContext{});
+        ComputedStyle ch = ua_style(*child, parent);
+        CascadeContext ctx;
+        ctx.parent = &parent;
+        sheet.apply_cascade(*child, ch, ctx);
+        CHECK(ch.clip_rule == ClipFillRule::EvenOdd);
+        CHECK(ch.clip_path.kind == ClipPathKind::None);
+        StyleSheet inh;
+        inh.add_css(".parent { clip-path: circle(10px); } .parent .child { clip-path: inherit; }");
+        ComputedStyle p2 = root_style();
+        inh.apply_cascade(*el, p2, CascadeContext{});
+        ComputedStyle c2 = root_style();
+        CascadeContext ctx2;
+        ctx2.parent = &p2;
+        inh.apply_cascade(*child, c2, ctx2);
+        CHECK(c2.clip_path.kind == ClipPathKind::Circle && c2.clip_path.radius_x.length.value == 10.0);
+        StyleSheet all_init;
+        all_init.add_css(".parent .child { all: initial; }");
+        ComputedStyle c4 = root_style();
+        CascadeContext ctx4;
+        ctx4.parent = &p2;
+        all_init.apply_cascade(*child, c4, ctx4);
+        CHECK(c4.clip_path.kind == ClipPathKind::None && c4.clip_rule == ClipFillRule::NonZero);
+      }
+    }
+  }
+
+  auto cell_style = [](const RenderedPage& page, int li, int col) {
+    btui::term::Style out;
+    if (li < 0 || li >= static_cast<int>(page.lines.size()) || col < 0) return out;
+    int c = 0;
+    for (const PageRun& r : page.lines[static_cast<size_t>(li)].runs) {
+      size_t i = 0;
+      while (i < r.text.size()) {
+        const char32_t cp = btui::term::next_cp(r.text, i);
+        const int w = std::max(1, btui::term::char_width(cp));
+        if (col >= c && col < c + w) return r.style;
+        c += w;
+      }
+    }
+    return out;
+  };
+
+  const int BLUE = xterm_rgb(0, 0, 255);
+  // Inset clipping hides border, background and text cells outside the shape
+  // while preserving line width and layout.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:10ch; border:1px solid #ff0000; background:#0000ff;"
+        " clip-path: inset(0 50% 0 0)\">abcdefghij</div></body>",
+        ps, 20);
+    CHECK(rp.lines.size() == 3);
+    if (rp.lines.size() == 3) {
+      CHECK(line_width(rp.lines[0]) == 12 && line_width(rp.lines[1]) == 12 && line_width(rp.lines[2]) == 12);
+      EXPECT_STR(line_text(rp.lines[0]), "\xE2\x94\x8C" "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80" + std::string(6, ' '));
+      EXPECT_STR(line_text(rp.lines[1]), "\xE2\x94\x82" "abcde" + std::string(6, ' '));
+      EXPECT_STR(line_text(rp.lines[2]), "\xE2\x94\x94" "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80" + std::string(6, ' '));
+      CHECK(cell_style(rp, 1, 1).bg.v == BLUE);
+      CHECK(cell_style(rp, 1, 5).bg.v == BLUE);
+      CHECK(cell_style(rp, 1, 6).bg.v == -1);
+      CHECK(cell_style(rp, 0, 0).fg.v != -1 && cell_style(rp, 0, 6).fg.v == -1);
+    }
+  }
+  // Polygon clipping, with nonzero vs evenodd fill and inherited clip-rule.
+  {
+    const std::string poly =
+        "0 0, 100% 0, 100% 100%, 0 100%, 0 0, 100% 0, 100% 100%, 0 100%";
+    auto clip_box = [&](const std::string& css) {
+      PageState ps;
+      return layout_css(
+          "<!doctype html><body><div style=\"width:4ch; height:2lh; background:#0000ff; " + css +
+              "\">AB<br>CD</div></body>",
+          ps, 20);
+    };
+    {
+      const RenderedPage rp = clip_box("clip-path: polygon(" + poly + ")");
+      CHECK(rp.lines.size() == 2);
+      if (rp.lines.size() == 2) {
+        EXPECT_STR(trimmed(line_text(rp.lines[0])), "AB");
+        EXPECT_STR(trimmed(line_text(rp.lines[1])), "CD");
+      }
+    }
+    {
+      const RenderedPage rp = clip_box("clip-path: polygon(evenodd, " + poly + ")");
+      CHECK(rp.lines.size() == 2);
+      if (rp.lines.size() == 2) {
+        EXPECT_STR(trimmed(line_text(rp.lines[0])), "");
+        EXPECT_STR(trimmed(line_text(rp.lines[1])), "");
+        CHECK(line_width(rp.lines[0]) == 4 && line_width(rp.lines[1]) == 4);
+      }
+    }
+    {
+      const RenderedPage rp = clip_box("clip-rule: evenodd; clip-path: polygon(" + poly + ")");
+      CHECK(rp.lines.size() == 2);
+      if (rp.lines.size() == 2) {
+        EXPECT_STR(trimmed(line_text(rp.lines[0])), "");
+        EXPECT_STR(trimmed(line_text(rp.lines[1])), "");
+      }
+    }
+    {
+      const RenderedPage rp = clip_box("clip-rule: evenodd; clip-path: polygon(nonzero, " + poly + ")");
+      CHECK(rp.lines.size() == 2);
+      if (rp.lines.size() == 2) {
+        EXPECT_STR(trimmed(line_text(rp.lines[0])), "AB");
+        EXPECT_STR(trimmed(line_text(rp.lines[1])), "CD");
+      }
+    }
+  }
+  // Circle, ellipse and xywh shapes.
+  {
+    PageState ps;
+    const RenderedPage circle = layout_css(
+        "<!doctype html><body><div style=\"width:10ch; height:5lh; background:#0000ff;"
+        " clip-path: circle(closest-side)\">X</div></body>",
+        ps, 20);
+    CHECK(circle.lines.size() == 5);
+    if (circle.lines.size() == 5) {
+      CHECK(cell_style(circle, 2, 5).bg.v == BLUE);
+      CHECK(cell_style(circle, 2, 0).bg.v == -1);
+      CHECK(cell_style(circle, 0, 0).bg.v == -1);
+      CHECK(cell_style(circle, 4, 9).bg.v == -1);
+      CHECK(line_text(circle.lines[0]).find('X') == std::string::npos);
+    }
+    const RenderedPage ellipse = layout_css(
+        "<!doctype html><body><div style=\"width:10ch; height:5lh; background:#0000ff;"
+        " clip-path: ellipse(20% 40% at center)\">X</div></body>",
+        ps, 20);
+    CHECK(ellipse.lines.size() == 5);
+    if (ellipse.lines.size() == 5) {
+      CHECK(cell_style(ellipse, 2, 5).bg.v == BLUE);
+      CHECK(cell_style(ellipse, 2, 0).bg.v == -1);
+      CHECK(cell_style(ellipse, 0, 5).bg.v == -1);
+    }
+    const RenderedPage xywh = layout_css(
+        "<!doctype html><body><div style=\"width:10ch; height:2lh; background:#0000ff;"
+        " clip-path: xywh(0 0 50% 100%)\">AB</div></body>",
+        ps, 20);
+    CHECK(xywh.lines.size() == 2);
+    if (xywh.lines.size() == 2) {
+      CHECK(cell_style(xywh, 0, 4).bg.v == BLUE);
+      CHECK(cell_style(xywh, 0, 5).bg.v == -1);
+      CHECK(line_width(xywh.lines[0]) == 10 && line_width(xywh.lines[1]) == 10);
+      EXPECT_STR(trimmed(line_text(xywh.lines[0])), "AB");
+    }
+  }
+  // Box keywords select the reference box for clipping.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"width:4ch; padding:0 1ch; border:1px solid #ff0000;"
+        " background:#0000ff; clip-path: content-box\">abcd</div></body>",
+        ps, 20);
+    CHECK(rp.lines.size() == 3);
+    if (rp.lines.size() == 3) {
+      CHECK(line_width(rp.lines[0]) == 8 && line_width(rp.lines[1]) == 8 && line_width(rp.lines[2]) == 8);
+      EXPECT_STR(trimmed(line_text(rp.lines[0])), "");
+      EXPECT_STR(line_text(rp.lines[1]), "  abcd  ");
+      EXPECT_STR(trimmed(line_text(rp.lines[2])), "");
+      CHECK(cell_style(rp, 1, 2).bg.v == BLUE);
+      CHECK(cell_style(rp, 1, 1).bg.v == -1 && cell_style(rp, 1, 6).bg.v == -1);
+    }
+  }
+  // Image art is clipped cell-by-cell.
+  {
+    PageState ps;
+    const std::string html =
+        "<!doctype html><head><style>img { display: block; clip-path: inset(0 50% 0 0); }</style></head>"
+        "<body><img src=\"data:image/png;base64," +
+        std::string(kPng4x2B64) + "\" width=\"4\" height=\"2\"></body>";
+    const PageContent pc = parse_page(html, "text/html; charset=utf-8");
+    const RenderedPage rp =
+        layout_document(pc.doc, ps, "http://example.com/", 20, nullptr, ImageCellPixels{1, 2});
+    CHECK(!rp.lines.empty());
+    if (!rp.lines.empty()) {
+      std::vector<std::pair<int, int>> cells;
+      for (const PageRun& r : rp.lines[0].runs) {
+        size_t i = 0;
+        while (i < r.text.size()) {
+          (void)btui::term::next_cp(r.text, i);
+          cells.emplace_back(r.style.fg.v, r.style.bg.v);
+        }
+      }
+      CHECK(cells.size() >= 4);
+      if (cells.size() >= 4) {
+        CHECK(cells[0].first != -1 && cells[1].first != -1);
+        CHECK(cells[2].first == -1 && cells[2].second == -1);
+        CHECK(cells[3].first == -1 && cells[3].second == -1);
+      }
+    }
+  }
+  // Fully collapsed inset still hides the element as before.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body><div style=\"clip-path: inset(100%)\">hidden</div></body>", ps, 20);
+    CHECK(line_with(rp, "hidden") == -1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -7850,6 +8163,7 @@ int main() {
   test_css_container_queries_and_units();
   test_css_animations_and_transitions();
   test_css_content_target_leader_string();
+  test_css_clip_path_basic_shapes();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

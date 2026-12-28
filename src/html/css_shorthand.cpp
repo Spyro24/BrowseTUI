@@ -200,7 +200,7 @@ bool known_property(std::string_view name) {
       "scroll-behavior", "scrollbar-color", "scrollbar-width", "object-fit", "object-position",
       "column-count", "column-width", "column-span", "column-rule-width", "column-rule-style", "column-rule-color",
       "columns", "column-rule", "break-before", "break-after", "break-inside",
-      "contain", "content-visibility", "will-change", "isolation", "mix-blend-mode", "clip", "clip-path", "mask",
+      "contain", "content-visibility", "will-change", "isolation", "mix-blend-mode", "clip", "clip-path", "clip-rule", "mask",
       "container", "container-name", "container-type",
       "mask-image", "mask-repeat", "mask-position", "mask-size", "mask-mode", "mask-composite", "mask-origin",
       "perspective", "backface-visibility", "writing-mode", "transition", "transition-property",

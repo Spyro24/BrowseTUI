@@ -58,7 +58,7 @@ bool is_inherited(std::string_view prop) {
       "font-variant-caps", "line-height", "letter-spacing", "word-spacing", "text-align", "text-align-last", "text-justify", "text-indent",
       "text-transform", "white-space", "white-space-collapse", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens",
       "tab-size", "list-style-type", "list-style-position", "list-style-image", "quotes", "border-collapse",
-      "border-spacing", "caption-side", "empty-cells",
+      "border-spacing", "caption-side", "empty-cells", "clip-rule",
   };
   return kInherited.count(std::string(n)) != 0;
 }
@@ -126,7 +126,8 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "vertical-align") dst.vertical_align = src.vertical_align;
   else if (n == "overflow-x") dst.overflow_x = src.overflow_x;
   else if (n == "overflow-y") dst.overflow_y = src.overflow_y;
-  else if (n == "clip-path" || n == "clip") dst.clip_hidden = src.clip_hidden;
+  else if (n == "clip-path" || n == "clip") { dst.clip_path = src.clip_path; dst.clip_hidden = src.clip_hidden; }
+  else if (n == "clip-rule") dst.clip_rule = src.clip_rule;
   else if (n == "mask" || n == "mask-image") {
     dst.has_mask = src.has_mask;
     dst.mask_url = src.mask_url;
@@ -487,7 +488,7 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "border-bottom-width", "border-bottom-style", "border-bottom-color", "border-left-width", "border-left-style",
       "border-left-color", "outline-width", "outline-style", "outline-color", "outline-offset", "border-collapse",
       "border-spacing", "caption-side", "table-layout", "empty-cells", "vertical-align", "overflow-x", "overflow-y",
-      "text-overflow", "line-clamp", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "letter-spacing",
+      "text-overflow", "line-clamp", "clip-path", "clip", "clip-rule", "text-align", "text-align-last", "text-justify", "text-indent", "text-transform", "text-decoration-line", "letter-spacing",
       "word-spacing", "line-height", "white-space", "text-wrap", "text-wrap-mode", "text-wrap-style", "word-break", "overflow-wrap", "hyphens", "font-size",
       "font-weight", "font-style", "font-variant-caps", "font-family", "tab-size", "direction", "list-style-type",
       "list-style-position", "list-style-image", "flex-direction", "flex-wrap", "justify-content", "align-items",

@@ -2786,6 +2786,7 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   st.border_spacing_explicit = parent.border_spacing_explicit;
   st.caption_bottom = parent.caption_bottom;
   st.empty_cells_hide = parent.empty_cells_hide;
+  st.clip_rule = parent.clip_rule;
   st.rtl = parent.rtl;
   st.custom_props = parent.custom_props;
   st.display = Display::Inline;
