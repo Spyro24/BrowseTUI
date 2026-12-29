@@ -4591,15 +4591,107 @@ const char* bootstrap_js() {
   if (typeof Symbol !== 'undefined' && Symbol.iterator) highlightRegistryProto[Symbol.iterator] = highlightRegistryProto.entries;
 
   // ----------------------------------------------------------- View Transitions
-  function vtSnapshotMarkup() {
-    var b = document.body;
-    if (!b) return '';
-    var c = b.cloneNode(true);
+  // Practical TUI bitmap snapshot: freeze the old/new page as static painted
+  // text cells positioned from the current layout geometry instead of keeping
+  // live DOM clones. This keeps an immutable old image even when the update
+  // callback mutates or replaces nodes, excludes scripts/styles/form inputs,
+  // and is still cell-grid text art rather than a true pixel framebuffer.
+  function vtEscapeHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;');
+  }
+  function vtElementRect(el) {
     try {
-      var bad = c.querySelectorAll('script,style,noscript,[data-btui-vt-root]');
-      for (var i = bad.length - 1; i >= 0; i--) if (bad[i].parentNode) bad[i].parentNode.removeChild(bad[i]);
+      if (el && typeof el.getBoundingClientRect === 'function') {
+        var r = el.getBoundingClientRect();
+        return { left: Number(r.left) || 0, top: Number(r.top) || 0,
+                 width: Number(r.width) || 0, height: Number(r.height) || 0 };
+      }
     } catch (e) {}
-    try { return String(c.innerHTML || ''); } catch (e) { return String(c.textContent || ''); }
+    return { left: 0, top: 0, width: 0, height: 0 };
+  }
+  function vtBitmapMarkup(rootEl, relativeToRoot) {
+    if (!rootEl) return '';
+    var origin = relativeToRoot ? vtElementRect(rootEl) : { left: 0, top: 0 };
+    var rows = [];
+    var synth_y = 0;
+    function addRow(text, el, cs) {
+      var t = String(text === undefined || text === null ? '' : text);
+      t = t.replace(/\r/g, '').replace(/\t/g, '    ').replace(/^\s+|\s+$/g, '');
+      if (!t) return;
+      var r = vtElementRect(el);
+      var x = r.width > 0 || r.height > 0 ? r.left - origin.left : 0;
+      var y = r.width > 0 || r.height > 0 ? r.top - origin.top : synth_y;
+      var w = r.width > 0 ? r.width : Math.max(1, t.length) * 8;
+      var h = r.height > 0 ? r.height : 16;
+      if (!(r.width > 0 || r.height > 0)) synth_y += 16;
+      var color = '', bg = '', weight = '', style = '', deco = '';
+      if (cs) {
+        try { color = String(cs.getPropertyValue('color') || ''); } catch (e) {}
+        try { bg = String(cs.getPropertyValue('background-color') || ''); } catch (e) {}
+        try { weight = String(cs.getPropertyValue('font-weight') || ''); } catch (e) {}
+        try { style = String(cs.getPropertyValue('font-style') || ''); } catch (e) {}
+        try { deco = String(cs.getPropertyValue('text-decoration-line') || ''); } catch (e) {}
+      }
+      var st = 'position:absolute;left:' + Math.round(x) + 'px;top:' + Math.round(y) +
+               'px;width:' + Math.round(w) + 'px;height:' + Math.round(h) + 'px;white-space:pre;overflow:hidden;';
+      if (color) st += 'color:' + color + ';';
+      if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') st += 'background-color:' + bg + ';';
+      if (weight) st += 'font-weight:' + weight + ';';
+      if (style) st += 'font-style:' + style + ';';
+      if (deco && deco !== 'none') st += 'text-decoration-line:' + deco + ';';
+      rows.push('<div data-btui-vt-bitmap-row="1" data-btui-vt-cell="' + Math.round(x) + ',' + Math.round(y) +
+                '" style="' + vtEscapeHtml(st) + '">' + vtEscapeHtml(t) + '</div>');
+    }
+    function walk(el) {
+      if (!el || el.nodeType !== 1) return;
+      try {
+        if (el.hasAttribute && (el.hasAttribute('data-btui-vt-root') || el.hasAttribute('data-btui-vt-bitmap'))) return;
+      } catch (e) {}
+      var tag = '';
+      try { tag = String(el.tagName || '').toLowerCase(); } catch (e) {}
+      if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template') return;
+      var cs = null;
+      try { cs = getComputedStyle(el); } catch (e) {}
+      if (cs) {
+        try { if (String(cs.getPropertyValue('display') || '') === 'none') return; } catch (e) {}
+        try { if (String(cs.getPropertyValue('visibility') || '') === 'hidden') return; } catch (e) {}
+      }
+      var direct = '', kids = [];
+      try { kids = el.childNodes || []; } catch (e) { kids = []; }
+      for (var i = 0; i < kids.length; i++) {
+        var k = kids[i];
+        if (!k) continue;
+        try {
+          if (k.nodeType === 3) direct += String(k.textContent || k.nodeValue || '');
+        } catch (e) {}
+      }
+      if (direct) addRow(direct, el, cs);
+      else if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button') {
+        var v = '';
+        try { v = el.value !== undefined ? String(el.value) : ''; } catch (e) { v = ''; }
+        if (!v) { try { v = String(el.getAttribute('value') || el.textContent || ''); } catch (e) {} }
+        if (v) addRow(v, el, cs);
+      } else if (tag === 'img') {
+        var alt = '';
+        try { alt = String(el.getAttribute('alt') || ''); } catch (e) {}
+        if (alt) addRow(alt, el, cs);
+      }
+      for (var j = 0; j < kids.length; j++) {
+        if (kids[j] && kids[j].nodeType === 1) walk(kids[j]);
+      }
+    }
+    walk(rootEl);
+    if (!rows.length) {
+      var fallback = '';
+      try { fallback = String(rootEl.textContent || '').replace(/^\s+|\s+$/g, ''); } catch (e) {}
+      if (fallback) addRow(fallback, rootEl, null);
+    }
+    return '<div data-btui-vt-bitmap="1" style="position:absolute;top:0;left:0;width:100%;height:100%;">' +
+           rows.join('') + '</div>';
+  }
+  function vtSnapshotMarkup() {
+    return vtBitmapMarkup(document.body, false);
   }
   function vtNamedSnapshots() {
     var out = [];
@@ -4611,8 +4703,7 @@ const char* bootstrap_js() {
       if (!name) { try { name = String(el.style.getPropertyValue('view-transition-name') || ''); } catch (e) {} }
       name = name.trim();
       if (!name || name === 'none' || name === 'auto') continue;
-      var html = '';
-      try { html = el.outerHTML !== undefined ? String(el.outerHTML) : String(el.textContent || ''); } catch (e) { html = String(el.textContent || ''); }
+      var html = vtBitmapMarkup(el, true);
       out.push({ name: name, html: html });
     }
     return out;

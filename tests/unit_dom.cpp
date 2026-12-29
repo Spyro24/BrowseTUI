@@ -1521,6 +1521,67 @@ int main() {
     const std::string* v = o ? o->attr("data-hlpartial") : nullptr;
     CHECK(v && *v == "ell|ell|hello|");
   }
+  {
+    // View Transition snapshots are frozen cell-grid bitmaps, not live DOM clones.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <div id="card" style="view-transition-name: hero">old text</div>
+        <input id="inp" value="orig"><div id="o"></div><script>
+        var out = [], card = document.getElementById('card'), inp = document.getElementById('inp');
+        try {
+          var vt = document.startViewTransition(function () {
+            card.textContent = 'new text';
+            inp.value = 'changed';
+            var extra = document.createElement('div'); extra.textContent = 'added'; document.body.appendChild(extra);
+          });
+          vt.ready.then(function () {
+            var olds = document.querySelectorAll('[data-btui-vt-pseudo="old"]');
+            var news = document.querySelectorAll('[data-btui-vt-pseudo="new"]');
+            var oldRoot = olds[0], newRoot = news[0];
+            var oldText = oldRoot ? String(oldRoot.textContent) : '';
+            var newText = newRoot ? String(newRoot.textContent) : '';
+            var bitmaps = document.querySelectorAll('[data-btui-vt-bitmap]');
+            var rows = document.querySelectorAll('[data-btui-vt-bitmap-row]');
+            out.push('bitmap:' + String(oldRoot !== null && oldRoot.querySelector('[data-btui-vt-bitmap]') !== null) +
+                     ':' + bitmaps.length + ':' + (rows.length >= 2));
+            out.push('old:' + (oldText.indexOf('old text') >= 0) + ':' + (oldText.indexOf('new text') < 0) +
+                     ':' + (oldRoot ? oldRoot.querySelectorAll('#card').length : -1));
+            out.push('new:' + (newText.indexOf('new text') >= 0) + ':' + (newText.indexOf('added') >= 0) +
+                     ':' + (newRoot ? newRoot.querySelectorAll('input').length : -1));
+            out.push('immutable:' + String(card.textContent) + ':' + String(inp.value));
+          });
+          vt.finished.then(function () {
+            out.push('done:' + String(document.querySelector('[data-btui-vt-root]') === null));
+            document.getElementById('o').setAttribute('data-vtbitmap', out.join('|'));
+          });
+        } catch (err) { document.getElementById('o').setAttribute('data-vtbitmap', 'ERR:' + err.name + ':' + err.message); }
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      return ob != nullptr && ob->attr("data-vtbitmap") != nullptr;
+    }, 2000);
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-vtbitmap") : nullptr;
+    CHECK(v && v->find("bitmap:true:4:true|") == 0);
+    CHECK(v && v->find("old:true:true:0|") != std::string::npos);
+    CHECK(v && v->find("new:true:true:0|") != std::string::npos);
+    CHECK(v && v->find("immutable:new text:changed|") != std::string::npos);
+    CHECK(v && v->find("done:true") != std::string::npos);
+  }
+  {
+    // Computed style exposes stored grid line names and named placement.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <div id="g" style="display:grid;grid-template-columns:[left] 4ch [mid] 4ch [right];grid-column:mid / right"></div>
+        <div id="o"></div><script>
+        var g = document.getElementById('g'), cs = getComputedStyle(g);
+        var cols = String(cs.getPropertyValue('grid-template-columns') || '');
+        var out = [String(cols.indexOf('[left]') >= 0), String(cols.indexOf('[mid]') >= 0),
+                   String(cs.getPropertyValue('grid-column-start')), String(cs.getPropertyValue('grid-column-end'))].join('|');
+        document.getElementById('o').setAttribute('data-gridcss', out);
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-gridcss") : nullptr;
+    CHECK(v && *v == "true|true|mid|right");
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
