@@ -1002,9 +1002,10 @@ void Browser::sync_session_scroll(const HistoryEntry& e, int viewport_cols, int 
   const int vh = rows * cell_h_px_;
   int content_lines = rows;
   if (e.rendered != nullptr && !e.rendered->lines.empty()) {
-    // The status/URL header lines above the HTML body scroll with the page,
-    // so the scrollable document height includes them as well as the body.
-    content_lines = std::max(content_lines, e.rendered_line0 + static_cast<int>(e.rendered->lines.size()));
+    // The status/URL header lines sit above the document viewport.  Only the
+    // rendered lines form the document's scrollable content; the viewport is
+    // the visible page rows minus those header rows.
+    content_lines = std::max(rows, static_cast<int>(e.rendered->lines.size()));
   }
   const int content_h = std::max(vh, content_lines * cell_h_px_);
   int content_cols = cols;
@@ -1384,8 +1385,10 @@ void Browser::tick() {
     HistoryEntry& e = tab.entries[tab.hist];
     if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) continue;
     const int vw_cols = layout_.page_tw > 0 ? layout_.page_tw : std::max(8, layout_.w);
-    const int vh_rows = layout_.page_rows > 0 ? layout_.page_rows : std::max(1, layout_.h - 3);
+    const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : std::max(1, layout_.h - 3);
+    int vh_rows = std::max(1, page_rows - std::max(0, e.rendered_line0));
     ensure_rendered(e, vw_cols, vh_rows);
+    if (e.rendered != nullptr) vh_rows = std::max(1, page_rows - std::max(0, e.rendered_line0));
     auto sess = ensure_session(e);
     if (sess == nullptr) continue;
     sync_session_scroll(e, vw_cols, vh_rows);
@@ -1393,9 +1396,9 @@ void Browser::tick() {
     int req_x = 0, req_y = 0;
     if (sess->take_page_scroll_request(req_x, req_y)) {
       const int content_cols = e.rendered != nullptr ? std::max(vw_cols, e.rendered->content_width) : vw_cols;
-      const int content_lines = e.rendered != nullptr ? e.rendered_line0 + static_cast<int>(e.rendered->lines.size()) : 0;
+      const int content_lines = e.rendered != nullptr ? e.rendered_line0 + static_cast<int>(e.rendered->lines.size()) : page_rows;
       e.view.scroll_x = std::clamp(req_x / cell_w_px_, 0, std::max(0, content_cols - vw_cols));
-      e.view.scroll = std::clamp(req_y / cell_h_px_, 0, std::max(0, content_lines - vh_rows));
+      e.view.scroll = std::clamp(req_y / cell_h_px_, 0, std::max(0, content_lines - page_rows));
       sync_session_scroll(e, vw_cols, vh_rows);
       e.rendered_dirty = true;
     }
@@ -1601,8 +1604,10 @@ void Browser::page_scroll_by(int delta) {
   v.scroll += delta;
   page_clamp(v);
   apply_page_snap(v);
-  sync_session_scroll(tabs_[cur_].entry(), layout_.page_tw > 0 ? layout_.page_tw : 80,
-                      layout_.page_rows > 0 ? layout_.page_rows : 24);
+  const HistoryEntry& e = tabs_[cur_].entry();
+  const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : 24;
+  const int vh_rows = std::max(1, page_rows - std::max(0, e.rendered_line0));
+  sync_session_scroll(e, layout_.page_tw > 0 ? layout_.page_tw : 80, vh_rows);
 }
 
 void Browser::page_scroll_x_by(int delta) {
@@ -1610,8 +1615,10 @@ void Browser::page_scroll_x_by(int delta) {
   v.scroll_x += delta;
   page_clamp(v);
   apply_page_snap(v);
-  sync_session_scroll(tabs_[cur_].entry(), layout_.page_tw > 0 ? layout_.page_tw : 80,
-                      layout_.page_rows > 0 ? layout_.page_rows : 24);
+  const HistoryEntry& e = tabs_[cur_].entry();
+  const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : 24;
+  const int vh_rows = std::max(1, page_rows - std::max(0, e.rendered_line0));
+  sync_session_scroll(e, layout_.page_tw > 0 ? layout_.page_tw : 80, vh_rows);
 }
 
 static bool box_is_descendant(const html::Node* child, const html::Node* anc) {
