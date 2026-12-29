@@ -3022,7 +3022,6 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     if (v.back() == '%') val /= 100.0;
     val = std::clamp(val, 0.0, 1.0);
     st.opacity = val;
-    if (val <= 0.0) st.visible = false;
     st.dim = val < 0.5;
     return true;
   }

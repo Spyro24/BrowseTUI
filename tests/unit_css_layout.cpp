@@ -1494,6 +1494,26 @@ void test_visibility_and_opacity_box_painting() {
       for (const PageRun& r : rp.lines[static_cast<size_t>(i)].runs) CHECK(r.style.bg.v != RED);
     }
   }
+  {
+    // A later opacity:1 declaration must be able to override opacity:0; the
+    // zero rule must not leave the element permanently hidden.
+    const RenderedPage rp = layout_css(
+        R"HTML(<!doctype html><html><head><style>
+.a .x { opacity: 0; }
+.b .x { opacity: 1; }
+</style></head><body class="a b"><div class="x">Shown after override</div></body></html>)HTML",
+        40);
+    maybe_dump("opacity-override", rp);
+    CHECK(line_with(rp, "Shown after override") >= 0);
+  }
+  {
+    // opacity must not make visibility:hidden elements visible.
+    const RenderedPage rp = layout_css(
+        R"HTML(<!doctype html><body style="margin:0"><div style="visibility:hidden;opacity:0;opacity:1">Still hidden</div></body>)HTML",
+        40);
+    maybe_dump("visibility-opacity-hidden", rp);
+    CHECK(line_with(rp, "Still hidden") == -1);
+  }
 }
 
 }  // namespace
