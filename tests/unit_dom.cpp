@@ -285,6 +285,7 @@ int main() {
         "out.push(p2.get('a')+':'+p2.getAll('a').join(',')+':'+p2.get('b')+':'+p2.toString());"
         "p2.sort(); out.push(p2.toString()); p2.append('c','3'); p2.delete('a'); out.push(p2.toString());"
         "out.push(u.searchParams.entries().length+':'+u.searchParams.keys().join(',')+':'+u.searchParams.values().join(','));"
+        "out.push(new URLSearchParams([['q', \"don't ~\"]]).toString());"
         "document.getElementById('out').setAttribute('data-url',out.join('|'));"
         "</script></body></html>", "https://example.test/page");
     pump(*sp, 10);
@@ -294,7 +295,7 @@ int main() {
         "https://example.test/a/b?x=1&x=2#h|https://example.test|https:|example.test|example.test||/a/b|?x=1&x=2|#h|"
         "1:1,2:2:false|?x=1&x=2&x=3&z=a+b|a b|/c#new|https://example.test/c?x=1&x=2&x=3&z=a+b#new|"
         "https://example.test/a/next?q=2|https://example.test/assets/|true:false|true|"
-        "1:1,2:x y:a=1&a=2&b=x+y|a=1&a=2&b=x+y|b=x+y&c=3|4:x,x,x,z:1,2,3,a b");
+        "1:1,2:x y:a=1&a=2&b=x+y|a=1&a=2&b=x+y|b=x+y&c=3|4:x,x,x,z:1,2,3,a b|q=don%27t+%7E");
   }
   {
     // localStorage/sessionStorage boot APIs and per-session isolation.

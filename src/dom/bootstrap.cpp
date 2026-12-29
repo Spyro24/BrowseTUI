@@ -5465,7 +5465,9 @@ const char* bootstrap_js() {
     try { return decodeURIComponent(s); } catch (e) { return s; }
   }
   function urlEncodePart(v) {
-    return encodeURIComponent(String(v)).replace(/%20/g, '+');
+    return encodeURIComponent(String(v)).replace(/[!'()~]/g, function (c) {
+      return '%' + c.charCodeAt(0).toString(16).toUpperCase();
+    }).replace(/%20/g, '+');
   }
   function URLSearchParams(init) {
     this.__pairs = [];
