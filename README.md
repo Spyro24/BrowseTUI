@@ -211,9 +211,13 @@ when a load fails; subresources that arrive later update the displayed page.
   skipped; the pressed submit button's name/value is included; redirects
   switch POST to GET for 303/301/302 and keep the body for 307/308. Reset
   restores the page's original values.
-- **Not yet:** no cookies (so login sessions cannot persist), no external
-  scripts, no `multipart/form-data` or file uploads, no keyboard link focus
-  yet.
+- **Cookies and storage.** An in-memory cookie jar is shared by page loads,
+  Fetch/XHR and `document.cookie` (domain, path, Secure and expiry rules).
+  `localStorage` is shared per origin across pages and tabs and
+  `sessionStorage` per tab; both last for the life of the process and are not
+  written to disk.
+- **Not yet:** no external scripts, no `multipart/form-data` or file uploads,
+  no keyboard link focus yet.
 
 ## Page cursor, mouse and input capture
 
