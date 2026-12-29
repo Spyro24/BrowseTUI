@@ -1006,6 +1006,8 @@ const char* bootstrap_js() {
       ruleStyleProto.item = function (i) { var a = this.__body.split(';'), names = []; for (var j = 0; j < a.length; j++) { var ix = a[j].indexOf(':'); if (ix >= 0) names.push(a[j].slice(0, ix).trim()); } return names[i] || ''; };
       Object.defineProperty(ruleStyleProto, 'length', { get: function () { var n = 0; for (var i = 0; this.item(i); i++) n++; return n; } });
       for (var ci = 0; ci < cssProps.length; ci++) (function (prop) { var cssName = camelToCss(prop); Object.defineProperty(ruleStyleProto, prop, { configurable: true, get: function () { return this.getPropertyValue(cssName); }, set: function (v) { this.setProperty(cssName, v); } }); })(cssProps[ci]);
+      var fontDescProps = ['src', 'unicodeRange', 'fontDisplay', 'sizeAdjust', 'ascentOverride', 'descentOverride', 'lineGapOverride'];
+      for (var fi = 0; fi < fontDescProps.length; fi++) (function (prop) { var cssName = camelToCss(prop); Object.defineProperty(ruleStyleProto, prop, { configurable: true, get: function () { return this.getPropertyValue(cssName); }, set: function (v) { this.setProperty(cssName, v); } }); })(fontDescProps[fi]);
     }
     var style = Object.create(ruleStyleProto);
     style.__rule = rule;
@@ -1224,7 +1226,21 @@ const char* bootstrap_js() {
             persistRule(this);
           };
         }
-        if (key === 'font-face' || key === 'page') r.style = makeRuleStyle(r, body.trim());
+        if (key === 'font-face') {
+          r.style = makeRuleStyle(r, body.trim());
+          var ffaceProps = [['fontFamily', 'font-family'], ['src', 'src'], ['fontWeight', 'font-weight'], ['fontStyle', 'font-style'],
+            ['fontStretch', 'font-stretch'], ['unicodeRange', 'unicode-range'], ['fontDisplay', 'font-display'],
+            ['sizeAdjust', 'size-adjust'], ['ascentOverride', 'ascent-override'], ['descentOverride', 'descent-override'],
+            ['lineGapOverride', 'line-gap-override']];
+          for (var ffi = 0; ffi < ffaceProps.length; ffi++) (function (jsName, cssName) {
+            Object.defineProperty(r, jsName, { configurable: true, enumerable: true,
+              get: function () { return this.style.getPropertyValue(cssName); },
+              set: function (v) { setRuleDescriptor(this, cssName, v); } });
+          })(ffaceProps[ffi][0], ffaceProps[ffi][1]);
+          Object.defineProperty(r, 'family', { configurable: true, enumerable: true,
+            get: function () { return this.style.getPropertyValue('font-family'); },
+            set: function (v) { setRuleDescriptor(this, 'font-family', v); } });
+        } else if (key === 'page') r.style = makeRuleStyle(r, body.trim());
       } else {
         Object.setPrototypeOf(r, CSSStyleRule.prototype);
         r.type = 1;
@@ -4016,9 +4032,11 @@ const char* bootstrap_js() {
     readScrollMetrics();
     applyScrollLinkedAnimations();
     applyMotionPaths(true);
+    for (var si = 0; si < intersectionObservers.length; si++) scheduleIntersectionObserver(intersectionObservers[si]);
   }
   function syncCssAnimations() {
     if (typeof document === 'undefined' || !document.documentElement) return;
+    scanFontFaces();
     readScrollMetrics();
     applyMotionPaths(false);
     applyScrollLinkedAnimations();
@@ -4200,10 +4218,26 @@ const char* bootstrap_js() {
         var el = ro.__targets[i];
         if (!el || !el.isConnected) continue;
         var rect = targetRect(el);
+        var pl = 0, pr = 0, pt = 0, pb = 0, bl = 0, br = 0, bt = 0, bb = 0;
+        try {
+          var cs = getComputedStyle(el);
+          pl = parseFloat(cs.getPropertyValue('padding-left')) || 0;
+          pr = parseFloat(cs.getPropertyValue('padding-right')) || 0;
+          pt = parseFloat(cs.getPropertyValue('padding-top')) || 0;
+          pb = parseFloat(cs.getPropertyValue('padding-bottom')) || 0;
+          bl = cs.getPropertyValue('border-left-style') === 'none' ? 0 : (parseFloat(cs.getPropertyValue('border-left-width')) || 0);
+          br = cs.getPropertyValue('border-right-style') === 'none' ? 0 : (parseFloat(cs.getPropertyValue('border-right-width')) || 0);
+          bt = cs.getPropertyValue('border-top-style') === 'none' ? 0 : (parseFloat(cs.getPropertyValue('border-top-width')) || 0);
+          bb = cs.getPropertyValue('border-bottom-style') === 'none' ? 0 : (parseFloat(cs.getPropertyValue('border-bottom-width')) || 0);
+        } catch (e) {}
+        var cw = Math.max(0, rect.width - pl - pr - bl - br);
+        var ch = Math.max(0, rect.height - pt - pb - bt - bb);
+        var contentRect = { x: rect.x + pl + bl, y: rect.y + pt + bt, width: cw, height: ch,
+          top: rect.top + pt + bt, left: rect.left + pl + bl, right: rect.left + pl + bl + cw, bottom: rect.top + pt + bt + ch };
         entries.push({
-          target: el, contentRect: rect,
+          target: el, contentRect: contentRect,
           borderBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
-          contentBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+          contentBoxSize: [{ inlineSize: cw, blockSize: ch }],
           devicePixelContentBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }]
         });
       }
@@ -4227,6 +4261,27 @@ const char* bootstrap_js() {
     var i = resizeObservers.indexOf(this);
     if (i >= 0) resizeObservers.splice(i, 1);
   };
+  function parseRootMargin(text) {
+    var s = String(text === undefined ? '0px' : text).trim();
+    var parts = s ? s.split(/\s+/) : [];
+    if (parts.length < 1 || parts.length > 4) throw new SyntaxError('rootMargin must have 1 to 4 values');
+    var vals = [];
+    for (var i = 0; i < parts.length; i++) {
+      var m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)$/.exec(parts[i]);
+      if (!m) throw new SyntaxError('Invalid rootMargin value: ' + parts[i]);
+      vals.push({ value: Number(m[1]), percent: m[2] === '%' });
+    }
+    if (vals.length === 1) vals = [vals[0], vals[0], vals[0], vals[0]];
+    else if (vals.length === 2) vals = [vals[0], vals[1], vals[0], vals[1]];
+    else if (vals.length === 3) vals = [vals[0], vals[1], vals[2], vals[1]];
+    return vals; // top, right, bottom, left
+  }
+  function rootMarginPx(margin, w, h) {
+    return [margin[0].percent ? margin[0].value * h / 100 : margin[0].value,
+            margin[1].percent ? margin[1].value * w / 100 : margin[1].value,
+            margin[2].percent ? margin[2].value * h / 100 : margin[2].value,
+            margin[3].percent ? margin[3].value * w / 100 : margin[3].value];
+  }
   function IntersectionObserver(callback, options) {
     if (!(this instanceof IntersectionObserver)) throw new TypeError("Failed to construct 'IntersectionObserver'");
     if (typeof callback !== 'function') throw new TypeError('IntersectionObserver callback must be a function');
@@ -4235,17 +4290,57 @@ const char* bootstrap_js() {
     this.__targets = [];
     this.__scheduled = false;
     this.__connected = false;
+    this.__prev = Object.create(null);
+    this.__records = [];
     this.root = options.root || null;
-    this.rootMargin = options.rootMargin !== undefined ? String(options.rootMargin) : '0px 0px 0px 0px';
+    this.__margin = parseRootMargin(options.rootMargin);
+    this.__marginText = options.rootMargin !== undefined ? String(options.rootMargin) : '0px';
     var th = options.threshold !== undefined ? (Array.isArray(options.threshold) ? options.threshold.slice() : [options.threshold]) : [0];
     this.thresholds = [];
     for (var i = 0; i < th.length; i++) {
       var n = Number(th[i]);
-      if (!(n >= 0 && n <= 1)) throw new RangeError('threshold must be between 0 and 1');
-      this.thresholds.push(n);
+      if (!(n >= 0 && n <= 1) || n !== n) throw new RangeError('threshold must be between 0 and 1');
+      var dup = false;
+      for (var j = 0; j < this.thresholds.length; j++) if (this.thresholds[j] === n) { dup = true; break; }
+      if (!dup) this.thresholds.push(n);
     }
     if (!this.thresholds.length) this.thresholds = [0];
     this.thresholds.sort(function (a, b) { return a - b; });
+  }
+  defGet(IntersectionObserver.prototype, 'rootMargin', function () { return this.__marginText || '0px'; });
+  function intersectionThresholdIndex(io, ratio, isIntersecting) {
+    if (!isIntersecting && ratio === 0) return 0;
+    var idx = io.thresholds.length;
+    for (var i = 0; i < io.thresholds.length; i++) {
+      if (ratio < io.thresholds[i]) { idx = i; break; }
+    }
+    return idx;
+  }
+  function computeIntersection(io, el, vw, vh) {
+    var base = { x: 0, y: 0, width: vw, height: vh, top: 0, left: 0, right: vw, bottom: vh };
+    if (io.root && typeof io.root.getBoundingClientRect === 'function') base = targetRect(io.root);
+    var m = rootMarginPx(io.__margin, base.width, base.height);
+    var rootBounds = { x: base.left - m[3], y: base.top - m[0], width: Math.max(0, base.width + m[3] + m[1]),
+      height: Math.max(0, base.height + m[0] + m[2]), top: base.top - m[0], left: base.left - m[3],
+      right: base.right + m[1], bottom: base.bottom + m[2] };
+    var r = targetRect(el);
+    var il = Math.max(r.left, rootBounds.left), it = Math.max(r.top, rootBounds.top);
+    var ir = Math.min(r.right, rootBounds.right), ib = Math.min(r.bottom, rootBounds.bottom);
+    var iw = Math.max(0, ir - il), ih = Math.max(0, ib - it);
+    var visible = iw > 0 && ih > 0;
+    var onEdge = r.left <= rootBounds.right && r.right >= rootBounds.left &&
+                r.top <= rootBounds.bottom && r.bottom >= rootBounds.top;
+    var isIntersecting = visible || (onEdge && io.thresholds[0] === 0);
+    var rectArea = r.width * r.height;
+    var ratio = visible ? (rectArea > 0 ? Math.min(1, iw * ih / rectArea) : 1) : 0;
+    return {
+      entry: { target: el, boundingClientRect: r,
+        intersectionRect: visible ? { x: il, y: it, top: it, left: il, right: ir, bottom: ib, width: iw, height: ih } : targetRect(null),
+        rootBounds: rootBounds, time: Number(H('now_ms')) || 0,
+        isIntersecting: isIntersecting, intersectionRatio: ratio, isVisible: visible },
+      thresholdIndex: intersectionThresholdIndex(io, ratio, isIntersecting),
+      isIntersecting: isIntersecting
+    };
   }
   function scheduleIntersectionObserver(io) {
     if (!io || io.__scheduled || !io.__connected) return;
@@ -4255,48 +4350,55 @@ const char* bootstrap_js() {
       if (!io.__connected || !io.__targets.length) return;
       var vpd = viewportDims();
       var vw = vpd.vw || 0, vh = vpd.vh || 0;
-      var rootBounds = { x: 0, y: 0, width: vw, height: vh, top: 0, left: 0, right: vw, bottom: vh };
-      if (io.root && typeof io.root.getBoundingClientRect === 'function') {
-        rootBounds = targetRect(io.root);
-      }
       var entries = [];
       for (var i = 0; i < io.__targets.length; i++) {
         var el = io.__targets[i];
         if (!el || !el.isConnected) continue;
-        var r = targetRect(el);
-        var il = Math.max(r.left, rootBounds.left), it = Math.max(r.top, rootBounds.top);
-        var ir = Math.min(r.right, rootBounds.right), ib = Math.min(r.bottom, rootBounds.bottom);
-        var iw = Math.max(0, ir - il), ih = Math.max(0, ib - it);
-        var visible = iw > 0 && ih > 0;
-        var rectArea = r.width * r.height;
-        var interRect = { x: il, y: it, top: it, left: il, right: ir, bottom: ib, width: iw, height: ih };
-        entries.push({
-          target: el, boundingClientRect: r, intersectionRect: visible ? interRect : targetRect(null),
-          rootBounds: rootBounds, time: Number(H('now_ms')) || 0,
-          isIntersecting: visible, intersectionRatio: visible && rectArea > 0 ? Math.min(1, iw * ih / rectArea) : 0, isVisible: visible
-        });
+        var cur = computeIntersection(io, el, vw, vh);
+        var id = String(el.__id);
+        var prev = io.__prev[id];
+        var changed = !prev || prev.isIntersecting !== cur.isIntersecting || prev.thresholdIndex !== cur.thresholdIndex;
+        io.__prev[id] = { isIntersecting: cur.isIntersecting, thresholdIndex: cur.thresholdIndex, ratio: cur.entry.intersectionRatio };
+        if (!changed) continue;
+        entries.push(cur.entry);
+        io.__records.push(cur.entry);
       }
-      if (entries.length) io.__callback.call(io, entries, io);
+      if (entries.length) {
+        var queued = io.__records;
+        io.__records = [];
+        io.__callback.call(io, entries, io);
+        // Records remain available only until delivery; callback errors must not leak queue.
+        void queued;
+      }
     }, 0);
   }
   IntersectionObserver.prototype.observe = function (target) {
     if (!isElementTarget(target)) throw new TypeError('IntersectionObserver.observe requires an Element');
     this.__connected = true;
     if (intersectionObservers.indexOf(this) < 0) intersectionObservers.push(this);
-    if (this.__targets.indexOf(target) < 0) this.__targets.push(target);
+    if (this.__targets.indexOf(target) < 0) {
+      this.__targets.push(target);
+      delete this.__prev[String(target.__id)];
+    }
     scheduleIntersectionObserver(this);
   };
   IntersectionObserver.prototype.unobserve = function (target) {
     var i = this.__targets.indexOf(target);
-    if (i >= 0) this.__targets.splice(i, 1);
+    if (i >= 0) { this.__targets.splice(i, 1); if (target) delete this.__prev[String(target.__id)]; }
   };
   IntersectionObserver.prototype.disconnect = function () {
     this.__targets = [];
+    this.__prev = Object.create(null);
+    this.__records = [];
     this.__connected = false;
     var i = intersectionObservers.indexOf(this);
     if (i >= 0) intersectionObservers.splice(i, 1);
   };
-  IntersectionObserver.prototype.takeRecords = function () { return []; };
+  IntersectionObserver.prototype.takeRecords = function () {
+    var out = this.__records;
+    this.__records = [];
+    return out;
+  };
   G.__btui_notify_observers = function () {
     for (var i = 0; i < resizeObservers.length; i++) scheduleResizeObserver(resizeObservers[i]);
     for (var j = 0; j < intersectionObservers.length; j++) scheduleIntersectionObserver(intersectionObservers[j]);
@@ -4920,6 +5022,7 @@ const char* bootstrap_js() {
     return vt;
   });
   defGet(DocumentProto, 'styleSheets', collectSheets);
+  defGet(DocumentProto, 'fonts', function () { return documentFonts; });
   defGetSet(DocumentProto, 'adoptedStyleSheets', function () { return (this.__adoptedSheets || []).slice(); }, function (v) {
     var list = Array.prototype.slice.call(v || []);
     for (var i = 0; i < list.length; i++) {
@@ -5479,6 +5582,272 @@ const char* bootstrap_js() {
   XHRProto.UNSENT = 0; XHRProto.OPENED = 1; XHRProto.HEADERS_RECEIVED = 2; XHRProto.LOADING = 3; XHRProto.DONE = 4;
   G.XMLHttpRequest = XHR;
 
+  // ------------------------------------------------------------ FontFace API
+  function ffaceStr(v, def) { return v === undefined || v === null ? def : String(v); }
+  function ffaceStrip(v) {
+    v = String(v === undefined || v === null ? '' : v).trim();
+    if (v.length >= 2 && ((v.charAt(0) === '"' && v.charAt(v.length - 1) === '"') ||
+        (v.charAt(0) === "'" && v.charAt(v.length - 1) === "'"))) {
+      var out = '';
+      for (var i = 1; i < v.length - 1; i++) {
+        if (v.charAt(i) === '\\' && i + 1 < v.length - 1) { out += v.charAt(++i); continue; }
+        out += v.charAt(i);
+      }
+      return out;
+    }
+    return v;
+  }
+  function FontFace(family, source, descriptors) {
+    if (!(this instanceof FontFace)) throw new TypeError("Failed to construct 'FontFace'");
+    if (arguments.length < 2) throw new TypeError('FontFace requires family and source');
+    descriptors = descriptors || {};
+    this.family = ffaceStrip(family);
+    this.__source = String(source);
+    this.style = ffaceStr(descriptors.style, 'normal');
+    this.weight = ffaceStr(descriptors.weight, 'normal');
+    this.stretch = ffaceStr(descriptors.stretch, 'normal');
+    this.unicodeRange = ffaceStr(descriptors.unicodeRange, 'U+0-10FFFF');
+    this.display = ffaceStr(descriptors.display, 'auto');
+    this.sizeAdjust = ffaceStr(descriptors.sizeAdjust, '100%');
+    this.ascentOverride = ffaceStr(descriptors.ascentOverride, 'normal');
+    this.descentOverride = ffaceStr(descriptors.descentOverride, 'normal');
+    this.lineGapOverride = ffaceStr(descriptors.lineGapOverride, 'normal');
+    this.status = 'unloaded';
+    this.__set = null;
+    this.__resolve = null;
+    this.__reject = null;
+    var self = this;
+    this.loaded = new Promise(function (resolve, reject) { self.__resolve = resolve; self.__reject = reject; });
+    this.rejected = this.loaded;
+    this.loaded.catch(function () {});
+  }
+  FontFace.prototype.load = function () {
+    var self = this;
+    if (this.status === 'loaded') return Promise.resolve(this);
+    if (this.status === 'loading') return this.loaded;
+    this.status = 'loading';
+    if (this.__set) this.__set.__beginLoad(this);
+    var res = null;
+    try {
+      res = H('font_load_face', this.family, this.__source, this.weight, this.style, this.stretch,
+        this.unicodeRange, this.display, this.sizeAdjust, this.ascentOverride, this.descentOverride, this.lineGapOverride);
+    } catch (e) { res = [0, String(e && e.message ? e.message : e)]; }
+    if (res && Number(res[0]) === 1) {
+      this.status = 'loaded';
+      this.__url = String(res[1] || '');
+      if (this.__resolve) { var okResolve = this.__resolve; this.__resolve = null; this.__reject = null; okResolve(this); }
+      if (this.__set) this.__set.__settleLoad(this, true);
+      return this.loaded;
+    }
+    var msg = res && res[1] ? String(res[1]) : 'NetworkError: Failed to load font';
+    var err = new Error(msg);
+    err.name = msg.indexOf('SyntaxError') === 0 ? 'SyntaxError' : 'NetworkError';
+    this.status = 'error';
+    if (this.__reject) { var rej = this.__reject; this.__resolve = null; this.__reject = null; rej(err); }
+    if (this.__set) this.__set.__settleLoad(this, false);
+    return this.loaded;
+  };
+  function FontFaceSet() {
+    this.__faces = [];
+    this.__listeners = Object.create(null);
+    this.__pending = 0;
+    this.__doneBatch = [];
+    this.__errorBatch = [];
+    this.__readyResolve = null;
+    this.__readyPromise = Promise.resolve(this);
+    this.onloading = null;
+    this.onloadingdone = null;
+    this.onloadingerror = null;
+  }
+  defGet(FontFaceSet.prototype, 'size', function () { return this.__faces.length; });
+  defGet(FontFaceSet.prototype, 'status', function () { return this.__pending > 0 ? 'loading' : 'loaded'; });
+  defGet(FontFaceSet.prototype, 'ready', function () { return this.__readyPromise; });
+  FontFaceSet.prototype.__notify = function (type, faces) {
+    var ev = new Event(type);
+    ev.fontfaces = faces ? faces.slice() : [];
+    var arr = this.__listeners[type];
+    if (arr) { var snap = arr.slice(); for (var i = 0; i < snap.length; i++) snap[i].call(this, ev); }
+    var prop = this['on' + type];
+    if (typeof prop === 'function') prop.call(this, ev);
+  };
+  FontFaceSet.prototype.addEventListener = function (type, fn) {
+    type = String(type).toLowerCase();
+    if (typeof fn !== 'function') return;
+    if (!this.__listeners[type]) this.__listeners[type] = [];
+    if (this.__listeners[type].indexOf(fn) < 0) this.__listeners[type].push(fn);
+  };
+  FontFaceSet.prototype.removeEventListener = function (type, fn) {
+    var arr = this.__listeners[String(type).toLowerCase()];
+    if (!arr) return;
+    for (var i = arr.length - 1; i >= 0; i--) if (arr[i] === fn) arr.splice(i, 1);
+  };
+  FontFaceSet.prototype.__beginLoad = function (face) {
+    if (this.__pending === 0) {
+      var self = this;
+      this.__readyPromise = new Promise(function (resolve) { self.__readyResolve = resolve; });
+      this.__doneBatch = [];
+      this.__errorBatch = [];
+    }
+    this.__pending++;
+    this.__notify('loading', [face]);
+  };
+  FontFaceSet.prototype.__settleLoad = function (face, ok) {
+    if (ok) this.__doneBatch.push(face); else this.__errorBatch.push(face);
+    if (this.__pending > 0) this.__pending--;
+    if (this.__pending === 0) {
+      if (this.__doneBatch.length) this.__notify('loadingdone', this.__doneBatch);
+      if (this.__errorBatch.length) this.__notify('loadingerror', this.__errorBatch);
+      this.__doneBatch = [];
+      this.__errorBatch = [];
+      if (this.__readyResolve) { var res = this.__readyResolve; this.__readyResolve = null; res(this); }
+    }
+  };
+  FontFaceSet.prototype.__addInternal = function (face) {
+    if (this.__faces.indexOf(face) >= 0) return false;
+    this.__faces.push(face);
+    face.__set = this;
+    return true;
+  };
+  FontFaceSet.prototype.add = function (face) {
+    if (!(face instanceof FontFace)) throw new TypeError('FontFaceSet.add requires a FontFace');
+    this.__addInternal(face);
+    return this;
+  };
+  FontFaceSet.prototype.delete = function (face) {
+    var i = this.__faces.indexOf(face);
+    if (i < 0) return false;
+    this.__faces.splice(i, 1);
+    if (face.__set === this) face.__set = null;
+    return true;
+  };
+  FontFaceSet.prototype.clear = function () {
+    for (var i = 0; i < this.__faces.length; i++) if (this.__faces[i].__set === this) this.__faces[i].__set = null;
+    this.__faces = [];
+  };
+  FontFaceSet.prototype.has = function (face) { return this.__faces.indexOf(face) >= 0; };
+  FontFaceSet.prototype.forEach = function (fn, thisArg) {
+    var snap = this.__faces.slice();
+    for (var i = 0; i < snap.length; i++) fn.call(thisArg, snap[i], snap[i], this);
+  };
+  FontFaceSet.prototype.values = function () { return this.__faces.slice(); };
+  FontFaceSet.prototype.keys = function () { return this.__faces.slice(); };
+  FontFaceSet.prototype.entries = function () {
+    var out = []; for (var i = 0; i < this.__faces.length; i++) out.push([this.__faces[i], this.__faces[i]]);
+    return out;
+  };
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+    FontFaceSet.prototype[Symbol.iterator] = function () { return this.__faces.slice(); };
+  }
+  function ffaceFontFamilies(font) {
+    var s = String(font || '').trim(), rest = s, i = 0, quote = '', depth = 0;
+    var tokens = [], cur = '';
+    for (; i < s.length; i++) {
+      var c = s.charAt(i);
+      if (quote) { cur += c; if (c === quote && s.charAt(i - 1) !== '\\') quote = ''; continue; }
+      if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+      if (c === '(') depth++;
+      else if (c === ')' && depth) depth--;
+      if (/\s/.test(c) && depth === 0) { if (cur) { tokens.push(cur); cur = ''; } continue; }
+      cur += c;
+    }
+    if (cur) tokens.push(cur);
+    var sizeRe = /^(?:\d*\.?\d+)(?:px|em|rem|pt|pc|in|cm|mm|q|ch|ex|cap|ic|lh|rlh|vw|vh|vmin|vmax|%)$/i;
+    var start = 0;
+    for (var ti = 0; ti < tokens.length; ti++) {
+      var base = tokens[ti].split('/')[0];
+      if (sizeRe.test(base)) { start = ti + 1; break; }
+    }
+    rest = tokens.slice(start).join(' ');
+    if (!rest) rest = s;
+    var out = [], seg = '', q = '', d = 0;
+    for (var j = 0; j < rest.length; j++) {
+      var ch = rest.charAt(j);
+      if (q) { seg += ch; if (ch === q && rest.charAt(j - 1) !== '\\') q = ''; continue; }
+      if (ch === '"' || ch === "'") { q = ch; seg += ch; continue; }
+      if (ch === '(') d++;
+      else if (ch === ')' && d) d--;
+      if (ch === ',' && d === 0) { if (seg.trim()) out.push(ffaceStrip(seg).toLowerCase()); seg = ''; continue; }
+      seg += ch;
+    }
+    if (seg.trim()) out.push(ffaceStrip(seg).toLowerCase());
+    return out;
+  }
+  function ffaceMatchingFamilies(font) {
+    var fams = ffaceFontFamilies(font), out = [];
+    for (var i = 0; i < documentFonts.__faces.length; i++) {
+      var f = documentFonts.__faces[i];
+      if (fams.indexOf(ffaceStrip(f.family).toLowerCase()) >= 0) out.push(f);
+    }
+    return out;
+  }
+  FontFaceSet.prototype.load = function (font, text) {
+    var faces = ffaceMatchingFamilies(font);
+    var jobs = [];
+    for (var i = 0; i < faces.length; i++) {
+      if (faces[i].status === 'unloaded') jobs.push(faces[i].load());
+      else if (faces[i].status === 'loading') jobs.push(faces[i].loaded);
+      else if (faces[i].status === 'loaded') jobs.push(Promise.resolve(faces[i]));
+    }
+    return Promise.all(jobs).then(function (arr) {
+      var out = [];
+      for (var j = 0; j < arr.length; j++) if (arr[j] && arr[j].status === 'loaded') out.push(arr[j]);
+      return out;
+    });
+  };
+  FontFaceSet.prototype.check = function (font, text) {
+    var faces = ffaceMatchingFamilies(font);
+    if (!faces.length) return true;
+    for (var i = 0; i < faces.length; i++) if (faces[i].status !== 'loaded') return false;
+    return true;
+  };
+  var documentFonts = new FontFaceSet();
+  var ffaceSeen = Object.create(null);
+  function scanFontFaces() {
+    if (typeof document === 'undefined' || !document.styleSheets) return;
+    var sheets = [];
+    try { sheets = collectSheets(); } catch (e) { return; }
+    function walk(rules) {
+      if (!rules) return;
+      for (var i = 0; i < rules.length; i++) {
+        var r = rules[i];
+        if (!r) continue;
+        if (r.type === 5 || (r instanceof CSSFontFaceRule)) {
+          var family = '', src = '';
+          try {
+            family = r.style ? r.style.getPropertyValue('font-family') : '';
+            src = r.style ? r.style.getPropertyValue('src') : '';
+          } catch (e) {}
+          family = ffaceStrip(family);
+          if (!family || !src) continue;
+          var weight = ffaceStr(r.style.getPropertyValue('font-weight'), 'normal');
+          var style = ffaceStr(r.style.getPropertyValue('font-style'), 'normal');
+          var stretch = ffaceStr(r.style.getPropertyValue('font-stretch'), 'normal');
+          var ur = ffaceStr(r.style.getPropertyValue('unicode-range'), 'U+0-10FFFF');
+          var key = [family.toLowerCase(), src, weight, style, stretch, ur].join('|');
+          if (ffaceSeen[key]) continue;
+          ffaceSeen[key] = true;
+          var face = new FontFace(family, src, {
+            style: style, weight: weight, stretch: stretch, unicodeRange: ur,
+            display: ffaceStr(r.style.getPropertyValue('font-display'), 'auto'),
+            sizeAdjust: ffaceStr(r.style.getPropertyValue('size-adjust'), '100%'),
+            ascentOverride: ffaceStr(r.style.getPropertyValue('ascent-override'), 'normal'),
+            descentOverride: ffaceStr(r.style.getPropertyValue('descent-override'), 'normal'),
+            lineGapOverride: ffaceStr(r.style.getPropertyValue('line-gap-override'), 'normal')
+          });
+          documentFonts.__addInternal(face);
+          G.setTimeout(function (f) { return function () { f.load(); }; }(face), 0);
+        }
+        if (r.cssRules) walk(r.cssRules);
+      }
+    }
+    for (var si = 0; si < sheets.length; si++) {
+      var rules = null;
+      try { rules = sheets[si].cssRules; } catch (e) {}
+      walk(rules);
+    }
+  }
+  G.setTimeout(function () { scanFontFaces(); }, 0);
+
   // ---------------------------------------------------------------- document
   var documentObj = wrapRef(H('root'));
   Object.defineProperty(G, 'document', { value: documentObj, writable: false, configurable: false, enumerable: true });
@@ -5547,6 +5916,8 @@ const char* bootstrap_js() {
   G.Animation = Animation;
   G.KeyframeEffect = KeyframeEffect;
   G.ViewTransition = ViewTransition;
+  G.FontFace = FontFace;
+  G.FontFaceSet = FontFaceSet;
   G.ResizeObserver = ResizeObserver;
   G.IntersectionObserver = IntersectionObserver;
   G.AbstractRange = AbstractRange;
@@ -5652,6 +6023,8 @@ const char* bootstrap_js() {
     G.__btui_mqls.push(mql);
     return mql;
   };
+  G.addEventListener('DOMContentLoaded', function () { scanFontFaces(); });
+  G.addEventListener('load', function () { scanFontFaces(); });
   G.__btui_link_loaded = function (href, ok) {
     var target = String(href || '');
     if (!target) return;

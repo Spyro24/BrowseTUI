@@ -84,9 +84,11 @@ bool pump_until(dom::ScriptSession& s, const std::function<bool()>& pred, int ti
   }
 }
 
-std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const std::string& url) {
+std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const std::string& url,
+                                                  int vw = 0, int vh = 0) {
   auto parsed = html::parse_html(html, {.scripting = true});
   auto s = std::make_unique<dom::ScriptSession>(parsed.doc, url);
+  if (vw > 0 && vh > 0) s->set_viewport(vw, vh);
   s->start();
   return s;
 }
@@ -1581,6 +1583,108 @@ int main() {
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-gridcss") : nullptr;
     CHECK(v && *v == "true|true|mid|right");
+  }
+  {
+    // @font-face CSSOM descriptors, CSS Font Loading API, local loading and
+    // loaded-face metric matching (while rendering stays on the terminal grid).
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        @font-face {
+          font-family: "MetricTest";
+          src: local(monospace);
+          font-weight: 600 800;
+          font-style: italic;
+          font-stretch: 75% 125%;
+          unicode-range: U+0-FF, U+4??;
+          font-display: swap;
+          size-adjust: 200%;
+          ascent-override: 50%;
+          descent-override: 25%;
+          line-gap-override: 0%;
+        }
+        #m { font-family: "MetricTest", monospace; font-size: 20px; width: 10ch; height: 1lh; }
+        </style></head><body><div id="m">x</div><div id="o"></div><script>
+        var rule = document.styleSheets[0].cssRules[0], out = [];
+        out.push(String(rule instanceof CSSFontFaceRule) + ':' + rule.type);
+        out.push(rule.style.getPropertyValue('font-family').indexOf('MetricTest') >= 0);
+        out.push(rule.style.src + ':' + rule.fontWeight + ':' + rule.fontStyle + ':' + rule.fontStretch);
+        out.push(rule.unicodeRange + ':' + rule.fontDisplay + ':' + rule.sizeAdjust);
+        out.push(rule.ascentOverride + ':' + rule.descentOverride + ':' + rule.lineGapOverride);
+        var events = [], face = new FontFace('ApiFont', 'local(serif)', { weight: 'bold', style: 'italic', stretch: '62.5%',
+          unicodeRange: 'U+0-10FFFF', display: 'swap', sizeAdjust: '150%', ascentOverride: '80%',
+          descentOverride: '20%', lineGapOverride: '10%' });
+        document.fonts.addEventListener('loading', function (e) { events.push('loading:' + e.fontfaces.length); });
+        document.fonts.onloadingdone = function (e) { events.push('done:' + e.fontfaces.length); };
+        document.fonts.onloadingerror = function (e) { events.push('error:' + e.fontfaces.length); };
+        document.fonts.add(face);
+        out.push(face.status + ':' + String(document.fonts.has(face)) + ':' + document.fonts.size + ':' + String(document.fonts.check('16px ApiFont')));
+        var loadPromise = face.load();
+        var bad = new FontFace('BadFont', 'url(http://127.0.0.1:1/missing.ttf)');
+        document.fonts.add(bad);
+        var badResult = '';
+        bad.load().then(function () { badResult = 'unexpected'; }, function (err) {
+          badResult = err.name + ':' + bad.status;
+          document.fonts.ready.then(function (set) {
+            setTimeout(function () {
+              var m = document.getElementById('m');
+              var tf = null;
+              for (var i = 0; i < document.fonts.size; i++) {}
+              var arr = document.fonts.values();
+              for (var j = 0; j < arr.length; j++) if (arr[j].family === 'MetricTest') tf = arr[j];
+              out.push('api:' + String(tf !== null));
+              out.push('face:' + face.family + ':' + face.weight + ':' + face.style + ':' + face.stretch + ':' + face.display + ':' + face.status);
+              out.push('metrics:' + m.offsetWidth + ':' + m.offsetHeight);
+              out.push('events:' + events.join(','));
+              out.push('bad:' + badResult);
+              document.fonts.delete(bad);
+              out.push('set:' + document.fonts.size + ':' + String(document.fonts.has(bad)));
+              document.fonts.clear();
+              out.push('clear:' + document.fonts.size);
+              document.getElementById('o').setAttribute('data-fonts', out.join('|'));
+            }, 120);
+          });
+        });
+        loadPromise.then(function () { out.push('resolved'); });
+        </script></body></html>)BTUI_HTML", "https://example.test/fonts", 80, 24);
+    pump_until(*sp, [&] {
+      auto* o = by_id(sp->document()->root.get(), "o");
+      return o != nullptr && o->attr("data-fonts") != nullptr;
+    });
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-fonts") : nullptr;
+    CHECK(v && v->find("true:5|true|local(monospace):600 800:italic:75% 125%|U+0-FF, U+4??:swap:200%|50%:25%:0%|unloaded:true:1:false|resolved|api:true|face:ApiFont:bold:italic:62.5%:swap:loaded|metrics:200:18|") != std::string::npos);
+    CHECK(v && v->find("events:loading:1,done:1,loading:1,error:1,loading:1,done:1|bad:NetworkError:error|set:2:false|clear:0") != std::string::npos);
+  }
+  {
+    // IntersectionObserver thresholds, rootMargin, per-entry updates and
+    // takeRecords semantics with real layout boxes.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        html, body { margin: 0; padding: 0; }
+        #t { width: 100px; height: 100px; }
+        </style></head><body><div id="t"></div><div id="o"></div><script>
+        var o = document.getElementById('o'), t = document.getElementById('t'), entries = [];
+        var badMargin = false, badThreshold = false;
+        try { new IntersectionObserver(function () {}, { rootMargin: '1px 2px 3px 4px 5px' }); } catch (e) { badMargin = e.name === 'SyntaxError'; }
+        try { new IntersectionObserver(function () {}, { threshold: [0.5, 0.5, 1.5] }); } catch (e) { badThreshold = e.name === 'RangeError'; }
+        var io = new IntersectionObserver(function (es, obs) {
+          for (var i = 0; i < es.length; i++) entries.push(Math.round(es[i].intersectionRatio * 100) + ':' + (es[i].isIntersecting ? 1 : 0) + ':' +
+            Math.round(es[i].rootBounds.left) + ',' + Math.round(es[i].rootBounds.top) + ',' + Math.round(es[i].rootBounds.width) + ',' + Math.round(es[i].rootBounds.height));
+        }, { rootMargin: '-20px -10px', threshold: [0.5, 0.25, 0.75, 0.5] });
+        var thresholds = io.thresholds.join(',');
+        io.observe(t);
+        setTimeout(function () { t.style.height = '30px'; }, 150);
+        setTimeout(function () { t.style.height = '10px'; }, 300);
+        setTimeout(function () { t.style.height = '100px'; }, 450);
+        setTimeout(function () {
+          o.setAttribute('data-obs3', badMargin + ':' + badThreshold + ':' + thresholds + ':' + entries.join('|') + ':' + String(io.takeRecords().length));
+        }, 700);
+        </script></body></html>)BTUI_HTML", "https://example.test/obs3", 40, 10);
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      return ob != nullptr && ob->attr("data-obs3") != nullptr;
+    });
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-obs3") : nullptr;
+    CHECK(v && *v == "true:true:0.25,0.5,0.75:74:1:10,20,300,120|40:1:10,20,300,120|0:0:10,20,300,120|74:1:10,20,300,120:0");
   }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

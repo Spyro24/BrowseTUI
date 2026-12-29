@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "dom/bootstrap_js.hpp"
+#include "html/font_face.hpp"
 #include "html/layout.hpp"
 #include "html/parser.hpp"
 #include "html/style_internal.hpp"
@@ -331,6 +333,7 @@ struct ScriptSession::Impl {
   Impl(const html::Document& source, std::string document_url)
       : doc_(html::clone_document(source)), url_(std::move(document_url)) {
     start_time_ = std::chrono::steady_clock::now();
+    html::web_font_registry().clear();
     if (!doc_) doc_ = std::make_unique<html::Document>();
     if (!doc_->root) doc_->root = std::make_unique<html::Node>(html::NodeType::Document);
     if (auto pu = net::parse_url(url_)) {
@@ -3044,6 +3047,94 @@ struct ScriptSession::Impl {
       net::Url doc_url = base_ok_ ? base_ : parts.req.url;
       net::FetchResponse resp = net::perform_fetch(parts.req, doc_url);
       result = build_result(resp);
+      return true;
+    }
+    if (op == "font_load_face") {
+      html::WebFontDescriptor desc;
+      std::string v;
+      const size_t fields[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+      std::string vals[11];
+      for (size_t i = 0; i < 11; ++i) {
+        if (!arg_string(a, fields[i], v, err)) return false;
+        vals[i] = v;
+      }
+      desc.family = vals[0];
+      desc.src = vals[1];
+      desc.weight = vals[2].empty() ? "400" : vals[2];
+      desc.style = vals[3].empty() ? "normal" : vals[3];
+      desc.stretch = vals[4].empty() ? "100%" : vals[4];
+      desc.unicode_range = vals[5];
+      desc.display = vals[6].empty() ? "auto" : vals[6];
+      desc.size_adjust = vals[7];
+      desc.ascent_override = vals[8];
+      desc.descent_override = vals[9];
+      desc.line_gap_override = vals[10];
+      html::web_font_detail::normalize_descriptor(desc);
+      if (const html::LoadedWebFont* existing = html::web_font_registry().find_loaded(desc.family, desc.src)) {
+        ++revision_;
+        result = rt_.make_array({js::Value::number(1.0), js::Value::string_utf8(existing->url)});
+        return true;
+      }
+      const auto sources = html::web_font_detail::parse_sources(desc.src);
+      std::string last_error = "NetworkError: No usable font source";
+      for (const html::WebFontSource& src : sources) {
+        if (src.local) {
+          const std::string loc = net::lower_ascii(src.value);
+          static const std::set<std::string> known = {"monospace", "serif", "sans-serif", "system-ui",
+            "ui-monospace", "ui-serif", "ui-sans-serif", "courier", "courier new", "arial", "times", "georgia"};
+          if (loc.empty() || known.count(loc) == 0) {
+            last_error = "NetworkError: Local font is not available";
+            continue;
+          }
+          const html::FontMetrics base = html::font_metrics_for_style({src.value}, 400, false);
+          html::web_font_registry().add_loaded(desc, base, "local(" + src.value + ")");
+          ++revision_;
+          result = rt_.make_array({js::Value::number(1.0), js::Value::string_utf8("local(" + src.value + ")")});
+          return true;
+        }
+        const std::string resolved = resolve_url_str(src.value);
+        if (resolved.empty()) {
+          last_error = "SyntaxError: Invalid font URL";
+          continue;
+        }
+        auto pu = net::parse_url(resolved);
+        if (!pu) {
+          last_error = "SyntaxError: Invalid font URL";
+          continue;
+        }
+        const html::FontMetrics* base = html::web_font_registry().cached_url(resolved);
+        if (base == nullptr) {
+          if (!pu->is_http()) {
+            last_error = "NetworkError: Unsupported font URL scheme";
+            continue;
+          }
+          net::FetchRequest req;
+          req.url = *pu;
+          req.mode = net::CorsMode::Cors;
+          req.credentials = net::CredentialsMode::SameOrigin;
+          req.connect_timeout_ms = 4000;
+          req.idle_timeout_ms = 4000;
+          req.total_timeout_ms = 6000;
+          net::FetchResponse resp = net::perform_fetch(req, base_ok_ ? base_ : *pu);
+          if (!resp.ok || resp.status < 200 || resp.status >= 300 || resp.body.empty()) {
+            last_error = resp.ok ? "NetworkError: Font request failed" : (resp.error.empty() ? "NetworkError: Font request failed" : resp.error);
+            continue;
+          }
+          html::FontMetrics parsed;
+          if (!html::parse_sfnt_metrics(reinterpret_cast<const uint8_t*>(resp.body.data()), resp.body.size(), parsed)) {
+            last_error = "SyntaxError: Unsupported font data";
+            continue;
+          }
+          html::web_font_registry().cache_url(resolved, parsed);
+          base = html::web_font_registry().cached_url(resolved);
+        }
+        if (base == nullptr) continue;
+        html::web_font_registry().add_loaded(desc, *base, resolved);
+        ++revision_;
+        result = rt_.make_array({js::Value::number(1.0), js::Value::string_utf8(resolved)});
+        return true;
+      }
+      result = rt_.make_array({js::Value::number(0.0), js::Value::string_utf8(last_error)});
       return true;
     }
 

@@ -948,7 +948,8 @@ bool css_needs_animation_runtime(std::string_view css) {
     prev_sig = s[ident_end - 1];
   }
   if (s.find("::view-transition") != std::string::npos ||
-      s.find("::highlight(") != std::string::npos) {
+      s.find("::highlight(") != std::string::npos ||
+      s.find("@font-face") != std::string::npos) {
     return true;
   }
   return false;

@@ -20,6 +20,7 @@
 #include "html/style_internal.hpp"
 
 #include "html/font_metrics.hpp"
+#include "html/font_face.hpp"
 
 namespace btui::html {
 
@@ -3109,7 +3110,34 @@ bool parse_string_set_value(std::string_view value, std::vector<StringSetEntry>&
 
 void recompute_font_metrics(ComputedStyle& st) {
   const int fs = st.font_size_px > 0 ? st.font_size_px : 16;
-  const FontMetrics m = font_metrics_for_style(st.font_families, st.font_weight, st.font_style != "normal");
+  FontMetrics m;
+  double stretch = 100.0;
+  const std::string stretch_lo = lower_str(st.font_stretch);
+  if (stretch_lo == "ultra-condensed") stretch = 50.0;
+  else if (stretch_lo == "extra-condensed") stretch = 62.5;
+  else if (stretch_lo == "condensed") stretch = 75.0;
+  else if (stretch_lo == "semi-condensed") stretch = 87.5;
+  else if (stretch_lo == "semi-expanded") stretch = 112.5;
+  else if (stretch_lo == "expanded") stretch = 125.0;
+  else if (stretch_lo == "extra-expanded") stretch = 150.0;
+  else if (stretch_lo == "ultra-expanded") stretch = 200.0;
+  else if (stretch_lo.size() > 1 && stretch_lo.back() == '%') {
+    try { stretch = std::stod(stretch_lo.substr(0, stretch_lo.size() - 1)); } catch (...) { stretch = 100.0; }
+  }
+  bool matched = web_font_registry().match(st.font_families, st.font_weight, st.font_style != "normal", stretch, m);
+  if (!matched) {
+    std::vector<std::string> fallback = st.font_families;
+    for (const std::string& f : st.font_families) {
+      const std::string lo = lower_str(f);
+      if (lo == "serif" || lo == "sans-serif" || lo == "monospace" || lo == "cursive" || lo == "fantasy" ||
+          lo == "system-ui" || lo == "ui-serif" || lo == "ui-sans-serif" || lo == "ui-monospace" || lo == "ui-rounded") {
+        fallback.clear();
+        fallback.push_back(f);
+        break;
+      }
+    }
+    m = font_metrics_for_style(fallback, st.font_weight, st.font_style != "normal");
+  }
   st.font_ch_px = m.ch_px(fs);
   st.font_ex_px = m.ex_px(fs);
   st.font_cap_px = m.cap_px(fs);
