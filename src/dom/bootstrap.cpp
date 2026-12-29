@@ -5720,12 +5720,8 @@ const char* bootstrap_js() {
     this.rejected = this.loaded;
     this.loaded.catch(function () {});
   }
-  FontFace.prototype.load = function () {
+  FontFace.prototype.__performLoad = function () {
     var self = this;
-    if (this.status === 'loaded') return Promise.resolve(this);
-    if (this.status === 'loading') return this.loaded;
-    this.status = 'loading';
-    if (this.__set) this.__set.__beginLoad(this);
     var res = null;
     try {
       res = H('font_load_face', this.family, this.__source, this.weight, this.style, this.stretch,
@@ -5745,6 +5741,13 @@ const char* bootstrap_js() {
     if (this.__reject) { var rej = this.__reject; this.__resolve = null; this.__reject = null; rej(err); }
     if (this.__set) this.__set.__settleLoad(this, false);
     return this.loaded;
+  };
+  FontFace.prototype.load = function () {
+    if (this.status === 'loaded') return Promise.resolve(this);
+    if (this.status === 'loading') return this.loaded;
+    this.status = 'loading';
+    if (this.__set) this.__set.__beginLoad(this);
+    return this.__performLoad();
   };
   function FontFaceSet() {
     this.__faces = [];
@@ -5934,7 +5937,9 @@ const char* bootstrap_js() {
             lineGapOverride: ffaceStr(r.style.getPropertyValue('line-gap-override'), 'normal')
           });
           documentFonts.__addInternal(face);
-          G.setTimeout(function (f) { return function () { f.load(); }; }(face), 0);
+          face.status = 'loading';
+          documentFonts.__beginLoad(face);
+          G.setTimeout(function (f) { return function () { f.__performLoad(); }; }(face), 0);
         }
         if (r.cssRules) walk(r.cssRules);
       }
@@ -5945,8 +5950,6 @@ const char* bootstrap_js() {
       walk(rules);
     }
   }
-  G.setTimeout(function () { scanFontFaces(); }, 0);
-
   // ---------------------------------------------------------------- document
   var documentObj = wrapRef(H('root'));
   Object.defineProperty(G, 'document', { value: documentObj, writable: false, configurable: false, enumerable: true });
@@ -6156,6 +6159,7 @@ const char* bootstrap_js() {
     var resize = new Event('resize'); resize.isTrusted = true; G.dispatchEvent(resize);
     if (typeof G.__btui_notify_observers === 'function') G.__btui_notify_observers();
   };
+  scanFontFaces();
 })();
 )BTUIJS";
   return kScript;
