@@ -1384,10 +1384,12 @@ struct ScriptSession::Impl {
       std::string err;
       if (!rt_.invoke(fn, rt_.global_object(), {}, out, err) && !err.empty()) errors_.push_back(err);
     }
-    last_css_sync_rev_ = revision_;
     last_css_sync_scroll_ = scroll_epoch_;
-    last_css_sync_vw_ = viewport_width_;
-    last_css_sync_vh_ = viewport_height_;
+    if (!scroll_only) {
+      last_css_sync_rev_ = revision_;
+      last_css_sync_vw_ = viewport_width_;
+      last_css_sync_vh_ = viewport_height_;
+    }
     last_css_scroll_tick_ = std::chrono::steady_clock::now();
   }
   bool css_sync_due() const {

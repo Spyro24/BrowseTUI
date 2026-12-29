@@ -380,6 +380,34 @@ int main() {
     CHECK(m2 && m2->find("|s1:true|scrolled:true") != std::string::npos);
   }
   {
+    // A scroll-only sync must not clear a pending DOM/style revision, and a
+    // full sync must recompute cached motion-path computed styles.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        #m { width: 4ch; height: 1lh; offset-path: path('M 0 0 L 100 0');
+             offset-distance: 0%; offset-rotate: 0deg; offset-anchor: 0 0; }
+        </style></head><body><div id="m"></div><div id="o"></div><script>
+        var m = document.getElementById('m'), o = document.getElementById('o');
+        setTimeout(function () { m.style.setProperty('offset-distance', '50%'); o.setAttribute('data-stage', '1'); }, 20);
+        setInterval(function () {
+          if (o.getAttribute('data-stage') === '1' && String(m.style.transform).indexOf('50px') >= 0) {
+            o.setAttribute('data-dyn', String(m.style.transform));
+          }
+        }, 5);
+        </script></body></html>)BTUI_HTML", "https://example.test/motion3", 40, 10, 0, 320, 180, 1200);
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      return ob != nullptr && ob->attr("data-stage") != nullptr;
+    });
+    auto* o = by_id(sp->document()->root.get(), "o");
+    sp->set_scroll_state(0, 540, 320, 180, 1200);
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      return ob != nullptr && ob->attr("data-dyn") != nullptr;
+    });
+    const std::string* v = o ? o->attr("data-dyn") : nullptr;
+    CHECK(v && v->find("translate(50px, 0px)") != std::string::npos);
+  }
+  {
     // View Transition snapshot overlay with real layout and cleanup.
     auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
         html, body { margin: 0; padding: 0; }

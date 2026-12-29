@@ -47,7 +47,7 @@ const char* bootstrap_js() {
     if (m && typeof m.length === 'number' && m.length >= 4) return m;
     return [0, 0, 0, 0, 0, 0, 0, 0];
   }
-  var scrollState = { x: 0, y: 0, vw: 0, vh: 0, contentW: 0, contentH: 0, known: false, ready: false };
+  var scrollState = { x: 0, y: 0, vw: 0, vh: 0, contentH: 0, known: false, ready: false };
   function readScrollMetrics() {
     var m = tryHost('scroll_metrics');
     if (m && typeof m.length === 'number' && m.length >= 2) {
@@ -55,10 +55,9 @@ const char* bootstrap_js() {
       var vw = m.length > 2 ? Number(m[2]) || 0 : 0;
       var vh = m.length > 3 ? Number(m[3]) || 0 : 0;
       var ch = m.length > 4 ? Number(m[4]) || 0 : 0;
-      var cw = m.length > 5 ? Number(m[5]) || 0 : 0;
       var changed = scrollState.ready && (x !== scrollState.x || y !== scrollState.y);
       scrollState.x = x; scrollState.y = y; scrollState.vw = vw; scrollState.vh = vh;
-      scrollState.contentW = cw; scrollState.contentH = ch;
+      scrollState.contentH = ch;
       scrollState.known = true;
       if (!scrollState.ready) { scrollState.ready = true; }
       else if (changed) {
@@ -2772,7 +2771,7 @@ const char* bootstrap_js() {
     var m = readScrollMetrics();
     var vw = m.vw > 0 ? m.vw : (Number(H('viewport', 0)) || 0);
     var vh = m.vh > 0 ? m.vh : (Number(H('viewport', 1)) || 0);
-    return { vw: vw, vh: vh, contentW: m.contentW, contentH: m.contentH, scrollX: m.x, scrollY: m.y };
+    return { vw: vw, vh: vh, contentH: m.contentH, scrollX: m.x, scrollY: m.y };
   }
   function timelineAxisIsHorizontal(axis) {
     var a = String(axis || 'block').toLowerCase();
@@ -2818,7 +2817,7 @@ const char* bootstrap_js() {
       if (horiz) return { offset: Number(m[4]) || 0, range: maxX, viewport: vp, horizontal: true };
       return { offset: Number(m[5]) || 0, range: maxY, viewport: vp, horizontal: false };
     }
-    if (horiz) return { offset: vp.scrollX, range: vp.contentW > 0 ? Math.max(0, vp.contentW - vp.vw) : 0, viewport: vp, horizontal: true };
+    if (horiz) return { offset: vp.scrollX, range: 0, viewport: vp, horizontal: true };
     var range = vp.contentH > 0 ? Math.max(0, vp.contentH - vp.vh) : 0;
     return { offset: vp.scrollY, range: range, viewport: vp, horizontal: false };
   }
@@ -3942,8 +3941,8 @@ const char* bootstrap_js() {
       var el = els[e];
       if (!el || typeof el.__id !== 'number') continue;
       var rec = motionPathEls.get(el.__id);
-      var cs = rec && rec.cs ? rec.cs : null;
-      if (cs === null && !knownOnly) {
+      var cs = knownOnly && rec && rec.cs ? rec.cs : null;
+      if (cs === null) {
         try { cs = getComputedStyle(el); } catch (err) { cs = null; }
       }
       if (cs === null) continue;

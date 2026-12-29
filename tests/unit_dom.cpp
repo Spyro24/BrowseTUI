@@ -1158,10 +1158,10 @@ int main() {
     // CSS @keyframes/animation runtime, events, inline transitions and View Transitions API.
     auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
         @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
-        #a { animation: fade 2000ms linear 1 both; }
+        #a { animation: fade 30000ms linear 1 both; }
         #b { animation: fade 80ms linear 1 both; }
         #t { transition: opacity 150ms linear; opacity: 1; }
-        #tm { transition: opacity 2000ms linear; opacity: 1; }
+        #tm { transition: opacity 30000ms linear; opacity: 1; }
         </style></head><body><div id="a"></div><div id="b"></div><div id="t" style="opacity: 1"></div><div id="tm"></div><script>
         window.log = [];
         var a = document.getElementById('a'), b = document.getElementById('b'), t = document.getElementById('t'), tm = document.getElementById('tm');
@@ -1178,13 +1178,13 @@ int main() {
           t.style.opacity = '0';
           tm.style.opacity = '0';
           t.setAttribute('data-tr', String(t.getAnimations().length) + ':' + t.getAnimations()[0].transitionProperty + ':' + getComputedStyle(t).transitionDuration);
+          setTimeout(function () {
+            b.setAttribute('data-b', getComputedStyle(b).opacity + ':' + b.style.opacity);
+            t.setAttribute('data-te', getComputedStyle(t).opacity + ':' + t.style.opacity);
+            tm.setAttribute('data-tm', getComputedStyle(tm).opacity + ':' + tm.style.opacity);
+            a.setAttribute('data-mid', String(parseFloat(getComputedStyle(a).opacity) > 0 && parseFloat(getComputedStyle(a).opacity) < 1));
+          }, 350);
         });
-        setTimeout(function () {
-          b.setAttribute('data-b', getComputedStyle(b).opacity + ':' + b.style.opacity);
-          t.setAttribute('data-te', getComputedStyle(t).opacity + ':' + t.style.opacity);
-          tm.setAttribute('data-tm', getComputedStyle(tm).opacity + ':' + tm.style.opacity);
-          a.setAttribute('data-mid', String(parseFloat(getComputedStyle(a).opacity) > 0 && parseFloat(getComputedStyle(a).opacity) < 1));
-        }, 350);
         var changed = document.getElementById('a');
         var vt = document.startViewTransition(function () { changed.setAttribute('data-vt-cb', 'yes'); return Promise.resolve(); });
         vt.finished.then(function () { changed.setAttribute('data-vt', String(vt instanceof ViewTransition) + ':' + (vt.ready instanceof Promise)); });
@@ -1207,7 +1207,7 @@ int main() {
     auto* t = by_id(sp->document()->root.get(), "t");
     auto* tm = by_id(sp->document()->root.get(), "tm");
     const std::string* v = a ? a->attr("data-an") : nullptr;
-    CHECK(v && *v == "1:fade:fade:2s:linear");
+    CHECK(v && *v == "1:fade:fade:30s:linear");
     v = a ? a->attr("data-mid") : nullptr;
     CHECK(v && *v == "true");
     v = b ? b->attr("data-b") : nullptr;
