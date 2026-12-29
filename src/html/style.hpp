@@ -516,7 +516,9 @@ struct ComputedStyle {
   bool pre_line = false;   // white-space: pre-line
   bool pre_wrap = false;   // pre-wrap / break-spaces (preserved spaces still wrap)
   bool nowrap = false;     // white-space: nowrap
-  bool break_anywhere = false;  // overflow-wrap: anywhere/break-word, word-break: break-all
+  bool break_anywhere = false;  // effective: word-break: break-all or overflow-wrap: anywhere
+  bool word_break_all = false;  // word-break: break-all
+  bool overflow_wrap_anywhere = false;  // overflow-wrap: anywhere
   TextTransform transform = TextTransform::None;
   bool small_caps = false;
   int font_size_px = 16;

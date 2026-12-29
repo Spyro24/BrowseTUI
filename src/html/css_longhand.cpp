@@ -3645,16 +3645,18 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     // splits a word when the word cannot fit on a line by itself, which the
     // normal wrap path already handles. Only break-all/anywhere break words
     // greedily between ordinary spaces.
-    if (lo == "break-all") st.break_anywhere = true;
+    if (lo == "break-all") st.word_break_all = true;
     else if (lo == "normal" || lo == "keep-all" || lo == "auto-phrase" || lo == "break-word")
-      st.break_anywhere = false;
+      st.word_break_all = false;
     else return false;
+    st.break_anywhere = st.word_break_all || st.overflow_wrap_anywhere;
     return true;
   }
   if (n == "overflow-wrap") {
-    if (lo == "normal" || lo == "break-word") st.break_anywhere = false;
-    else if (lo == "anywhere") st.break_anywhere = true;
+    if (lo == "normal" || lo == "break-word") st.overflow_wrap_anywhere = false;
+    else if (lo == "anywhere") st.overflow_wrap_anywhere = true;
     else return false;
+    st.break_anywhere = st.word_break_all || st.overflow_wrap_anywhere;
     return true;
   }
   if (n == "hyphens") return true;

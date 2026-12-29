@@ -310,7 +310,11 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "white-space") { dst.pre_space = src.pre_space; dst.pre_line = src.pre_line; dst.pre_wrap = src.pre_wrap; dst.nowrap = src.nowrap; }
   else if (n == "white-space-collapse") dst.pre_space = src.pre_space;
   else if (n == "text-wrap" || n == "text-wrap-mode" || n == "text-wrap-style") { dst.nowrap = src.nowrap; dst.text_wrap = src.text_wrap; }
-  else if (n == "word-break" || n == "overflow-wrap") dst.break_anywhere = src.break_anywhere;
+  else if (n == "word-break" || n == "overflow-wrap") {
+    dst.break_anywhere = src.break_anywhere;
+    dst.word_break_all = src.word_break_all;
+    dst.overflow_wrap_anywhere = src.overflow_wrap_anywhere;
+  }
   else if (n == "font-size") { dst.font_size_px = src.font_size_px; dst.font_level = src.font_level; }
   else if (n == "font-weight") { dst.bold = src.bold; dst.font_weight = src.font_weight; }
   else if (n == "font-style") { dst.italic = src.italic; dst.font_style = src.font_style; }

@@ -2863,6 +2863,26 @@ void test_layout_wrap_align() {
       EXPECT_STR(trimmed(line_text(anywhere.lines[0])), "alpha beta g");
       EXPECT_STR(trimmed(line_text(anywhere.lines[1])), "amma");
     }
+    // word-break: break-all stays greedy when overflow-wrap: break-word is
+    // also set; word-break: break-word alone prefers space wrapping.
+    const RenderedPage combined = layout_html(
+        "<!doctype html><head><style>.doc{width:12ch;word-break:break-all;overflow-wrap:break-word}"
+        "</style></head><body><div class=\"doc\">alpha beta gamma</div></body>",
+        ps, "http://example.com/", 12);
+    CHECK(combined.lines.size() >= 2);
+    if (combined.lines.size() >= 2) {
+      EXPECT_STR(trimmed(line_text(combined.lines[0])), "alpha beta g");
+      EXPECT_STR(trimmed(line_text(combined.lines[1])), "amma");
+    }
+    const RenderedPage legacy = layout_html(
+        "<!doctype html><head><style>.doc{width:12ch;word-break:break-word}</style></head>"
+        "<body><div class=\"doc\">alpha beta gamma</div></body>",
+        ps, "http://example.com/", 12);
+    CHECK(legacy.lines.size() >= 2);
+    if (legacy.lines.size() >= 2) {
+      EXPECT_STR(trimmed(line_text(legacy.lines[0])), "alpha beta");
+      EXPECT_STR(trimmed(line_text(legacy.lines[1])), "gamma");
+    }
   }
   {
     const RenderedPage rp = layout_html(
@@ -6646,9 +6666,22 @@ void test_wikipedia_rendering_fixes() {
     if (row >= 0) {
       CHECK(line_with(search, "English") == row);
       const std::string text = line_text(search.lines[static_cast<size_t>(row)]);
-      CHECK(text.find("[") != std::string::npos);
+      int opens = 0;
+      for (char c : text) opens += c == '[' ? 1 : 0;
+      // Input, language selector and Search button all start on this row.
+      CHECK(opens >= 3);
+      CHECK(text.find(']') != std::string::npos);
       CHECK(text.find("Search") != std::string::npos);
     }
+    // Absolute overlays that span several rows or sit below the inline-block
+    // keep painting on their own rows instead of being flattened onto row 0.
+    const RenderedPage below = layout_css(
+        "<!doctype html><body><div>prefix <span style=\"display:inline-block;position:relative\">N"
+        "<span style=\"position:absolute;left:0;top:3ch\">X<br>Y</span></span> suffix</div></body>",
+        ps, 40);
+    CHECK(line_with(below, "X") >= 0);
+    CHECK(line_with(below, "Y") >= 0);
+    CHECK(line_with(below, "X") != line_with(below, "Y"));
   }
   // SVG decoding is independent of the process numeric locale.
   {

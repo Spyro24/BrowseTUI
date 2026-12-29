@@ -3220,6 +3220,8 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   st.pre_wrap = parent.pre_wrap;
   st.nowrap = parent.nowrap;
   st.break_anywhere = parent.break_anywhere;
+  st.word_break_all = parent.word_break_all;
+  st.overflow_wrap_anywhere = parent.overflow_wrap_anywhere;
   st.transform = parent.transform;
   st.small_caps = parent.small_caps;
   st.font_size_px = parent.font_size_px;

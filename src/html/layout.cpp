@@ -2301,6 +2301,8 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(s.pre_wrap ? 1u : 0u);
   add(s.nowrap ? 1u : 0u);
   add(s.break_anywhere ? 1u : 0u);
+  add(s.word_break_all ? 1u : 0u);
+  add(s.overflow_wrap_anywhere ? 1u : 0u);
   add(static_cast<uint64_t>(s.transform));
   add(s.small_caps ? 1u : 0u);
   add_i(s.font_size_px);
@@ -7040,19 +7042,55 @@ class Engine {
     std::vector<PageLine> raw = box_content(n, st, content_w, depth, kind);
     scopes_.pop_back();
     const int total_w = content_w + pad_h;
-    if (raw.size() <= 1 && total_w + ml + mr <= flow.avail && !item_bfc.layers.empty()) {
-      // A single-line inline-block is represented by one terminal row, so
-      // absolute overlays inside it paint on that row instead of turning the
-      // box into a multi-line block that pushes following inline content
-      // (e.g. Wikipedia's search input + language selector + Search button)
-      // onto separate rows.
+    bool flatten_overlays = raw.size() <= 1 && total_w + ml + mr <= flow.avail && !item_bfc.layers.empty();
+    if (flatten_overlays) {
+      // A single-line inline-block is one terminal row, so a single-line
+      // absolute overlay that fits inside its CSS box paints on that row
+      // instead of turning the box into a multi-line block. Overlays below
+      // the box or spanning several rows keep the normal layer path.
+      int box_h_est = explicit_content_height(st, content_w);
+      if (box_h_est < 0) {
+        box_h_est = 1;
+        if (n != nullptr) {
+          for (const auto& ch : n->children) {
+            const Node* child = ch.get();
+            if (child == nullptr || child->type != NodeType::Element || child->ns != Namespace::Html ||
+                hidden_nodes_.count(child) != 0)
+              continue;
+            ComputedStyle cst = compute_style(*child, st, std::max(1, content_w), -1);
+            if (cst.display == Display::None || cst.clip_hidden || cst.position == Position::Absolute ||
+                cst.position == Position::Fixed)
+              continue;
+            int child_h = explicit_content_height(cst, content_w);
+            if (child_h >= 0) {
+              const int chrome_h = std::max(0, cst.padding_top) + std::max(0, cst.padding_bottom) +
+                                   (cst.border_top.visible() ? 1 : 0) + (cst.border_bottom.visible() ? 1 : 0);
+              child_h += chrome_h;
+            } else if (child->name == "input" || child->name == "select" || child->name == "button" ||
+                       child->name == "textarea") {
+              child_h = 1;
+            }
+            if (child_h > box_h_est) box_h_est = child_h;
+          }
+        }
+      }
+      for (const FloatLayer& ly : item_bfc.layers) {
+        if (ly.lines.empty()) continue;
+        const int lw = line_cells_used(ly.lines[0]);
+        if (ly.lines.size() != 1 || ly.x < 0 || ly.y < 0 || ly.x + lw > content_w ||
+            ly.y + 1 > box_h_est) {
+          flatten_overlays = false;
+          break;
+        }
+      }
+    }
+    if (flatten_overlays) {
       std::vector<FloatLayer> flat;
       flat.reserve(item_bfc.layers.size());
       for (const FloatLayer& ly : item_bfc.layers) {
         if (ly.lines.empty()) continue;
         FloatLayer copy = ly;
         copy.y = 0;
-        copy.lines.resize(1);
         flat.push_back(std::move(copy));
       }
       composite_layers(raw, flat);
