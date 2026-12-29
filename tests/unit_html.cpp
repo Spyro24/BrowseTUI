@@ -2843,6 +2843,28 @@ void test_layout_wrap_align() {
     }
   }
   {
+    // overflow-wrap: break-word (used by docs.python.org) must still prefer
+    // breaks at spaces and only split a word when it cannot fit on its own.
+    PageState ps;
+    const RenderedPage rp = layout_html(
+        "<!doctype html><head><style>.doc{width:12ch;overflow-wrap:break-word}</style></head>"
+        "<body><div class=\"doc\">alpha beta gamma</div></body>", ps, "http://example.com/", 12);
+    CHECK(rp.lines.size() >= 2);
+    if (rp.lines.size() >= 2) {
+      EXPECT_STR(trimmed(line_text(rp.lines[0])), "alpha beta");
+      EXPECT_STR(trimmed(line_text(rp.lines[1])), "gamma");
+    }
+    // overflow-wrap: anywhere still breaks greedily inside words.
+    const RenderedPage anywhere = layout_html(
+        "<!doctype html><head><style>.doc{width:12ch;overflow-wrap:anywhere}</style></head>"
+        "<body><div class=\"doc\">alpha beta gamma</div></body>", ps, "http://example.com/", 12);
+    CHECK(anywhere.lines.size() >= 2);
+    if (anywhere.lines.size() >= 2) {
+      EXPECT_STR(trimmed(line_text(anywhere.lines[0])), "alpha beta g");
+      EXPECT_STR(trimmed(line_text(anywhere.lines[1])), "amma");
+    }
+  }
+  {
     const RenderedPage rp = layout_html(
         "<p style=\"text-align:center\">mid</p><p style=\"text-align: right\">end</p>", st,
         "http://example.com/", 21);
