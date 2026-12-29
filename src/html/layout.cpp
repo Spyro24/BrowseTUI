@@ -7101,7 +7101,31 @@ class Engine {
       return;
     }
     flush();
-    append_shifted_lines(std::move(lines), std::max(0, flow.base + ml), true, flow.bg);
+    const int need_w = total_w + ml + mr;
+    int abs_y = scope_base_y() + static_cast<int>(out_->size());
+    int room_l = flow.base, room_r = flow.base + std::max(1, flow.avail);
+    for (int guard = 0; guard < 1000; ++guard) {
+      line_room(flow, abs_y, room_l, room_r);
+      if (room_r - room_l >= need_w) break;
+      if (scopes_.empty() || scopes_.back().bfc == nullptr) break;
+      int next_y = abs_y;
+      for (const FloatRect& f : scopes_.back().bfc->floats) {
+        if (abs_y < f.top || abs_y >= f.bottom) continue;
+        if (f.right <= scopes_.back().x_off + flow.base || f.left >= scopes_.back().x_off + flow.base + flow.avail)
+          continue;
+        if (f.bottom > next_y) next_y = f.bottom;
+      }
+      if (next_y <= abs_y) break;
+      advance_to_abs_y(next_y);
+      abs_y = next_y;
+    }
+    line_room(flow, abs_y, room_l, room_r);
+    const int room_w = std::max(0, room_r - room_l);
+    int align_off = 0;
+    if (flow.align == TextAlign::Center) align_off = std::max(0, (room_w - need_w) / 2);
+    else if (flow.align == TextAlign::Right) align_off = std::max(0, room_w - need_w);
+    const int block_left = std::max(0, room_l + ml + align_off);
+    append_shifted_lines(std::move(lines), block_left, true, flow.bg);
   }
 
   // ----------------------------------------------------------- flex & grid
@@ -11869,8 +11893,11 @@ class Engine {
     cur_flow_ = cf;
     scopes_.push_back(LayoutScope{&fbfc, 0, 0});
     const Node* saved_root = out_of_flow_root_;
+    const ComputedStyle* saved_root_style = out_of_flow_root_style_;
     out_of_flow_root_ = n;
+    out_of_flow_root_style_ = &st;
     walk_node(n, pst, depth);
+    out_of_flow_root_style_ = saved_root_style;
     out_of_flow_root_ = saved_root;
     flush();
     scopes_.pop_back();
@@ -12194,7 +12221,9 @@ class Engine {
     const int walk_cb_cols = std::max(1, cur_flow_.avail);
     const bool is_root_element = n->parent != nullptr && n->parent->type == NodeType::Document;
     const int walk_cb_rows = is_root_element ? viewport_rows_ : (pst.height >= 0 ? pst.height : -1);
-    ComputedStyle st = compute_style(*n, pst, walk_cb_cols, walk_cb_rows);
+    ComputedStyle st = (n == out_of_flow_root_ && out_of_flow_root_style_ != nullptr)
+                           ? *out_of_flow_root_style_
+                           : compute_style(*n, pst, walk_cb_cols, walk_cb_rows);
     if (st.display == Display::None || st.clip_hidden) return;
     if (n != out_of_flow_root_ && st.display != Display::Contents &&
         (st.position == Position::Absolute || st.position == Position::Fixed)) {
@@ -12524,6 +12553,7 @@ class Engine {
   BfcCtx page_bfc_;
   std::vector<LayoutScope> scopes_;
   const Node* out_of_flow_root_ = nullptr;
+  const ComputedStyle* out_of_flow_root_style_ = nullptr;
   mutable std::unordered_map<const Node*, NodeMatchBox> match_cache_;
   mutable std::unordered_map<StyleKey, ComputedStyle, StyleKeyHash> style_cache_;
 };

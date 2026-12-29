@@ -1436,6 +1436,37 @@ void test_border_box_fixed_height_fallback() {
   }
 }
 
+void test_float_percentage_widths_and_inline_block_projects() {
+  const RenderedPage rp = layout_css(
+      R"HTML(<!doctype html><body style="margin:0">
+      <div style="width:100ch;overflow:hidden">
+        <div class="side" style="float:left;width:35%;height:2lh">SIDEBAR TEXT</div>
+        <div class="projects" style="display:inline-block;width:65%">
+          <div class="proj" style="float:left;width:33%;height:3lh"><div class="txt" style="display:inline-block;max-width:65%">ALPHA BETA</div></div>
+          <div class="proj" style="float:left;width:33%;height:3lh"><div class="txt" style="display:inline-block;max-width:65%">GAMMA DELTA</div></div>
+          <div class="proj" style="float:left;width:33%;height:3lh"><div class="txt" style="display:inline-block;max-width:65%">EPSILON ZETA</div></div>
+        </div>
+      </div></body>)HTML",
+      100);
+  maybe_dump("float-percent-projects", rp);
+  const int la = line_with(rp, "ALPHA BETA");
+  const int lg = line_with(rp, "GAMMA DELTA");
+  const int le = line_with(rp, "EPSILON ZETA");
+  CHECK(la >= 0);
+  CHECK(lg >= 0);
+  CHECK(le >= 0);
+  if (la >= 0) {
+    const std::string row = line_at(rp, la);
+    const size_t side = row.find("SIDEBAR TEXT");
+    const size_t a = row.find("ALPHA BETA");
+    const size_t g = row.find("GAMMA DELTA");
+    const size_t e = row.find("EPSILON ZETA");
+    CHECK(side != std::string::npos && a != std::string::npos && g != std::string::npos &&
+          e != std::string::npos);
+    CHECK(side < a && a < g && g < e);
+  }
+}
+
 void test_visibility_and_opacity_box_painting() {
   const int RED = rgb_to_xterm(255, 0, 0);
   const int GREEN = rgb_to_xterm(0, 255, 0);
@@ -1537,6 +1568,7 @@ int main() {
   test_scroll_features();
   test_grid_named_lines_and_subgrid();
   test_visibility_and_opacity_box_painting();
+  test_float_percentage_widths_and_inline_block_projects();
   test_border_box_fixed_height_fallback();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
