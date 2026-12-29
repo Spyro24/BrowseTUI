@@ -1659,10 +1659,11 @@ int main() {
   {
     // IntersectionObserver thresholds, rootMargin, per-entry updates and
     // takeRecords semantics with real layout boxes.
-    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+    auto sp = make_session(std::string(R"BTUI_HTML(<!doctype html><html><head><style>
         html, body { margin: 0; padding: 0; }
         #t { width: 100px; height: 100px; }
         </style></head><body><div id="t"></div><div id="o"></div><script>
+        var SLOW = )BTUI_HTML") + std::to_string(kSlowFactor) + R"BTUI_HTML(;
         var o = document.getElementById('o'), t = document.getElementById('t'), entries = [];
         var badMargin = false, badThreshold = false;
         try { new IntersectionObserver(function () {}, { rootMargin: '1px 2px 3px 4px 5px' }); } catch (e) { badMargin = e.name === 'SyntaxError'; }
@@ -1673,12 +1674,12 @@ int main() {
         }, { rootMargin: '-20px -10px', threshold: [0.5, 0.25, 0.75, 0.5] });
         var thresholds = io.thresholds.join(',');
         io.observe(t);
-        setTimeout(function () { t.style.height = '30px'; }, 150);
-        setTimeout(function () { t.style.height = '10px'; }, 300);
-        setTimeout(function () { t.style.height = '100px'; }, 450);
+        setTimeout(function () { t.style.height = '30px'; }, 150 * SLOW);
+        setTimeout(function () { t.style.height = '10px'; }, 300 * SLOW);
+        setTimeout(function () { t.style.height = '100px'; }, 450 * SLOW);
         setTimeout(function () {
           o.setAttribute('data-obs3', badMargin + ':' + badThreshold + ':' + thresholds + ':' + entries.join('|') + ':' + String(io.takeRecords().length));
-        }, 700);
+        }, 700 * SLOW);
         </script></body></html>)BTUI_HTML", "https://example.test/obs3", 40, 10);
     pump_until(*sp, [&] {
       auto* ob = by_id(sp->document()->root.get(), "o");
