@@ -1395,6 +1395,66 @@ void test_grid_named_lines_and_subgrid() {
   }
 }
 
+void test_visibility_and_opacity_box_painting() {
+  const int RED = rgb_to_xterm(255, 0, 0);
+  const int GREEN = rgb_to_xterm(0, 255, 0);
+  const int BLUE = rgb_to_xterm(0, 0, 255);
+  {
+    // Hidden boxes keep their layout rows but paint no background, border or
+    // outline glyphs.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"visibility:hidden;width:8ch;height:2lh;"
+        "background:#ff0000;border:1px solid #0000ff;outline:1px solid #00ff00\">Hidden</div></body>",
+        20);
+    maybe_dump("visibility-hidden", rp);
+    CHECK(rp.lines.size() == 4);
+    CHECK(line_with(rp, "Hidden") == -1);
+    for (int i = 0; i < static_cast<int>(rp.lines.size()); ++i) {
+      CHECK(rtrim(line_at(rp, i)).empty());
+      for (const PageRun& r : rp.lines[static_cast<size_t>(i)].runs) {
+        CHECK(r.style.bg.v != RED);
+        CHECK(r.style.fg.v != BLUE && r.style.fg.v != GREEN);
+      }
+    }
+  }
+  {
+    // A visible descendant under a hidden parent does not inherit the hidden
+    // parent's unpainted background.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"visibility:hidden;background:#ff0000\">"
+        "Hidden<span style=\"visibility:visible;background:#00ff00\">Shown</span></div></body>",
+        20);
+    maybe_dump("visibility-child", rp);
+    const int li = line_with(rp, "Shown");
+    CHECK(li >= 0);
+    CHECK(line_with(rp, "Hidden") == -1);
+    bool saw_green = false;
+    if (li >= 0) {
+      for (const PageRun& r : rp.lines[static_cast<size_t>(li)].runs) {
+        CHECK(r.style.bg.v != RED);
+        if (r.text.find("Shown") != std::string::npos) {
+          saw_green = r.style.bg.v == GREEN;
+        }
+      }
+    }
+    CHECK(saw_green);
+  }
+  {
+    // opacity:0 boxes also keep layout space and paint no box decoration.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"opacity:0;width:8ch;height:2lh;"
+        "background:#ff0000;border:1px solid #0000ff\">Zero</div></body>",
+        20);
+    maybe_dump("opacity-zero", rp);
+    CHECK(rp.lines.size() == 4);
+    CHECK(line_with(rp, "Zero") == -1);
+    for (int i = 0; i < static_cast<int>(rp.lines.size()); ++i) {
+      CHECK(rtrim(line_at(rp, i)).empty());
+      for (const PageRun& r : rp.lines[static_cast<size_t>(i)].runs) CHECK(r.style.bg.v != RED);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1415,6 +1475,7 @@ int main() {
   test_motion_timelines_pseudos_and_fonts();
   test_scroll_features();
   test_grid_named_lines_and_subgrid();
+  test_visibility_and_opacity_box_painting();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

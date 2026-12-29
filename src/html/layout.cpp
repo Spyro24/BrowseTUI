@@ -6054,14 +6054,14 @@ class Engine {
     const bool br = st.border_right.visible();
     const bool bt = st.border_top.visible();
     const bool bb = st.border_bottom.visible();
-    const bool bl_paint = st.border_left.painted();
-    const bool br_paint = st.border_right.painted();
-    const bool bt_paint = st.border_top.painted();
-    const bool bb_paint = st.border_bottom.painted();
+    const bool bl_paint = st.visible && st.border_left.painted();
+    const bool br_paint = st.visible && st.border_right.painted();
+    const bool bt_paint = st.visible && st.border_top.painted();
+    const bool bb_paint = st.visible && st.border_bottom.painted();
     const int pad_h = pad_l + pad_r + (bl ? 1 : 0) + (br ? 1 : 0);
     const int total_w = content_w + pad_h;
-    const bool own_bg = !st.has_mask && st.own_bg && st.bg.v >= 0;
-    const term::Style space_style = bg_space_style(st);
+    const bool own_bg = st.visible && !st.has_mask && st.own_bg && st.bg.v >= 0;
+    const term::Style space_style = st.visible ? bg_space_style(st) : term::Style{};
 
     int target_h = -1;
     if (forced_outer_h >= 0) {
@@ -6347,7 +6347,7 @@ class Engine {
       const ClipTester ct = make_clip_tester(st, total_w, box_h, content_w, content_rows);
       for (size_t yi = 0; yi < out.size(); ++yi) apply_clip_to_line(out[yi], static_cast<int>(yi), ct);
     }
-    if (st.outline.painted() && total_w > 0 && !out.empty()) {
+    if (st.visible && st.outline.painted() && total_w > 0 && !out.empty()) {
       const term::Style os = border_style(st.outline, st);
       const BorderGlyphs og = border_glyphs(st.outline.style);
       const int off = st.outline_offset;

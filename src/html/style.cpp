@@ -3171,6 +3171,9 @@ void finalize_style(ComputedStyle& st, const ComputedStyle& parent) {
     }
     st.paint_bg = painted;
   }
+  // A hidden or fully transparent box paints no background; its descendants
+  // must see the grandparent backdrop, not this box's unpainted colour.
+  if (!st.visible || st.eff_opacity <= 0.0) st.paint_bg = parent.paint_bg;
   st.creates_stacking_context = st.isolation_isolate || st.contain_layout || st.contain_paint ||
                                 st.content_visibility_hidden || (!st.z_index_auto && st.position != Position::Static) ||
                                 st.position == Position::Fixed || st.position == Position::Sticky;
