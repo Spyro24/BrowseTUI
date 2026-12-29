@@ -141,6 +141,11 @@ struct GridTemplate {
   bool none = true;
   bool auto_fill = false;
   bool auto_fit = false;
+  bool subgrid = false;
+  // Explicit line names indexed by grid line (size = tracks.size() + 1 when
+  // populated). A line can carry several names; repeated names are kept in
+  // source order so occurrences can be counted from either end.
+  std::vector<std::vector<std::string>> line_names;
   std::vector<GridTrack> tracks;
 };
 
@@ -155,6 +160,8 @@ struct GridLine {
   enum class Kind { Auto, Line, Span };
   Kind kind = Kind::Auto;
   int value = 0;  // line number (negative counts from the end) or span count
+  std::string name;  // named line or named span when non-empty
+  int occurrence = 1;  // positive from start, negative from end
 };
 
 struct CounterOp {

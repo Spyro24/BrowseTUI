@@ -1326,6 +1326,75 @@ void test_scroll_features() {
   }
 }
 
+void test_grid_named_lines_and_subgrid() {
+  {
+    const ComputedStyle st = style_with_css(
+        "div { display:grid; grid-template-columns: [left] 4ch [mid] 4ch [right];"
+        "grid-template-rows: [top] 1lh [bottom]; grid-column: mid / right; grid-row: top / bottom; }");
+    CHECK(st.grid_columns.line_names.size() >= 3);
+    if (st.grid_columns.line_names.size() >= 3) {
+      CHECK(st.grid_columns.line_names[0].size() == 1 && st.grid_columns.line_names[0][0] == "left");
+      CHECK(st.grid_columns.line_names[1].size() == 1 && st.grid_columns.line_names[1][0] == "mid");
+      CHECK(st.grid_columns.line_names[2].size() == 1 && st.grid_columns.line_names[2][0] == "right");
+    }
+    CHECK(st.grid_column_start.kind == GridLine::Kind::Line && st.grid_column_start.name == "mid");
+    CHECK(st.grid_column_end.kind == GridLine::Kind::Line && st.grid_column_end.name == "right");
+    CHECK(st.grid_row_start.name == "top" && st.grid_row_end.name == "bottom");
+  }
+  {
+    // Named line placement resolves named start/end and repeated occurrences.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style='margin:0;font-family:monospace'>"
+        "<div style='display:grid;width:12ch;grid-template-columns:[edge] 4ch [mid] 4ch [edge] 4ch [end]'>"
+        "<div style='grid-column: edge 2 / end'>B</div>"
+        "<div style='grid-column: edge 1 / mid'>A</div></div></body>", 20);
+    maybe_dump("named-lines", rp);
+    CHECK(line_at(rp, 0).find('A') == 0);
+    CHECK(line_at(rp, 0).find('B') == 8);
+  }
+  {
+    // Implicit area line names resolve <area>-start and <area>-end.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style='margin:0;font-family:monospace'>"
+        "<div style='display:grid;width:8ch;grid-template-columns:4ch 4ch;"
+        "grid-template-areas:\"head head\" \"side main\"'>"
+        "<div style='grid-column: main-start / main-end;grid-row: main-start / main-end'>M</div>"
+        "<div style='grid-column: side-start / side-end;grid-row: side-start / side-end'>S</div></div></body>", 20);
+    maybe_dump("area-lines", rp);
+    CHECK(line_with(rp, "S") >= 0);
+    const int si = line_with(rp, "S");
+    if (si >= 0) CHECK(line_at(rp, si).find('S') == 0);
+    const int mi = line_with(rp, "M");
+    CHECK(mi >= 0);
+    if (mi >= 0) CHECK(line_at(rp, mi).find('M') == 4);
+    CHECK(mi == si);
+  }
+  {
+    // Column subgrid reuses parent tracks and inherited gap.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style='margin:0;font-family:monospace'>"
+        "<div style='display:grid;width:9ch;column-gap:1ch;grid-template-columns:4ch 4ch'>"
+        "<div style='display:grid;grid-template-columns:subgrid;grid-column:1 / span 2'>"
+        "<div style='grid-column:1'>A</div><div style='grid-column:2'>B</div></div></div></body>", 20);
+    maybe_dump("subgrid-cols", rp);
+    const int ai = line_with(rp, "A");
+    const int bi = line_with(rp, "B");
+    CHECK(ai >= 0 && bi >= 0 && ai == bi);
+    if (ai >= 0 && bi >= 0 && ai == bi) {
+      CHECK(line_at(rp, ai).find('A') == 0);
+      CHECK(line_at(rp, ai).find('B') == 5);
+    }
+  }
+  {
+    // Subgrid falls back safely when the parent is not a grid: the child
+    // keeps its own normal block/grid content instead of disappearing.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style='margin:0'><div style='display:block'>"
+        "<div style='display:grid;grid-template-columns:subgrid'><div>Z</div></div></div></body>", 20);
+    CHECK(line_with(rp, "Z") >= 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1345,6 +1414,7 @@ int main() {
   test_fixed_and_sticky_scroll_offsets();
   test_motion_timelines_pseudos_and_fonts();
   test_scroll_features();
+  test_grid_named_lines_and_subgrid();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -388,51 +388,102 @@ void parse_grid_template(std::string_view value, bool horizontal, const PropEnv&
 
   if (v.empty() || lo == "none") return;
   out.none = false;
-  std::vector<GridTrack> pattern;
-  bool auto_repeat = false;
-  auto append_tracks = [&](std::string_view list, std::vector<GridTrack>& dst) {
-    for (const std::string_view tok : split_top_level_ws(list)) {
-      if (tok.empty()) continue;
-      if (tok.front() == '[' && tok.back() == ']') continue;  // line names
-      GridTrack tr;
-      if (parse_grid_track_token(tok, horizontal, env, st, tr)) dst.push_back(tr);
+  auto ensure_lines = [&]() {
+    if (out.line_names.size() < out.tracks.size() + 1) out.line_names.resize(out.tracks.size() + 1);
+  };
+  auto add_line_names = [&](std::string_view tok) {
+    if (tok.size() < 2 || tok.front() != '[' || tok.back() != ']') return;
+    ensure_lines();
+    const std::string_view inner = trim_sv(tok.substr(1, tok.size() - 2));
+    for (const std::string_view n : split_top_level_ws(inner)) {
+      const std::string s = std::string(n);
+      if (!s.empty() && out.line_names.back().size() < 32) out.line_names.back().push_back(s);
     }
   };
-  for (const std::string_view tok : split_top_level_ws(v)) {
-    const std::string tlo = lower_str(tok);
-    if (tlo.rfind("repeat(", 0) == 0 && tlo.back() == ')') {
-      const std::string_view inner = trim_sv(tok.substr(7, tok.size() - 8));
-      const size_t comma = find_top_comma(inner);
-      if (comma == std::string_view::npos) continue;
-      const std::string_view count_sv = trim_sv(inner.substr(0, comma));
-      const std::string_view list_sv = inner.substr(comma + 1);
-      const std::string clo = lower_str(count_sv);
-      std::vector<GridTrack> sub;
-      append_tracks(list_sv, sub);
-      if (sub.empty()) continue;
-      if (clo == "auto-fill" || clo == "auto-fit") {
-        auto_repeat = true;
-        if (clo == "auto-fit") out.auto_fit = true;
-        else out.auto_fill = true;
-        pattern = sub;
+  if (lo == "subgrid" || (lo.rfind("subgrid ", 0) == 0)) {
+    out.subgrid = true;
+    ensure_lines();
+    for (const std::string_view tok : split_top_level_ws(v)) {
+      const std::string tlo = lower_str(tok);
+      if (tlo == "subgrid") continue;
+      if (tok.front() == '[' && tok.back() == ']') add_line_names(tok);
+    }
+    return;
+  }
+  std::vector<GridTrack> pattern;
+  bool auto_repeat = false;
+  std::function<void(std::string_view, GridTemplate&, int)> parse_tokens;
+  parse_tokens = [&](std::string_view list, GridTemplate& dst, int repeat_count) {
+    for (const std::string_view tok : split_top_level_ws(list)) {
+      if (tok.empty()) continue;
+      if (tok.front() == '[' && tok.back() == ']') {
+        if (dst.line_names.size() < dst.tracks.size() + 1) dst.line_names.resize(dst.tracks.size() + 1);
+        const std::string_view inner = trim_sv(tok.substr(1, tok.size() - 2));
+        for (const std::string_view n : split_top_level_ws(inner)) {
+          const std::string s = std::string(n);
+          if (!s.empty() && dst.line_names.back().size() < 32) dst.line_names.back().push_back(s);
+        }
         continue;
       }
-      int n = 0;
-      if (!parse_integer(count_sv, n) || n < 1) continue;
-      n = std::min(n, 64);
-      for (int k = 0; k < n && out.tracks.size() < 128; ++k) {
-        for (const GridTrack& tr : sub) {
-          if (out.tracks.size() < 128) out.tracks.push_back(tr);
+      const std::string tlo = lower_str(tok);
+      if (tlo.rfind("repeat(", 0) == 0 && tlo.back() == ')') {
+        const std::string_view inner = trim_sv(tok.substr(7, tok.size() - 8));
+        const size_t comma = find_top_comma(inner);
+        if (comma == std::string_view::npos) continue;
+        const std::string_view count_sv = trim_sv(inner.substr(0, comma));
+        const std::string_view list_sv = inner.substr(comma + 1);
+        const std::string clo = lower_str(count_sv);
+        GridTemplate sub;
+        parse_tokens(list_sv, sub, 1);
+        if (sub.tracks.empty()) continue;
+        if (dst.tracks.empty() && repeat_count == 1 && (clo == "auto-fill" || clo == "auto-fit")) {
+          auto_repeat = true;
+          if (clo == "auto-fit") dst.auto_fit = true;
+          else dst.auto_fill = true;
+          for (const GridTrack& tr : sub.tracks) {
+            if (dst.tracks.size() < 128) dst.tracks.push_back(tr);
+          }
+          const auto& src_lines = sub.line_names;
+          for (size_t li = 0; li < src_lines.size(); ++li) {
+            if (dst.line_names.size() <= li) dst.line_names.resize(li + 1);
+            for (const std::string& nm : src_lines[li]) {
+              if (dst.line_names[li].size() < 32) dst.line_names[li].push_back(nm);
+            }
+          }
+          continue;
         }
+        int n = 0;
+        if (!parse_integer(count_sv, n) || n < 1) continue;
+        n = std::min(n, 64);
+        for (int k = 0; k < n; ++k) {
+          const size_t base_line = dst.tracks.size();
+          for (const GridTrack& tr : sub.tracks) {
+            if (dst.tracks.size() < 128) dst.tracks.push_back(tr);
+          }
+          for (size_t li = 0; li < sub.line_names.size(); ++li) {
+            const size_t target = base_line + li;
+            if (target >= 129 || (li == 0 && k > 0)) continue;
+            if (dst.line_names.size() <= target) dst.line_names.resize(target + 1);
+            for (const std::string& nm : sub.line_names[li]) {
+              if (dst.line_names[target].size() < 32) dst.line_names[target].push_back(nm);
+            }
+          }
+        }
+        continue;
       }
-      continue;
+      GridTrack tr;
+      if (parse_grid_track_token(tok, horizontal, env, st, tr)) {
+        if (dst.tracks.size() < 128) dst.tracks.push_back(tr);
+      }
     }
-    if (tok.front() == '[' && tok.back() == ']') continue;
-    GridTrack tr;
-    if (parse_grid_track_token(tok, horizontal, env, st, tr)) {
-      if (out.tracks.size() < 128) out.tracks.push_back(tr);
-    }
-  }
+  };
+  GridTemplate parsed;
+  parse_tokens(v, parsed, 1);
+  out.tracks = std::move(parsed.tracks);
+  out.line_names = std::move(parsed.line_names);
+  out.auto_fill = out.auto_fill || parsed.auto_fill;
+  out.auto_fit = out.auto_fit || parsed.auto_fit;
+  if (out.line_names.size() < out.tracks.size() + 1) out.line_names.resize(out.tracks.size() + 1);
   if (auto_repeat && !pattern.empty()) {
     out.auto_fill = out.auto_fill || !out.auto_fit;
     out.tracks = pattern;
@@ -539,25 +590,60 @@ bool parse_grid_line(std::string_view value, GridLine& out) {
   const auto toks = split_top_level_ws(value);
   if (toks.empty()) return false;
   const std::string first = lower_str(toks[0]);
-  if (first == "auto") {
-    out = GridLine{};
+  out = GridLine{};
+  if (first == "auto") return true;
+  auto is_integer_token = [](std::string_view tok, int& n) {
+    return parse_integer(tok, n) && n != 0;
+  };
+  auto is_ident = [](std::string_view tok) {
+    if (tok.empty()) return false;
+    const char c = tok[0];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-')) return false;
+    for (char ch : tok) {
+      if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '_' || ch == '-')) return false;
+    }
     return true;
-  }
+  };
   if (first == "span") {
     int n = 1;
-    if (toks.size() > 1) parse_integer(toks[1], n);
-    if (n < 1) n = 1;
+    int occ = 1;
+    std::string name;
+    for (size_t i = 1; i < toks.size(); ++i) {
+      int v = 0;
+      if (is_integer_token(toks[i], v)) {
+        if (name.empty()) n = std::max(1, v);
+        else occ = v;
+      } else if (name.empty() && is_ident(toks[i])) {
+        name = std::string(toks[i]);
+      }
+    }
     out.kind = GridLine::Kind::Span;
     out.value = n;
+    out.name = name;
+    out.occurrence = occ;
     return true;
   }
   int line = 0;
-  if (parse_integer(toks[0], line) && line != 0) {
+  int occ = 1;
+  std::string name;
+  for (size_t i = 0; i < toks.size(); ++i) {
+    int v = 0;
+    if (line == 0 && is_integer_token(toks[i], v)) line = v;
+    else if (name.empty() && is_ident(toks[i])) name = std::string(toks[i]);
+    else if (is_integer_token(toks[i], v)) occ = v;
+  }
+  if (!name.empty()) {
+    out.kind = GridLine::Kind::Line;
+    out.name = name;
+    out.occurrence = line != 0 ? line : occ;
+    return true;
+  }
+  if (line != 0) {
     out.kind = GridLine::Kind::Line;
     out.value = line;
     return true;
   }
-  out = GridLine{};
   return true;
 }
 

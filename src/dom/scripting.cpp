@@ -1505,6 +1505,79 @@ struct ScriptSession::Impl {
       put("color", color(st.fg)); put("background-color", color(st.bg));
       static const char* displays[] = {"none","block","inline","inline-block","list-item","table","table-row-group","table-row","table-cell","table-caption","flex","inline-flex","grid","inline-grid","contents","flow-root"};
       put("display", displays[static_cast<int>(st.display)]);
+      {
+        auto track_str = [](const html::GridTrack& tr) -> std::string {
+          auto num = [](double v) -> std::string {
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), "%g", v);
+            return buf;
+          };
+          switch (tr.kind) {
+            case html::GridTrack::Kind::Auto: return "auto";
+            case html::GridTrack::Kind::MinContent: return "min-content";
+            case html::GridTrack::Kind::MaxContent: return "max-content";
+            case html::GridTrack::Kind::FitContent: return "fit-content(" + num(tr.value) + "px)";
+            case html::GridTrack::Kind::Fixed: return num(tr.value) + "px";
+            case html::GridTrack::Kind::Percent: return num(tr.value) + "%";
+            case html::GridTrack::Kind::Fraction: return num(tr.value) + "fr";
+            case html::GridTrack::Kind::MinMax: {
+              auto one = [&](html::GridTrack::Kind kind, double val) -> std::string {
+                switch (kind) {
+                  case html::GridTrack::Kind::Auto: return "auto";
+                  case html::GridTrack::Kind::MinContent: return "min-content";
+                  case html::GridTrack::Kind::MaxContent: return "max-content";
+                  case html::GridTrack::Kind::Fixed: return num(val) + "px";
+                  case html::GridTrack::Kind::Percent: return num(val) + "%";
+                  case html::GridTrack::Kind::Fraction: return num(val) + "fr";
+                  default: return "auto";
+                }
+              };
+              return "minmax(" + one(tr.min_kind, tr.min_value) + ", " + one(tr.max_kind, tr.max_value) + ")";
+            }
+          }
+          return "auto";
+        };
+        auto tpl_str = [&](const html::GridTemplate& tpl) -> std::string {
+          if (tpl.subgrid) return "subgrid";
+          if (tpl.none) return "none";
+          std::string out;
+          const size_t lines = std::max(tpl.line_names.size(), tpl.tracks.size() + 1);
+          for (size_t li = 0; li < lines; ++li) {
+            if (li < tpl.line_names.size() && !tpl.line_names[li].empty()) {
+              if (!out.empty()) out += ' ';
+              out += '[';
+              for (size_t ni = 0; ni < tpl.line_names[li].size(); ++ni) {
+                if (ni) out += ' ';
+                out += tpl.line_names[li][ni];
+              }
+              out += ']';
+            }
+            if (li < tpl.tracks.size()) {
+              if (!out.empty()) out += ' ';
+              out += track_str(tpl.tracks[li]);
+            }
+          }
+          return out.empty() ? std::string("none") : out;
+        };
+        auto line_str = [](const html::GridLine& gl) -> std::string {
+          if (gl.kind == html::GridLine::Kind::Auto) return "auto";
+          std::string out;
+          if (gl.kind == html::GridLine::Kind::Span) out = "span ";
+          if (!gl.name.empty()) out += gl.name;
+          else out += std::to_string(gl.value);
+          if (!gl.name.empty() && gl.occurrence != 1) out += ' ' + std::to_string(gl.occurrence);
+          else if (gl.name.empty() && gl.kind == html::GridLine::Kind::Span && gl.value != 1) {
+            // value already printed
+          }
+          return out;
+        };
+        put("grid-template-columns", tpl_str(st.grid_columns));
+        put("grid-template-rows", tpl_str(st.grid_rows));
+        put("grid-column-start", line_str(st.grid_column_start));
+        put("grid-column-end", line_str(st.grid_column_end));
+        put("grid-row-start", line_str(st.grid_row_start));
+        put("grid-row-end", line_str(st.grid_row_end));
+      }
       static const char* positions[] = {"static","relative","absolute","fixed","sticky"}; put("position", positions[static_cast<int>(st.position)]);
       put("top", st.has_top ? px(st.top) : "auto"); put("right", st.has_right ? px(st.right) : "auto"); put("bottom", st.has_bottom ? px(st.bottom) : "auto"); put("left", st.has_left ? px(st.left) : "auto");
       put("width", st.width < 0 ? "auto" : px(st.width)); put("height", st.height < 0 ? "auto" : px(st.height));
