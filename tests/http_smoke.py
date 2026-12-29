@@ -187,6 +187,34 @@ def r_loop(sock, req):
 
 
 @go(ROUTES)
+def r_cookie_redirect(sock, req):
+    send_all(
+        sock,
+        response(
+            302,
+            b"",
+            [
+                "Location: /cookie_echo",
+                "Set-Cookie: sid=abc; Path=/; HttpOnly",
+                "Set-Cookie: good=yes; Path=/",
+                "Set-Cookie: aged=yes; Path=/; Max-Age=3600",
+                "Set-Cookie: future=yes; Path=/; Expires=Wed, 21 Oct 2037 07:28:00 GMT",
+                "Set-Cookie: scoped=no; Path=/secret",
+                "Set-Cookie: secureonly=no; Path=/; Secure",
+                "Set-Cookie: gone=no; Path=/; Max-Age=0",
+                "Set-Cookie: old=no; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                "Set-Cookie: wrongdomain=no; Domain=example.invalid; Path=/",
+            ],
+        ),
+    )
+
+
+@go(ROUTES)
+def r_cookie_echo(sock, req):
+    send_all(sock, response(200, req["headers"].get("cookie", "").encode()))
+
+
+@go(ROUTES)
 def r_redir_noloc(sock, req):
     send_all(sock, response(302, b"no location here"))
 
@@ -669,6 +697,22 @@ def main():
     expect_ok("chain of 10 redirects allowed", base + "/chain10", b"chain done")
     expect_err("chain of 11 redirects rejected", base + "/chain11", "too many redirects")
     expect_err("redirect loop rejected", base + "/loop", "too many redirects")
+    code, out, err, _ = dump(base + "/cookie_redirect")
+    txt = out.decode("latin1")
+    check(
+        "redirect stores and sends matching cookies",
+        code == 0
+        and "sid=abc" in txt
+        and "good=yes" in txt
+        and "aged=yes" in txt
+        and "future=yes" in txt
+        and "scoped=" not in txt
+        and "secureonly=" not in txt
+        and "gone=" not in txt
+        and "old=" not in txt
+        and "wrongdomain=" not in txt,
+        f"code={code} out={out!r} err={err!r}",
+    )
     expect_ok("redirect without Location returns its body", base + "/redir_noloc", b"no location here")
     expect_err("redirect to ftp scheme rejected", base + "/redir_ftp", "unsupported scheme")
     code, out, err, _ = dump(base + "/redir_frag#client-fragment")

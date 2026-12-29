@@ -18,8 +18,12 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstdint>
 #include <cstring>
+#include <ctime>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -957,6 +961,281 @@ bool decode_content(std::string_view encoded, const Head& h, size_t cap, std::st
   return true;
 }
 
+// ---------------------------------------------------------------- cookies
+// A small browser-style cookie jar shared by document, subresource and script
+// requests. It implements the practical subset real sites use: host/domain and
+// path matching, Secure, Max-Age/Expires, replacement and deletion. SameSite
+// and public-suffix policies are not enforced.
+struct StoredCookie {
+  std::string name;
+  std::string value;
+  std::string domain;
+  std::string path;
+  bool host_only = false;
+  bool secure = false;
+  bool persistent = false;
+  int64_t expires_unix = 0;
+};
+
+std::mutex& cookie_mutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::vector<StoredCookie>& cookie_store() {
+  static std::vector<StoredCookie> store;
+  return store;
+}
+
+int64_t days_from_civil(int y, unsigned m, unsigned d) {
+  y -= m <= 2 ? 1 : 0;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy = (153u * (m > 2 ? m - 3 : m + 9) + 2u) / 5u + d - 1u;
+  const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+bool parse_cookie_expires(std::string_view raw, int64_t& out) {
+  int day = 0, year = 0, hour = 0, minute = 0, second = 0, month = 0;
+  bool have_day = false, have_year = false, have_time = false, have_month = false;
+  size_t i = 0;
+  while (i < raw.size()) {
+    while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == ',')) ++i;
+    const size_t start = i;
+    while (i < raw.size() && raw[i] != ' ' && raw[i] != '\t' && raw[i] != ',') ++i;
+    if (start == i) continue;
+    const std::string_view tok = raw.substr(start, i - start);
+    if (tok.find(':') != std::string_view::npos) {
+      if (have_time) continue;
+      int vals[3] = {0, 0, 0};
+      int vi = 0;
+      bool ok = true;
+      bool digit = false;
+      for (const char c : tok) {
+        if (c == ':') {
+          ++vi;
+          digit = false;
+          if (vi > 2) { ok = false; break; }
+        } else if (c >= '0' && c <= '9') {
+          if (vi > 2) { ok = false; break; }
+          vals[vi] = vals[vi] * 10 + (c - '0');
+          digit = true;
+        } else {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && vi == 2 && digit) {
+        hour = vals[0];
+        minute = vals[1];
+        second = vals[2];
+        have_time = true;
+      }
+      continue;
+    }
+    if (!tok.empty() && tok[0] >= '0' && tok[0] <= '9') {
+      bool digits = true;
+      int val = 0;
+      for (const char c : tok) {
+        if (c < '0' || c > '9') { digits = false; break; }
+        val = val * 10 + (c - '0');
+      }
+      if (digits) {
+        if (tok.size() >= 4 || val > 31) {
+          year = val;
+          have_year = true;
+        } else if (!have_day) {
+          day = val;
+          have_day = true;
+        }
+      }
+      continue;
+    }
+    static constexpr const char* kMonths[] = {"jan", "feb", "mar", "apr", "may", "jun",
+                                            "jul", "aug", "sep", "oct", "nov", "dec"};
+    const std::string prefix = lower_ascii(tok.substr(0, std::min<size_t>(3, tok.size())));
+    for (int mi = 0; mi < 12; ++mi) {
+      if (prefix == kMonths[mi]) {
+        month = mi + 1;
+        have_month = true;
+        break;
+      }
+    }
+  }
+  if (!have_day || !have_year || !have_month || !have_time) return false;
+  if (day < 1 || day > 31 || month < 1 || month > 12 || hour < 0 || hour > 23 ||
+      minute < 0 || minute > 59 || second < 0 || second > 60) {
+    return false;
+  }
+  out = days_from_civil(year, static_cast<unsigned>(month), static_cast<unsigned>(day)) * 86400 +
+        static_cast<int64_t>(hour) * 3600 + static_cast<int64_t>(minute) * 60 + second;
+  return true;
+}
+
+bool parse_cookie_int(std::string_view raw, int64_t& out) {
+  const std::string s = trim_ows(raw);
+  if (s.empty()) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (s[i] == '-') { neg = true; ++i; }
+  else if (s[i] == '+') { ++i; }
+  if (i >= s.size()) return false;
+  uint64_t v = 0;
+  for (; i < s.size(); ++i) {
+    if (s[i] < '0' || s[i] > '9') return false;
+    const uint64_t d = static_cast<uint64_t>(s[i] - '0');
+    if (v > (UINT64_MAX - d) / 10u) return false;
+    v = v * 10u + d;
+  }
+  if (neg) {
+    if (v > static_cast<uint64_t>(INT64_MAX) + 1u) return false;
+    out = v == static_cast<uint64_t>(INT64_MAX) + 1u ? INT64_MIN : -static_cast<int64_t>(v);
+  } else {
+    if (v > static_cast<uint64_t>(INT64_MAX)) return false;
+    out = static_cast<int64_t>(v);
+  }
+  return true;
+}
+
+std::string cookie_default_path(std::string_view path) {
+  if (path.empty() || path[0] != '/') return "/";
+  const size_t slash = path.rfind('/');
+  if (slash == std::string_view::npos || slash == 0) return "/";
+  return std::string(path.substr(0, slash));
+}
+
+bool cookie_domain_matches(std::string_view host, const StoredCookie& c) {
+  if (host == c.domain) return true;
+  if (c.host_only || host.size() <= c.domain.size()) return false;
+  const size_t off = host.size() - c.domain.size();
+  return host[off - 1] == '.' && host.substr(off) == c.domain;
+}
+
+bool cookie_path_matches(std::string_view request_path, std::string_view cookie_path) {
+  if (request_path.empty()) request_path = "/";
+  if (request_path == cookie_path) return true;
+  if (request_path.size() <= cookie_path.size() || request_path.substr(0, cookie_path.size()) != cookie_path) return false;
+  return cookie_path.back() == '/' || request_path[cookie_path.size()] == '/';
+}
+
+void store_set_cookie(std::string_view raw, const Url& req) {
+  const std::string s = trim_ows(raw);
+  const size_t semi = s.find(';');
+  const std::string pair = semi == std::string::npos ? s : s.substr(0, semi);
+  const size_t eq = pair.find('=');
+  if (eq == std::string::npos || eq == 0) return;
+  StoredCookie c;
+  c.name = trim_ows(pair.substr(0, eq));
+  c.value = trim_ows(pair.substr(eq + 1));
+  if (c.name.empty()) return;
+  c.domain = lower_ascii(req.host);
+  c.path = cookie_default_path(req.path);
+  c.host_only = true;
+  bool domain_attr = false;
+  bool expired = false;
+  bool have_max_age = false;
+  const int64_t now = static_cast<int64_t>(std::time(nullptr));
+  size_t pos = semi == std::string::npos ? s.size() : semi + 1;
+  while (pos < s.size()) {
+    const size_t next = s.find(';', pos);
+    const std::string attr = trim_ows(next == std::string::npos ? std::string_view(s).substr(pos)
+                                                                : std::string_view(s).substr(pos, next - pos));
+    if (!attr.empty()) {
+      const size_t aeq = attr.find('=');
+      const std::string aname = lower_ascii(trim_ows(aeq == std::string::npos ? attr : attr.substr(0, aeq)));
+      const std::string aval = aeq == std::string::npos ? std::string() : trim_ows(attr.substr(aeq + 1));
+      if (aname == "domain") {
+        std::string dom = lower_ascii(aval);
+        while (!dom.empty() && dom.front() == '.') dom.erase(dom.begin());
+        if (dom.empty()) return;
+        StoredCookie check;
+        check.domain = dom;
+        check.host_only = false;
+        if (!cookie_domain_matches(c.domain, check)) return;
+        c.domain = dom;
+        c.host_only = false;
+        domain_attr = true;
+      } else if (aname == "path") {
+        if (!aval.empty() && aval[0] == '/') c.path = aval;
+      } else if (aname == "secure") {
+        c.secure = true;
+      } else if (aname == "max-age") {
+        int64_t secs = 0;
+        if (parse_cookie_int(aval, secs)) {
+          have_max_age = true;
+          if (secs <= 0) {
+            expired = true;
+          } else {
+            c.persistent = true;
+            c.expires_unix = now + secs;
+          }
+        }
+      } else if (aname == "expires") {
+        if (!have_max_age && !c.persistent) {
+          int64_t when = 0;
+          if (parse_cookie_expires(aval, when)) {
+            c.persistent = true;
+            c.expires_unix = when;
+            if (when <= now) expired = true;
+          }
+        }
+      }
+    }
+    if (next == std::string::npos) break;
+    pos = next + 1;
+  }
+  (void)domain_attr;
+  std::lock_guard<std::mutex> lock(cookie_mutex());
+  auto& store = cookie_store();
+  store.erase(std::remove_if(store.begin(), store.end(), [&](const StoredCookie& e) {
+                return e.name == c.name && e.domain == c.domain && e.path == c.path;
+              }),
+              store.end());
+  if (expired) return;
+  if (store.size() >= 300u) store.erase(store.begin());
+  store.push_back(std::move(c));
+}
+
+void store_response_cookies(const std::vector<std::pair<std::string, std::string>>& headers, const Url& req) {
+  for (const auto& kv : headers) {
+    if (kv.first == "set-cookie") store_set_cookie(kv.second, req);
+  }
+}
+
+std::string cookie_header_for(const Url& req) {
+  if (!req.is_http() || req.host.empty()) return std::string();
+  const std::string host = lower_ascii(req.host);
+  const bool https = req.scheme == "https";
+  const int64_t now = static_cast<int64_t>(std::time(nullptr));
+  std::vector<const StoredCookie*> chosen;
+  std::lock_guard<std::mutex> lock(cookie_mutex());
+  auto& store = cookie_store();
+  store.erase(std::remove_if(store.begin(), store.end(), [&](const StoredCookie& c) {
+                return c.persistent && c.expires_unix <= now;
+              }),
+              store.end());
+  for (const StoredCookie& c : store) {
+    if (!cookie_domain_matches(host, c)) continue;
+    if (c.secure && !https) continue;
+    if (!cookie_path_matches(req.path, c.path)) continue;
+    chosen.push_back(&c);
+  }
+  std::sort(chosen.begin(), chosen.end(), [](const StoredCookie* a, const StoredCookie* b) {
+    return a->path.size() > b->path.size();
+  });
+  std::string out;
+  for (const StoredCookie* c : chosen) {
+    const size_t need = c->name.size() + c->value.size() + 2 + (out.empty() ? 0 : 2);
+    if (out.size() + need > 8192) break;
+    if (!out.empty()) out += "; ";
+    out += c->name;
+    out += '=';
+    out += c->value;
+  }
+  return out;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- Response
@@ -1049,6 +1328,8 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
       }
       return nullptr;
     };
+    const std::string jar_cookie =
+        opts.use_cookies && find_header("cookie") == nullptr ? cookie_header_for(cur) : std::string();
     std::string req;
     req.reserve(256 + cur.path_query().size() + (send_body ? post_body.size() : 0));
     req += method;
@@ -1065,6 +1346,7 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
     const std::string& accept_lang = custom_lang != nullptr ? *custom_lang : opts.accept_language;
     if (!accept_lang.empty()) req += "Accept-Language: " + accept_lang + "\r\n";
     req += "Accept-Encoding: gzip, deflate\r\n";
+    if (!jar_cookie.empty()) req += "Cookie: " + jar_cookie + "\r\n";
     for (const auto& kv : custom_headers) {
       if (eq_ci(kv.first, "host") || eq_ci(kv.first, "content-length") || eq_ci(kv.first, "connection") ||
           eq_ci(kv.first, "transfer-encoding") || eq_ci(kv.first, "content-type") || eq_ci(kv.first, "accept") ||
@@ -1094,6 +1376,7 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
       if (head.status >= 200) break;
       if (interim >= 8) return make_err(ErrorCode::Protocol, "too many interim 1xx responses");
     }
+    if (opts.use_cookies) store_response_cookies(head.headers, cur);
 
     // Redirects: follow before reading the body.
     if (opts.follow_redirects && is_redirect_status(head.status)) {

@@ -630,6 +630,40 @@ int main() {
     }
   }
   {
+    // Fetch credentials mode controls cookie sending: omit sends none, include
+    // sends cookies stored by earlier responses.
+    OneShotServer set_srv("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: cmode=yes; Path=/\r\n\r\nok");
+    CHECK(set_srv.ok());
+    net::HttpClient client;
+    const auto stored = client.get(set_srv.url("/set"));
+    set_srv.join();
+    CHECK(stored.ok());
+    OneShotServer omit_srv("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    const auto omit_url = net::parse_url(omit_srv.url("/omit"));
+    CHECK(omit_url.has_value());
+    if (omit_url) {
+      net::FetchRequest req;
+      req.url = *omit_url;
+      req.credentials = net::CredentialsMode::Omit;
+      const net::FetchResponse resp = net::perform_fetch(req, *omit_url);
+      omit_srv.join();
+      CHECK(resp.ok);
+      CHECK(omit_srv.request().find("Cookie:") == std::string::npos);
+    }
+    OneShotServer include_srv("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    const auto include_url = net::parse_url(include_srv.url("/include"));
+    CHECK(include_url.has_value());
+    if (include_url) {
+      net::FetchRequest req;
+      req.url = *include_url;
+      req.credentials = net::CredentialsMode::Include;
+      const net::FetchResponse resp = net::perform_fetch(req, *include_url);
+      include_srv.join();
+      CHECK(resp.ok);
+      CHECK(include_srv.request().find("Cookie: cmode=yes\r\n") != std::string::npos);
+    }
+  }
+  {
     // A HEAD response carries headers such as Content-Length but no body.
     OneShotServer srv("HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nContent-Type: text/plain\r\n\r\n");
     CHECK(srv.ok());

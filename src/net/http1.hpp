@@ -19,6 +19,9 @@ struct RequestOptions {
   size_t max_body_bytes = 8 * 1024 * 1024;  // applies to wire and decoded body
   int max_redirects = 10;
   bool follow_redirects = true;
+  // Send matching cookies from the process cookie jar and store Set-Cookie
+  // headers from each response (including redirects).
+  bool use_cookies = true;
   std::string user_agent = "btui/0.0.1";
   std::string accept_language = "en-US,en;q=0.9";
   // Request method (default "GET"), request body and its Content-Type.

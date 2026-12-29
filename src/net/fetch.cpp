@@ -133,6 +133,7 @@ FetchResponse perform_fetch(const FetchRequest& req, const Url& document_url) {
       RequestOptions po;
       po.method = "OPTIONS";
       po.follow_redirects = false;
+      po.use_cookies = false;
       po.connect_timeout_ms = req.connect_timeout_ms;
       po.idle_timeout_ms = req.idle_timeout_ms;
       po.total_timeout_ms = req.total_timeout_ms;
@@ -175,6 +176,9 @@ FetchResponse perform_fetch(const FetchRequest& req, const Url& document_url) {
     ro.max_body_bytes = req.max_body_bytes;
     ro.body = cur_body;
     ro.has_body = req.has_body || !cur_body.empty();
+    ro.use_cookies = req.credentials == CredentialsMode::Include ||
+                     (req.credentials == CredentialsMode::SameOrigin && doc_is_http &&
+                      same_origin(document_url, current));
     for (const FetchHeader& h : headers) ro.headers.emplace_back(h.name, h.value);
     if (cross_origin) ro.headers.emplace_back("Origin", origin);
 
