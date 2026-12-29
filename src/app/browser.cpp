@@ -1466,7 +1466,12 @@ void Browser::tick() {
     if (sess != nullptr) {
       sess->set_viewport(std::max(8, vw_cols), std::max(1, vh_rows));
       if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets);
-      sync_session_scroll(e, vw_cols, vh_rows);
+      // Before the first layout of a new or dirty page, leave scroll metrics
+      // unknown so script scrollTo requests are queued unclamped and applied
+      // after the upcoming layout supplies the real content width/height.
+      if (e.rendered != nullptr && !e.rendered_dirty) {
+        sync_session_scroll(e, vw_cols, vh_rows);
+      }
       sess->tick();
       sync_session_revision(e);
     }
