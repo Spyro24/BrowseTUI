@@ -5890,7 +5890,15 @@ const char* bootstrap_js() {
       else if (faces[i].status === 'loading') jobs.push(faces[i].loaded);
       else if (faces[i].status === 'loaded') jobs.push(Promise.resolve(faces[i]));
     }
-    return Promise.all(jobs).then(function (arr) {
+    var p = Promise.resolve([]);
+    for (var ji = 0; ji < jobs.length; ji++) {
+      p = p.then((function (job) {
+        return function (arr) {
+          return job.then(function (face) { arr.push(face); return arr; });
+        };
+      })(jobs[ji]));
+    }
+    return p.then(function (arr) {
       var out = [];
       for (var j = 0; j < arr.length; j++) if (arr[j] && arr[j].status === 'loaded') out.push(arr[j]);
       return out;

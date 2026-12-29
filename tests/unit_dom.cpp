@@ -1644,7 +1644,7 @@ int main() {
             }, 120);
           });
         });
-        loadPromise.then(function () { out.push('resolved'); });
+        loadPromise.then(function () { out.push('resolved'); document.fonts.load('16px ApiFont').then(function (fl) { out.push('setload:' + fl.length + ':' + String(document.fonts.check('bold 16px ApiFont'))); }); });
         </script></body></html>)BTUI_HTML", "https://example.test/fonts", 80, 24);
     pump_until(*sp, [&] {
       auto* o = by_id(sp->document()->root.get(), "o");
@@ -1652,8 +1652,9 @@ int main() {
     });
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-fonts") : nullptr;
-    CHECK(v && v->find("true:5|true|local(monospace):600 800:italic:75% 125%|U+0-FF, U+4??:swap:200%|50%:25%:0%|unloaded:true:2:false|resolved|api:true|face:ApiFont:bold:italic:62.5%:swap:loaded|metrics:200:18|") != std::string::npos);
+    CHECK(v && v->find("true:5|true|local(monospace):600 800:italic:75% 125%|U+0-FF, U+4??:swap:200%|50%:25%:0%|unloaded:true:2:false|resolved|setload:1:true|api:true|face:ApiFont:bold:italic:62.5%:swap:loaded|metrics:200:18|") != std::string::npos);
     CHECK(v && v->find("events:loading:1,loading:1,done:2,error:1|bad:NetworkError:error|set:2:false|clear:0") != std::string::npos);
+    CHECK(v && v->find("setload:1:true") != std::string::npos);
   }
   {
     // IntersectionObserver thresholds, rootMargin, per-entry updates and
