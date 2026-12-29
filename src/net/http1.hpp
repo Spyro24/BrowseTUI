@@ -68,4 +68,9 @@ class HttpClient {
   Result<Response> fetch(const Url& url, const RequestOptions& opts = {});
 };
 
+// Process cookie jar helpers shared by HTTP loading, Fetch and document.cookie.
+std::string cookie_header_for_url(const Url& req);
+void store_cookie_string(std::string_view raw, const Url& req);
+void clear_cookie_jar();
+
 }  // namespace btui::net

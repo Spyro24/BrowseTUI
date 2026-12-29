@@ -465,9 +465,15 @@ int main() {
         "var el=document.getElementById('s');"
         "el.style.backgroundColor='red';"
         "el.style.setProperty('color','blue','important');"
-        "document.cookie='a=1';"
+        "document.cookie='a=1; Path=/';"
+        "var c1=document.cookie.split('; ').sort().join('|');"
+        "document.cookie='b=2; Path=/';"
+        "var c2=document.cookie.split('; ').sort().join('|');"
+        "document.cookie='b=; Expires=Thu, 01-Jan-1970 00:00:00 GMT; Path=/';"
+        "var c3=document.cookie.split('; ').sort().join('|');"
+        "el.setAttribute('data-cookie',String(navigator.cookieEnabled)+'@'+c1+'@'+c2+'@'+c3);"
         "</script></body></html>",
-        "https://example.test/");
+        "https://cookie-test.example/dir/page");
     auto& s = *sp;
     pump(s, 10);
     auto* el = by_id(s.document()->root.get(), "s");
@@ -475,6 +481,8 @@ int main() {
     const std::string* st = el ? el->attr("style") : nullptr;
     CHECK(st != nullptr && st->find("background-color: red") != std::string::npos);
     CHECK(st != nullptr && st->find("color: blue !important") != std::string::npos);
+    const std::string* ck = el ? el->attr("data-cookie") : nullptr;
+    CHECK(ck && *ck == "true@a=1@a=1|b=2@a=1");
   }
   {
     // Syntax/runtime errors in scripts do not abort the session.

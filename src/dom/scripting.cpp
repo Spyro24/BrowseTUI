@@ -330,7 +330,6 @@ struct ScriptSession::Impl {
   int last_css_sync_vw_ = -1;
   int last_css_sync_vh_ = -1;
   std::chrono::steady_clock::time_point last_css_scroll_tick_{};
-  std::string cookie_;
   std::shared_ptr<StorageMap> local_storage_;
   std::shared_ptr<StorageMap> session_storage_;
 
@@ -2725,46 +2724,15 @@ struct ScriptSession::Impl {
       return true;
     }
     if (op == "cookie_get") {
-      result = js::Value::string_utf8(cookie_);
+      std::string out;
+      if (auto pu = net::parse_url(url_); pu && pu->is_http()) out = net::cookie_header_for_url(*pu);
+      result = js::Value::string_utf8(out);
       return true;
     }
     if (op == "cookie_set") {
       std::string v;
       if (!arg_string(a, 1, v, err)) return false;
-      const size_t semi = v.find(';');
-      const std::string pair = trim_ws(semi == std::string::npos ? v : v.substr(0, semi));
-      const size_t eq = pair.find('=');
-      if (eq != std::string::npos && eq > 0) {
-        const std::string name = trim_ws(pair.substr(0, eq));
-        const std::string value = trim_ws(pair.substr(eq + 1));
-        // cookie_ stored as "a=b; c=d"
-        std::vector<std::string> entries;
-        size_t pos = 0;
-        while (pos < cookie_.size()) {
-          size_t next = cookie_.find(';', pos);
-          const std::string seg = trim_ws(next == std::string::npos ? cookie_.substr(pos)
-                                                                   : cookie_.substr(pos, next - pos));
-          if (!seg.empty()) entries.push_back(seg);
-          if (next == std::string::npos) break;
-          pos = next + 1;
-        }
-        bool replaced = false;
-        for (std::string& e : entries) {
-          const size_t e_eq = e.find('=');
-          const std::string en = e_eq == std::string::npos ? e : trim_ws(e.substr(0, e_eq));
-          if (en == name) {
-            e = name + "=" + value;
-            replaced = true;
-            break;
-          }
-        }
-        if (!replaced) entries.push_back(name + "=" + value);
-        cookie_.clear();
-        for (size_t i = 0; i < entries.size(); ++i) {
-          if (i) cookie_ += "; ";
-          cookie_ += entries[i];
-        }
-      }
+      if (auto pu = net::parse_url(url_); pu && pu->is_http()) net::store_cookie_string(v, *pu);
       result = js::Value::undefined();
       return true;
     }

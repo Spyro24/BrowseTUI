@@ -522,6 +522,19 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             self.reply(200, b'Another local page entirely.')
         elif path == '/redirect-page':
             self.reply(302, b'', extra=[('Location', '/page2')])
+        elif path == '/cookie-page':
+            body = ('<!doctype html><html><head><title>Cookies</title></head><body>'
+                    '<div id="out">loading</div><script>'
+                    "document.cookie='js=2; Path=/';"
+                    "setTimeout(function(){ fetch('/cookie-echo').then(function(r){return r.text();}).then(function(t){"
+                    "var d=document.cookie.split('; ').sort().join('|');"
+                    "var h=t.split('; ').sort().join('|');"
+                    "document.getElementById('out').textContent='COOKIE '+String(navigator.cookieEnabled)+' '+d+' / '+h;"
+                    "}); }, 20);"
+                    '</script></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8', [('Set-Cookie', 'srv=1; Path=/')])
+        elif path == '/cookie-echo':
+            self.reply(200, self.headers.get('Cookie', '').encode())
         elif path == '/storage':
             body = ('<!doctype html><html><head><title>Storage</title></head><body>'
                     '<div id="out">loading</div><script>'
@@ -970,6 +983,11 @@ goto(s, '%s/redirect-page' % BASE)
 check(wait_for(s, lambda: 'Another local page entirely.' in page_text(s)), 'redirected page shows the final response body')
 check(('%s/page2' % BASE) in s.g.text(1), 'address bar updates to the redirect target')
 check('redirect-page' not in s.g.text(1) and 'requested:' not in page_text(s), 'redirected entry drops the old URL and extra requested line')
+
+# a3) document.cookie and fetch share the process cookie jar.
+goto(s, '%s/cookie-page' % BASE)
+check(wait_for(s, lambda: 'COOKIE true js=2|srv=1 / js=2|srv=1' in page_text(s), 4.0),
+      'document.cookie, navigator.cookieEnabled and fetch share server cookies')
 
 # a4) localStorage persists across pages and tabs; sessionStorage is per tab.
 goto(s, '%s/storage' % BASE)

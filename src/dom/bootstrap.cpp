@@ -5378,7 +5378,7 @@ const char* bootstrap_js() {
     userAgent: 'Mozilla/5.0 (X11; Linux) btui/0.1',
     appName: 'Netscape', appVersion: '5.0 (X11; Linux) btui/0.1',
     platform: 'Linux x86_64', language: 'en-US', languages: ['en-US'],
-    onLine: true, cookieEnabled: false, hardwareConcurrency: 1, maxTouchPoints: 0
+    onLine: true, cookieEnabled: true, hardwareConcurrency: 1, maxTouchPoints: 0
   };
   Object.defineProperty(G, 'navigator', { value: nav, writable: false, configurable: false, enumerable: true });
 

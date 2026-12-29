@@ -996,37 +996,43 @@ int64_t days_from_civil(int y, unsigned m, unsigned d) {
   return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
 }
 
+bool is_cookie_date_delim(char c) {
+  const unsigned char u = static_cast<unsigned char>(c);
+  return u == 0x09 || (u >= 0x20 && u <= 0x2F) || (u >= 0x3B && u <= 0x40) ||
+         (u >= 0x5B && u <= 0x60) || (u >= 0x7B && u <= 0x7E);
+}
+
 bool parse_cookie_expires(std::string_view raw, int64_t& out) {
   int day = 0, year = 0, hour = 0, minute = 0, second = 0, month = 0;
   bool have_day = false, have_year = false, have_time = false, have_month = false;
   size_t i = 0;
   while (i < raw.size()) {
-    while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == ',')) ++i;
+    while (i < raw.size() && is_cookie_date_delim(raw[i])) ++i;
     const size_t start = i;
-    while (i < raw.size() && raw[i] != ' ' && raw[i] != '\t' && raw[i] != ',') ++i;
+    while (i < raw.size() && !is_cookie_date_delim(raw[i])) ++i;
     if (start == i) continue;
     const std::string_view tok = raw.substr(start, i - start);
     if (tok.find(':') != std::string_view::npos) {
       if (have_time) continue;
       int vals[3] = {0, 0, 0};
       int vi = 0;
+      int digits = 0;
       bool ok = true;
-      bool digit = false;
       for (const char c : tok) {
         if (c == ':') {
+          if (digits == 0 || vi >= 2) { ok = false; break; }
           ++vi;
-          digit = false;
-          if (vi > 2) { ok = false; break; }
+          digits = 0;
         } else if (c >= '0' && c <= '9') {
-          if (vi > 2) { ok = false; break; }
+          if (digits >= 2) { ok = false; break; }
           vals[vi] = vals[vi] * 10 + (c - '0');
-          digit = true;
+          ++digits;
         } else {
           ok = false;
           break;
         }
       }
-      if (ok && vi == 2 && digit) {
+      if (ok && vi == 2 && digits > 0) {
         hour = vals[0];
         minute = vals[1];
         second = vals[2];
@@ -1034,37 +1040,39 @@ bool parse_cookie_expires(std::string_view raw, int64_t& out) {
       }
       continue;
     }
-    if (!tok.empty() && tok[0] >= '0' && tok[0] <= '9') {
-      bool digits = true;
-      int val = 0;
-      for (const char c : tok) {
-        if (c < '0' || c > '9') { digits = false; break; }
-        val = val * 10 + (c - '0');
+    bool digits = !tok.empty() && tok.size() <= 4;
+    int val = 0;
+    for (const char c : tok) {
+      if (c < '0' || c > '9') { digits = false; break; }
+      val = val * 10 + (c - '0');
+    }
+    if (digits) {
+      if (!have_day && tok.size() <= 2) {
+        day = val;
+        have_day = true;
+        continue;
       }
-      if (digits) {
-        if (tok.size() >= 4 || val > 31) {
-          year = val;
-          have_year = true;
-        } else if (!have_day) {
-          day = val;
-          have_day = true;
-        }
+      if (!have_year && tok.size() >= 2) {
+        year = tok.size() == 2 ? (val >= 70 ? 1900 + val : 2000 + val) : val;
+        have_year = true;
       }
       continue;
     }
-    static constexpr const char* kMonths[] = {"jan", "feb", "mar", "apr", "may", "jun",
-                                            "jul", "aug", "sep", "oct", "nov", "dec"};
-    const std::string prefix = lower_ascii(tok.substr(0, std::min<size_t>(3, tok.size())));
-    for (int mi = 0; mi < 12; ++mi) {
-      if (prefix == kMonths[mi]) {
-        month = mi + 1;
-        have_month = true;
-        break;
+    if (!have_month) {
+      static constexpr const char* kMonths[] = {"jan", "feb", "mar", "apr", "may", "jun",
+                                              "jul", "aug", "sep", "oct", "nov", "dec"};
+      const std::string prefix = lower_ascii(tok.substr(0, std::min<size_t>(3, tok.size())));
+      for (int mi = 0; mi < 12; ++mi) {
+        if (prefix == kMonths[mi]) {
+          month = mi + 1;
+          have_month = true;
+          break;
+        }
       }
     }
   }
   if (!have_day || !have_year || !have_month || !have_time) return false;
-  if (day < 1 || day > 31 || month < 1 || month > 12 || hour < 0 || hour > 23 ||
+  if (year < 1601 || day < 1 || day > 31 || month < 1 || month > 12 || hour < 0 || hour > 23 ||
       minute < 0 || minute > 59 || second < 0 || second > 60) {
     return false;
   }
@@ -1237,6 +1245,15 @@ std::string cookie_header_for(const Url& req) {
 }
 
 }  // namespace
+
+std::string cookie_header_for_url(const Url& req) { return cookie_header_for(req); }
+
+void store_cookie_string(std::string_view raw, const Url& req) { store_set_cookie(raw, req); }
+
+void clear_cookie_jar() {
+  std::lock_guard<std::mutex> lock(cookie_mutex());
+  cookie_store().clear();
+}
 
 // ---------------------------------------------------------------- Response
 
