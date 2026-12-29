@@ -1363,6 +1363,15 @@ void Browser::tick() {
               e.url = final_url;
               e.rendered_dirty = true;
             }
+            if (e.post) {
+              for (const auto& r : e.doc->response.redirects) {
+                if (r.first == 301 || r.first == 302 || r.first == 303) {
+                  e.post = false;
+                  e.post_body.clear();
+                  break;
+                }
+              }
+            }
           }
           e.state.reset();
           e.rendered.reset();

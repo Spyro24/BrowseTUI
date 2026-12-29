@@ -507,6 +507,8 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
         if it.path == '/echo-post':
             ctype = self.headers.get('Content-Type', '')
             self.reply(200, ('posted %s %s' % (ctype, data)).encode())
+        elif it.path == '/post-redirect':
+            self.reply(303, b'', extra=[('Location', '/post-dest')])
         else:
             self.reply(404, b'no such route')
     def do_GET(self):
@@ -522,6 +524,14 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             self.reply(200, b'Another local page entirely.')
         elif path == '/redirect-page':
             self.reply(302, b'', extra=[('Location', '/page2')])
+        elif path == '/post-dest':
+            self.reply(200, b'POST REDIRECT DEST GET')
+        elif path == '/post-redirect':
+            body = ('<!doctype html><html><head><title>Post Redirect</title></head><body>'
+                    '<form action="/post-redirect" method="post">'
+                    '<input type="submit" value="Send303">'
+                    '</form></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/cookie-page':
             body = ('<!doctype html><html><head><title>Cookies</title></head><body>'
                     '<div id="out">loading</div><script>'
@@ -998,6 +1008,19 @@ s.send('t', 0.25)
 goto(s, '%s/storage-read' % BASE)
 check(wait_for(s, lambda: 'STORAGE L=yes S=null' in page_text(s)), 'localStorage is shared across tabs while sessionStorage is per tab')
 s.send('x', 0.25)
+
+# a5) reloading a POST that redirected with 303 repeats it as GET.
+goto(s, '%s/post-redirect' % BASE)
+check(wait_for(s, lambda: 'Send303' in page_text(s)), 'POST redirect form page is shown')
+pos = find_text(s, 'Send303')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+check(wait_for(s, lambda: 'POST REDIRECT DEST GET' in page_text(s)), '303 redirect follows to the GET destination')
+check(hits.get('/post-redirect POST', 0) == 1, 'POST redirect form submitted once')
+s.send('r', 0.1)
+check(wait_for(s, lambda: 'POST REDIRECT DEST GET' in page_text(s)), 'reloading after a 303 keeps showing the GET destination')
+check(hits.get('/post-redirect POST', 0) == 1 and hits.get('/post-dest', 0) == 2,
+      'reload after a 303 resends GET instead of POST')
 
 # b) http 404 is shown as a page, not an error page
 goto(s, '%s/missing' % BASE)
