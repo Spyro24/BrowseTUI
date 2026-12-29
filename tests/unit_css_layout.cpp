@@ -1539,6 +1539,23 @@ void test_background_sprite_crop_position() {
     CHECK(st.fg.v != RED && st.bg.v != RED);
     CHECK(st.fg.v == GREEN || st.bg.v == GREEN);
   }
+  // Vertical placement must use the actual cell pixel height (the default is
+  // 18 px, not the 16 px legacy value) so centered sprites land on the right row.
+  PageState ps_default;
+  const PageContent pc_default = parse_page(
+      R"HTML(<!doctype html><body style="margin:0">
+      <div style="width:16px;height:36px;background-image:url(sprite.png);background-repeat:no-repeat;background-size:16px 16px;background-position:center"></div>
+      </body>)HTML",
+      "text/html; charset=utf-8");
+  const RenderedPage rpd = layout_document(pc_default.doc, ps_default, "http://e/", 8, &images,
+                                           ImageCellPixels{}, nullptr, 8);
+  CHECK(rpd.lines.size() >= 2);
+  if (rpd.lines.size() >= 2) {
+    const btui::term::Style s0 = cell_style(rpd, 0, 0);
+    const btui::term::Style s1 = cell_style(rpd, 1, 0);
+    CHECK(s0.fg.v != RED && s0.bg.v != RED);
+    CHECK(s1.fg.v == RED || s1.bg.v == RED);
+  }
 }
 
 void test_visibility_and_opacity_box_painting() {

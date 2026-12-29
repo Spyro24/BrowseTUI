@@ -7447,8 +7447,8 @@ class Engine {
     const std::string_view pos_text = st.bg_position.empty() ? std::string_view("0% 0%") : layer_value(st.bg_position);
     const std::string_view size_text = st.bg_size.empty() ? std::string_view("auto") : layer_value(st.bg_size);
 
-    const double initial_bw = static_cast<double>(std::max(1, area_w)) * 8.0;
-    const double initial_bh = static_cast<double>(std::max(1, area_h)) * 16.0;
+    const double initial_bw = static_cast<double>(std::max(1, area_w)) * static_cast<double>(cell_w);
+    const double initial_bh = static_cast<double>(std::max(1, area_h)) * static_cast<double>(cell_h);
     auto eval_dim = [&](std::string_view tok, double box_px) -> double {
       const std::string t = lower_str(trim_sv(tok));
       if (t == "auto") return -1.0;
@@ -7486,8 +7486,8 @@ class Engine {
     // image (for icon-only buttons). Block backgrounds always supply a box.
     if (area_w <= 0) area_w = std::max(1, static_cast<int>(std::ceil(dw / static_cast<double>(cell_w))));
     if (area_h <= 0) area_h = std::max(1, static_cast<int>(std::ceil(dh / static_cast<double>(cell_h))));
-    const double box_w = static_cast<double>(area_w) * 8.0;
-    const double box_h = static_cast<double>(area_h) * 16.0;
+    const double box_w = static_cast<double>(area_w) * static_cast<double>(cell_w);
+    const double box_h = static_cast<double>(area_h) * static_cast<double>(cell_h);
 
     auto is_pos_keyword = [](std::string_view tok) {
       const std::string t = lower_str(tok);
@@ -7612,8 +7612,8 @@ class Engine {
       std::copy_n(img.rgba.begin() + static_cast<std::ptrdiff_t>(src_row + static_cast<size_t>(src_x0) * 4),
                   static_cast<size_t>(crop.width) * 4, crop.rgba.begin() + static_cast<std::ptrdiff_t>(dst_row));
     }
-    const int dst_x = std::clamp(static_cast<int>(std::llround(ix0 / 8.0)), 0, std::max(0, area_w - 1));
-    const int dst_y = std::clamp(static_cast<int>(std::llround(iy0 / 16.0)), 0, std::max(0, area_h - 1));
+    const int dst_x = std::clamp(static_cast<int>(std::llround(ix0 / static_cast<double>(cell_w))), 0, std::max(0, area_w - 1));
+    const int dst_y = std::clamp(static_cast<int>(std::llround(iy0 / static_cast<double>(cell_h))), 0, std::max(0, area_h - 1));
     const int sub_w = std::max(1, area_w - dst_x);
     const int sub_h = std::max(1, area_h - dst_y);
     image::ArtSpec spec;
