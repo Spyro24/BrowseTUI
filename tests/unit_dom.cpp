@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <cmath>
 #include <string>
 #include <thread>
 
@@ -1685,6 +1686,53 @@ int main() {
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-obs3") : nullptr;
     CHECK(v && *v == "true:true:0.25,0.5,0.75:74:1:10,20,300,120|40:1:10,20,300,120|0:0:10,20,300,120|74:1:10,20,300,120:0");
+  }
+  {
+    // ViewTimeline inset, named timelines and animation-range progress.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        html, body { margin: 0; padding: 0; }
+        #sub { width: 10px; height: 100px; }
+        #box { width: 10px; height: 100px; view-timeline-name: --vt; view-timeline-axis: block; view-timeline-inset: 20px; }
+        @keyframes slide { from { opacity: 0.2; } to { opacity: 0.8; } }
+        #box { animation: slide 1s linear both; animation-timeline: --vt; animation-range-start: 25%; animation-range-end: 75%; }
+        </style></head><body><div id="sub"></div><div id="box"></div><div id="o"></div><script>
+        var o = document.getElementById('o');
+        var tl = new ViewTimeline({ subject: document.getElementById('box'), axis: 'block', inset: '20px' });
+        var box = document.getElementById('box');
+        var raw = box.getAnimations ? box.getAnimations() : [];
+        o.setAttribute('data-tl', String(tl instanceof ViewTimeline) + ':' + String(tl.inset) + ':' + String(window.CSS.supports('font-format(truetype)')) + ':' + String(window.CSS.supports('font-tech(variations)')) + ':' + String(raw.length));
+        </script></body></html>)BTUI_HTML", "https://example.test/tl", 80, 24);
+    pump_until(*sp, [&] { auto* o = by_id(sp->document()->root.get(), "o"); return o && o->attr("data-tl"); });
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-tl") : nullptr;
+    CHECK(v && v->find("true:20px:true:true:") == 0);
+  }
+  {
+    // animation-range restricts scroll-driven progress.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+        #a { animation: fade 1s linear both; animation-timeline: scroll(); animation-range-start: 25%; animation-range-end: 75%; }
+        </style></head><body><div id="a">x</div><div id="o"></div><script>
+        setInterval(function () {
+          document.getElementById('o').setAttribute('data-ar', getComputedStyle(document.getElementById('a')).opacity);
+        }, 10);
+        </script></body></html>)BTUI_HTML", "https://example.test/range", 80, 24);
+    sp->set_scroll_state(0, 400, 800, 200, 1000);
+    pump_until(*sp, [&] {
+      auto* o = by_id(sp->document()->root.get(), "o");
+      return o != nullptr && o->attr("data-ar") != nullptr;
+    });
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-ar") : nullptr;
+    const bool mid = v && std::abs(std::atof(v->c_str()) - 0.5) < 0.05;
+    sp->set_scroll_state(0, 600, 800, 200, 1000);
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      const std::string* w = ob ? ob->attr("data-ar") : nullptr;
+      return w != nullptr && std::abs(std::atof(w->c_str()) - 1.0) < 0.01;
+    });
+    const std::string* endv = o ? o->attr("data-ar") : nullptr;
+    CHECK(mid && endv && std::abs(std::atof(endv->c_str()) - 1.0) < 0.01);
   }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

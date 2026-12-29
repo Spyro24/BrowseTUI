@@ -2862,23 +2862,88 @@ const char* bootstrap_js() {
     if (!isFinite(p)) return 0;
     return Math.max(0, Math.min(1, p));
   }
-  function viewTimelineProgress(tl) {
+  function parseTimelineInset(tl, vw, vh) {
+    var horiz = timelineAxisIsHorizontal(tl.axis);
+    var dim = horiz ? vw : vh;
+    var s = String(tl.inset === undefined ? 'auto' : tl.inset).trim().toLowerCase();
+    if (!s || s === 'auto') return [0, 0];
+    var toks = s.split(/\s+/), vals = [];
+    for (var i = 0; i < toks.length && i < 2; i++) {
+      if (toks[i] === 'auto') { vals.push(0); continue; }
+      var m = /^([+-]?(?:\d+\.?\d*|\.\d+))(%|px|em|rem)?$/.exec(toks[i]);
+      if (!m) { vals.push(0); continue; }
+      var n = Number(m[1]) || 0, u = m[2] || 'px';
+      if (u === '%') vals.push(n * dim / 100);
+      else if (u === 'em' || u === 'rem') vals.push(n * 16);
+      else vals.push(n);
+    }
+    if (!vals.length) return [0, 0];
+    if (vals.length === 1) return [vals[0], vals[0]];
+    return [vals[0], vals[1]];
+  }
+  function viewTimelineGeometry(tl) {
     var subj = tl.subject;
-    if (!subj || typeof subj.__id !== 'number') return 0;
+    if (!subj || typeof subj.__id !== 'number') return null;
     var m = layoutMetrics(subj.__id);
     var vp = viewportDims();
     var horiz = timelineAxisIsHorizontal(tl.axis);
     var vw = vp.vw > 0 ? vp.vw : 1, vh = vp.vh > 0 ? vp.vh : 1;
-    var p;
-    if (horiz) {
-      var x = Number(m[0]) || 0, w = Math.max(1, Number(m[2]) || 0);
-      p = (vw - x) / (vw + w);
-    } else {
-      var y = Number(m[1]) || 0, h = Math.max(1, Number(m[3]) || 0);
-      p = (vh - y) / (vh + h);
-    }
+    var dim = horiz ? vw : vh;
+    var pos = horiz ? (Number(m[0]) || 0) : (Number(m[1]) || 0);
+    var size = Math.max(1, horiz ? (Number(m[2]) || 0) : (Number(m[3]) || 0));
+    var ins = parseTimelineInset(tl, vw, vh);
+    var startInset = ins[0], endInset = ins[1];
+    var usable = Math.max(1, dim - startInset - endInset);
+    return { dim: dim, size: size, pos: pos, usable: usable, startInset: startInset, endInset: endInset };
+  }
+  function viewTimelineProgress(tl) {
+    var g = viewTimelineGeometry(tl);
+    if (!g) return 0;
+    var p = (g.dim - g.endInset - g.pos) / (g.usable + g.size);
     if (!isFinite(p)) return 0;
     return Math.max(0, Math.min(1, p));
+  }
+  function parseAnimationRangeBoundary(tl, text, isEnd) {
+    var s = String(text === undefined || text === null ? 'normal' : text).trim().toLowerCase();
+    if (!s || s === 'normal' || s === 'auto') {
+      if (tl && tl.__isViewTimeline) return isEnd ? 1 : 0;
+      return isEnd ? 1 : 0;
+    }
+    var toks = s.split(/\s+/);
+    var phase = '';
+    var pct = null;
+    for (var i = 0; i < toks.length; i++) {
+      var t = toks[i];
+      if (t === 'cover' || t === 'contain' || t === 'entry' || t === 'exit') phase = t;
+      else if (t.charAt(t.length - 1) === '%') { var n = Number(t.slice(0, -1)); if (isFinite(n)) pct = n; }
+      else if (/^[+-]?(?:\d+\.?\d*|\.\d+)px$/.test(t)) { var px = Number(t.slice(0, -2)); var vp = viewportDims(); var dim = timelineAxisIsHorizontal(tl ? tl.axis : 'block') ? (vp.vw || 1) : (vp.vh || 1); pct = px * 100 / Math.max(1, dim); }
+    }
+    if (pct === null) pct = 0;
+    pct = Math.max(0, Math.min(100, pct));
+    if (!tl) return pct / 100;
+    if (!tl.__isViewTimeline) return pct / 100;
+    var g = viewTimelineGeometry(tl);
+    if (!g) return pct / 100;
+    var entryEnd = Math.max(0, Math.min(1, g.size / (g.dim + g.size)));
+    var containEnd = Math.max(entryEnd, Math.min(1, g.dim / (g.dim + g.size)));
+    var lo = 0, hi = 1;
+    if (phase === 'entry') { lo = 0; hi = entryEnd; }
+    else if (phase === 'contain') { lo = entryEnd; hi = containEnd; }
+    else if (phase === 'exit') { lo = containEnd; hi = 1; }
+    return Math.max(0, Math.min(1, lo + (hi - lo) * pct / 100));
+  }
+  function applyAnimationRange(anim, progress) {
+    if (progress === null || progress === undefined) return progress;
+    var start = parseAnimationRangeBoundary(anim.__timeline, anim.__rangeStart, false);
+    var end = parseAnimationRangeBoundary(anim.__timeline, anim.__rangeEnd, true);
+    if (!(end > start)) return progress;
+    return Math.max(0, Math.min(1, (progress - start) / (end - start)));
+  }
+  function animationTimelineProgress(anim) {
+    if (!anim || !anim.__timeline) return null;
+    var p = timelineProgressOf(anim.__timeline);
+    if (p === null) return null;
+    return applyAnimationRange(anim, p);
   }
   function timelineProgressOf(tl) {
     if (!tl || !tl.__isScrollTimeline) return null;
@@ -2895,9 +2960,37 @@ const char* bootstrap_js() {
     }
     return null;
   }
+  function findNamedTimeline(name) {
+    if (!name || name.indexOf('--') !== 0) return null;
+    var els = [];
+    try { els = document.querySelectorAll('*'); } catch (e) { return null; }
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i], cs = null;
+      try { cs = getComputedStyle(el); } catch (e) { continue; }
+      if (!cs) continue;
+      var sn = String(cs.getPropertyValue('scroll-timeline-name') || '');
+      var vn = String(cs.getPropertyValue('view-timeline-name') || '');
+      var sNames = sn.split(','), vNames = vn.split(',');
+      for (var si = 0; si < sNames.length; si++) {
+        if (sNames[si].trim().toLowerCase() === name) {
+          var axis = String(cs.getPropertyValue('scroll-timeline-axis') || 'block').split(',')[0].trim().toLowerCase() || 'block';
+          return new ScrollTimeline({ source: el, axis: axis });
+        }
+      }
+      for (var vi = 0; vi < vNames.length; vi++) {
+        if (vNames[vi].trim().toLowerCase() === name) {
+          var vAxis = String(cs.getPropertyValue('view-timeline-axis') || 'block').split(',')[0].trim().toLowerCase() || 'block';
+          var inset = String(cs.getPropertyValue('view-timeline-inset') || 'auto');
+          return new ViewTimeline({ subject: el, axis: vAxis, inset: inset });
+        }
+      }
+    }
+    return null;
+  }
   function parseCssTimelineToken(token, el) {
     var s = String(token || '').trim().toLowerCase();
     if (!s || s === 'auto' || s === 'none') return null;
+    if (s.indexOf('--') === 0) return findNamedTimeline(s);
     var m = /^(scroll|view)\(([^)]*)\)$/.exec(s);
     if (!m) return null;
     var kind = m[1], args = m[2].replace(/^\s+|\s+$/g, '').split(/\s+/);
@@ -3338,7 +3431,7 @@ const char* bootstrap_js() {
     if (this.__state === 'idle') return null;
     if (this.__timeline && this.__timeline.__isScrollTimeline) {
       var eend = this.__effect ? effectEndTime(this.__effect) : 0;
-      var tp = timelineProgressOf(this.__timeline);
+      var tp = animationTimelineProgress(this);
       if (tp !== null) return tp * (isFinite(eend) ? eend : 0);
     }
     if (this.__state === 'running' && this.__startTime !== null) return (animationNowMs() - this.__startTime) * this.__playbackRate;
@@ -3471,7 +3564,7 @@ const char* bootstrap_js() {
       if (!entry) { entry = { el: target, desired: {}, props: [] }; byEl.set(id, entry); }
       var local = anim.__state === 'running' && anim.__startTime !== null ? (now - anim.__startTime) * anim.__playbackRate : (anim.__holdTime === null ? 0 : anim.__holdTime);
       if (anim.__timeline && anim.__timeline.__isScrollTimeline) {
-        var tprog = timelineProgressOf(anim.__timeline);
+        var tprog = animationTimelineProgress(anim);
         if (tprog !== null) {
           var teend = effectEndTime(anim.__effect);
           local = tprog * (isFinite(teend) ? teend : 0);
@@ -3557,7 +3650,7 @@ const char* bootstrap_js() {
       var anim = animationList[i];
       if (anim.__state !== 'running' || anim.__removed) continue;
       if (anim.__timeline && anim.__timeline.__isScrollTimeline) {
-        var stp = timelineProgressOf(anim.__timeline);
+        var stp = animationTimelineProgress(anim);
         var send = anim.__effect ? effectEndTime(anim.__effect) : 0;
         var sct = (stp === null ? 0 : stp) * (isFinite(send) ? send : 0);
         anim.__currentTime = sct;
@@ -3704,6 +3797,8 @@ const char* bootstrap_js() {
     anim.__cssTargetId = el.__id;
     anim.__cssSpec = spec;
     anim.__cssOccurrence = occurrence;
+    anim.__rangeStart = timing.rangeStart || 'normal';
+    anim.__rangeEnd = timing.rangeEnd || 'normal';
     anim.__lastCssIteration = 0;
     if (timing.timeline && timing.timeline !== 'auto' && timing.timeline !== 'none') {
       var parsedTimeline = parseCssTimelineToken(timing.timeline, el);
@@ -4020,7 +4115,7 @@ const char* bootstrap_js() {
       var a = animationList[i];
       if (!a || a.__removed || a.__state !== 'running') continue;
       if (!a.__timeline || !a.__timeline.__isScrollTimeline) continue;
-      var p = timelineProgressOf(a.__timeline);
+      var p = animationTimelineProgress(a);
       var end = a.__effect ? effectEndTime(a.__effect) : 0;
       var ct = (p === null ? 0 : p) * (isFinite(end) ? end : 0);
       a.__currentTime = ct; a.__holdTime = ct; any = true;
@@ -4064,6 +4159,8 @@ const char* bootstrap_js() {
       var fills = cssSplitList(cs.getPropertyValue('animation-fill-mode'), 'none');
       var states = cssSplitList(cs.getPropertyValue('animation-play-state'), 'running');
       var timelines = cssSplitList(cs.getPropertyValue('animation-timeline'), 'auto');
+      var rangeStarts = cssSplitList(cs.getPropertyValue('animation-range-start'), 'normal');
+      var rangeEnds = cssSplitList(cs.getPropertyValue('animation-range-end'), 'normal');
       try {
         if (timelines.length === 1 && timelines[0] === 'auto') {
           var rawTl = el.style.getPropertyValue('animation-timeline');
@@ -4082,9 +4179,11 @@ const char* bootstrap_js() {
           iterations: iters[i % iters.length], direction: dirs[i % dirs.length],
           fill: fills[i % fills.length], easing: timings[i % timings.length],
           endDelay: 0, iterationStart: 0, playState: states[i % states.length],
-          timeline: timelines[i % timelines.length] || 'auto'
+          timeline: timelines[i % timelines.length] || 'auto',
+          rangeStart: rangeStarts[i % rangeStarts.length] || 'normal',
+          rangeEnd: rangeEnds[i % rangeEnds.length] || 'normal'
         };
-        var spec = [timing.duration, timing.delay, timing.iterations, timing.direction, timing.fill, timing.easing, timing.playState, timing.timeline].join('/');
+        var spec = [timing.duration, timing.delay, timing.iterations, timing.direction, timing.fill, timing.easing, timing.playState, timing.timeline, timing.rangeStart, timing.rangeEnd].join('/');
         var key = cssAnimationKey(el.__id, name, occ, spec);
         wanted[key] = true;
         var existing = null;
