@@ -2576,6 +2576,21 @@ bool parse_mask_shorthand_layers(std::string_view value, const PropEnv& env, con
   return true;
 }
 
+void sync_bg_legacy_fields(ComputedStyle& st) {
+  if (st.bg_layers.empty()) return;
+  size_t pick = 0;
+  for (size_t i = 0; i < st.bg_layers.size(); ++i) {
+    if (st.bg_layers[i].kind == ImageLayer::Kind::Url) {
+      pick = i;
+      break;
+    }
+  }
+  const ImageLayer& layer = st.bg_layers[pick];
+  st.bg_position = layer.position;
+  st.bg_size = layer.size;
+  st.bg_repeat = layer.repeat_x != BackgroundRepeat::NoRepeat || layer.repeat_y != BackgroundRepeat::NoRepeat;
+}
+
 void assign_image_layer_flags(ComputedStyle& st, const std::vector<ImageLayer>& layers, bool mask) {
   bool has_url = false;
   bool has_gradient = false;
@@ -2590,18 +2605,20 @@ void assign_image_layer_flags(ComputedStyle& st, const std::vector<ImageLayer>& 
   }
   std::vector<ImageLayer> out = layers;
   // Preserve geometry/compositing longhands parsed before the image list.
+  // Short lists repeat cyclically to cover every layer, as in CSS.
   const std::vector<ImageLayer>& old = mask ? st.mask_layers : st.bg_layers;
-  for (size_t i = 0; i < out.size() && i < old.size(); ++i) {
-    out[i].repeat_x = old[i].repeat_x;
-    out[i].repeat_y = old[i].repeat_y;
-    out[i].position = old[i].position;
-    out[i].size = old[i].size;
-    out[i].clip = old[i].clip;
-    out[i].origin = old[i].origin;
-    out[i].attachment = old[i].attachment;
-    out[i].blend_mode = old[i].blend_mode;
-    out[i].mask_mode = old[i].mask_mode;
-    out[i].mask_composite = old[i].mask_composite;
+  for (size_t i = 0; i < out.size() && !old.empty(); ++i) {
+    const ImageLayer& src = old[i % old.size()];
+    out[i].repeat_x = src.repeat_x;
+    out[i].repeat_y = src.repeat_y;
+    out[i].position = src.position;
+    out[i].size = src.size;
+    out[i].clip = src.clip;
+    out[i].origin = src.origin;
+    out[i].attachment = src.attachment;
+    out[i].blend_mode = src.blend_mode;
+    out[i].mask_mode = src.mask_mode;
+    out[i].mask_composite = src.mask_composite;
   }
   if (mask) {
     st.mask_layers = std::move(out);
@@ -2613,6 +2630,7 @@ void assign_image_layer_flags(ComputedStyle& st, const std::vector<ImageLayer>& 
     st.bg_image_url = first_url;
     st.has_bg_image = has_url;
     st.has_bg_gradient = has_gradient;
+    sync_bg_legacy_fields(st);
   }
 }
 
@@ -3112,69 +3130,98 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   if (n == "background-position") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.bg_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      const std::string_view p = trim_sv(parts[i]);
+    std::vector<std::string> vals;
+    vals.reserve(parts.size());
+    for (const std::string_view raw : parts) {
+      const std::string_view p = trim_sv(raw);
       if (p.empty()) return false;
-      st.bg_layers[i].position = lower_str(p);
+      vals.push_back(lower_str(p));
     }
-    st.bg_position = lower_str(trim_sv(v));
+    ensure_layer_count(st.bg_layers, vals.size());
+    for (size_t i = 0; i < st.bg_layers.size(); ++i) st.bg_layers[i].position = vals[i % vals.size()];
+    sync_bg_legacy_fields(st);
     return true;
   }
   if (n == "background-size") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.bg_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      const std::string_view p = trim_sv(parts[i]);
+    std::vector<std::string> vals;
+    vals.reserve(parts.size());
+    for (const std::string_view raw : parts) {
+      const std::string_view p = trim_sv(raw);
       if (p.empty()) return false;
-      st.bg_layers[i].size = lower_str(p);
+      vals.push_back(lower_str(p));
     }
-    st.bg_size = lower_str(trim_sv(v));
+    ensure_layer_count(st.bg_layers, vals.size());
+    for (size_t i = 0; i < st.bg_layers.size(); ++i) st.bg_layers[i].size = vals[i % vals.size()];
+    sync_bg_legacy_fields(st);
     return true;
   }
   if (n == "background-repeat") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.bg_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      if (!parse_repeat_pair(parts[i], st.bg_layers[i].repeat_x, st.bg_layers[i].repeat_y)) return false;
+    std::vector<BackgroundRepeat> rx, ry;
+    rx.reserve(parts.size());
+    ry.reserve(parts.size());
+    for (const std::string_view part : parts) {
+      BackgroundRepeat x = BackgroundRepeat::Repeat, y = BackgroundRepeat::Repeat;
+      if (!parse_repeat_pair(part, x, y)) return false;
+      rx.push_back(x);
+      ry.push_back(y);
     }
-    st.bg_repeat = lo.find("no-repeat") == std::string::npos;
+    ensure_layer_count(st.bg_layers, rx.size());
+    for (size_t i = 0; i < st.bg_layers.size(); ++i) {
+      st.bg_layers[i].repeat_x = rx[i % rx.size()];
+      st.bg_layers[i].repeat_y = ry[i % ry.size()];
+    }
+    sync_bg_legacy_fields(st);
     return true;
   }
   if (n == "background-attachment") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.bg_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      const std::string t = lower_str(trim_sv(parts[i]));
-      if (t == "scroll") st.bg_layers[i].attachment = BackgroundAttachment::Scroll;
-      else if (t == "fixed") st.bg_layers[i].attachment = BackgroundAttachment::Fixed;
-      else if (t == "local") st.bg_layers[i].attachment = BackgroundAttachment::Local;
+    std::vector<BackgroundAttachment> vals;
+    vals.reserve(parts.size());
+    for (const std::string_view part : parts) {
+      const std::string t = lower_str(trim_sv(part));
+      if (t == "scroll") vals.push_back(BackgroundAttachment::Scroll);
+      else if (t == "fixed") vals.push_back(BackgroundAttachment::Fixed);
+      else if (t == "local") vals.push_back(BackgroundAttachment::Local);
       else return false;
     }
+    ensure_layer_count(st.bg_layers, vals.size());
+    for (size_t i = 0; i < st.bg_layers.size(); ++i) st.bg_layers[i].attachment = vals[i % vals.size()];
     return true;
   }
   if (n == "background-clip" || n == "background-origin") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.bg_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
+    std::vector<LayerBox> vals;
+    vals.reserve(parts.size());
+    for (const std::string_view part : parts) {
       LayerBox box = LayerBox::BorderBox;
-      if (!parse_layer_box(parts[i], box, n == "background-clip")) return false;
-      if (n == "background-clip") st.bg_layers[i].clip = box;
-      else st.bg_layers[i].origin = box;
+      if (!parse_layer_box(part, box, n == "background-clip")) return false;
+      vals.push_back(box);
+    }
+    ensure_layer_count(st.bg_layers, vals.size());
+    for (size_t i = 0; i < st.bg_layers.size(); ++i) {
+      if (n == "background-clip") st.bg_layers[i].clip = vals[i % vals.size()];
+      else st.bg_layers[i].origin = vals[i % vals.size()];
     }
     return true;
   }
   if (n == "background-blend-mode") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.bg_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      if (!parse_blend_mode(parts[i], st.bg_layers[i].blend_mode)) return false;
+    std::vector<BlendMode> vals;
+    vals.reserve(parts.size());
+    for (const std::string_view part : parts) {
+      BlendMode bm = BlendMode::Normal;
+      if (!parse_blend_mode(part, bm)) return false;
+      vals.push_back(bm);
     }
+    ensure_layer_count(st.bg_layers, vals.size());
+    for (size_t i = 0; i < st.bg_layers.size(); ++i) st.bg_layers[i].blend_mode = vals[i % vals.size()];
     return true;
   }
   if (n == "width" || n == "height" || n == "min-width" || n == "min-height" || n == "max-width" ||
@@ -4460,71 +4507,98 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
   if (n == "mask-position") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.mask_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      const std::string_view p = trim_sv(parts[i]);
+    std::vector<std::string> vals;
+    vals.reserve(parts.size());
+    for (const std::string_view raw : parts) {
+      const std::string_view p = trim_sv(raw);
       if (p.empty()) return false;
-      st.mask_layers[i].position = lower_str(p);
+      vals.push_back(lower_str(p));
     }
+    ensure_layer_count(st.mask_layers, vals.size());
+    for (size_t i = 0; i < st.mask_layers.size(); ++i) st.mask_layers[i].position = vals[i % vals.size()];
     return true;
   }
   if (n == "mask-size") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.mask_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      const std::string_view p = trim_sv(parts[i]);
+    std::vector<std::string> vals;
+    vals.reserve(parts.size());
+    for (const std::string_view raw : parts) {
+      const std::string_view p = trim_sv(raw);
       if (p.empty()) return false;
-      st.mask_layers[i].size = lower_str(p);
+      vals.push_back(lower_str(p));
     }
+    ensure_layer_count(st.mask_layers, vals.size());
+    for (size_t i = 0; i < st.mask_layers.size(); ++i) st.mask_layers[i].size = vals[i % vals.size()];
     return true;
   }
   if (n == "mask-repeat") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.mask_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      if (!parse_repeat_pair(parts[i], st.mask_layers[i].repeat_x, st.mask_layers[i].repeat_y)) return false;
+    std::vector<BackgroundRepeat> rx, ry;
+    rx.reserve(parts.size());
+    ry.reserve(parts.size());
+    for (const std::string_view part : parts) {
+      BackgroundRepeat x = BackgroundRepeat::Repeat, y = BackgroundRepeat::Repeat;
+      if (!parse_repeat_pair(part, x, y)) return false;
+      rx.push_back(x);
+      ry.push_back(y);
+    }
+    ensure_layer_count(st.mask_layers, rx.size());
+    for (size_t i = 0; i < st.mask_layers.size(); ++i) {
+      st.mask_layers[i].repeat_x = rx[i % rx.size()];
+      st.mask_layers[i].repeat_y = ry[i % ry.size()];
     }
     return true;
   }
   if (n == "mask-origin" || n == "mask-clip") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.mask_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
+    std::vector<LayerBox> vals;
+    vals.reserve(parts.size());
+    for (const std::string_view part : parts) {
       LayerBox box = LayerBox::BorderBox;
-      if (!parse_layer_box(parts[i], box, false)) return false;
-      if (n == "mask-origin") st.mask_layers[i].origin = box;
-      else st.mask_layers[i].clip = box;
+      if (!parse_layer_box(part, box, false)) return false;
+      vals.push_back(box);
+    }
+    ensure_layer_count(st.mask_layers, vals.size());
+    for (size_t i = 0; i < st.mask_layers.size(); ++i) {
+      if (n == "mask-origin") st.mask_layers[i].origin = vals[i % vals.size()];
+      else st.mask_layers[i].clip = vals[i % vals.size()];
     }
     return true;
   }
   if (n == "mask-mode") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.mask_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      const std::string t = lower_str(trim_sv(parts[i]));
-      if (t == "match-source") st.mask_layers[i].mask_mode = MaskMode::MatchSource;
-      else if (t == "alpha") st.mask_layers[i].mask_mode = MaskMode::Alpha;
-      else if (t == "luminance") st.mask_layers[i].mask_mode = MaskMode::Luminance;
+    std::vector<MaskMode> vals;
+    vals.reserve(parts.size());
+    for (const std::string_view part : parts) {
+      const std::string t = lower_str(trim_sv(part));
+      if (t == "match-source") vals.push_back(MaskMode::MatchSource);
+      else if (t == "alpha") vals.push_back(MaskMode::Alpha);
+      else if (t == "luminance") vals.push_back(MaskMode::Luminance);
       else return false;
     }
+    ensure_layer_count(st.mask_layers, vals.size());
+    for (size_t i = 0; i < st.mask_layers.size(); ++i) st.mask_layers[i].mask_mode = vals[i % vals.size()];
     return true;
   }
   if (n == "mask-composite") {
     const auto parts = split_top_level(v, ',');
     if (parts.empty()) return false;
-    ensure_layer_count(st.mask_layers, parts.size());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      const std::string t = lower_str(trim_sv(parts[i]));
-      if (t == "add") st.mask_layers[i].mask_composite = MaskComposite::Add;
-      else if (t == "subtract") st.mask_layers[i].mask_composite = MaskComposite::Subtract;
-      else if (t == "intersect") st.mask_layers[i].mask_composite = MaskComposite::Intersect;
-      else if (t == "exclude") st.mask_layers[i].mask_composite = MaskComposite::Exclude;
+    std::vector<MaskComposite> vals;
+    vals.reserve(parts.size());
+    for (const std::string_view part : parts) {
+      const std::string t = lower_str(trim_sv(part));
+      if (t == "add") vals.push_back(MaskComposite::Add);
+      else if (t == "subtract") vals.push_back(MaskComposite::Subtract);
+      else if (t == "intersect") vals.push_back(MaskComposite::Intersect);
+      else if (t == "exclude") vals.push_back(MaskComposite::Exclude);
       else return false;
     }
+    ensure_layer_count(st.mask_layers, vals.size());
+    for (size_t i = 0; i < st.mask_layers.size(); ++i) st.mask_layers[i].mask_composite = vals[i % vals.size()];
     return true;
   }
   if (n == "box-shadow" || n == "text-shadow") {

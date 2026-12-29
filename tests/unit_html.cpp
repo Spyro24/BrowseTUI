@@ -4021,6 +4021,21 @@ int line_with(const RenderedPage& rp, std::string_view needle) {
   return -1;
 }
 
+int cell_bg_at(const RenderedPage& rp, int row, int col) {
+  if (row < 0 || row >= static_cast<int>(rp.lines.size()) || col < 0) return -999;
+  int c = 0;
+  for (const PageRun& r : rp.lines[static_cast<size_t>(row)].runs) {
+    size_t i = 0;
+    while (i < r.text.size()) {
+      const char32_t cp = btui::term::next_cp(r.text, i);
+      const int w = std::max(1, btui::term::char_width(cp));
+      if (col >= c && col < c + w) return r.style.bg.v;
+      c += w;
+    }
+  }
+  return -999;
+}
+
 void test_css_namespace() {
   const PageContent pc = parse_page(
       "<!doctype html><html><body>"
@@ -7199,6 +7214,28 @@ void test_css_background_images_and_shorthands() {
       }
     }
     CHECK(art);
+  }
+  // Single-value background geometry longhands apply to every background
+  // layer, even when they precede or follow a layered background-image list.
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        R"HTML(<!doctype html><body style="margin:0"><div style="width:16ch;height:1lh;background-color:#00ff00;background-image:linear-gradient(#ff0000,#ff0000),linear-gradient(#0000ff,#0000ff);background-repeat:no-repeat;background-position:0 0,32px 0;background-size:32px 16px,32px 16px;"></div></body>)HTML",
+        ps, 20);
+    CHECK(cell_bg_at(rp, 0, 0) == rgb_to_xterm(255, 0, 0));
+    CHECK(cell_bg_at(rp, 0, 4) == rgb_to_xterm(0, 0, 255));
+    CHECK(cell_bg_at(rp, 0, 8) == rgb_to_xterm(0, 255, 0));
+    CHECK(cell_bg_at(rp, 0, 15) == rgb_to_xterm(0, 255, 0));
+  }
+  {
+    PageState ps;
+    const RenderedPage rp = layout_css(
+        R"HTML(<!doctype html><body style="margin:0"><div style="width:8ch;height:1lh;background-color:#00ff00;background-image:linear-gradient(#ff0000,#ff0000),linear-gradient(#0000ff,#0000ff);background-repeat:no-repeat;background-position:center;background-size:16px 16px;"></div></body>)HTML",
+        ps, 20);
+    CHECK(cell_bg_at(rp, 0, 0) == rgb_to_xterm(0, 255, 0));
+    CHECK(cell_bg_at(rp, 0, 3) == rgb_to_xterm(255, 0, 0));
+    CHECK(cell_bg_at(rp, 0, 4) == rgb_to_xterm(255, 0, 0));
+    CHECK(cell_bg_at(rp, 0, 7) == rgb_to_xterm(0, 255, 0));
   }
   // An empty submit label with a background image renders the image as the
   // widget instead of literal brackets.
