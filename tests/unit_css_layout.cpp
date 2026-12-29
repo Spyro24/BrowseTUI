@@ -1490,6 +1490,19 @@ void test_inline_block_explicit_width_in_shrink_to_fit() {
   }
 }
 
+void test_input_honors_css_width() {
+  const RenderedPage rp = layout_css(
+      R"HTML(<!doctype html><body style="margin:0"><input style="width:30ch;box-sizing:border-box"></body>)HTML",
+      40);
+  maybe_dump("input-css-width", rp);
+  CHECK(rp.lines.size() >= 1);
+  if (!rp.lines.empty()) {
+    CHECK(line_width(rp.lines[0]) == 30);
+    CHECK(line_at(rp, 0).find('[') != std::string::npos);
+    CHECK(line_at(rp, 0).find(']') != std::string::npos);
+  }
+}
+
 void test_background_sprite_crop_position() {
   auto sprite = std::make_shared<btui::image::Image>();
   sprite->width = 16;
@@ -1632,6 +1645,7 @@ int main() {
   test_float_percentage_widths_and_inline_block_projects();
   test_inline_block_explicit_width_in_shrink_to_fit();
   test_background_sprite_crop_position();
+  test_input_honors_css_width();
   test_border_box_fixed_height_fallback();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

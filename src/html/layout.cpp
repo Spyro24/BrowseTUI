@@ -10345,9 +10345,13 @@ class Engine {
       }
       caret_cells = static_cast<size_t>(prefix_cells(v.text, caret));
     }
-    // The field is as wide as its size attribute says (default 20 cells),
-    // and grows if its value does not fit.
-    const int min_cells = cc.field_size;
+    // The field is at least as wide as its size attribute says (default 20
+    // cells), and follows an explicit CSS width when the stylesheet sets one.
+    int min_cells = cc.field_size;
+    if (st.width >= 0) {
+      const int width_cells = st.box_sizing == BoxSizing::BorderBox ? std::max(1, st.width - 2) : st.width;
+      min_cells = std::max(min_cells, width_cells);
+    }
     push_atom("[", rs, -1, idx, true, false);
     emit_field_run(idx, shown, caret_cells, focused, field_rs, min_cells);
     push_atom("]", rs, -1, idx, true, false);
