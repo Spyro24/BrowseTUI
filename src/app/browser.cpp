@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "html/font_face.hpp"
 #include "image/art.hpp"
 #include "image/png.hpp"
 #include "version.hpp"
@@ -721,6 +722,7 @@ void Browser::start_entry_load(HistoryEntry& e) {
   e.resources_rev = 0;
   e.resource_pending = false;
   e.rendered.reset();
+  e.rendered_line0 = 0;
   e.rendered_w = -1;
   e.rendered_h = -1;
   e.rendered_dirty = true;
@@ -994,6 +996,11 @@ bool document_needs_scripting(const html::Document& doc) {
 
 }  // namespace
 
+int Browser::document_viewport_rows(const HistoryEntry& e) const {
+  const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : std::max(1, layout_.h - 3);
+  return std::max(1, page_rows - std::max(0, e.rendered_line0));
+}
+
 void Browser::sync_session_scroll(const HistoryEntry& e, int viewport_cols, int viewport_rows) const {
   if (e.session == nullptr) return;
   const int cols = std::max(1, viewport_cols);
@@ -1022,6 +1029,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   if (e.rendered != nullptr && e.rendered_w == tw && e.rendered_h == rows &&
       e.rendered_scroll == e.view.scroll && !e.rendered_dirty) return;
   auto sess = ensure_session(e);
+  html::ScopedWebFontRegistry font_scope(sess ? sess->font_registry() : nullptr);
   if (sess) {
     sess->set_viewport(std::max(8, tw), std::max(1, rows));
     if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets);
@@ -1386,9 +1394,9 @@ void Browser::tick() {
     if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) continue;
     const int vw_cols = layout_.page_tw > 0 ? layout_.page_tw : std::max(8, layout_.w);
     const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : std::max(1, layout_.h - 3);
-    int vh_rows = std::max(1, page_rows - std::max(0, e.rendered_line0));
+    int vh_rows = document_viewport_rows(e);
     ensure_rendered(e, vw_cols, vh_rows);
-    if (e.rendered != nullptr) vh_rows = std::max(1, page_rows - std::max(0, e.rendered_line0));
+    if (e.rendered != nullptr) vh_rows = document_viewport_rows(e);
     auto sess = ensure_session(e);
     if (sess == nullptr) continue;
     sync_session_scroll(e, vw_cols, vh_rows);
@@ -1605,9 +1613,7 @@ void Browser::page_scroll_by(int delta) {
   page_clamp(v);
   apply_page_snap(v);
   const HistoryEntry& e = tabs_[cur_].entry();
-  const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : 24;
-  const int vh_rows = std::max(1, page_rows - std::max(0, e.rendered_line0));
-  sync_session_scroll(e, layout_.page_tw > 0 ? layout_.page_tw : 80, vh_rows);
+  sync_session_scroll(e, layout_.page_tw > 0 ? layout_.page_tw : 80, document_viewport_rows(e));
 }
 
 void Browser::page_scroll_x_by(int delta) {
@@ -1616,9 +1622,7 @@ void Browser::page_scroll_x_by(int delta) {
   page_clamp(v);
   apply_page_snap(v);
   const HistoryEntry& e = tabs_[cur_].entry();
-  const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : 24;
-  const int vh_rows = std::max(1, page_rows - std::max(0, e.rendered_line0));
-  sync_session_scroll(e, layout_.page_tw > 0 ? layout_.page_tw : 80, vh_rows);
+  sync_session_scroll(e, layout_.page_tw > 0 ? layout_.page_tw : 80, document_viewport_rows(e));
 }
 
 static bool box_is_descendant(const html::Node* child, const html::Node* anc) {
