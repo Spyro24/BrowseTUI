@@ -29,6 +29,18 @@
 #include "net/text.hpp"
 #include "net/url.hpp"
 
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define BTUI_SCRIPT_TIME_SCALE 30
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define BTUI_SCRIPT_TIME_SCALE 30
+#else
+#define BTUI_SCRIPT_TIME_SCALE 1
+#endif
+#else
+#define BTUI_SCRIPT_TIME_SCALE 1
+#endif
+
 namespace btui::dom {
 namespace {
 
@@ -329,6 +341,11 @@ struct ScriptSession::Impl {
                                [this](const std::vector<js::Value>& args, js::Value& result,
                                       std::string& err) { return host_call(args, result, err); },
                                nullptr);
+    js::Config runtime_config = rt_.config();
+    if (runtime_config.time_limit_ms != 0) {
+      runtime_config.time_limit_ms *= static_cast<uint64_t>(BTUI_SCRIPT_TIME_SCALE);
+    }
+    rt_.set_config(runtime_config);
     js::Value ignored;
     std::string berr;
     if (!rt_.eval(bootstrap_js(), "<btui-bootstrap>", ignored, berr)) {

@@ -231,8 +231,8 @@ def address_focused(s):
 
 # ---------------------------------------------------------------- main flow
 s = Session()
-s.read(0.6)
-check('New Tab' in s.g.text(0) and '+' in s.g.text(0), 'row 0: tab bar with active tab and + button')
+check(wait_until(s, lambda: 'New Tab' in s.g.text(0) and '+' in s.g.text(0), 6.0),
+      'row 0: tab bar with active tab and + button')
 row1 = s.g.text(1)
 check('←' in row1 and '→' in row1 and '⟳' in row1 and '⚙' in row1, 'row 1: back/forward/reload buttons and gear')
 check('btui://newtab' in row1, 'row 1: address field shows start URL')
@@ -241,20 +241,22 @@ check('New Tab' in s.g.dump(rows=range(2, 10)), 'page area shows the New Tab pag
 # address bar editing
 s.send('\x0c', 0.2)                         # Ctrl-L: focus + select all
 s.send('abc', 0.15)                         # replaces selection
-check('abc' in s.g.text(1) and 'btui' not in s.g.text(1), 'typing replaces the selected URL')
+check(wait_until(s, lambda: 'abc' in s.g.text(1) and 'btui' not in s.g.text(1), 2.0),
+      'typing replaces the selected URL')
 s.send('\x1b[D', 0.1)                       # Left
 s.send('Z', 0.1)                            # insert in the middle
-check('abZc' in s.g.text(1), 'Left + typing inserts at the cursor')
+check(wait_until(s, lambda: 'abZc' in s.g.text(1), 2.0), 'Left + typing inserts at the cursor')
 s.send('\x7f', 0.1)                         # Backspace
 s.send('\x1b[H', 0.1)                       # Home
 s.send('1', 0.1)                            # insert at start
-check('1abc' in s.g.text(1), 'Home + typing inserts at the start')
+check(wait_until(s, lambda: '1abc' in s.g.text(1), 2.0), 'Home + typing inserts at the start')
 s.send('\x1b[3~', 0.1)                      # Delete
-check('1bc' in s.g.text(1), 'Delete removes the character under the cursor')
+check(wait_until(s, lambda: '1bc' in s.g.text(1), 2.0), 'Delete removes the character under the cursor')
 s.send('\x15', 0.1)                         # Ctrl-U clears before cursor (cursor at 1)
 s.send('\x1b[F', 0.1)                       # End
 s.send('\x1b', 0.25)                        # Esc cancels editing
-check('btui://newtab' in s.g.text(1), 'Esc cancels editing and restores the URL')
+check(wait_until(s, lambda: 'btui://newtab' in s.g.text(1), 2.0),
+      'Esc cancels editing and restores the URL')
 
 # navigate to a URL, history back/forward, reload
 s.send('\x0c', 0.2)

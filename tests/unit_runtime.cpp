@@ -394,31 +394,26 @@ int main() {
         try {
           var vt = document.startViewTransition(function () { card.textContent = 'new'; out.push('cb'); });
           out.push(String(vt instanceof ViewTransition) + ':' + String(vt.ready instanceof Promise) + ':' + String(vt.updateCallbackDone instanceof Promise));
-          vt.finished.then(function () { out.push('finished'); });
-          var captured = false;
-          setInterval(function () {
-            if (!captured) {
-              var root = document.querySelector('[data-btui-vt-pseudo="view-transition"]');
-              if (!root) return;
-              var groups = document.querySelectorAll('[data-btui-vt-pseudo="group"]');
-              var pairs = document.querySelectorAll('[data-btui-vt-pseudo="image-pair"]');
-              var olds = document.querySelectorAll('[data-btui-vt-pseudo="old"]');
-              var news = document.querySelectorAll('[data-btui-vt-pseudo="new"]');
-              var hero = null;
-              for (var i = 0; i < groups.length; i++) if (groups[i].getAttribute('data-btui-vt-name') === 'hero') hero = groups[i];
-              out.push('snap:' + String(root !== null) + ':' + groups.length + ':' + pairs.length + ':' + olds.length + ':' + news.length);
-              out.push('text:' + (olds[0] ? olds[0].textContent.indexOf('old') >= 0 : false) + ':' + (news[0] ? news[0].textContent.indexOf('new') >= 0 : false));
-              out.push('style:' + (String(root.getAttribute('style')).indexOf('position:fixed') >= 0) + ':' + (hero ? String(hero.getAttribute('style')).indexOf('rgb(4, 5, 6)') >= 0 : false));
-              out.push('wild:' + (olds[0] ? String(olds[0].getAttribute('style')).indexOf('rgb(7, 8, 9)') >= 0 : false));
-              out.push('anims:' + document.getAnimations().length);
-              captured = true;
-            } else if (document.querySelector('[data-btui-vt-root]') === null &&
-                       out.indexOf('finished') >= 0 && out.indexOf('after') < 0) {
-              out.push('after:true');
-              out.push('anims0:' + document.getAnimations().length);
-              document.getElementById('o').setAttribute('data-vt2', out.join('|'));
-            }
-          }, 5);
+          vt.ready.then(function () {
+            var root = document.querySelector('[data-btui-vt-pseudo="view-transition"]');
+            var groups = document.querySelectorAll('[data-btui-vt-pseudo="group"]');
+            var pairs = document.querySelectorAll('[data-btui-vt-pseudo="image-pair"]');
+            var olds = document.querySelectorAll('[data-btui-vt-pseudo="old"]');
+            var news = document.querySelectorAll('[data-btui-vt-pseudo="new"]');
+            var hero = null;
+            for (var i = 0; i < groups.length; i++) if (groups[i].getAttribute('data-btui-vt-name') === 'hero') hero = groups[i];
+            out.push('snap:' + String(root !== null) + ':' + groups.length + ':' + pairs.length + ':' + olds.length + ':' + news.length);
+            out.push('text:' + (olds[0] ? olds[0].textContent.indexOf('old') >= 0 : false) + ':' + (news[0] ? news[0].textContent.indexOf('new') >= 0 : false));
+            out.push('style:' + (root ? String(root.getAttribute('style')).indexOf('position:fixed') >= 0 : false) + ':' + (hero ? String(hero.getAttribute('style')).indexOf('rgb(4, 5, 6)') >= 0 : false));
+            out.push('wild:' + (olds[0] ? String(olds[0].getAttribute('style')).indexOf('rgb(7, 8, 9)') >= 0 : false));
+            out.push('anims:' + document.getAnimations().length);
+          });
+          vt.finished.then(function () {
+            out.push('finished');
+            out.push('after:' + String(document.querySelector('[data-btui-vt-root]') === null));
+            out.push('anims0:' + document.getAnimations().length);
+            document.getElementById('o').setAttribute('data-vt2', out.join('|'));
+          });
         } catch (err) { document.getElementById('o').setAttribute('data-vt2', 'ERR:' + err.name + ':' + err.message); }
         </script></body></html>)BTUI_HTML", "https://example.test/vt2", 40, 10, 0, 320, 180, 1200);
     pump_until(*sp, [&] {
