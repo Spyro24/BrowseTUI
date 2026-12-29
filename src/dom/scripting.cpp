@@ -677,6 +677,22 @@ struct ScriptSession::Impl {
       return false;
     }
     if (child == ref) return true;
+    if (child->type == html::NodeType::Fragment && child->parent != nullptr &&
+        child->parent->is_html("template") && child->parent->content() == child) {
+      size_t idx = parent->children.size();
+      if (ref != nullptr) idx = index_in_parent(parent, ref);
+      std::vector<std::unique_ptr<html::Node>> kids = std::move(child->children);
+      child->children.clear();
+      for (auto& k : kids) {
+        if (!k) continue;
+        k->parent = parent;
+        parent->children.insert(parent->children.begin() + static_cast<std::ptrdiff_t>(idx), std::move(k));
+        ++idx;
+      }
+      scripts_dirty_ = true;
+      ++revision_;
+      return true;
+    }
     std::unique_ptr<html::Node> up = take_node(child);
     if (!up) {
       err = "HierarchyRequestError: node is not owned by the document";
@@ -2164,6 +2180,25 @@ struct ScriptSession::Impl {
       if (!new_owned) {
         err = "HierarchyRequestError: node is not owned by the document";
         return false;
+      }
+      if (newc->type == html::NodeType::Fragment && newc->parent != nullptr &&
+          newc->parent->is_html("template") && newc->parent->content() == newc) {
+        const size_t old_idx = index_in_parent(parent, oldc);
+        std::unique_ptr<html::Node> old_up = take_node(oldc);
+        keep_detached(std::move(old_up));
+        std::vector<std::unique_ptr<html::Node>> kids = std::move(newc->children);
+        newc->children.clear();
+        size_t at = std::min(old_idx, parent->children.size());
+        for (auto& k : kids) {
+          if (!k) continue;
+          k->parent = parent;
+          parent->children.insert(parent->children.begin() + static_cast<std::ptrdiff_t>(at), std::move(k));
+          ++at;
+        }
+        scripts_dirty_ = true;
+        ++revision_;
+        result = js::Value::number(static_cast<double>(id_of(oldc)));
+        return true;
       }
       const size_t old_idx = index_in_parent(parent, oldc);
       const bool new_in_parent = newc->parent == parent;

@@ -1930,9 +1930,13 @@ int main() {
         var c = t.content;
         var imp = document.importNode(c.querySelector('i'), true);
         var imported = document.importNode(t, true);
-        var out = pt.content.nodeType + ':|' + pt.childNodes.length + ':' + pt.innerHTML + ':' + pt.content.textContent +
-          '|' + c.childNodes.length + ':' + t.innerHTML + ':' + (c === t.content) + ':' + imp.localName + ':' +
+        var pre = c.childNodes.length + ':' + t.innerHTML + ':' + (c === t.content) + ':' + imp.localName + ':' +
           imp.textContent + ':' + (imp !== c.querySelector('i')) + ':' + imported.innerHTML + ':' + imported.content.textContent;
+        var host = document.createElement('div');
+        host.appendChild(c);
+        var out = pt.content.nodeType + ':|' + pt.childNodes.length + ':' + pt.innerHTML + ':' + pt.content.textContent +
+          '|' + pre + '|' + (t.content ? t.content.nodeType : 'null') + ':' + t.content.childNodes.length + ':' +
+          c.childNodes.length + ':' + host.innerHTML + ':' + (c === t.content);
         document.getElementById('o').setAttribute('data-template', out);
         </script></body></html>)BTUI_HTML", "https://example.test/template");
     pump_until(*sp, [&] {
@@ -1941,7 +1945,7 @@ int main() {
     });
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-template") : nullptr;
-    CHECK(v && *v == "11:|0:<b>Hello</b>:Hello|1:<i>X</i>:true:i:X:true:<i>X</i>:X");
+    CHECK(v && *v == "11:|0:<b>Hello</b>:Hello|1:<i>X</i>:true:i:X:true:<i>X</i>:X|11:0:0:<i>X</i>:true");
   }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
