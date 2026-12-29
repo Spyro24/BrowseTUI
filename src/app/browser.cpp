@@ -1335,6 +1335,13 @@ void Browser::tick() {
         FetchResult fr;
         if (take_fetch(*e.job, fr)) {
           e.doc = std::make_shared<const FetchResult>(std::move(fr));
+          if (e.doc->ok) {
+            const std::string final_url = e.doc->response.url.serialize();
+            if (!final_url.empty() && final_url != e.url) {
+              e.url = final_url;
+              e.rendered_dirty = true;
+            }
+          }
           e.state.reset();
           e.rendered.reset();
           e.rendered_w = -1;

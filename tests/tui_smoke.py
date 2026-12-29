@@ -520,6 +520,8 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             self.reply(200, body)
         elif path == '/page2':
             self.reply(200, b'Another local page entirely.')
+        elif path == '/redirect-page':
+            self.reply(302, b'', extra=[('Location', '/page2')])
         elif path == '/missing':
             self.reply(404, b'this page is missing')
         elif path == '/count':
@@ -949,6 +951,12 @@ s.send('\x1b[1;3C', 0.4)                   # Alt-Right -> cached page
 check('Hello from the local test server.' in page_text(s) and 'HTTP 200 OK' in s.g.text(2), 'Alt-Right shows the page again from cache')
 check(hits.get('/page', 0) == 1, 'back/forward does not refetch the page')
 check('Loading' not in page_text(s), 'cached page appears immediately without a loading state')
+
+# a2) a redirect updates the address bar to the final URL
+goto(s, '%s/redirect-page' % BASE)
+check(wait_for(s, lambda: 'Another local page entirely.' in page_text(s)), 'redirected page shows the final response body')
+check(('%s/page2' % BASE) in s.g.text(1), 'address bar updates to the redirect target')
+check('redirect-page' not in s.g.text(1) and 'requested:' not in page_text(s), 'redirected entry drops the old URL and extra requested line')
 
 # b) http 404 is shown as a page, not an error page
 goto(s, '%s/missing' % BASE)
