@@ -325,6 +325,29 @@ int main() {
     CHECK(v2 && *v2 == "null");
   }
   {
+    // Select/option/radio/checkbox form semantics and click events.
+    auto sp = make_session(
+        "<!doctype html><html><body><form id='f'>"
+        "<select id='s'><option>Alpha</option><option value='b'>Beta</option><option selected>Gamma</option></select>"
+        "<input type='radio' name='g' id='r1' checked><input type='radio' name='g' id='r2'>"
+        "<input type='checkbox' id='c'></form><div id='o'></div><script>"
+        "var s=document.getElementById('s'), r1=document.getElementById('r1'), r2=document.getElementById('r2');"
+        "var c=document.getElementById('c'), out=[];"
+        "out.push(s.type+':'+s.value+':'+s.selectedIndex+':'+s.options.length+':'+s.options[0].value+':'+s.options[1].value);"
+        "s.value='Alpha'; out.push(s.value+':'+s.selectedIndex+':'+String(s.options[0].selected)+':'+String(s.options[2].selected));"
+        "s.selectedIndex=1; out.push(s.value+':'+s.selectedIndex+':'+String(s.options[1].selected)+':'+String(s.options[0].selected));"
+        "var changes=0; c.addEventListener('change',function(){ changes++; }); c.click();"
+        "out.push('c:'+String(c.checked)+':'+changes);"
+        "r2.checked=true; out.push('r:'+String(r1.checked)+':'+String(r2.checked));"
+        "r1.click(); out.push('r2:'+String(r1.checked)+':'+String(r2.checked));"
+        "document.getElementById('o').setAttribute('data-form',out.join('|'));"
+        "</script></body></html>", "https://example.test/");
+    pump(*sp, 10);
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-form") : nullptr;
+    CHECK(v && *v == "select-one:Gamma:2:3:Alpha:b|Alpha:0:true:false|b:1:true:false|c:true:1|r:false:true|r2:true:false");
+  }
+  {
     // Event dispatch, bubbling, preventDefault, inline handlers.
     auto sp = make_session(
         "<!doctype html><html><body>"

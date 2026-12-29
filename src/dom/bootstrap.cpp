@@ -1568,6 +1568,8 @@ const char* bootstrap_js() {
     var t = H('local_name', this.__id);
     if (t === 'button') return 'submit';
     if (t === 'input') return 'text';
+    if (t === 'select') return this.hasAttribute('multiple') ? 'select-multiple' : 'select-one';
+    if (t === 'textarea') return 'textarea';
     return '';
   }, function (v) { this.setAttribute('type', String(v)); });
   defGetSet(HTMLElementProto, 'href', function () {
@@ -1582,24 +1584,90 @@ const char* bootstrap_js() {
     var r = H('resolve_url', v);
     return r ? r : v;
   }, function (v) { this.setAttribute('src', String(v)); });
+  function optionValue(opt) {
+    var v = opt.getAttribute('value');
+    if (v !== null) return v;
+    return String(opt.textContent || '').replace(/[\t\n\f\r ]+/g, ' ').replace(/^ +| +$/g, '');
+  }
+  function selectOptions(sel) { return sel.querySelectorAll('option'); }
+  function selectChosenIndex(sel) {
+    var opts = selectOptions(sel);
+    for (var i = 0; i < opts.length; i++) if (opts[i].hasAttribute('selected')) return i;
+    if (!opts.length || sel.hasAttribute('multiple')) return -1;
+    return 0;
+  }
+  function selectSetIndex(sel, index) {
+    var opts = selectOptions(sel);
+    for (var i = 0; i < opts.length; i++) opts[i].removeAttribute('selected');
+    if (index >= 0 && index < opts.length) opts[index].setAttribute('selected', '');
+  }
+  function radioFormOwner(el) {
+    var p = el.parentElement;
+    while (p) {
+      if (H('local_name', p.__id) === 'form') return p;
+      p = p.parentElement;
+    }
+    return null;
+  }
+  defGetSet(HTMLElementProto, 'checked', function () { return this.hasAttribute('checked'); }, function (v) {
+    var tag = H('local_name', this.__id);
+    if (tag === 'input' && !!v && this.type === 'radio') {
+      var name = this.getAttribute('name') || '';
+      if (name) {
+        var form = radioFormOwner(this);
+        var inputs = document.querySelectorAll('input');
+        for (var i = 0; i < inputs.length; i++) {
+          var other = inputs[i];
+          if (other === this || other.type !== 'radio') continue;
+          if ((other.getAttribute('name') || '') !== name) continue;
+          if (radioFormOwner(other) !== form) continue;
+          other.removeAttribute('checked');
+        }
+      }
+    }
+    if (v) this.setAttribute('checked', '');
+    else this.removeAttribute('checked');
+  });
   defGetSet(HTMLElementProto, 'value', function () {
     var tag = H('local_name', this.__id);
     if (tag === 'textarea') return this.textContent;
+    if (tag === 'option') return optionValue(this);
     if (tag === 'select') {
-      var opts = this.querySelectorAll('option');
-      var sel = null;
-      for (var i = 0; i < opts.length; i++) if (opts[i].hasAttribute('selected')) { sel = opts[i]; break; }
-      if (!sel && opts.length) sel = opts[0];
-      if (!sel) return '';
-      var v = sel.getAttribute('value');
-      return v === null ? sel.textContent : v;
+      var opts = selectOptions(this);
+      var idx = selectChosenIndex(this);
+      return idx >= 0 ? optionValue(opts[idx]) : '';
     }
     var v = this.getAttribute('value');
     return v === null ? '' : v;
   }, function (v) {
     var tag = H('local_name', this.__id);
-    if (tag === 'textarea') this.textContent = String(v);
-    else this.setAttribute('value', String(v));
+    var s = String(v);
+    if (tag === 'textarea') this.textContent = s;
+    else if (tag === 'select') {
+      var opts = selectOptions(this);
+      var multiple = this.hasAttribute('multiple');
+      var matched = -1;
+      for (var i = 0; i < opts.length; i++) if (optionValue(opts[i]) === s) { matched = i; break; }
+      if (multiple) {
+        if (matched >= 0) opts[matched].setAttribute('selected', '');
+      } else {
+        selectSetIndex(this, matched);
+      }
+    } else this.setAttribute('value', s);
+  });
+  defGet(HTMLElementProto, 'options', function () { return selectOptions(this); });
+  defGetSet(HTMLElementProto, 'selectedIndex', function () { return selectChosenIndex(this); },
+    function (v) {
+      var n = Number(v);
+      if (!isFinite(n) || Math.floor(n) !== n) n = -1;
+      selectSetIndex(this, n);
+    });
+  defGet(HTMLElementProto, 'selectedOptions', function () {
+    var opts = selectOptions(this), out = [];
+    for (var i = 0; i < opts.length; i++) if (opts[i].hasAttribute('selected')) out.push(opts[i]);
+    if (!out.length && !this.hasAttribute('multiple') && opts.length) out.push(opts[0]);
+    out.item = function (i) { return i >= 0 && i < this.length ? this[i] : null; };
+    return out;
   });
   defGetSet(HTMLElementProto, 'defaultValue', function () {
     var v = this.getAttribute('value');

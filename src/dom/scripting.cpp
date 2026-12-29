@@ -2998,11 +2998,33 @@ struct ScriptSession::Impl {
           if (n->has_attr("checked")) html::remove_attr(*n, "checked");
           else html::set_attr(*n, "checked", "");
           ++revision_;
+          fire_event_id(id_of(n), "input", true, false);
+          fire_event_id(id_of(n), "change", true, false);
         } else if (ty == "radio") {
+          const std::string* rname = n->attr("name");
+          if (rname != nullptr && !rname->empty()) {
+            auto form_owner = [](html::Node* node) {
+              html::Node* p = node != nullptr ? node->parent : nullptr;
+              while (p != nullptr && !p->is_html("form")) p = p->parent;
+              return p;
+            };
+            html::Node* form = form_owner(n);
+            walk_descendants(doc_->root.get(), [&](html::Node* el) {
+              if (el == n || !el->is_html("input")) return false;
+              const std::string* t = el->attr("type");
+              if (t == nullptr || lower_ascii(trim_ws(*t)) != "radio") return false;
+              const std::string* nm = el->attr("name");
+              if (nm == nullptr || *nm != *rname || form_owner(el) != form) return false;
+              html::remove_attr(*el, "checked");
+              return false;
+            });
+          }
           if (!n->has_attr("checked")) {
             html::set_attr(*n, "checked", "");
             ++revision_;
           }
+          fire_event_id(id_of(n), "input", true, false);
+          fire_event_id(id_of(n), "change", true, false);
         } else if (ty == "submit" || ty == "image") {
           html::Node* form = n->parent;
           while (form && !form->is_html("form")) form = form->parent;
