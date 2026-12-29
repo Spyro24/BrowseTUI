@@ -1461,6 +1461,10 @@ const char* bootstrap_js() {
   defGet(ElementProto, 'nextElementSibling', function () { return elemSibling(this, 1); });
   defGetSet(ElementProto, 'innerHTML', function () { return H('inner_html', this.__id) || ''; },
     function (v) { H('set_inner_html', this.__id, v === null || v === undefined ? '' : String(v)); });
+  defGet(HTMLElementProto, 'content', function () {
+    if (H('local_name', this.__id) !== 'template') return undefined;
+    return wrapRef(H('template_content', this.__id));
+  });
   defGetSet(ElementProto, 'outerHTML', function () { return H('outer_html', this.__id) || ''; },
     function (v) { H('set_outer_html', this.__id, v === null || v === undefined ? '' : String(v)); });
   defGetSet(ElementProto, 'innerText', function () { return H('text_content', this.__id) || ''; },
@@ -1836,6 +1840,7 @@ const char* bootstrap_js() {
   defMethod(FragmentProto, 'querySelector', function (sel) { return wrapRef(H('query_selector', this.__id, String(sel))); });
   defMethod(FragmentProto, 'querySelectorAll', function (sel) { return wrapList(H('query_selector_all', this.__id, String(sel))); });
   defMethod(FragmentProto, 'getElementById', function (id) { return wrapRef(H('get_element_by_id', this.__id, String(id))); });
+  defMethod(FragmentProto, 'cloneNode', function (deep) { return wrapRef(H('clone_node', this.__id, !!deep)); });
   defMethod(FragmentProto, 'append', function () { var ns = toNodes(arguments); for (var i = 0; i < ns.length; i++) this.appendChild(ns[i]); });
   defMethod(FragmentProto, 'prepend', function () {
     var ns = toNodes(arguments); var ref = this.firstChild;
@@ -5244,6 +5249,11 @@ const char* bootstrap_js() {
   defGet(DocumentProto, 'charset', function () { return 'UTF-8'; });
   defGet(DocumentProto, 'contentType', function () { return 'text/html'; });
   defMethod(DocumentProto, 'createElement', function (tag) { return wrapRef(H('create_element', String(tag))); });
+  defMethod(DocumentProto, 'importNode', function (node, deep) {
+    if (!node || typeof node !== 'object' || typeof node.__id !== 'number') throw new TypeError('importNode requires a Node');
+    if (H('type', node.__id) === 9) throw domError('NotSupportedError', 'Cannot import a document');
+    return wrapRef(H('clone_node', node.__id, !!deep));
+  });
   defMethod(DocumentProto, 'createElementNS', function (ns, tag) { return wrapRef(H('create_element_ns', String(ns), String(tag))); });
   defMethod(DocumentProto, 'createTextNode', function (text) { return wrapRef(H('create_text', String(text))); });
   defMethod(DocumentProto, 'createComment', function (text) { return wrapRef(H('create_comment', String(text))); });

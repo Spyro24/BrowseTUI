@@ -1976,8 +1976,11 @@ struct ScriptSession::Impl {
       if (!n) return false;
       std::vector<int> ids;
       ids.reserve(n->children.size());
+      const bool template_el = n->is_html("template");
       for (auto& c : n->children) {
-        if (c) ids.push_back(id_of(c.get()));
+        if (!c) continue;
+        if (template_el && c->type == html::NodeType::Fragment) continue;
+        ids.push_back(id_of(c.get()));
       }
       result = ids_value(ids);
       return true;
@@ -2195,6 +2198,17 @@ struct ScriptSession::Impl {
     }
 
     // ---- content
+    if (op == "template_content") {
+      html::Node* n = need_node(a, 1, err);
+      if (!n) return false;
+      if (!n->is_html("template")) {
+        result = js::Value::number(0.0);
+        return true;
+      }
+      html::Node* c = n->content();
+      result = js::Value::number(c != nullptr ? static_cast<double>(id_of(c)) : 0.0);
+      return true;
+    }
     if (op == "text_content") {
       html::Node* n = need_node(a, 1, err);
       if (!n) return false;
@@ -2217,7 +2231,8 @@ struct ScriptSession::Impl {
     if (op == "inner_html") {
       html::Node* n = need_node(a, 1, err);
       if (!n) return false;
-      result = js::Value::string_utf8(serialize_children(*n));
+      html::Node* target = n->is_html("template") ? n->content() : nullptr;
+      result = js::Value::string_utf8(serialize_children(target != nullptr ? *target : *n));
       return true;
     }
     if (op == "set_inner_html") {

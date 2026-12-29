@@ -575,11 +575,6 @@ std::unique_ptr<Node> TreeBuilder::create_element(Token& t, Namespace ns) {
   } else {
     for (const auto& a : t.attrs) n->attrs.push_back(Attr{a.first, a.second, ""});
   }
-  if (ns == Namespace::Html && n->name == "template") {
-    auto f = std::make_unique<Node>(NodeType::Fragment);
-    f->name = "content";
-    n->append(std::move(f));
-  }
   return n;
 }
 

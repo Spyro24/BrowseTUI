@@ -50,10 +50,22 @@ Node* Node::append_text(std::string_view s) {
   return append(std::move(t));
 }
 
+namespace {
+
+void ensure_template_content(Node& n) {
+  if (!n.is_html("template") || n.content() != nullptr) return;
+  auto f = std::make_unique<Node>(NodeType::Fragment);
+  f->name = "content";
+  n.append(std::move(f));
+}
+
+}  // namespace
+
 std::unique_ptr<Node> make_element(std::string name, Namespace ns) {
   auto n = std::make_unique<Node>(NodeType::Element);
   n->name = std::move(name);
   n->ns = ns;
+  ensure_template_content(*n);
   return n;
 }
 
@@ -99,7 +111,10 @@ std::unique_ptr<Node> clone_shallow(const Node& src) {
 
 std::unique_ptr<Node> clone_node(const Node& src, bool deep) {
   std::unique_ptr<Node> root = clone_shallow(src);
-  if (!deep) return root;
+  if (!deep) {
+    ensure_template_content(*root);
+    return root;
+  }
   std::vector<std::pair<const Node*, Node*>> stack;
   stack.emplace_back(&src, root.get());
   while (!stack.empty()) {
@@ -114,6 +129,7 @@ std::unique_ptr<Node> clone_node(const Node& src, bool deep) {
       stack.emplace_back(c.get(), raw);
     }
   }
+  ensure_template_content(*root);
   return root;
 }
 
