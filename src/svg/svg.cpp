@@ -1307,8 +1307,9 @@ bool decode_image(std::string_view data, image::Image& out, std::string& err) {
   int ih = static_cast<int>(std::lround(h));
   if (iw < 1) iw = 1;
   if (ih < 1) ih = 1;
-  // Cap the raster resolution while preserving the aspect ratio.
-  const int kMaxDim = 512;
+  // Cap the raster resolution while preserving the aspect ratio. Keep tall
+  // sprite sheets (for example 176x811 CSS sprites) at their native size.
+  const int kMaxDim = 1024;
   if (iw > kMaxDim || ih > kMaxDim) {
     const double s = static_cast<double>(kMaxDim) / static_cast<double>(std::max(iw, ih));
     iw = std::max(1, static_cast<int>(std::lround(iw * s)));

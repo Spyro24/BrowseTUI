@@ -6608,6 +6608,15 @@ void test_wikipedia_rendering_fixes() {
       }
       CHECK(opaque > 50);
     }
+    // Tall CSS sprite sheets must keep their native dimensions so negative
+    // background positions can select the right region.
+    const std::string sprite =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"176\" height=\"811\" viewBox=\"0 0 176 811\">"
+        "<rect width=\"176\" height=\"811\" fill=\"#0000ff\"/></svg>";
+    image::Image sprite_img;
+    const bool sprite_ok = btui::svg::decode_image(sprite, sprite_img, err);
+    CHECK(sprite_ok);
+    if (sprite_ok) CHECK(sprite_img.width == 176 && sprite_img.height == 811);
   }
   // Synthetic alignment and composited pads inherit the flow background so
   // centred text over a coloured body never punches transparent holes.
