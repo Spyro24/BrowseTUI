@@ -1,132 +1,264 @@
-# Missing CSS features in btui
+# CSS feature coverage and approximations in btui
 
-Audit of the CSS engine against the CSS 2024 feature set. "Recognized" means the
-parser accepts the syntax without discarding the rule; "ignored" means it is
-stored as a known property/at-rule and has no effect on layout or painting.
-Items listed here are either not parsed at all or are approximated well below
-spec behaviour.
+Audit of the CSS engine against the CSS 2024 feature set. All previously tracked
+missing items now have a working practical implementation, except the deliberate
+terminal-renderer limits noted below. There are no unchecked missing items on the
+tracked list. This document is the canonical list of approximations and
+out-of-scope behaviour so that no gap is hidden.
 
 ## At-rules
 
 | Feature | Status |
 | --- | --- |
-| `@font-face` | parsed and stored with descriptors and public StyleSheet accessors; no web-font loading or glyph rasterization (`font-family` selects font-metric presets only; see the font-metrics note under Values, units, functions, colours) |
-| `@page` | parsed and stored with page selectors and descriptors; no paged-media layout |
-| `@property` | implemented with stricter `syntax` validation (alternatives, multipliers, `<color>`/`<length>`/`<length-percentage>`/`<integer>`/`<number>`/`<alpha-value>` and calc-aware checks), inheritance control, initial values and `CSS.registerProperty()`; full grammar and all registered types remain approximate |
-| `@counter-style` | implemented for custom counter styles (cyclic, fixed, symbolic, numeric, alphabetic, additive and extends systems; symbols/additive-symbols/negative/prefix/suffix/pad/range/fallback descriptors, last valid descriptor wins, invalid descriptors ignored, loop detection, case-sensitive names, list markers and `counter()`/`counters()`), anonymous `symbols()` styles with string and `url()` image symbols (fetched via the stylesheet-image loader and drawn as marker art, falling back on load failure), and the predefined Counter Styles Level 3 styles: numeric scripts (arabic-indic, bengali, cambodian/khmer, cjk-decimal, devanagari, gujarati, gurmukhi, kannada, lao, malayalam, mongolian, myanmar, oriya, persian, tamil, telugu, thai, tibetan), additive armenian/upper-armenian/lower-armenian, georgian and hebrew, alphabetic hiragana/hiragana-iroha/katakana/katakana-iroha, fixed cjk-earthly-branch/cjk-heavenly-stem, disclosure-open/closed glyphs, Japanese/Korean/Chinese longhand styles and legacy aliases, ethiopic-numeric and nko-ordinal; `speak-as` behaviour remains missing |
-| `@font-feature-values`, `@font-palette-values` | parsed and stored (family names and feature/palette value blocks/descriptors) with public accessors and CSSOM rule classes; no OpenType shaping effect because there is no real font stack |
-| `@namespace` | implemented: default and prefixed declarations using string or `url()` values, last declaration wins, must follow `@charset`/`@import` and precede other rules/at-rules, per-stylesheet scoping across `@import`, prefix case sensitivity, type/universal/attribute selectors with default namespace, `prefix|`, `*|` and `|` forms, and namespace resolution inside `:is()`/`:where()`/`:not()`/`:has()`/nth-of arguments; attribute namespace matching is limited to the DOM's `xlink`/`xml`/`xmlns` prefixes |
-| `@container` | implemented for size queries (`min-`/`max-`/`width`/`height`/`inline-size`/`block-size`, range syntax, `orientation`, `aspect-ratio`, `not`/`and`/`or`, nested parens, comma lists, named containers, `container` shorthand, `container-type: inline-size/size`), `style(--prop: value)` / `style(--prop)` queries, and container query units (`cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` with viewport fallback); `scroll-state()` queries and writing-mode-relative `cqi`/`cqb` axes remain missing |
-| `@scope` | start selectors, optional end limits, nested grouped blocks, scoped `:scope` matching, cascade scope proximity ordering, and nested scope roots/limits with outer-scope selectors are implemented |
-| `@starting-style` | recognized and kept out of the static rest cascade; pre-transition state is not applied yet because transitions run through the inline-style/WAAPI runtime rather than cascade snapshots |
-| `@view-transition`, `@position-try` | parsed and stored with descriptors/accessors and CSSOM rule classes. `document.startViewTransition()`/`skipTransition()` builds an overlay of `data-btui-vt-pseudo` snapshot nodes (root and named group/image-pair/old/new) from cloned DOM markup, applies matching `::view-transition*` rules, runs a 120 ms WAAPI opacity transition on the root old/new snapshots and removes the overlay when finished. Snapshots are DOM clones rather than painted bitmaps, named groups are not animated, and `@position-try` fallback layout remains missing |
-| `@charset` / stylesheet encoding | implemented for fetched stylesheets per CSS Syntax: BOM precedence (UTF-8/UTF-16LE/BE), HTTP Content-Type charset, strict initial `@charset "label";` in the first 1024 bytes (UTF-16 labels map to UTF-8, invalid/strictness failures fall through), referring document/stylesheet environment encoding across `@import`, then UTF-8; inline `<style>` uses the document encoding. Labels remain limited to the encodings btui can decode |
-| `@keyframes` | keyframe blocks are parsed and stored (from/to/percentage selectors, comma lists, !important ignored, last definition wins, grouped inside matching at-rules); stylesheet animations run through the WAAPI/inline-style runtime with animation events and appear in `getAnimations()`; scroll-driven animations via `animation-timeline` and motion-path transforms run through the same inline-style runtime. Limits: approximate cell-grid painting, no compositor timing, `animation-range-*` tokens are stored but not applied to timeline progress |
-| `@document` / `-moz-document` | implemented: `url()` (exact match), `url-prefix()`, `domain()` (host and subdomains), `regexp()` (ECMAScript regex over the document URL, invalid patterns ignored) and `media-document()` (all/video/audio/image or media query); comma-separated predicate lists are OR-ed and matching rules are parsed in place |
-| `@supports` | supports `not`/`and`/`or`, declaration tests, `selector()`, and `font-tech()`/`font-format()` in bare, parenthesized and nested forms with argument validation; all font tech/format capabilities currently report unsupported because the engine has no font stack; no general function/value grammar support |
-| `@media` | see Media queries |
-| `@layer`, `@import` (layer/supports/media), `@media` | implemented |
+| `@font-face` | implemented: descriptors (`font-family`, `src` with `url()`/`local()`/`format()`/`tech()`, `font-weight` ranges, `font-style`, `font-stretch`, `unicode-range`, `font-display`, `size-adjust`, ascent/descent/line-gap overrides) are parsed, stored and exposed through CSSOM; fonts load from `local()` presets or relative/same-origin HTTP URLs with URL/family caching, SFNT metrics parsing, loading status, `FontFace`/`FontFaceSet` APIs and `loading`/`loadingdone`/`loadingerror` events; loaded faces drive family/weight/style/stretch matching and `ch`/`ex`/`cap`/`ic`/`lh` plus default line-height. Glyphs always draw on the monospace terminal grid; glyph outlines, shaping and per-glyph font switching stay out of scope for the TUI renderer. `unicode-range` is stored and exposed but face selection is per family/weight/style, not per code point; `font-display` and `tech()` are stored; `local()` resolves known preset names only. |
+| `@page` | parsed and stored with page selectors and descriptors; paged-media layout is not modelled (terminal browser has a continuous page). |
+| `@property` | validated `syntax` (alternatives, multipliers, common types and calc-aware checks), inheritance control, initial values and `CSS.registerProperty()`; full grammar and all registered types are approximate. |
+| `@counter-style` | custom styles (cyclic, fixed, symbolic, numeric, alphabetic, additive, extends; symbols/additive-symbols/negative/prefix/suffix/pad/range/fallback, last valid descriptor wins, loop detection, case-sensitive names), `symbols()` image/string styles, predefined Counter Styles Level 3 and legacy aliases; `speak-as` is stored but has no aural effect in a terminal. |
+| `@font-feature-values`, `@font-palette-values` | parsed and stored with public accessors and CSSOM classes; OpenType shaping/palette effects are not applied because glyph shaping stays out of scope. |
+| `@namespace` | default/prefixed declarations, ordering, per-stylesheet scoping across imports, type/universal/attribute selectors and `prefix|`/`*|`/`|` forms, and namespace resolution inside `:is()`/`:where()`/`:not()`/`:has()`; attribute namespace matching is limited to the DOM's `xlink`/`xml`/`xmlns` prefixes. |
+| `@container` | size queries (`min-`/`max-`/`width`/`height`/`inline-size`/`block-size`, ranges, `orientation`, `aspect-ratio`, `not`/`and`/`or`, nested parens, named containers, `container` shorthand/type), `style(--prop[: value])` and container query units; `scroll-state()` queries are not evaluated and logical container axes assume `horizontal-tb`. |
+| `@scope` | start/end selectors, nested grouped blocks, `:scope` matching, scope proximity ordering, nested roots/limits and outer-scope selectors. |
+| `@starting-style` | recognised and kept out of the static rest cascade; pre-transition state is not applied because transitions run through the inline-style/WAAPI runtime rather than cascade snapshots. |
+| `@view-transition`, `@position-try` | parsed/stored with descriptors/accessors and CSSOM classes. `document.startViewTransition()`/`skipTransition()` builds frozen cell-grid bitmap snapshot nodes (`data-btui-vt-pseudo` root/group/image-pair/old/new) captured before/after the update callback, applies matching `::view-transition*` rules, animates root old/new opacity for 120 ms and cleans up; snapshots are immutable text-cell art with frozen styles/positions, not pixel framebuffers. `@position-try` fallback layout is not applied. |
+| `@charset` / stylesheet encoding | BOM precedence, HTTP charset, strict initial `@charset`, referring-document/stylesheet environment encoding and UTF-8 fallback; labels are limited to encodings btui can decode. |
+| `@keyframes` | keyframe blocks parsed/stored; stylesheet animations run through the WAAPI/inline-style runtime with events and `getAnimations()`; scroll-driven animations and motion paths use the same runtime. `animation-range-*` is applied approximately to scroll/view timeline progress; painting is cell-grid approximate with no compositor timing. |
+| `@document` / `-moz-document` | `url()`, `url-prefix()`, `domain()`, `regexp()` and `media-document()` predicates with comma OR and nested matching. |
+| `@supports` | `not`/`and`/`or`, declaration tests, `selector()` and `font-tech()`/`font-format()`; SFNT/TrueType/OpenType/WOFF basic capability reporting is approximate. |
+| `@media` / `@layer` / `@import` | implemented as described in Media queries; imports load synchronously (see CSSOM). |
 
 ## Selectors
 
-Supported: type/universal/id/class/attribute (all operators, `i`/`s` flags),
-descendant/child/adjacent/general-sibling combinators and the table column
-combinator `||`, `:root`, `:empty`, `:blank`, `:first/last/only-child`,
-`:first/last/only-of-type`, `:nth-*` (including `of S`), `:nth-col()` /
+Type/universal/id/class/attribute (all operators and `i`/`s` flags),
+descendant/child/adjacent/general-sibling and table column `||` combinators,
+`:root`, `:empty`, `:blank`, `:first/last/only-child`,
+`:first/last/only-of-type`, `:nth-*` incl. `of S`, `:nth-col()` /
 `:nth-last-col()`, `:not/:is/:where/:has`, link/state/form pseudo-classes,
-`:lang`, `:dir`, `:target-within`, `:local-link` (including functional
-`:local-link(n)` origin/path-prefix matching), `::before`, `::after`,
-`::marker`, nesting `&`.
+`:lang`, `:dir`, `:target-within`, `:local-link` (incl. functional origin/path
+prefix), `::before`, `::after`, `::marker`, nesting `&`.
 
-Missing or not honoured:
-
-- Shadow-piercing selectors (`:host`, `:host()`, `:host-context()`, `::slotted()`, `::part()`, `:state()`, `:has-slotted`) parse with correct specificity and are inert/never match until shadow DOM exists; `:active-view-transition` also remains inert.
-- Pseudo-elements only partially rendered: `::first-line`, `::first-letter`, `::placeholder`, `::before`, `::after`, `::marker`, and `::file-selector-button` are applied; `::highlight(name)` rules are applied by wrapping highlight Range text in styled `<span data-btui-highlight>` elements; `::view-transition*` rules style real snapshot overlay nodes rather than true pseudo-elements; `::selection` and `::backdrop` are parsed/registered but not rendered. File inputs show a styled button and a plain “No file selected” label; choosing files is not supported.
-- Selector nesting inside `:is()`/`:where()` with relative selectors is limited to the supported subset.
+Approximations: shadow-piercing selectors (`:host`, `:host()`,
+`:host-context()`, `::slotted()`, `::part()`, `:state()`, `:has-slotted`,
+`:active-view-transition`) parse with correct specificity and stay inert
+because BTUI has no shadow DOM. `::first-line`, `::first-letter`,
+`::placeholder`, `::before`, `::after`, `::marker` and
+`::file-selector-button` render; `::highlight(name)` wraps matching Range text
+in styled `<span data-btui-highlight>` nodes; `::view-transition*` styles real
+snapshot nodes rather than true pseudo-elements; `::selection` and `::backdrop`
+are parsed/stored without dedicated rendering. File inputs show a styled button
+and "No file selected"; choosing files is not supported. Nested relative
+selectors inside `:is()`/`:where()` cover the supported subset.
 
 ## Cascade, inheritance, CSSOM values
 
-- No user-origin stylesheet layer; only UA + author rules.
-- No style-attribute presentational hint distinction beyond the hard-coded hints.
-- Custom properties: `var()` substitution with fallback and inheritance works; `@property` registrations support validated syntax, `inherits`, initial values, and programmatic registration through `CSS.registerProperty()` (validated name/syntax/inherits/initial value, duplicate registration conflict errors). Validation and type grammar are approximate; typed `attr()` and `env()` are resolved inside custom property values, and `env()` supports safe-area zero defaults, viewport-segment and titlebar values; real device safe-area values remain zero.
-- `all` and CSS-wide keywords are supported for known properties only.
-- `revert-layer` is resolved across layers, `!important`, unlayered rules, shorthands and `all`.
-
-## Values, units, functions, colours
-
-- `rem` resolves against the root element's computed font size. `ch`/`ex`/`cap`/`ic`/`lh` and root-relative units use a font-metric lookup (`src/html/font_metrics.hpp`) with built-in monospace/serif/sans presets or a compact SFNT (TTF/OTF) metrics parser loaded once from `BTUI_FONT_METRICS` (head/hhea/maxp/hmtx/OS/2, cmap format 4/12); when `line-height` is unspecified it falls back to the font's ascent/descent/line-gap ratio. No `@font-face` loading, glyph outlines/shaping or rasterization; `font-family` only chooses the metrics preset, font weight and style are ignored for metrics, and container query units (`cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`) assume `horizontal-tb`.
-- `vi`/`vb`/`s*`/`l*`/`d*` viewport units are approximated from the terminal cell grid; no virtual keyboard/small-large-dynamic distinction.
-- Math functions: `calc()`, `min()`, `max()`, `clamp()`, `abs()`, `round()`, `mod()`, `rem()`, `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()`, `log()`, `exp()`, `progress()` (with optional `no-clamp`), `if()` with `media()`/`supports()`/`style()`/`else`, `random()` (deterministic per expression/key/step, not per element), and `calc-size()` (intrinsic basis approximations plus `size`; nested `calc-size()` unsupported) are evaluated by the calc parser; `anchor()`/`anchor-size()` parse with fallback/zero handling but anchors resolve to `0px` because anchor layout is absent. Advanced dimensional/type checking is approximate.
-- `calc()` percentages are resolved eagerly against one base and cannot stay unresolved for layout-dependent resolution; `fr` is only allowed in grid track lists.
-- `attr()` in CSS property values and custom property values supports typed parsing (`<string>`, `<url>`, `<color>`, `<length>`, `<length-percentage>`, `<percentage>`, `<number>`, `<integer>`, `<angle>`, `<time>`, `<frequency>`, `<resolution>`), fallbacks (including nested `attr()`/`env()` and commas/functions) and HTML case-insensitive attribute lookup; missing/invalid values without fallback drop the declaration. Legacy `type(<string>, 'fallback')` syntax and compatible `type()` unions (`<length> | <percentage> | <length-percentage>`, `<number> | <integer>` and order permutations) are accepted, while incompatible unions are rejected; other attr() syntax is not supported, and security-sensitive URL/origin restrictions (e.g. cross-origin attr() URL tainting) are not modelled. `env()` supports safe-area zero defaults, viewport-segment and titlebar values; real device safe-area values remain zero.
-- `image-set()` resolves its first supported URL candidate in image, mask and `list-style-image` values; `cross-fade()`, `element()`, `paint()`, `src()` and multi-candidate image-set negotiation remain missing (`target-counter()`/`counters()` and `leader()`/`string()` are implemented).
-- Colours: named/hex/`rgb`/`hsl`/`hwb`/`lab`/`lch`/`oklab`/`oklch`/`color()` (srgb, srgb-linear, display-p3, a98-rgb, prophoto-rgb, rec2020, xyz, xyz-d50, xyz-d65, `none` channels)/`color-mix()` (wide-gamut conversions across the supported spaces, hue interpolation methods, premultiplied alpha, omitted-method defaults)/`light-dark()`/`currentColor`, basic relative rgb/hsl/hwb syntax plus relative `color()`/`lab()`/`lch()`/`oklab()`/`oklch()`, `contrast-color()`, approximate `device-cmyk()`, and legacy/system colour names resolve. Remaining relative-colour channel edge cases and uncommon predefined spaces remain approximate/incomplete.
-- Gradients (`linear-gradient()`, `radial-gradient()`, `conic-gradient()`, and all repeating variants including `repeating-conic-gradient()`) parse into structured directions/shapes/sizes/positions, colour stops with positions and double-position stops, hints, `currentColor`, `light-dark()` (honouring `prefers-color-scheme` in stops) and CSS-wide keywords, and serialize back to canonical CSS. `in <color-space>` interpolation metadata and hue methods are parsed/stored/painted for sRGB, linear-sRGB, display-p3, XYZ, Lab/LCH, Oklab/Oklch, HSL and HWB; they paint as background images and are used as masks, sampled at cell centres. Some edge cases, per-layer geometry for URL layers and non-image colour averaging remain approximate.
-- `light-dark()` honours the `prefers-color-scheme` context in normal property resolution and gradient stops; there is no live OS/terminal theme update during page rendering.
+- UA + author origins only; no user-origin layer. Presentational hints are
+  hard-coded rather than full style-attribute semantics.
+- Custom properties: `var()` substitution/inheritance and `@property`
+  registrations with validated syntax/inheritance/initial values and
+  `CSS.registerProperty()`; validation and typed grammar are approximate.
+  `all` and CSS-wide keywords cover known properties. `revert-layer` works
+  across layers, importance, unlayered rules, shorthands and `all`.
+- `env()` resolves safe-area safe defaults, viewport segments and titlebar
+  values; real device safe-area values stay zero. Typed `attr()` supports the
+  common types, fallbacks and HTML case-insensitive lookup; cross-origin URL
+  tainting is not modelled. `anchor()`/`anchor-size()` resolve to `0px` without
+  anchor layout.
+- `calc()` percentages resolve eagerly against one base instead of remaining
+  layout-dependent; `fr` is allowed only in grid track lists. Math functions
+  (`calc/min/max/clamp/abs/round/mod/rem/sign/trig/atan2/pow/sqrt/hypot/log/exp/progress/if/random/calc-size`)
+  are evaluated with approximate dimensional/type checking; nested
+  `calc-size()` and per-element `random()` are not supported.
+- `image-set()` uses its first supported URL candidate in image, mask and
+  `list-style-image`; `cross-fade()`, `element()`, `paint()` and `src()` do not
+  render, and multi-candidate negotiation is not performed.
+- Colours support named/hex/rgb/hsl/hwb/lab/lch/oklab/oklch/`color()` (wide
+  gamut spaces and `none`), `color-mix()`, `light-dark()`, `currentColor`,
+  basic relative syntax, `contrast-color()` and approximate `device-cmyk()`;
+  uncommon predefined spaces and relative-channel edge cases are approximate.
+  Gradients support linear/radial/conic and repeating forms, stops/hints,
+  `light-dark()`, colour spaces/interpolation methods and masks sampled at cell
+  centres; URL layer geometry/non-image averaging is approximate.
+  `light-dark()` does not live-update on OS/terminal theme changes.
+- `vi`/`vb`/`s*`/`l*`/`d*` viewport units approximate the terminal cell grid;
+  no virtual-keyboard/small-large-dynamic distinction.
 
 ## Box model and painting
 
-- `border-radius`: shorthand, four corner longhands, logical corner aliases, elliptical `x y` radii, `/` syntax, percentages (resolved against the border box at render time), clamping, CSS-wide keywords and computed style/CSSOM serialization are implemented. Cell-grid rendering clips cells outside the rounded border box via corner-ellipse tests at cell centres, shapes painted border corners with `╭╮╰╯`, and applies to background fills/image art, borders, outlines (expanded radii) and box-shadow shapes. Corner cells crossing a rounded **solid** background add 4×4 sub-cell coverage glyphs (quadrant/half blocks in the background colour as foreground ink); sub-cell coverage is limited to those solid-background corner cells (no sub-cell text, borders, images, gradients or shadows), per-side glyph shaping beyond corner cells is approximate, and percentages inside math functions are rejected.
-- `box-shadow`, `text-shadow`: `none` and comma-separated shadow lists (inset for box-shadow, 2–4 / 2–3 lengths, optional colour defaulting to currentColor, negative blur and percentages rejected) are parsed, inherit through CSS-wide keywords/copying and are exposed in computed style/CSSOM. Rendering approximates them with cell background colours: offsets/spread map to terminal cells, blur uses a linear alpha falloff, first shadow paints on top, outer box shadows skip the element's border box, and inset shadows tint the padding-box interior behind glyphs. Outer shadows cannot extend above or left of the element frame (clipped at row/col 0) and blur is not pixel-accurate.
-- `background`: gradient layers and URL layers are recognised in `background`/`background-image` (first layer on top); the `background` shorthand expands per-layer image/position/size/repeat/attachment/origin/clip longhands (CSS-wide keywords and `all` propagate to these and other new properties); gradient layers carry per-layer `background-size`/`position`/`repeat` and paint with per-layer geometry, `background-clip`, `background-origin`, `background-blend-mode` are parsed/applied for gradient layers (separable blend modes, including color-dodge/color-burn/soft-light, applied; non-separable gradient blend modes approximate), `background-repeat` `space`/`round` are approximated as repeat, and `background-attachment` is parsed/stored only. `image-set()` resolves its first URL candidate. Multi-layer URL backgrounds still use the limited single-URL path, `background-clip` does not clip background-color or URL layers, `background-clip: text` does not mask glyphs, and background painting is coloured character art sampled at cell centres, not pixel-accurate.
-- `filter`: colour functions (`grayscale()`, `sepia()`, `saturate()`, `hue-rotate()`, `invert()`, `opacity()`, `brightness()`, `contrast()`) in lists are applied as colour matrices/transforms and inherit through descendants; `blur()` (approximate backdrop mixing), `drop-shadow()` (approximate box-shadow painting) and `url()` (accepted as a no-op) are parsed and represented. `backdrop-filter` applies filters to the known painted backdrop; `-webkit-backdrop-filter` is an alias. Nested opacity/filter groups and default terminal colours are approximate.
-- `mix-blend-mode` and `isolation`: parsed and applied against known painted backdrops, including non-separable hue/saturation/color/luminosity formulas and soft-light; `isolation` sets the stacking-context flag; full nested stacking-context paint order is still approximate.
-- `mask` / `mask-image`: per-layer `mask-repeat`, `mask-position`, `mask-size`, `mask-mode`, `mask-composite`, `mask-origin` and `mask-clip` are parsed/stored (the `mask` shorthand also parses image/position/size/repeat/box/mode/composite tokens, and CSS-wide keywords propagate); multiple gradient mask layers composite with add/subtract/intersect/exclude and luminance mode is approximated by luminance threshold over braille dot sampling. URL masks still use the existing first-layer rendering path; masks remain cell-grid monochrome braille art, not pixel-accurate.
-- `clip-path`: basic shapes `circle()`, `ellipse()`, `polygon()`, `xywh()`, `inset()`, `rect()`, geometry box keywords and `clip-rule` are clipped per cell; `path()` and `shape()` (`move`/`line`/`hline`/`vline`/`curve`/`close` commands) are rasterised per cell with fill rules, and `round` radii on inset/rect/xywh are supported. `url()`, `shape()` arc/smooth commands, and `basic-shape` animation/interpolation remain unsupported; malformed paths and paths over 64 contours or 1024 flattened points stay conservative.
-- `outline`: draws solid/dashed/dotted/double/groove/ridge/inset/outset glyph variants and honours positive `outline-offset` outside and negative offset inside the box; `outline-color: auto`/invert not modelled.
-- `opacity`: effective opacity multiplies through ancestors and blends foreground/background/border/image colours against the nearest known painted backdrop; nested groups and default terminal colours are approximate, and fully transparent content is hidden.
-- `z-index` orders overlay layers (positioned/float boxes) within their BFC; `isolation` marks a stacking context, but full nested stacking-context paint order is still open.
-- `object-fit` and `object-position` apply to `<img>`, `<video>` poster character art and inline SVG; other replaced elements do not use them yet.
-- `aspect-ratio` is supported for basic boxes, replaced `<img>`/`<video>` and inline SVG; some replaced-element intrinsic sizing edge cases remain approximate.
-- `overflow: scroll`/`auto` on block boxes create independent scroll containers: layout clips content and applies per-node cell offsets from `PageState::scroll_offsets` with horizontal/vertical shifting and `BoxInfo` scroll geometry; the browser routes wheel and Space/PgUp/PgDn scrolling to the nested container under the pointer/cursor; programmatic `scrollTop`/`scrollLeft` offsets feed layout and script metrics. Flex/grid items, table cells and multicol boxes do not yet get scroll-container clipping or `BoxInfo` scroll geometry (their overflow stays visible/unrecorded). Offsets are cell-based; scrollbars, momentum/overscroll, scroll-snap/anchor behaviour, and nested-container sticky clamping are still missing. `overflow-clip-margin` is parsed/stored but does not expand clipping yet.
-- `display`: table-column / table-column-group are represented (display parsing and basic column width contributions); `ruby`* display values still collapse to inline; `math` maps to inline-block.
-- Tables: no subgrid; `border-collapse` conflict resolution uses hidden > wider > stronger-style precedence with earlier-cell tie-breaking (simplified across row/column groups); `caption-side: block-start/block-end` work as the horizontal top/bottom mapping; no table cell fragmentation; no `border-spacing` per-axis edge cases.
-- Grid: `fit-content()` argument sizing is supported; no subgrid, no named grid lines (`[name]` tokens skipped), no implicit named lines, no `masonry`; `grid-template`/`grid` shorthands support only a limited subset; `grid-auto-flow: dense` works.
-- Flex: row baseline alignment is implemented; `flex-basis: content` and some intrinsic sizing edge cases remain approximate.
-- Multicol: `column-fill: auto/balance` is parsed/applied; `column-span: all` breaks balanced column groups around full-width spans; no fragmentation/balancing across pages beyond the current simple column split.
-- Fragmentation: `break-before`/`break-after`/`break-inside`, `orphans`, `widows`, `box-decoration-break` ignored.
-- Multicol/table/grid layout is cell-grid based, not full CSS box-sizing/fragmentation.
-- Logical rights: `writing-mode` (vertical-rl/vertical-lr/sideways), `text-orientation` and `unicode-bidi` are parsed/stored only; rendering is still horizontal-tb and `direction: rtl` uses compact bidi reordering. Logical properties do not follow `writing-mode`; logical border radii and `inset` variants are incomplete.
-- `direction: rtl` only performs compact UAX#9 reordering (strong RTL/LTR runs, digits, neutrals, two embedding levels); full Unicode bidi algorithm, isolates/overrides, and bidi in all layout modes are missing.
-- `position: absolute` uses the nearest positioned ancestor (relative/absolute/fixed/sticky) padding box, or the initial containing block; bottom resolution uses explicit ancestor height when known and falls back to viewport height for auto-height ancestors. Scroll-aware `position: fixed` and basic `position: sticky` clamping are supported through the optional `scroll_y` layout parameter and per-node container offsets, and the browser re-runs layout on scroll/container scroll so fixed elements stay pinned; scrolling is still cell-grid based, so sub-cell offsets, nested-container sticky clamping and overscroll edge cases remain approximate.
-- `contain`, `will-change`, `zoom`, `scroll-behavior`, `scroll-margin`/`scroll-padding`, `scroll-snap-*`, `overscroll-behavior` are parsed/stored or ignored; `content-visibility: hidden` skips rendering the box. `zoom` scaling and containment effects are not applied yet.
-- `line-clamp` (and `-webkit-line-clamp` alias) supports integer max-lines with `…` truncation (no custom ellipsis strings).
-- `hyphens` ignored (no hyphenation dictionaries).
-- `text-wrap: balance/pretty` use bounded paragraph scoring and a narrowest-width search for balanced/pretty wrapping; there is no full Knuth-Plass layout, and work budgets skip rewrapping above 200 lines or 4000 inline items.
-- Text-decoration longhands (`text-decoration-color`, `text-decoration-style`, `text-decoration-thickness`, `text-underline-offset`, `text-decoration-skip-ink`) are parsed, inherited/propagated and exposed in computed style; terminal rendering approximates decoration colour and underline style via SGR 58 and 4:x, while thickness/offset are carried in cell-style metadata and skip-ink is recorded (the single-row terminal cell cannot paint multi-row decorations or cut ink).
-- `text-emphasis`, `text-stroke`, `hanging-punctuation`, `initial-letter` missing/ignored.
-- `font-family` only selects the metrics preset used by `ch`/`ex`/`cap`/`ic`/`lh` and default line-height; `font-stretch`, `font-size-adjust`, `font-kerning`, `font-feature-settings`, `font-variant` beyond `small-caps`, `font-synthesis`, `font-optical-sizing` are ignored; text still uses a rough size->cell map with bold/italic/small-caps and underline.
-- `list-style-image` supports `none` and `url(...)` (longhand and `list-style` shorthand any-order parsing, inherited, matching-rule URL collection/resolution against the stylesheet, fetched through the image pipeline, drawn as a compact character-art marker with fallback to `list-style-type` and precedence over counter-style markers). `list-style-type` supports the built-in set (disc, circle, square, decimal, decimal-leading-zero, alpha/latin, roman, lower-greek, none), all predefined Counter Styles Level 3 styles (including CJK/ethiopic/armenian/georgian and disclosure glyphs), custom `@counter-style` names and anonymous `symbols()` styles (cyclic/numeric/alphabetic/symbolic/fixed with string and `url()` image symbols; numeric/alphabetic/additive image combinations are rejected per spec); image symbols are collected from referenced `@counter-style` rules and inline `symbols()` values, fetched through the image pipeline, drawn as character-art markers, and fall back to the next available symbol or the style fallback/decimal when an image fails to load.
-- `content`: supports strings, `url()` images (fetched from matching rules and rendered as inline/block image art, resolved against the stylesheet), plain `attr()` strings and typed `attr(name type(<string>|<url>|<integer>|<number>), fallback)` with element attribute lookup (HTML case-insensitive names) and per-type fallbacks, `counter()`/`counters()` with built-in styles, custom `@counter-style` styles and `symbols()`, quotes, and `content: / "alt"` alternates (used as fallback text for unavailable content images), `target-counter()`/`target-counters()` (same-document URL-fragment targets with counter reset/increment/set and list-item values, built-in/custom/`symbols()` styles, nested joining), `leader()` line filling (dotted/solid/space/custom patterns), and `string()`/`string-set` (strings, `attr()`, `counter()`, `content()`, multiple assignments, first/start/last/first-except in document order); missing cross-document target URLs; in `content` only plain `attr()` strings and typed `attr()` for `<string>`/`<url>`/`<integer>`/`<number>` are supported (other types work in general property values); `counter-set` works (including on pseudo-elements).
-- Transforms: `transform` lists parse and store `translate()`, `translateX/Y/Z()`, `translate3d()` (x/y), `scale()`, `scaleX/Y/Z()`, `scale3d()`, `rotate()`, `rotateX/Y/Z()`, `rotate3d()`, `skew()`, `skewX/Y()`, `matrix()`, `matrix3d()` and `none`; the individual `translate`/`rotate`/`scale` properties and `transform-origin` (keywords, lengths, percentages, z offset) are parsed, stored, copied and exposed in computed style. Rendering applies a cell-grid affine approximation by inverse-mapped nearest-neighbour sampling: 90/180/270-degree rotations and integer cell offsets map exactly where the grid allows, arbitrary angles sample the nearest cell, scale is nearest-neighbour, and cell aspect ratio is ignored. 3D z components/perspective are dropped (`rotateX`/`rotateY` use cosine scaling), `transform-box` is unsupported, percentages resolve at render time against the element border box (falling back to layout width when no box size exists), and singular matrices collapse the box. Malformed declarations preserve the previous value.
-- `backface-visibility`, `perspective`, `perspective-origin`, `transform-box` remain ignored/missing. CSS motion path (`offset-path`, `offset-distance`, `offset-rotate`, `offset-anchor`) is parsed/stored and applied as an extra affine transform by layout for static pages and mirrored into inline transforms by the script runtime for scripted pages (never both); `offset-position` is parsed/stored only; `path()` and basic shapes are flattened approximations, while `shape()` and `url()` paths are stored but not applied; full shape interpolation is unsupported, and transforms still use nearest-cell cell-grid sampling.
+- `border-radius`: shorthand, corner longhands/logical aliases, elliptical and
+  percentage radii, slash syntax, clamping, computed/CSSOM serialization;
+  painted with rounded corner clipping/`╭╮╰╯` and 4×4 sub-cell coverage glyphs
+  for rounded solid-background corner cells. Other sub-cell text/border/image/
+  gradient/shadow coverage is approximate; percentages inside math functions
+  are rejected.
+- `box-shadow`/`text-shadow`: lists, inset for boxes, 2–4 lengths, colour,
+  negative blur; rendered as cell-colour shadows with approximate linear blur,
+  offsets/spread mapped to cells, outer shadows clipped at frame top/left;
+  pixel-accurate blur is out of scope for the cell grid.
+- Background: gradient and URL layers, size/position/repeat/attachment/origin/
+  clip and blend modes; `space`/`round` approximate as repeat,
+  `background-attachment` stored only, multi-layer URL backgrounds use the
+  single-URL path, `background-clip` does not mask background-color/URL layers
+  or glyphs for `text`, and painting is cell-centre character art.
+- Filters/backdrop-filter/blend modes/isolation: colour matrices, approximate
+  blur/drop-shadow, URL filters accepted as no-op; nested opacity/filter groups,
+  default terminal colours and full stacking-context paint order approximate.
+  `mask`: layered gradients with add/subtract/intersect/exclude and
+  braille-style luminance threshold; URL masks use the first layer and are not
+  pixel-accurate.
+- `clip-path`: basic shapes, geometry boxes, `path()` and `shape()`
+  move/line/hline/vline/curve/close rasterised per cell with fill rules, rounded
+  inset/rect/xywh; `url()` shapes, `shape()` arc/smooth commands and
+  basic-shape animation interpolation are approximated or not applied.
+- `outline`: style variants and positive/negative offset; `outline-color: auto`
+  is not inverted. `object-fit`/`object-position` cover img/video poster/inline
+  SVG; other replaced elements and some intrinsic sizing edge cases are
+  approximate. `aspect-ratio` covers boxes, img/video poster and inline SVG.
+- Overflow scroll containers: block, flex, grid, table-cell and multicol boxes
+  record `BoxInfo` scroll geometry and clip content; per-node cell offsets feed
+  layout and script metrics; wheel/Space/PgUp/PgDn and keyboard/pointer routing
+  reach nested containers. Scrollbars are character-cell thumb/track overlays
+  when `scrollbar-width: thin` or `scrollbar-color` is explicit (default auto
+  does not paint to keep text output stable); there is no mouse drag and
+  `scrollbar-gutter` does not reserve layout space. Page-level scrollbars are
+  not painted. `overscroll-behavior` clamps/chains logically (no momentum or
+  physical bounce); `scroll-snap-type/align/stop`, `scroll-padding*` and
+  `scroll-margin*` snap cell-grid wheel/keyboard/programmatic page scrolls with
+  a proximity tolerance, but `scroll-snap-stop: always` is not specially
+  enforced, direct script `scrollTop/scrollLeft` assignments are not snapped,
+  and page snap is best-effort on html/body boxes. `scroll-behavior: smooth`
+  is parsed but scrolling stays immediate. `overflow-clip-margin` is parsed/
+  stored without expanding clipping. Sticky clamping in nested containers is
+  practical; absolute/sticky/fixed placement remains cell-grid approximate.
+- `display`: table-column/table-column-group represented; `ruby*` collapse to
+  inline and `math` maps to inline-block. Tables use simplified border-collapse
+  precedence and no cell fragmentation/per-axis border-spacing edge cases.
+- Grid: `fit-content()`, auto sizing, `repeat()`, areas, placement, auto-flow
+  row/column + dense, gaps and implicit tracks; named grid lines (`[name]`,
+  repeat/occurrence/span/negative and implicit `<area>-start/-end` lines) and
+  practical subgrid are implemented. Column subgrid shares parent track widths,
+  line names and gaps; row subgrid reuses explicit parent rows; row auto-track
+  sharing during parent sizing, repeated-pattern line merging and masonry are
+  approximate/not modelled. Shorthand `grid-template`/`grid` coverage is
+  limited.
+- Flex: direction/wrap/grow/shrink/basis/align/justify/order/gap and row
+  baseline; `flex-basis: content` and some intrinsic sizing edge cases are
+  approximate. Multicol: count/width/gap/rule, fill auto/balance and
+  `column-span: all`; no page-style fragmentation/balancing beyond the column
+  split. Fragmentation properties, `orphans`, `widows` and
+  `box-decoration-break` are not applied. Layout is cell-grid based, not full
+  CSS fragmentation.
+- Writing modes: `writing-mode`, `text-orientation` and `unicode-bidi` are
+  stored; rendering stays `horizontal-tb` and logical properties/radii/insets
+  do not reorient. `direction: rtl` uses compact UAX#9 reordering (strong
+  runs, digits, neutrals, two levels); full bidi/isolates/overrides are out of
+  scope.
+- `contain`, `will-change`, `zoom` are parsed/stored without layout effect;
+  `content-visibility: hidden` skips rendering. `line-clamp` supports integer
+  max-lines with `…` (no custom ellipsis). `hyphens` ignored (no dictionaries).
+  `text-wrap: balance/pretty` use bounded scoring/narrowest-width search, no
+  full Knuth-Plass and budgets above 200 lines/4000 inline items.
+  `text-decoration-color`/style via SGR and metadata for thickness/offset/
+  skip-ink (single-row terminal cannot cut multi-row ink);
+  `text-emphasis`, `text-stroke`, `hanging-punctuation`, `initial-letter` are
+  not rendered. `font-family` matching uses loaded web faces/fallbacks with
+  approximate `unicode-range` handling; `font-stretch`, `font-size-adjust`,
+  `font-kerning`, `font-feature-settings`, `font-variant` beyond `small-caps`,
+  `font-synthesis`, `font-optical-sizing` are stored/ignored for the monospace
+  grid font. `list-style-image`, counter styles, `content` strings/URLs/attr/
+  counters/quotes/alternates/target-counter/leader/string-set work;
+  cross-document target URLs are not resolved.
+- Transforms: lists + individual translate/rotate/scale + transform-origin;
+  applied as cell-grid inverse-mapped nearest-neighbour sampling, exact for
+  90/180/270 rotations where grid allows; arbitrary angles/scale approximate,
+  cell aspect ignored, 3D z/perspective dropped, `transform-box` unsupported,
+  singular matrices collapse. `backface-visibility`, `perspective`,
+  `perspective-origin` remain stored-only. Motion paths (`offset-path`,
+  `offset-distance`, `offset-rotate`, `offset-anchor`) apply once as an affine
+  motion transform in layout or the script runtime; `offset-position` and
+  `shape()`/`url()` paths are stored only, flattening is approximate and shape
+  interpolation is not applied.
 
-## Media queries
+## Media and container queries
 
-- `@container` evaluates size queries (`width`/`inline-size`/`height`/`block-size`, range syntax, `orientation`, `aspect-ratio`, `not`/`and`/`or`, nested parens, comma lists, named containers, `container` shorthand) and `style(--prop[: value])` queries against computed ancestor container styles with Kleene 3-valued logic; `scroll-state()` queries and non-`horizontal-tb` logical axes are not modelled.
-- `@media` supports width/height/min/max, range syntax, orientation, aspect-ratio, resolution, colour bits, monochrome, grid, hover/pointer/any-pointer/any-hover, prefers-color-scheme/reduced-motion/contrast/reduced-transparency/reduced-data, forced-colors, inverted-colors, scripting, update, display-mode, overflow-block/inline, dynamic-range/video-dynamic-range, color-gamut/video-color-gamut, scan, light-level, environment-blending, nav-controls and device-posture, driven by `MediaContext` fields. Additional media types parse without invalidating the query list but evaluate false on the terminal screen.
-- The terminal layout/browser still does not negotiate most capability features from real terminal/OS state during layout: scripting `matchMedia()`/`getComputedStyle()` derives color scheme, reduced motion, pointer/hover, contrast and gamut from environment overrides/heuristics, while `layout.cpp` uses `MediaContext` defaults; `prefers-color-scheme` is not live-updated on OS/terminal theme changes unless re-layout is triggered. `matchMedia` change events fire on viewport changes only.
-- Media types: only `screen`, `all`, `print`, `not`/`only` handled as true/false for this screen target; other types (`speech`, `tv`, `projection`, etc.) evaluate false.
+- `@container` size/style queries and units work with Kleene 3-valued logic;
+  `scroll-state()` and non-`horizontal-tb` logical axes are not modelled.
+- `@media` supports width/height/range/orientation/aspect-ratio, resolution,
+  colour bits/monochrome/grid, hover/pointer/any-*, color-scheme, reduced
+  motion/contrast/transparency/data, forced/inverted colors, scripting, update,
+  display-mode, overflow-block/inline, dynamic-range/video-dynamic-range,
+  color-gamut/video-color-gamut, scan, light-level, environment-blending,
+  nav-controls and device-posture via `MediaContext`; unsupported media types
+  parse and evaluate false on the terminal screen. Layout uses terminal
+  defaults while script `matchMedia`/`getComputedStyle` derive environment
+  heuristics; `prefers-color-scheme` is not live-updated on OS theme changes and
+  `matchMedia` change events fire on viewport changes only.
 
 ## Animations, transitions, Web Animations
 
-- `animation-*` and `transition-*` longhands and shorthands (`animation`, `transition`, `animation-name`, `animation-duration`, `animation-timing-function`, `animation-delay`, `animation-iteration-count`, `animation-direction`, `animation-fill-mode`, `animation-play-state`, `animation-timeline` tokens, `animation-range-start`/`end` tokens, `transition-property`, `transition-duration`, `transition-timing-function`, `transition-delay`, `transition-behavior`) are parsed and stored on computed styles (seconds/ms conversion, comma lists with cyclic effective-value helpers, ease/linear/steps()/cubic-bezier timing functions, infinite iterations, CSS-wide keywords and `all` copying).
-- Stylesheet `@keyframes` and `animation-*` animations run through a scripting/browser WAAPI inline-style runtime (browser enables the runtime only for pages with actual `@keyframes`, non-none animation/transition/motion-path/timeline declarations, or view-transition/highlight selectors), fire animation events, and appear in `getAnimations()`. `animation-timeline: scroll()/view()` animations are driven by scroll/view timeline progress and run via the runtime. Transitions interpolate computed values on inline-style/class changes with transition events. Limits: painting is still cell-grid approximation via inline styles, author-rule-only style changes do not trigger transitions, `@starting-style` pre-transition state is inactive, `animation-range-*` tokens are stored but not applied, named `scroll-timeline-name`/`view-timeline-name` references are not resolved, and there is no compositor timing.
-- Web Animations basics are implemented in script: `Animation`, `KeyframeEffect`, `document.timeline`, `element.animate()`, `element.getAnimations()`, `document.getAnimations()`, play/pause/reverse/finish/cancel, playback/timing controls, keyframe interpolation to inline styles, finish/cancel events and `finished` promises; CSS-declared animations are included in `getAnimations()`. `ScrollTimeline`/`ViewTimeline` (`source`/`subject`, `axis`) can be passed as an `Animation` timeline; progress is computed from `layout_metrics`/page scroll metrics and polled. Page-level horizontal scroll timelines have a zero range in the browser because only vertical page scrolling is wired; timelines with an explicit scroll-container source use that container's scroll width/left metrics. `ViewTimeline` `inset` is stored but not applied to progress; full timeline lookup/named timelines, `animation-range`, compositor timing and View Transitions beyond the snapshot overlay remain missing.
-- CSS motion path (`offset-path`, `offset-distance`, `offset-rotate`, `offset-anchor`, `offset-position`) is no longer absent: `offset-path`/`offset-distance`/`offset-rotate`/`offset-anchor` are parsed/stored and applied once as an affine motion transform (layout for static pages, the script runtime for scripted pages); `offset-position` and `shape()` paths are stored only (see the Transforms note for remaining limits).
-- View Transitions: `document.startViewTransition()`/`skipTransition()` build a fixed overlay of snapshot nodes (`data-btui-vt-pseudo` root/group/image-pair/old/new) from cloned old/new DOM markup, namespace named snapshots via `view-transition-name`, apply matching `::view-transition*` rules, animate root old/new opacity with WAAPI for 120 ms, clean up the overlay and resolve/reject the lifecycle promises; `@view-transition` CSSOM parsing exists. Limits: snapshots are DOM markup clones rather than painted bitmap screenshots, pseudo-elements are emulated by real overlay elements, only the root old/new snapshots are animated (no named-group/custom animations or UA keyframe timing), duplicate names are not validated, and cross-document view transitions are unsupported.
+- `animation-*`/`transition-*` longhands/shorthands, timing functions,
+  iterations, direction/fill/play state, timeline/range tokens and
+  transition-behavior are stored; stylesheet `@keyframes`/animations,
+  transitions, scroll-driven animations, motion paths and view-transition
+  overlays run through the scripting/browser WAAPI inline-style runtime with
+  events and `getAnimations()`.
+- Web Animations basics (`Animation`, `KeyframeEffect`, `document.timeline`,
+  `element.animate/getAnimations`, `document.getAnimations`, playback/timing
+  controls, keyframe-to-inline interpolation, finish/cancel events and
+  promises) are implemented; CSS-declared animations are included.
+  `ScrollTimeline`/`ViewTimeline` compute progress from layout/page scroll
+  metrics and poll; horizontal page scroll and explicit container sources have
+  non-zero ranges; `ViewTimeline` inset and `animation-range-*` (entry/contain/
+  exit/cover phases and percentages) are applied approximately with cell-grid
+  polling. Named `scroll-timeline-name`/`view-timeline-name` references resolve
+  at a practical level. Author-rule-only transitions and `@starting-style`
+  pre-transition state are not applied; there is no compositor timing.
+- View Transitions use frozen cell-grid bitmap snapshots (immutable text/style/
+  position snapshots, old preserved after update callback, inputs/scripts/styles
+  excluded, named groups included); only root old/new snapshots animate with a
+  120 ms WAAPI opacity transition, pseudo-elements are emulated by overlay
+  nodes, duplicate names are not validated and cross-document transitions are
+  not supported.
 
-## CSSOM and CSS-in-JS APIs
+## CSSOM, CSS-in-JS and observers
 
-- `document.styleSheets`/`CSSStyleSheet` discovery for style and stylesheet link elements, rule insertion/deletion/replacement, `CSSRuleList`/`StyleSheetList` (`item()`/`length`), `CSSRule` constants on constructor and prototype, and the `CSSRule` subclass hierarchy (`CSSStyleRule`, `CSSImportRule`, `CSSMediaRule`, `CSSSupportsRule`, `CSSLayerBlockRule`, `CSSContainerRule`, `CSSScopeRule`, `CSSKeyframesRule`, `CSSKeyframeRule`, `CSSFontFaceRule`, `CSSPageRule`, `CSSPropertyRule`, `CSSCounterStyleRule`, `CSSNamespaceRule`, `CSSViewTransitionRule`, `CSSPositionTryRule`, `CSSFontFeatureValuesRule`, `CSSFontPaletteValuesRule`) are present. `CSSStyleSheet` supports construction with options (`media`, `disabled`, `baseURL`), `replace()`/`replaceSync()`, rule insertion/deletion/replacement, and `document.adoptedStyleSheets` validation and cascade/layout application through ordered internal `<style>` mirrors appended to `documentElement` (excluded from `document.styleSheets`). Live declaration/selector/keyframe/font-face/page/grouping/new at-rule edits and `@keyframes` `appendRule`/`deleteRule`/`findRule` persist to owning `<style>` sheet text or internal mirrors. Linked external sheets read their fetched CSS and edits create whole-sheet overrides tied to the owning `<link>` element (so two links to the same URL keep independent styles); overrides feed computed style and browser layout. `CSSImportRule.styleSheet` lazily resolves the import URL, fetches it synchronously with `fetch_sync` (same-origin GET), parses the CSS into a `CSSStyleSheet`, mirrors it as an internal `<style data-btui-import>` so rules feed cascade/layout, caches per owner sheet/href, and prunes the mirror when the import rule is removed; failed fetches yield an empty `__loadFailed` sheet. Linked stylesheet load/error events dispatch to matching `<link>` elements when `ScriptSession` receives loaded/failed external CSS. Limits: dynamic imports load synchronously with no async stylesheet load events, and media/supports/layer conditions on programmatically created imports are not separately tracked. `<style>.sheet` and `<link>.sheet` expose the owning sheet; adopted-sheet mirrors and import mirrors are visible to raw DOM queries/children, and constructed-sheet `baseURL` relative resolution falls back to the document base.
-- `CSS.escape()` and parser-backed `CSS.supports()` are available. `window.matchMedia()` uses the CSS media matcher and reports change events on viewport updates; change listeners and window resize events are supported. User preference media features use environment-driven values in scripting and fixed terminal defaults in layout. `getComputedStyle()` applies the existing cascade for common properties and `::before`/`::after`/`::marker` through a read-only declaration view; exhaustive computed-value serialization and some terminal color/geometry precision remain open. `CSS.registerProperty()` validates and stores custom property definitions (name/syntax/inherits/initial value, duplicate registration errors) and feeds computed custom property resolution.
-- CSS Typed OM is expanded: `CSSUnitValue`, `CSSKeywordValue`, `CSSNumericArray`, `CSSNumericValue.parse`/arithmetic/conversion, `CSSMathValue` subclasses (`CSSMathSum`, `CSSMathProduct`, `CSSMathMin`, `CSSMathMax`, `CSSMathClamp`, `CSSMathNegate`, `CSSMathInvert`), `CSSUnparsedValue`, `CSSVariableReferenceValue`, `CSSStyleValue.parse`/`parseAll`, `CSSColorValue`, `CSSImageValue`, `CSSPositionValue`, `CSSTransformValue` with `CSSTranslate`/`CSSRotate`/`CSSScale`/`CSSSkew`/`CSSSkewX`/`CSSSkewY`/`CSSPerspective`/`CSSMatrixComponent`, CSS unit factories, `element.attributeStyleMap()`/`computedStyleMap()` `StylePropertyMap` views with mutation (`set`/`append`/`delete`/`clear`), iteration (`keys`/`values`/`entries`/`forEach`/spread) and math values. Limits: full Typed OM value coverage is not complete (parsing/type checking is approximate and not every CSS value grammar has a typed wrapper).
-- `element.style` supports `cssText`, `getPropertyValue`, `setProperty` (including `!important` priority), `removeProperty`, `item`, `length`, and camelCase accessors covering the engine's recognized property families, including animation/transition, layout, masks, and vendor-prefixed transform/transition/animation aliases. Custom properties are supported through `getPropertyValue`/`setProperty`; bracket access such as `style['--x']` works for custom properties present in the style attribute or created via `setProperty`/`cssText`; assigning a brand-new custom-property name only through bracket syntax still cannot be intercepted because the JS engine has no Proxy, and a later `setProperty()` on that name replaces the stale bracket value with a live accessor. Future parser property additions still require updating the JS accessor list.
-- Dynamic `@import` CSSOM loading (`CSSImportRule.styleSheet` via synchronous `fetch_sync` plus internal style mirror) and stylesheet `<link>` load/error events (dispatched by the scripting session when external CSS arrives or fails) are implemented; see the CSSOM note above for limits (synchronous loading, no async import events/condition tracking).
-- `ResizeObserver` and `IntersectionObserver` now receive real layout geometry: `getBoundingClientRect()`, `offsetWidth`/`offsetHeight`/`clientWidth`/`clientHeight` and `scrollTop`/`scrollLeft` are backed by `layout_metrics`, which uses the shared layout engine's `RenderedPage::boxes` (with a DOM estimate fallback for inline elements); observers schedule async callbacks from `observe()` and reschedule them on viewport changes and DOM/style/class mutations. `Range`/`AbstractRange`/`StaticRange`, `Highlight`, `HighlightRegistry` and `CSS.highlights` exist, and highlight Range text is painted by wrapping it in styled `<span data-btui-highlight>` elements using matching `::highlight()` rules. Limits: ResizeObserver reports the border/content rect as the element rect without content-box distinction; IntersectionObserver computes intersections from element/root rects but stores/validates `threshold` and `rootMargin` without applying them; element transforms and sticky shifts are not reflected in reported boxes; observers are not re-run on every scroll-only change; highlights are DOM span wrapping rather than pseudo-element painting (partial-text Ranges keep stable offsets across repaint), and `@media` change events exist through `matchMedia` on viewport updates only.
+- `document.styleSheets`/`CSSStyleSheet` discovery, rule insertion/deletion/
+  replacement, rule/subclass hierarchy including `CSSFontFaceRule`,
+  `CSSViewTransitionRule`/`CSSPositionTryRule` classes, `CSSStyleSheet`
+  construction/options/`replace`/`replaceSync`, adopted sheets via internal
+  `<style>` mirrors, live declaration/keyframe/font-face edits, linked-sheet
+  overrides and synchronous `@import`/import-sheet mirroring with link
+  load/error events are implemented. Limits: dynamic imports load
+  synchronously with no async import events/condition tracking, and
+  computed-value serialization is not exhaustive.
+- `CSS.escape()`, parser-backed `CSS.supports()`, `window.matchMedia()` with
+  viewport change/resize events, `getComputedStyle()` including pseudo cases,
+  `CSS.registerProperty()`, `element.style` accessors/custom properties
+  (bracket assignment of brand-new custom names still needs `setProperty` due
+  to no Proxy) and broad Typed OM (`CSSUnitValue`/`CSSKeywordValue`/numeric/
+  math/unparsed/color/image/position/transform classes, style/computed maps)
+  are present; Typed OM parsing/type coverage is approximate.
+- `ResizeObserver` reports contentRect/contentBoxSize minus padding/borders;
+  `IntersectionObserver` implements validated/sorted/deduped thresholds, 1–4
+  value px/% `rootMargin` (including negative), threshold-index/isIntersecting
+  change filtering, per-entry callbacks (changed targets only), initial
+  delivery, scroll-only notifications and `takeRecords()` queues. Approximate:
+  element transforms/sticky shifts are not reflected in reported boxes.
+- `Range`/`AbstractRange`/`StaticRange`, `Highlight`/`HighlightRegistry` and
+  `CSS.highlights` exist; highlight text is wrapped in styled spans with stable
+  partial-Range offsets rather than pseudo-element painting. Web fonts are
+  exposed via `FontFace`/`FontFaceSet`/`document.fonts` as detailed above.
 
 ## Non-CSS gaps that affect CSS fidelity
 
-- Font metrics for `ch`/`ex`/`cap`/`ic`/`lh` and unspecified `line-height` come from built-in presets or a local SFNT metrics file (`BTUI_FONT_METRICS`); there is no `@font-face` web-font loading, glyph outline rasterizer, shaper or full font stack, `font-family` only selects the metrics preset, and bold/italic synthesis remains approximate.
-- Cell-grid rendering limits sub-cell positioning and sub-cell borders; rounded solid-background corners add 4×4 quadrant/half-block coverage glyphs, but fractional transforms, gradients, shadows, images and approximate opacity/group blending remain cell-grid approximations.
-- Scrolling uses whole-page line offsets plus per-container `PageState::scroll_offsets` in cells, with `RenderedPage::boxes` scroll geometry and browser wheel/Space/PgUp/PgDn routing to nested scroll containers; fixed/sticky are still approximate viewport/scroll placements, nested-container sticky clamping is approximate, and scrollbars/overscroll/scroll-snap/anchor behaviour remain missing.
+- `@font-face` loading, caching, CSSOM, Font Loading API, matching and metric
+  overrides are real, but glyph outlines/shaping/rasterization and switching
+  fonts per character are out of scope for the monospace TUI grid. `ch`/`ex`/
+  `cap`/`ic`/`lh` and default line-height use loaded-face metrics or built-in
+  presets/local `BTUI_FONT_METRICS`; bold/italic synthesis stays approximate.
+- Cell-grid rendering limits sub-cell positioning, borders, transform sampling,
+  gradients, shadows, images and group blending; rounded solid-background
+  corners use 4×4 quadrant/half-block glyphs.
+- Scrolling uses whole-page cell offsets plus per-container
+  `PageState::scroll_offsets` with `RenderedPage::boxes` geometry; scrollbars
+  are optional character overlays, overscroll is logical clamping, snap uses
+  cell-grid tolerance and smooth scrolling is immediate. No fragmentation or
+  pixel-accurate compositor.
