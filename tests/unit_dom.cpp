@@ -265,6 +265,38 @@ int main() {
     CHECK(s.take_navigations().empty());
   }
   {
+    // Standard URL/URLSearchParams boot APIs and document.baseURI.
+    auto sp = make_session(
+        "<!doctype html><html><head><base href='/assets/'></head><body><div id='out'></div><script>"
+        "var out=[];"
+        "var u=new URL('https://Example.TEST:443/a/b?x=1&x=2#h');"
+        "out.push(u.href);"
+        "out.push(u.origin);"
+        "out.push(u.protocol+'|'+u.host+'|'+u.hostname+'|'+u.port+'|'+u.pathname+'|'+u.search+'|'+u.hash);"
+        "out.push(u.searchParams.get('x')+':'+u.searchParams.getAll('x').join(',')+':'+u.searchParams.size+':'+String(u.searchParams.has('z')));"
+        "u.searchParams.set('y','hello world'); u.searchParams.append('x','3'); u.searchParams.delete('y'); u.searchParams.set('z','a b');"
+        "out.push(u.search); out.push(u.searchParams.get('z'));"
+        "u.hash='new'; u.pathname='/c'; out.push(u.pathname+u.hash+'|'+u.href);"
+        "out.push(new URL('../next?q=2','https://example.test/a/b/c').href);"
+        "out.push(document.baseURI);"
+        "out.push(String(URL.canParse('https://example.test/x'))+':'+String(URL.canParse('not a url')));"
+        "var bad=false; try { new URL('::bad'); } catch(e) { bad=e.name==='TypeError'; } out.push(String(bad));"
+        "var p2=new URLSearchParams('?a=1&a=2&b=x+y');"
+        "out.push(p2.get('a')+':'+p2.getAll('a').join(',')+':'+p2.get('b')+':'+p2.toString());"
+        "p2.sort(); out.push(p2.toString()); p2.append('c','3'); p2.delete('a'); out.push(p2.toString());"
+        "out.push(u.searchParams.entries().length+':'+u.searchParams.keys().join(',')+':'+u.searchParams.values().join(','));"
+        "document.getElementById('out').setAttribute('data-url',out.join('|'));"
+        "</script></body></html>", "https://example.test/page");
+    pump(*sp, 10);
+    auto* out = by_id(sp->document()->root.get(), "out");
+    const std::string* v = out ? out->attr("data-url") : nullptr;
+    CHECK(v && *v ==
+        "https://example.test/a/b?x=1&x=2#h|https://example.test|https:|example.test|example.test||/a/b|?x=1&x=2|#h|"
+        "1:1,2:2:false|?x=1&x=2&x=3&z=a+b|a b|/c#new|https://example.test/c?x=1&x=2&x=3&z=a+b#new|"
+        "https://example.test/a/next?q=2|https://example.test/assets/|true:false|true|"
+        "1:1,2:x y:a=1&a=2&b=x+y|a=1&a=2&b=x+y|b=x+y&c=3|4:x,x,x,z:1,2,3,a b");
+  }
+  {
     // Event dispatch, bubbling, preventDefault, inline handlers.
     auto sp = make_session(
         "<!doctype html><html><body>"

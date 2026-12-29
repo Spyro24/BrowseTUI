@@ -5165,6 +5165,7 @@ const char* bootstrap_js() {
     function (v) { H('set_document_title', this.__id, String(v)); });
   defGet(DocumentProto, 'URL', function () { return H('doc_url'); });
   defGet(DocumentProto, 'documentURI', function () { return H('doc_url'); });
+  defGet(DocumentProto, 'baseURI', function () { return H('base_url'); });
   defGet(DocumentProto, 'readyState', function () { return H('ready_state'); });
   defGet(DocumentProto, 'location', function () { return G.location; });
   defGet(DocumentProto, 'defaultView', function () { return G; });
@@ -5314,6 +5315,239 @@ const char* bootstrap_js() {
   G.confirm = function () { return false; };
   G.prompt = function (m, d) { return d === undefined ? null : String(d); };
   G.performance = { now: function () { return H('now_ms'); } };
+
+  // ---------------------------------------------------------------- URL API
+  function urlDecodePart(s) {
+    s = String(s).replace(/\+/g, ' ');
+    try { return decodeURIComponent(s); } catch (e) { return s; }
+  }
+  function urlEncodePart(v) {
+    return encodeURIComponent(String(v)).replace(/%20/g, '+');
+  }
+  function URLSearchParams(init) {
+    this.__pairs = [];
+    this.__onChange = null;
+    this.__parseInit(init);
+  }
+  URLSearchParams.prototype.__parseInit = function (init) {
+    this.__pairs = [];
+    if (init === undefined || init === null) return;
+    if (init instanceof URLSearchParams) {
+      for (var i = 0; i < init.__pairs.length; i++) this.__pairs.push([init.__pairs[i][0], init.__pairs[i][1]]);
+      return;
+    }
+    if (typeof init === 'object') {
+      if (Array.isArray(init)) {
+        for (var j = 0; j < init.length; j++) {
+          var pair = init[j];
+          if (!pair || pair.length < 2) throw new TypeError('URLSearchParams sequence entries must have two items');
+          this.__pairs.push([String(pair[0]), String(pair[1])]);
+        }
+      } else {
+        var keys = Object.keys(init);
+        for (var k = 0; k < keys.length; k++) this.__pairs.push([String(keys[k]), String(init[keys[k]])]);
+      }
+      return;
+    }
+    var s = String(init);
+    if (s.charAt(0) === '?') s = s.slice(1);
+    var parts = s.split('&');
+    for (var p = 0; p < parts.length; p++) {
+      if (!parts[p]) continue;
+      var eq = parts[p].indexOf('=');
+      var name = eq < 0 ? parts[p] : parts[p].slice(0, eq);
+      var value = eq < 0 ? '' : parts[p].slice(eq + 1);
+      this.__pairs.push([urlDecodePart(name), urlDecodePart(value)]);
+    }
+  };
+  URLSearchParams.prototype.__reset = function (query) {
+    var cb = this.__onChange;
+    this.__onChange = null;
+    this.__parseInit(query);
+    this.__onChange = cb;
+  };
+  URLSearchParams.prototype.__notify = function () {
+    if (this.__onChange) this.__onChange(this.toString());
+  };
+  defMethod(URLSearchParams.prototype, 'append', function (name, value) {
+    this.__pairs.push([String(name), String(value)]);
+    this.__notify();
+  });
+  defMethod(URLSearchParams.prototype, 'delete', function (name) {
+    name = String(name);
+    var kept = [];
+    for (var i = 0; i < this.__pairs.length; i++) if (this.__pairs[i][0] !== name) kept.push(this.__pairs[i]);
+    this.__pairs = kept;
+    this.__notify();
+  });
+  defMethod(URLSearchParams.prototype, 'get', function (name) {
+    name = String(name);
+    for (var i = 0; i < this.__pairs.length; i++) if (this.__pairs[i][0] === name) return this.__pairs[i][1];
+    return null;
+  });
+  defMethod(URLSearchParams.prototype, 'getAll', function (name) {
+    name = String(name);
+    var out = [];
+    for (var i = 0; i < this.__pairs.length; i++) if (this.__pairs[i][0] === name) out.push(this.__pairs[i][1]);
+    return out;
+  });
+  defMethod(URLSearchParams.prototype, 'has', function (name) {
+    name = String(name);
+    for (var i = 0; i < this.__pairs.length; i++) if (this.__pairs[i][0] === name) return true;
+    return false;
+  });
+  defMethod(URLSearchParams.prototype, 'set', function (name, value) {
+    name = String(name);
+    var kept = [], added = false;
+    for (var i = 0; i < this.__pairs.length; i++) {
+      if (this.__pairs[i][0] === name) {
+        if (!added) { kept.push([name, String(value)]); added = true; }
+      } else kept.push(this.__pairs[i]);
+    }
+    if (!added) kept.push([name, String(value)]);
+    this.__pairs = kept;
+    this.__notify();
+  });
+  defMethod(URLSearchParams.prototype, 'sort', function () {
+    for (var i = 1; i < this.__pairs.length; i++) {
+      var cur = this.__pairs[i];
+      var j = i - 1;
+      while (j >= 0 && this.__pairs[j][0] > cur[0]) { this.__pairs[j + 1] = this.__pairs[j]; j--; }
+      this.__pairs[j + 1] = cur;
+    }
+    this.__notify();
+  });
+  defMethod(URLSearchParams.prototype, 'toString', function () {
+    var out = [];
+    for (var i = 0; i < this.__pairs.length; i++)
+      out.push(urlEncodePart(this.__pairs[i][0]) + '=' + urlEncodePart(this.__pairs[i][1]));
+    return out.join('&');
+  });
+  defMethod(URLSearchParams.prototype, 'forEach', function (fn, thisArg) {
+    if (typeof fn !== 'function') throw new TypeError('URLSearchParams.forEach requires a function');
+    for (var i = 0; i < this.__pairs.length; i++) fn.call(thisArg, this.__pairs[i][1], this.__pairs[i][0], this);
+  });
+  defMethod(URLSearchParams.prototype, 'entries', function () {
+    var out = [];
+    for (var i = 0; i < this.__pairs.length; i++) out.push([this.__pairs[i][0], this.__pairs[i][1]]);
+    return out;
+  });
+  defMethod(URLSearchParams.prototype, 'keys', function () {
+    var out = [];
+    for (var i = 0; i < this.__pairs.length; i++) out.push(this.__pairs[i][0]);
+    return out;
+  });
+  defMethod(URLSearchParams.prototype, 'values', function () {
+    var out = [];
+    for (var i = 0; i < this.__pairs.length; i++) out.push(this.__pairs[i][1]);
+    return out;
+  });
+  defGet(URLSearchParams.prototype, 'size', function () { return this.__pairs.length; });
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+    URLSearchParams.prototype[Symbol.iterator] = URLSearchParams.prototype.entries;
+  }
+
+  function URL(input, base) {
+    if (!(this instanceof URL)) throw new TypeError("Failed to construct 'URL'");
+    if (arguments.length < 1) throw new TypeError("Failed to construct 'URL': 1 argument required");
+    var parts = H('url_parse', String(input), base === undefined ? null : String(base));
+    if (!parts) throw new TypeError('Invalid URL');
+    this.__parts = parts;
+    this.__href = parts[0];
+    this.__params = null;
+  }
+  function urlSetParts(u, parts) {
+    u.__parts = parts;
+    u.__href = parts[0];
+    if (u.__params) u.__params.__reset(parts[8]);
+  }
+  function urlSetHref(u, value, base) {
+    var p = H('url_parse', String(value), base === undefined ? null : base);
+    if (!p) throw new TypeError('Invalid URL');
+    urlSetParts(u, p);
+  }
+  function urlAuthPrefix(p) {
+    if (!p[2] && !p[3]) return '';
+    return p[2] + (p[3] ? ':' + p[3] : '') + '@';
+  }
+  function urlRepack(u, scheme, host, path, search, hash) {
+    var next = scheme + '//' + host + path + search + hash;
+    urlSetHref(u, next, null);
+  }
+  defGetSet(URL.prototype, 'href', function () { return this.__href; },
+    function (v) { urlSetHref(this, String(v), this.__href); });
+  defGetSet(URL.prototype, 'protocol', function () { return this.__parts[1]; }, function (v) {
+    var s = String(v).toLowerCase();
+    if (s.charAt(s.length - 1) !== ':') s += ':';
+    if (!/^[a-z][a-z0-9+.-]*:$/.test(s)) throw new TypeError('Invalid URL protocol');
+    var idx = this.__href.indexOf(':');
+    urlSetHref(this, s + this.__href.slice(idx + 1), null);
+  });
+  defGetSet(URL.prototype, 'username', function () { return this.__parts[2]; }, function (v) {
+    var p = this.__parts, user = String(v), pass = p[3];
+    var auth = (user || pass) ? user + (pass ? ':' + pass : '') + '@' : '';
+    urlRepack(this, p[1], auth + p[4], p[7], p[8], p[9]);
+  });
+  defGetSet(URL.prototype, 'password', function () { return this.__parts[3]; }, function (v) {
+    var p = this.__parts, user = p[2], pass = String(v);
+    var auth = (user || pass) ? user + (pass ? ':' + pass : '') + '@' : '';
+    urlRepack(this, p[1], auth + p[4], p[7], p[8], p[9]);
+  });
+  defGetSet(URL.prototype, 'host', function () { return this.__parts[4]; }, function (v) {
+    var p = this.__parts;
+    urlRepack(this, p[1], urlAuthPrefix(p) + String(v), p[7], p[8], p[9]);
+  });
+  defGetSet(URL.prototype, 'hostname', function () { return this.__parts[5]; }, function (v) {
+    var p = this.__parts;
+    urlRepack(this, p[1], urlAuthPrefix(p) + String(v) + (p[6] ? ':' + p[6] : ''), p[7], p[8], p[9]);
+  });
+  defGetSet(URL.prototype, 'port', function () { return this.__parts[6]; }, function (v) {
+    var p = this.__parts;
+    var s = String(v);
+    urlRepack(this, p[1], urlAuthPrefix(p) + p[5] + (s ? ':' + s : ''), p[7], p[8], p[9]);
+  });
+  defGetSet(URL.prototype, 'pathname', function () { return this.__parts[7]; }, function (v) {
+    var p = this.__parts;
+    var s = String(v);
+    if (s.charAt(0) !== '/') s = '/' + s;
+    urlRepack(this, p[1], urlAuthPrefix(p) + p[4], s, p[8], p[9]);
+  });
+  defGetSet(URL.prototype, 'search', function () { return this.__parts[8]; }, function (v) {
+    var p = this.__parts;
+    var s = String(v);
+    if (s === '?') s = '';
+    else if (s && s.charAt(0) !== '?') s = '?' + s;
+    urlRepack(this, p[1], urlAuthPrefix(p) + p[4], p[7], s, p[9]);
+  });
+  defGetSet(URL.prototype, 'hash', function () { return this.__parts[9]; }, function (v) {
+    var p = this.__parts;
+    var s = String(v);
+    if (s === '#') s = '';
+    else if (s && s.charAt(0) !== '#') s = '#' + s;
+    urlRepack(this, p[1], urlAuthPrefix(p) + p[4], p[7], p[8], s);
+  });
+  defGet(URL.prototype, 'origin', function () { return this.__parts[10]; });
+  defGet(URL.prototype, 'searchParams', function () {
+    if (!this.__params) {
+      var self = this;
+      this.__params = new URLSearchParams(this.__parts[8]);
+      this.__params.__onChange = function (query) {
+        var p = self.__parts;
+        urlSetHref(self, p[1] + '//' + urlAuthPrefix(p) + p[4] + p[7] + (query ? '?' + query : '') + p[9], null);
+      };
+    }
+    return this.__params;
+  });
+  defMethod(URL.prototype, 'toString', function () { return this.__href; });
+  defMethod(URL.prototype, 'toJSON', function () { return this.__href; });
+  URL.canParse = function (input, base) {
+    return H('url_parse', String(input), base === undefined ? null : String(base)) !== null;
+  };
+  URL.parse = function (input, base) {
+    try { return new URL(input, base); } catch (e) { return null; }
+  };
+  G.URL = URL;
+  G.URLSearchParams = URLSearchParams;
 
   // ------------------------------------------------------- fetch / Response
   function Headers(init) {

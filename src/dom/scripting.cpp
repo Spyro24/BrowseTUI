@@ -2431,6 +2431,43 @@ struct ScriptSession::Impl {
       result = js::Value::string_utf8(url_);
       return true;
     }
+    if (op == "base_url") {
+      result = js::Value::string_utf8(html::document_base_url(*doc_, url_));
+      return true;
+    }
+    if (op == "url_parse") {
+      std::string input, base_s;
+      if (!arg_string(a, 1, input, err)) return false;
+      if (!arg_string(a, 2, base_s, err)) return false;
+      std::optional<net::Url> base;
+      if (!base_s.empty()) {
+        base = net::parse_url(base_s);
+        if (!base) {
+          result = js::Value::null();
+          return true;
+        }
+      }
+      auto pu = net::parse_url(input, base ? &*base : nullptr);
+      if (!pu) {
+        result = js::Value::null();
+        return true;
+      }
+      const net::Url& u = *pu;
+      const std::string port = (u.has_port && u.port != u.default_port()) ? std::to_string(u.port) : std::string();
+      result = rt_.make_array({
+          js::Value::string_utf8(u.serialize()),
+          js::Value::string_utf8(u.scheme + ":"),
+          js::Value::string_utf8(u.username),
+          js::Value::string_utf8(u.password),
+          js::Value::string_utf8(u.host_header()),
+          js::Value::string_utf8(u.host_serialized()),
+          js::Value::string_utf8(port),
+          js::Value::string_utf8(u.path.empty() ? std::string("/") : u.path),
+          js::Value::string_utf8(u.has_query ? "?" + u.query : std::string()),
+          js::Value::string_utf8(u.has_fragment ? "#" + u.fragment : std::string()),
+          js::Value::string_utf8(u.origin())});
+      return true;
+    }
     if (op == "resolve_url") {
       std::string rel;
       if (!arg_string(a, 1, rel, err)) return false;
