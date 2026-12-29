@@ -748,6 +748,15 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
         elif path == '/progform.css':
             time.sleep(1.0)
             self.reply(200, 'input[name=a] { display: none; }', 'text/css; charset=utf-8')
+        elif path == '/ctrlreorder':
+            body = ('<!doctype html><html><head><title>Control Reorder</title></head><body>'
+                    '<p>CTRLREORDER</p><form><input type="text" name="a" value="AAA"> '
+                    '<input type="text" name="b" value="BBB"></form>'
+                    '<script>setTimeout(function(){var f=document.querySelector(\'form\');'
+                    'var i=document.createElement(\'input\');i.setAttribute(\'type\',\'text\');'
+                    'i.setAttribute(\'name\',\'c\');i.setAttribute(\'value\',\'CCC\');'
+                    'f.insertBefore(i,f.firstChild);},150);</script></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/progslow.css':
             time.sleep(1.0)
             self.reply(200, 'p { color: #ff0000; }', 'text/css; charset=utf-8')
@@ -1244,6 +1253,11 @@ if pos is not None:
 s.send('\x7f\x7f\x7fzz', 0.2)
 check(wait_for(s, lambda: 'AAA' not in page_text(s) and '[zz' in page_text(s), 5.0),
       'typed form value stays on its control after progressive CSS hides an earlier control')
+
+# g2a5) inserting a control with its default keeps existing controls aligned.
+goto(s, '%s/ctrlreorder' % BASE)
+check(wait_for(s, lambda: '[CCC' in page_text(s) and '[AAA' in page_text(s) and '[BBB' in page_text(s), 4.0),
+      'inserted control keeps its own default and existing controls keep their values')
 
 # g2b) links, CSS hiding, clicking through history, form controls
 goto(s, '%s/links' % BASE)

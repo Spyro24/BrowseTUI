@@ -1085,18 +1085,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
     for (const html::ControlInfo& c : old_controls) old_keys.push_back(control_key(c));
     for (const html::ControlInfo& c : new_controls) new_keys.push_back(control_key(c));
     if (old_keys != new_keys) {
-      bool preserve_state = old_focus >= 0 || old_focus_link >= 0;
-      if (!preserve_state) {
-        for (size_t i = 0; i < old_controls.size() && i < old_values.size(); ++i) {
-          const html::PageState::Value def = control_default(old_controls[i]);
-          const html::PageState::Value& cur = old_values[i];
-          if (cur.text != def.text || cur.checked != def.checked || cur.selected != def.selected) {
-            preserve_state = true;
-            break;
-          }
-        }
-      }
-      if (preserve_state) {
+      {
         const std::vector<html::PageState::Value> after_layout_values = e.state->values;
         const int after_layout_focus = e.state->focus;
         const int after_layout_focus_link = e.state->focus_link;
