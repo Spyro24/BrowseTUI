@@ -998,7 +998,15 @@ bool document_needs_scripting(const html::Document& doc) {
 
 int Browser::document_viewport_rows(const HistoryEntry& e) const {
   const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : std::max(1, layout_.h - 3);
-  return std::max(1, page_rows - std::max(0, e.rendered_line0));
+  int line0 = e.rendered_line0;
+  if (line0 <= 0 && e.doc != nullptr && e.doc->ok && e.doc->page.is_html) {
+    // Before the first render, assume the same HTTP status/URL header rows
+    // that append_loaded_page adds, so session-driven layout uses the same
+    // viewport height as render_page.
+    line0 = 3;
+    if (!e.url.empty() && e.doc->response.url.serialize() != e.url) ++line0;
+  }
+  return std::max(1, page_rows - std::max(0, line0));
 }
 
 void Browser::sync_session_scroll(const HistoryEntry& e, int viewport_cols, int viewport_rows) const {
@@ -1077,56 +1085,85 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
     for (const html::ControlInfo& c : old_controls) old_keys.push_back(control_key(c));
     for (const html::ControlInfo& c : new_controls) new_keys.push_back(control_key(c));
     if (old_keys != new_keys) {
-      // Match controls by signature and occurrence order so values typed
-      // before a stylesheet changed control visibility are not lost or moved
-      // to a different control.
-      std::unordered_map<std::string, std::vector<size_t>> old_groups;
-      std::unordered_map<std::string, std::vector<size_t>> new_groups;
-      for (size_t i = 0; i < old_keys.size(); ++i) old_groups[old_keys[i]].push_back(i);
-      for (size_t i = 0; i < new_keys.size(); ++i) new_groups[new_keys[i]].push_back(i);
-      std::vector<size_t> old_to_new(old_keys.size(), static_cast<size_t>(-1));
-      std::unordered_map<std::string, size_t> seen_occ;
-      for (size_t i = 0; i < old_keys.size(); ++i) {
-        const size_t occ = seen_occ[old_keys[i]]++;
-        const auto git = new_groups.find(old_keys[i]);
-        if (git != new_groups.end() && occ < git->second.size()) old_to_new[i] = git->second[occ];
-      }
-      // New controls start from their markup defaults; only matching controls
-      // inherit the live value from before the re-layout.
-      std::vector<html::PageState::Value> merged;
-      merged.reserve(new_controls.size());
-      for (const html::ControlInfo& c : new_controls) merged.push_back(control_default(c));
-      for (size_t i = 0; i < old_keys.size() && i < old_values.size(); ++i) {
-        const size_t j = old_to_new[i];
-        if (j < merged.size()) merged[j] = old_values[i];
-      }
-      e.state->values = std::move(merged);
-      if (old_focus >= 0 && static_cast<size_t>(old_focus) < old_to_new.size()) {
-        const size_t j = old_to_new[static_cast<size_t>(old_focus)];
-        e.state->focus = j == static_cast<size_t>(-1) ? -1 : static_cast<int>(j);
-      } else if (old_focus < 0) {
-        e.state->focus = -1;
-      }
-      if (old_focus_link >= 0 && static_cast<size_t>(old_focus_link) < old_render->links.size()) {
-        const std::string want = link_key(old_render->links[static_cast<size_t>(old_focus_link)]);
-        size_t occ = 0;
-        for (size_t i = 0; i < static_cast<size_t>(old_focus_link); ++i) {
-          if (link_key(old_render->links[i]) == want) ++occ;
-        }
-        e.state->focus_link = -1;
-        for (size_t j = 0; j < e.rendered->links.size(); ++j) {
-          if (link_key(e.rendered->links[j]) == want) {
-            if (occ == 0) {
-              e.state->focus_link = static_cast<int>(j);
-              break;
-            }
-            --occ;
+      bool preserve_state = old_focus >= 0 || old_focus_link >= 0;
+      if (!preserve_state) {
+        for (size_t i = 0; i < old_controls.size() && i < old_values.size(); ++i) {
+          const html::PageState::Value def = control_default(old_controls[i]);
+          const html::PageState::Value& cur = old_values[i];
+          if (cur.text != def.text || cur.checked != def.checked || cur.selected != def.selected) {
+            preserve_state = true;
+            break;
           }
         }
       }
-      // Lay out again with the remapped values so the rendered widgets show
-      // the preserved state (and layout's own state sizing sees it).
-      run_layout();
+      if (preserve_state) {
+        const std::vector<html::PageState::Value> after_layout_values = e.state->values;
+        const int after_layout_focus = e.state->focus;
+        const int after_layout_focus_link = e.state->focus_link;
+        // Match controls by signature and occurrence order so values typed
+        // before a stylesheet changed control visibility are not lost or moved
+        // to a different control.
+        std::unordered_map<std::string, std::vector<size_t>> old_groups;
+        std::unordered_map<std::string, std::vector<size_t>> new_groups;
+        for (size_t i = 0; i < old_keys.size(); ++i) old_groups[old_keys[i]].push_back(i);
+        for (size_t i = 0; i < new_keys.size(); ++i) new_groups[new_keys[i]].push_back(i);
+        std::vector<size_t> old_to_new(old_keys.size(), static_cast<size_t>(-1));
+        std::unordered_map<std::string, size_t> seen_occ;
+        for (size_t i = 0; i < old_keys.size(); ++i) {
+          const size_t occ = seen_occ[old_keys[i]]++;
+          const auto git = new_groups.find(old_keys[i]);
+          if (git != new_groups.end() && occ < git->second.size()) old_to_new[i] = git->second[occ];
+        }
+        // New controls start from their markup defaults; only matching controls
+        // inherit the live value from before the re-layout.
+        std::vector<html::PageState::Value> merged;
+        merged.reserve(new_controls.size());
+        for (const html::ControlInfo& c : new_controls) merged.push_back(control_default(c));
+        for (size_t i = 0; i < old_keys.size() && i < old_values.size(); ++i) {
+          const size_t j = old_to_new[i];
+          if (j < merged.size()) merged[j] = old_values[i];
+        }
+        e.state->values = std::move(merged);
+        if (old_focus >= 0 && static_cast<size_t>(old_focus) < old_to_new.size()) {
+          const size_t j = old_to_new[static_cast<size_t>(old_focus)];
+          e.state->focus = j == static_cast<size_t>(-1) ? -1 : static_cast<int>(j);
+        } else if (old_focus < 0) {
+          e.state->focus = -1;
+        }
+        if (old_focus_link >= 0 && static_cast<size_t>(old_focus_link) < old_render->links.size()) {
+          const std::string want = link_key(old_render->links[static_cast<size_t>(old_focus_link)]);
+          size_t occ = 0;
+          for (size_t i = 0; i < static_cast<size_t>(old_focus_link); ++i) {
+            if (link_key(old_render->links[i]) == want) ++occ;
+          }
+          e.state->focus_link = -1;
+          for (size_t j = 0; j < e.rendered->links.size(); ++j) {
+            if (link_key(e.rendered->links[j]) == want) {
+              if (occ == 0) {
+                e.state->focus_link = static_cast<int>(j);
+                break;
+              }
+              --occ;
+            }
+          }
+        }
+        bool state_changed = e.state->focus != after_layout_focus ||
+                             e.state->focus_link != after_layout_focus_link ||
+                             e.state->values.size() != after_layout_values.size();
+        if (!state_changed) {
+          for (size_t i = 0; i < after_layout_values.size(); ++i) {
+            const html::PageState::Value& a = e.state->values[i];
+            const html::PageState::Value& b = after_layout_values[i];
+            if (a.text != b.text || a.checked != b.checked || a.selected != b.selected ||
+                a.caret != b.caret) {
+              state_changed = true;
+              break;
+            }
+          }
+        }
+        // Lay out again only when remapping actually changed widget state.
+        if (state_changed) run_layout();
+      }
     }
   }
   e.rendered_w = tw;
@@ -1391,12 +1428,14 @@ void Browser::tick() {
           }
         }
       }
+      bool stylesheet_changed = false;
       auto pull_resources = [&]() -> bool {
         std::vector<ResourceUpdate> updates;
         if (!take_resources(*e.job, e.resources_rev, updates)) return false;
         if (e.resources == nullptr) e.resources = std::make_shared<PageResources>();
         for (ResourceUpdate& up : updates) {
           if (up.is_stylesheet) {
+            stylesheet_changed = true;
             if (up.failed) {
               e.resources->stylesheets.erase(up.url);
               e.resources->failed_stylesheets.push_back(up.url);
@@ -1414,7 +1453,7 @@ void Browser::tick() {
       const bool done = fetch_done(*e.job);
       if (done) got = pull_resources() || got;
       if (got) e.resource_pending = true;
-      if (e.resource_pending && (done || e.rendered == nullptr)) {
+      if (stylesheet_changed || (e.resource_pending && (done || e.rendered == nullptr))) {
         e.rendered_dirty = true;
         e.resource_pending = false;
       }
@@ -1434,12 +1473,20 @@ void Browser::tick() {
     const int vw_cols = layout_.page_tw > 0 ? layout_.page_tw : std::max(8, layout_.w);
     const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : std::max(1, layout_.h - 3);
     int vh_rows = document_viewport_rows(e);
+    auto sess = ensure_session(e);
+    if (sess != nullptr) {
+      sess->set_viewport(std::max(8, vw_cols), std::max(1, vh_rows));
+      if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets);
+      sync_session_scroll(e, vw_cols, vh_rows);
+      sess->tick();
+      sync_session_revision(e);
+    }
+    // Lay out after running scripts so DOM changes from the same tick are
+    // included in this single layout pass instead of forcing a second one.
     ensure_rendered(e, vw_cols, vh_rows);
     if (e.rendered != nullptr) vh_rows = document_viewport_rows(e);
-    auto sess = ensure_session(e);
     if (sess == nullptr) continue;
     sync_session_scroll(e, vw_cols, vh_rows);
-    sess->tick();
     int req_x = 0, req_y = 0;
     if (sess->take_page_scroll_request(req_x, req_y)) {
       const int content_cols = e.rendered != nullptr ? std::max(vw_cols, e.rendered->content_width) : vw_cols;
@@ -1464,7 +1511,7 @@ int Browser::poll_timeout_ms() const {
   };
   for (const Tab& tab : tabs_) {
     for (const HistoryEntry& e : tab.entries) {
-      if (e.loading && e.job != nullptr) consider(25);
+      if (e.loading && e.job != nullptr) consider(e.doc == nullptr ? 10 : 25);
     }
     if (!tab.entries.empty()) {
       const HistoryEntry& e = tab.entry();
