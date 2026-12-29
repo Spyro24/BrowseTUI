@@ -1395,6 +1395,47 @@ void test_grid_named_lines_and_subgrid() {
   }
 }
 
+void test_border_box_fixed_height_fallback() {
+  {
+    // A border-box fixed height that is consumed by its border grows only
+    // enough for the content row, not by the outer height again.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div id=\"b\" style=\"box-sizing:border-box;width:6ch;"
+        "height:2lh;border:1px solid #ff0000\">A</div><div>B</div></body>",
+        20);
+    maybe_dump("border-box-height", rp);
+    CHECK(rp.lines.size() == 4);
+    CHECK(line_with(rp, "B") == 3);
+    if (rp.lines.size() == 4) {
+      CHECK(line_at(rp, 0).find("\xE2\x94\x8C") == 0);
+      CHECK(line_at(rp, 1).find("A") != std::string::npos);
+      CHECK(line_at(rp, 2).find("\xE2\x94\x94") == 0);
+    }
+    const Node* el = nullptr;
+    const PageContent pc = parse_page(
+        "<!doctype html><body style=\"margin:0\"><div id=\"b\" style=\"box-sizing:border-box;width:6ch;"
+        "height:2lh;border:1px solid #ff0000\">A</div></body>", "text/html; charset=utf-8");
+    el = find_node_by_id(pc.doc.root.get(), "b");
+    PageState ps;
+    const RenderedPage boxed = layout_document(pc.doc, ps, "http://e/", 20, nullptr, {}, nullptr, 24);
+    int h = 0;
+    for (const BoxInfo& b : boxed.boxes) if (b.node == el) h = b.height;
+    CHECK(h == 3);
+  }
+  {
+    // With vertical padding plus borders the grown content area is only the
+    // line count, so the box is padding + border + content (5 rows), not 7.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div id=\"p\" style=\"box-sizing:border-box;width:10ch;"
+        "height:3lh;padding:1lh;border:1px solid #ff0000\">A</div><div>B</div></body>",
+        20);
+    maybe_dump("border-box-height-padding", rp);
+    CHECK(rp.lines.size() == 6);
+    CHECK(line_with(rp, "B") == 5);
+    if (rp.lines.size() == 6) CHECK(line_with(rp, "A") == 2);
+  }
+}
+
 void test_visibility_and_opacity_box_painting() {
   const int RED = rgb_to_xterm(255, 0, 0);
   const int GREEN = rgb_to_xterm(0, 255, 0);
@@ -1476,6 +1517,7 @@ int main() {
   test_scroll_features();
   test_grid_named_lines_and_subgrid();
   test_visibility_and_opacity_box_painting();
+  test_border_box_fixed_height_fallback();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -6121,10 +6121,11 @@ class Engine {
     }
     // A fixed border-box height measured in CSS pixels can map to fewer rows
     // than its 1-cell terminal borders need, leaving no content row. Let the
-    // box grow to hold its content instead of spilling it below the border.
+    // box grow only enough to hold its content inside the border; adding the
+    // specified outer height again would multiply the box height.
     if (target_h >= 0 && !clip_y && target_h < 1 && !content.empty() &&
         ((bt || bb || pad_t || pad_b) && st.height >= 0)) {
-      target_h = std::max(static_cast<int>(content.size()), st.height);
+      target_h = static_cast<int>(content.size());
     }
     if (target_h >= 0 && clip_y && static_cast<int>(content.size()) > target_h) {
       content.resize(static_cast<size_t>(target_h));
