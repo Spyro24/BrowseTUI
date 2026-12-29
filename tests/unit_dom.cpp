@@ -1657,6 +1657,69 @@ int main() {
     CHECK(v && v->find("setload:1:true") != std::string::npos);
   }
   {
+    // Loaded web-font faces and URL caches belong to each session, so a second
+    // tab/session does not erase the first session's font metrics.
+    auto spA = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        @font-face { font-family: "TabFaceA"; src: local(monospace); size-adjust: 200%; }
+        #m { font-family: "TabFaceA", monospace; font-size: 20px; width: 10ch; height: 1lh; }
+        </style></head><body><div id="m"></div><div id="o"></div><script>
+        var m = document.getElementById('m'), o = document.getElementById('o');
+        setInterval(function () { o.setAttribute('data-fontw', String(m.offsetWidth)); }, 20);
+        </script></body></html>)BTUI_HTML", "https://example.test/tab-a");
+    pump_until(*spA, [&] {
+      auto* o = by_id(spA->document()->root.get(), "o");
+      const std::string* v = o ? o->attr("data-fontw") : nullptr;
+      return v != nullptr && *v == "200";
+    });
+    auto spB = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        @font-face { font-family: "TabFaceB"; src: local(monospace); size-adjust: 400%; }
+        #m { font-family: "TabFaceB", monospace; font-size: 20px; width: 10ch; height: 1lh; }
+        </style></head><body><div id="m"></div><div id="o"></div><script>
+        var m = document.getElementById('m'), o = document.getElementById('o');
+        setInterval(function () { o.setAttribute('data-fontw', String(m.offsetWidth)); }, 20);
+        </script></body></html>)BTUI_HTML", "https://example.test/tab-b");
+    pump_until(*spB, [&] {
+      auto* o = by_id(spB->document()->root.get(), "o");
+      const std::string* v = o ? o->attr("data-fontw") : nullptr;
+      return v != nullptr && *v == "400";
+    });
+    pump(*spA, 80);
+    auto* oa = by_id(spA->document()->root.get(), "o");
+    auto* ob = by_id(spB->document()->root.get(), "o");
+    const std::string* va = oa ? oa->attr("data-fontw") : nullptr;
+    const std::string* vb = ob ? ob->attr("data-fontw") : nullptr;
+    CHECK(va && *va == "200");
+    CHECK(vb && *vb == "400");
+  }
+  {
+    // Italic and oblique faces match their own style and stay distinct from
+    // normal and from each other; oblique angles survive descriptor parsing.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        @font-face { font-family: "StyleFace"; src: local(monospace); font-style: normal; size-adjust: 200%; }
+        @font-face { font-family: "StyleFace"; src: local(monospace); font-style: italic; size-adjust: 300%; }
+        @font-face { font-family: "StyleFace"; src: local(monospace); font-style: oblique 20deg; size-adjust: 400%; }
+        #n { font-family: "StyleFace", monospace; font-size: 16px; font-style: normal; width: 10ch; height: 1lh; }
+        #i { font-family: "StyleFace", monospace; font-size: 16px; font-style: italic; width: 10ch; height: 1lh; }
+        #o { font-family: "StyleFace", monospace; font-size: 16px; font-style: oblique 20deg; width: 10ch; height: 1lh; }
+        </style></head><body><div id="n"></div><div id="i"></div><div id="o"></div><div id="out"></div><script>
+        document.fonts.ready.then(function () {
+          setTimeout(function () {
+            var n = document.getElementById('n'), i = document.getElementById('i'), o = document.getElementById('o');
+            var fs = String(getComputedStyle(o).getPropertyValue('font-style'));
+            document.getElementById('out').setAttribute('data-fontstyle',
+              n.offsetWidth + ':' + i.offsetWidth + ':' + o.offsetWidth + ':' + String(fs.indexOf('oblique') === 0));
+          }, 40);
+        });
+        </script></body></html>)BTUI_HTML", "https://example.test/styles", 80, 24);
+    pump_until(*sp, [&] {
+      auto* o = by_id(sp->document()->root.get(), "out");
+      return o != nullptr && o->attr("data-fontstyle") != nullptr;
+    });
+    auto* out = by_id(sp->document()->root.get(), "out");
+    const std::string* v = out ? out->attr("data-fontstyle") : nullptr;
+    CHECK(v && *v == "160:240:320:true");
+  }
+  {
     // IntersectionObserver thresholds, rootMargin, per-entry updates and
     // takeRecords semantics with real layout boxes.
     auto sp = make_session(std::string(R"BTUI_HTML(<!doctype html><html><head><style>

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "html/dom.hpp"
+#include "html/font_face.hpp"
 #include "html/style.hpp"
 
 namespace btui::dom {
@@ -46,6 +47,7 @@ class ScriptSession {
   int next_timeout_ms() const;
 
   html::Document* document() const;
+  html::WebFontRegistry* font_registry() const;
   const std::string& url() const;
   uint64_t revision() const;  // bumps on every observable DOM/title change
   std::string title() const;

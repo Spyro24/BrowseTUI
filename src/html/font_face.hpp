@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -274,28 +275,41 @@ inline std::vector<WebFontSource> parse_sources(const std::string& raw) {
   return out;
 }
 
+enum class WebFontStyleKind { Normal, Italic, Oblique };
+
+inline WebFontStyleKind parse_style_kind(std::string_view raw, double* angle = nullptr) {
+  const std::string s = wf_lower(wf_trim(raw));
+  if (angle != nullptr) *angle = 14.0;
+  if (s == "italic") return WebFontStyleKind::Italic;
+  if (s == "oblique" || s.rfind("oblique ", 0) == 0) {
+    if (angle != nullptr && s.size() > 7) {
+      std::string rest = wf_trim(s.substr(7));
+      if (rest.size() > 3 && rest.compare(rest.size() - 3, 3, "deg") == 0) {
+        rest = wf_trim(rest.substr(0, rest.size() - 3));
+      }
+      bool ok = false;
+      const double parsed = parse_number_token(rest, ok);
+      if (ok) *angle = parsed;
+    }
+    return WebFontStyleKind::Oblique;
+  }
+  return WebFontStyleKind::Normal;
+}
+
 inline void normalize_descriptor(WebFontDescriptor& d) {
   d.family = wf_unquote(d.family);
   parse_weight(d.weight, d.weight_min, d.weight_max);
   parse_stretch(d.stretch, d.stretch_min, d.stretch_max);
-  const std::string st = wf_lower(wf_trim(d.style));
   d.italic = false;
   d.oblique = false;
   d.oblique_angle = 0.0;
-  if (st == "italic") {
+  double angle = 14.0;
+  const WebFontStyleKind kind = parse_style_kind(d.style, &angle);
+  if (kind == WebFontStyleKind::Italic) {
     d.italic = true;
-  } else if (st.rfind("oblique", 0) == 0) {
-    d.italic = true;
+  } else if (kind == WebFontStyleKind::Oblique) {
     d.oblique = true;
-    std::string rest = wf_trim(st.substr(7));
-    if (!rest.empty() && rest.back() == 'd' && rest.size() > 1) rest.pop_back();
-    if (!rest.empty() && rest.back() == 'g') rest.pop_back();
-    if (!rest.empty() && rest.back() == 'e') rest.pop_back();
-    if (!rest.empty() && rest.back() == 'd') rest.pop_back();
-    bool ok = false;
-    const double ang = parse_number_token(wf_trim(rest), ok);
-    if (ok) d.oblique_angle = ang;
-    if (d.oblique_angle == 0.0) d.oblique_angle = 14.0;
+    d.oblique_angle = angle;
   }
   d.size_adjust_ratio = 1.0;
   double ratio = 1.0;
@@ -373,20 +387,37 @@ class WebFontRegistry {
     }
     faces_.push_back(std::move(face));
   }
-  bool match(const std::vector<std::string>& families, int weight, bool italic, double stretch_percent,
-             FontMetrics& out) const {
+  bool match(const std::vector<std::string>& families, int weight, const std::string& style,
+             double stretch_percent, FontMetrics& out) const {
+    double req_angle = 14.0;
+    const web_font_detail::WebFontStyleKind req_kind = web_font_detail::parse_style_kind(style, &req_angle);
     for (const std::string& raw_family : families) {
       const std::string fam = web_font_detail::wf_lower(web_font_detail::wf_unquote(raw_family));
       if (fam.empty()) continue;
       const LoadedWebFont* best = nullptr;
       int best_style = 1000;
+      double best_angle = 1e9;
       int best_weight = 100000;
       double best_stretch = 1e9;
       for (const LoadedWebFont& f : faces_) {
         if (web_font_detail::wf_lower(f.desc.family) != fam) continue;
+        const web_font_detail::WebFontStyleKind face_kind =
+            f.desc.oblique ? web_font_detail::WebFontStyleKind::Oblique
+                           : (f.desc.italic ? web_font_detail::WebFontStyleKind::Italic
+                                            : web_font_detail::WebFontStyleKind::Normal);
         int style_mismatch = 0;
-        const bool face_italic = f.desc.italic;
-        if (face_italic != italic) style_mismatch = (italic && !face_italic) ? 1 : 2;
+        if (face_kind != req_kind) {
+          if (req_kind == web_font_detail::WebFontStyleKind::Normal) {
+            // CSS Fonts style matching: normal prefers oblique before italic.
+            style_mismatch = face_kind == web_font_detail::WebFontStyleKind::Oblique ? 1 : 2;
+          } else {
+            style_mismatch = face_kind == web_font_detail::WebFontStyleKind::Normal ? 2 : 1;
+          }
+        }
+        const double angle_dist = (req_kind == web_font_detail::WebFontStyleKind::Oblique &&
+                                   face_kind == web_font_detail::WebFontStyleKind::Oblique)
+                                      ? std::fabs(f.desc.oblique_angle - req_angle)
+                                      : 0.0;
         int wdist = 0;
         if (weight < f.desc.weight_min) wdist = f.desc.weight_min - weight;
         else if (weight > f.desc.weight_max) wdist = weight - f.desc.weight_max;
@@ -394,25 +425,18 @@ class WebFontRegistry {
         if (stretch_percent < f.desc.stretch_min) sdist = f.desc.stretch_min - stretch_percent;
         else if (stretch_percent > f.desc.stretch_max) sdist = stretch_percent - f.desc.stretch_max;
         const bool better = best == nullptr || style_mismatch < best_style ||
-                            (style_mismatch == best_style && (wdist < best_weight ||
-                             (wdist == best_weight && sdist < best_stretch)));
+                            (style_mismatch == best_style && (angle_dist < best_angle ||
+                             (angle_dist == best_angle && (wdist < best_weight ||
+                              (wdist == best_weight && sdist < best_stretch)))));
         if (better) {
           best = &f;
           best_style = style_mismatch;
+          best_angle = angle_dist;
           best_weight = wdist;
           best_stretch = sdist;
         }
       }
       if (best != nullptr) {
-        // If an exact style face exists anywhere in the family, prefer it over a mismatched one.
-        if (best_style == 2) {
-          for (const LoadedWebFont& f : faces_) {
-            if (web_font_detail::wf_lower(f.desc.family) == fam && f.desc.italic == italic) {
-              best = &f;
-              break;
-            }
-          }
-        }
         out = best->metrics;
         return true;
       }
@@ -425,9 +449,31 @@ class WebFontRegistry {
   std::map<std::string, FontMetrics> url_cache_;
 };
 
-inline WebFontRegistry& web_font_registry() {
-  static WebFontRegistry registry;
-  return registry;
+inline WebFontRegistry*& active_web_font_registry() {
+  static thread_local WebFontRegistry* active = nullptr;
+  return active;
 }
+
+inline WebFontRegistry& web_font_registry() {
+  if (WebFontRegistry* active = active_web_font_registry()) return *active;
+  static WebFontRegistry fallback;
+  return fallback;
+}
+
+// Selects the font registry used by style computation on this thread. Each
+// scripting session owns one so loaded faces and URL caches stay per document.
+class ScopedWebFontRegistry {
+ public:
+  explicit ScopedWebFontRegistry(WebFontRegistry* registry)
+      : previous_(active_web_font_registry()) {
+    active_web_font_registry() = registry;
+  }
+  ~ScopedWebFontRegistry() { active_web_font_registry() = previous_; }
+  ScopedWebFontRegistry(const ScopedWebFontRegistry&) = delete;
+  ScopedWebFontRegistry& operator=(const ScopedWebFontRegistry&) = delete;
+
+ private:
+  WebFontRegistry* previous_;
+};
 
 }  // namespace btui::html

@@ -3124,7 +3124,7 @@ void recompute_font_metrics(ComputedStyle& st) {
   else if (stretch_lo.size() > 1 && stretch_lo.back() == '%') {
     try { stretch = std::stod(stretch_lo.substr(0, stretch_lo.size() - 1)); } catch (...) { stretch = 100.0; }
   }
-  bool matched = web_font_registry().match(st.font_families, st.font_weight, st.font_style != "normal", stretch, m);
+  bool matched = web_font_registry().match(st.font_families, st.font_weight, st.font_style, stretch, m);
   if (!matched) {
     std::vector<std::string> fallback = st.font_families;
     for (const std::string& f : st.font_families) {
@@ -3136,7 +3136,9 @@ void recompute_font_metrics(ComputedStyle& st) {
         break;
       }
     }
-    m = font_metrics_for_style(fallback, st.font_weight, st.font_style != "normal");
+    m = font_metrics_for_style(fallback, st.font_weight,
+                               web_font_detail::parse_style_kind(st.font_style) !=
+                                   web_font_detail::WebFontStyleKind::Normal);
   }
   st.font_ch_px = m.ch_px(fs);
   st.font_ex_px = m.ex_px(fs);

@@ -282,6 +282,7 @@ struct ScriptSession::Impl {
     js::Value fn;
   };
 
+  html::WebFontRegistry font_registry_;
   std::unique_ptr<html::Document> doc_;
   std::string url_;
   net::Url base_;
@@ -333,7 +334,6 @@ struct ScriptSession::Impl {
   Impl(const html::Document& source, std::string document_url)
       : doc_(html::clone_document(source)), url_(std::move(document_url)) {
     start_time_ = std::chrono::steady_clock::now();
-    html::web_font_registry().clear();
     if (!doc_) doc_ = std::make_unique<html::Document>();
     if (!doc_->root) doc_->root = std::make_unique<html::Node>(html::NodeType::Document);
     if (auto pu = net::parse_url(url_)) {
@@ -1413,6 +1413,7 @@ struct ScriptSession::Impl {
 
   // ------------------------------------------------------------- host ops
   bool host_call(const std::vector<js::Value>& a, js::Value& result, std::string& err) {
+    html::ScopedWebFontRegistry font_scope(&font_registry_);
     if (a.empty() || !a[0].is_string()) {
       err = "Bad host call";
       return false;
@@ -1592,7 +1593,7 @@ struct ScriptSession::Impl {
       static const char* positions[] = {"static","relative","absolute","fixed","sticky"}; put("position", positions[static_cast<int>(st.position)]);
       put("top", st.has_top ? px(st.top) : "auto"); put("right", st.has_right ? px(st.right) : "auto"); put("bottom", st.has_bottom ? px(st.bottom) : "auto"); put("left", st.has_left ? px(st.left) : "auto");
       put("width", st.width < 0 ? "auto" : px(st.width)); put("height", st.height < 0 ? "auto" : px(st.height));
-      put("font-size", std::to_string(st.font_size_px) + "px"); put("font-weight", st.bold ? "bold" : "normal"); put("font-style", st.italic ? "italic" : "normal");
+      put("font-size", std::to_string(st.font_size_px) + "px"); put("font-weight", st.bold ? "bold" : "normal"); put("font-style", st.font_style.empty() ? "normal" : st.font_style);
       {
         std::string line;
         if (st.underline) line += "underline";
@@ -3094,7 +3095,7 @@ struct ScriptSession::Impl {
             continue;
           }
           const html::FontMetrics base = html::font_metrics_for_style({src.value}, 400, false);
-          html::web_font_registry().add_loaded(desc, base, "local(" + src.value + ")");
+          font_registry_.add_loaded(desc, base, "local(" + src.value + ")");
           ++revision_;
           result = rt_.make_array({js::Value::number(1.0), js::Value::string_utf8("local(" + src.value + ")")});
           return true;
@@ -3109,7 +3110,7 @@ struct ScriptSession::Impl {
           last_error = "SyntaxError: Invalid font URL";
           continue;
         }
-        const html::FontMetrics* base = html::web_font_registry().cached_url(resolved);
+        const html::FontMetrics* base = font_registry_.cached_url(resolved);
         if (base == nullptr) {
           if (!pu->is_http()) {
             last_error = "NetworkError: Unsupported font URL scheme";
@@ -3132,11 +3133,11 @@ struct ScriptSession::Impl {
             last_error = "SyntaxError: Unsupported font data";
             continue;
           }
-          html::web_font_registry().cache_url(resolved, parsed);
-          base = html::web_font_registry().cached_url(resolved);
+          font_registry_.cache_url(resolved, parsed);
+          base = font_registry_.cached_url(resolved);
         }
         if (base == nullptr) continue;
-        html::web_font_registry().add_loaded(desc, *base, resolved);
+        font_registry_.add_loaded(desc, *base, resolved);
         ++revision_;
         result = rt_.make_array({js::Value::number(1.0), js::Value::string_utf8(resolved)});
         return true;
@@ -3152,6 +3153,7 @@ struct ScriptSession::Impl {
   // --------------------------------------------------------------- ticking
   void tick() {
     if (!started_) return;
+    html::ScopedWebFontRegistry font_scope(&font_registry_);
     const bool scripts_done = advance_scripts();
     deliver_requests();
     if (scripts_done && !events_fired_) {
@@ -3238,6 +3240,7 @@ int ScriptSession::next_timeout_ms() const {
 }
 
 html::Document* ScriptSession::document() const { return impl_->doc_.get(); }
+html::WebFontRegistry* ScriptSession::font_registry() const { return &impl_->font_registry_; }
 const std::string& ScriptSession::url() const { return impl_->url_; }
 uint64_t ScriptSession::revision() const { return impl_->revision_; }
 

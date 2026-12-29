@@ -245,7 +245,7 @@ selectors inside `:is()`/`:where()` cover the supported subset.
   element transforms/sticky shifts are not reflected in reported boxes.
 - `Range`/`AbstractRange`/`StaticRange`, `Highlight`/`HighlightRegistry` and
   `CSS.highlights` exist; highlight text is wrapped in styled spans with stable
-  partial-Range offsets rather than pseudo-element painting. Web fonts are exposed via `FontFace`/`FontFaceSet`/`document.fonts`; loading is queued asynchronously (the underlying HTTP fetch is still synchronous on the JS thread), stylesheet font faces are rescanned when linked CSS or CSSOM rules change, and family descriptors are cached with full matching keys.
+  partial-Range offsets rather than pseudo-element painting. Web fonts are exposed via `FontFace`/`FontFaceSet`/`document.fonts`; loading is queued asynchronously (the underlying HTTP fetch is still synchronous on the JS thread), stylesheet font faces are rescanned when linked CSS or CSSOM rules change, family descriptors are cached with full matching keys, and each session/document owns its loaded faces and URL cache so tabs do not clear each other. Normal, italic and oblique styles (including oblique angles) match separately.
 
 ## Non-CSS gaps that affect CSS fidelity
 
