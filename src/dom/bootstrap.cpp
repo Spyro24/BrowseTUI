@@ -5450,37 +5450,77 @@ const char* bootstrap_js() {
     for (var i = 0; i < storageReserved.length; i++) if (storageReserved[i] === k) return true;
     return false;
   }
-  function Storage() {
-    this.__data = Object.create(null);
-    this.__keys = [];
+  function Storage(kind) {
+    Object.defineProperty(this, '__kind', { value: kind, writable: false, enumerable: false, configurable: false });
+    Object.defineProperty(this, '__data', { value: Object.create(null), writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(this, '__keys', { value: [], writable: true, enumerable: false, configurable: true });
+    var flat = H('storage_get', kind);
+    for (var i = 0; i + 1 < flat.length; i += 2) {
+      var k = String(flat[i]), v = String(flat[i + 1]);
+      this.__data[k] = v;
+      this.__keys.push(k);
+      this.__defineKey(k);
+    }
   }
+  Storage.prototype.__defineKey = function (key) {
+    if (storageKeyReserved(key)) return;
+    var self = this;
+    try {
+      Object.defineProperty(this, key, {
+        configurable: true, enumerable: true,
+        get: function () { return Object.prototype.hasOwnProperty.call(self.__data, key) ? self.__data[key] : undefined; },
+        set: function (v) {
+          self.__data[key] = String(v);
+          if (self.__keys.indexOf(key) < 0) self.__keys.push(key);
+          self.__persist();
+        }
+      });
+    } catch (e) {}
+  };
+  Storage.prototype.__sync = function () {
+    var names = Object.keys(this), seen = [];
+    for (var i = 0; i < names.length; i++) {
+      var k = names[i];
+      if (storageKeyReserved(k)) continue;
+      seen.push(k);
+      if (this.__keys.indexOf(k) < 0) this.__keys.push(k);
+      this.__data[k] = String(this[k]);
+    }
+    var kept = [];
+    for (var j = 0; j < this.__keys.length; j++) {
+      var key = this.__keys[j];
+      if (seen.indexOf(key) >= 0) kept.push(key);
+      else delete this.__data[key];
+    }
+    this.__keys = kept;
+  };
+  Storage.prototype.__persist = function () {
+    this.__sync();
+    var flat = [];
+    for (var i = 0; i < this.__keys.length; i++) {
+      var k = this.__keys[i];
+      flat.push(k);
+      flat.push(this.__data[k]);
+    }
+    H('storage_sync', this.__kind, flat);
+  };
   defMethod(Storage.prototype, 'getItem', function (key) {
+    this.__sync();
     key = String(key);
     if (Object.prototype.hasOwnProperty.call(this.__data, key)) return this.__data[key];
-    if (!storageKeyReserved(key) && Object.prototype.hasOwnProperty.call(this, key) && typeof this[key] !== 'function')
-      return String(this[key]);
     return null;
   });
   defMethod(Storage.prototype, 'setItem', function (key, value) {
+    this.__sync();
     key = String(key);
     value = String(value);
-    if (!Object.prototype.hasOwnProperty.call(this.__data, key)) this.__keys.push(key);
+    if (this.__keys.indexOf(key) < 0) this.__keys.push(key);
     this.__data[key] = value;
-    if (!storageKeyReserved(key) && !Object.prototype.hasOwnProperty.call(this, key)) {
-      var self = this;
-      try {
-        Object.defineProperty(this, key, {
-          configurable: true, enumerable: true,
-          get: function () { return self.__data[key]; },
-          set: function (v) {
-            if (!Object.prototype.hasOwnProperty.call(self.__data, key)) self.__keys.push(key);
-            self.__data[key] = String(v);
-          }
-        });
-      } catch (e) {}
-    }
+    this.__defineKey(key);
+    this.__persist();
   });
   defMethod(Storage.prototype, 'removeItem', function (key) {
+    this.__sync();
     key = String(key);
     delete this.__data[key];
     var ix = this.__keys.indexOf(key);
@@ -5488,25 +5528,29 @@ const char* bootstrap_js() {
     if (!storageKeyReserved(key) && Object.prototype.hasOwnProperty.call(this, key)) {
       try { delete this[key]; } catch (e) {}
     }
+    this.__persist();
   });
   defMethod(Storage.prototype, 'clear', function () {
-    for (var i = 0; i < this.__keys.length; i++) {
-      var key = this.__keys[i];
-      delete this.__data[key];
-      if (!storageKeyReserved(key) && Object.prototype.hasOwnProperty.call(this, key)) {
-        try { delete this[key]; } catch (e) {}
+    this.__sync();
+    var names = Object.keys(this);
+    for (var i = 0; i < names.length; i++) {
+      if (!storageKeyReserved(names[i])) {
+        try { delete this[names[i]]; } catch (e) {}
       }
     }
+    this.__data = Object.create(null);
     this.__keys = [];
+    this.__persist();
   });
   defMethod(Storage.prototype, 'key', function (index) {
+    this.__sync();
     var i = Number(index);
     if (!isFinite(i) || Math.floor(i) !== i || i < 0 || i >= this.__keys.length) return null;
     return this.__keys[i];
   });
-  defGet(Storage.prototype, 'length', function () { return this.__keys.length; });
-  G.localStorage = new Storage();
-  G.sessionStorage = new Storage();
+  defGet(Storage.prototype, 'length', function () { this.__sync(); return this.__keys.length; });
+  G.localStorage = new Storage('local');
+  G.sessionStorage = new Storage('session');
 
   // ---------------------------------------------------------------- URL API
   function urlDecodePart(s) {

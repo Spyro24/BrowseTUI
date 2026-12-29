@@ -331,9 +331,15 @@ struct ScriptSession::Impl {
   int last_css_sync_vh_ = -1;
   std::chrono::steady_clock::time_point last_css_scroll_tick_{};
   std::string cookie_;
+  std::shared_ptr<StorageMap> local_storage_;
+  std::shared_ptr<StorageMap> session_storage_;
 
-  Impl(const html::Document& source, std::string document_url)
-      : doc_(html::clone_document(source)), url_(std::move(document_url)) {
+  Impl(const html::Document& source, std::string document_url,
+       std::shared_ptr<StorageMap> local_storage = nullptr,
+       std::shared_ptr<StorageMap> session_storage = nullptr)
+      : doc_(html::clone_document(source)), url_(std::move(document_url)),
+        local_storage_(local_storage ? std::move(local_storage) : std::make_shared<StorageMap>()),
+        session_storage_(session_storage ? std::move(session_storage) : std::make_shared<StorageMap>()) {
     start_time_ = std::chrono::steady_clock::now();
     if (!doc_) doc_ = std::make_unique<html::Document>();
     if (!doc_->root) doc_->root = std::make_unique<html::Node>(html::NodeType::Document);
@@ -2682,6 +2688,42 @@ struct ScriptSession::Impl {
       result = js::Value::undefined();
       return true;
     }
+    if (op == "storage_get") {
+      std::string kind;
+      if (!arg_string(a, 1, kind, err)) return false;
+      const StorageMap& map = kind == "session" ? *session_storage_ : *local_storage_;
+      std::vector<std::string> flat;
+      flat.reserve(map.size() * 2);
+      for (const auto& kv : map) {
+        flat.push_back(kv.first);
+        flat.push_back(kv.second);
+      }
+      result = strings_value(flat);
+      return true;
+    }
+    if (op == "storage_sync") {
+      std::string kind;
+      if (!arg_string(a, 1, kind, err)) return false;
+      StorageMap& map = kind == "session" ? *session_storage_ : *local_storage_;
+      map.clear();
+      if (a.size() > 2 && a[2].is_object()) {
+        js::Value lenv;
+        double len = 0.0;
+        if (rt_.get_property(a[2], "length", lenv) && rt_.to_number(lenv, len, err)) {
+          const int n = static_cast<int>(len);
+          for (int i = 0; i + 1 < n; i += 2) {
+            js::Value kv, vv;
+            std::string ks, vs;
+            if (!rt_.get_element(a[2], static_cast<uint32_t>(i), kv) ||
+                !rt_.get_element(a[2], static_cast<uint32_t>(i + 1), vv)) continue;
+            if (!value_to_string(kv, ks, err) || !value_to_string(vv, vs, err)) continue;
+            map[ks] = vs;
+          }
+        }
+      }
+      result = js::Value::undefined();
+      return true;
+    }
     if (op == "cookie_get") {
       result = js::Value::string_utf8(cookie_);
       return true;
@@ -3333,8 +3375,11 @@ struct ScriptSession::Impl {
 
 };
 
-ScriptSession::ScriptSession(const html::Document& source_doc, std::string document_url)
-    : impl_(std::make_unique<Impl>(source_doc, std::move(document_url))) {}
+ScriptSession::ScriptSession(const html::Document& source_doc, std::string document_url,
+                             std::shared_ptr<StorageMap> local_storage,
+                             std::shared_ptr<StorageMap> session_storage)
+    : impl_(std::make_unique<Impl>(source_doc, std::move(document_url), std::move(local_storage),
+                                  std::move(session_storage))) {}
 
 ScriptSession::~ScriptSession() = default;
 

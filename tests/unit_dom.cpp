@@ -309,13 +309,16 @@ int main() {
         "var c=localStorage.length+':'+String(localStorage.getItem('count'));"
         "sessionStorage.setItem('s','1');"
         "localStorage.flash='yes';"
+        "var dl=localStorage.length+':'+localStorage.key(0);"
         "var d=sessionStorage.getItem('s')+':'+String(localStorage.getItem('s'))+':'+String(localStorage.getItem('flash'))+':'+localStorage.flash;"
-        "document.body.setAttribute('data-storage',a+'|'+b+'|'+c+'|'+d);"
+        "localStorage.clear();"
+        "var e=localStorage.length+':'+String(localStorage.getItem('flash'))+':'+String(localStorage.flash);"
+        "document.body.setAttribute('data-storage',a+'|'+b+'|'+c+'|'+d+'|'+dl+'|'+e);"
         "</script></body></html>", "https://example.test/");
     pump(*sp, 10);
     auto* body = find_tag(sp->document()->root.get(), "body");
     const std::string* v = body ? body->attr("data-storage") : nullptr;
-    CHECK(v && *v == "2:dark:theme:null:null|1:null|0:null|1:null:yes:yes");
+    CHECK(v && *v == "2:dark:theme:null:null|1:null|0:null|1:null:yes:yes|1:flash|0:null:undefined");
     // A second session has its own storage objects.
     auto sp2 = make_session(
         "<!doctype html><html><body><script>document.body.setAttribute('data-storage',String(localStorage.getItem('flash')));</script></body></html>",

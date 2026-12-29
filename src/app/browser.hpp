@@ -110,6 +110,8 @@ struct HistoryEntry {
 struct Tab {
   std::vector<HistoryEntry> entries;
   size_t hist = 0;
+  // sessionStorage per origin for this tab; localStorage lives on Browser.
+  mutable std::map<std::string, std::shared_ptr<dom::StorageMap>> session_storage;
   // Input grabbed by the page (Keyboard Lock / Pointer Lock). Arrow keys, page
   // keys and the mouse then belong to the page until Shift+Esc releases them.
   bool lock_keys = false;
@@ -296,6 +298,7 @@ class Browser {
   size_t cur_ = 0;
   std::vector<Tab> closed_;
   int tab_scroll_ = 0;
+  mutable std::map<std::string, std::shared_ptr<dom::StorageMap>> local_storage_;
 
   std::string home_ = "btui://newtab";
   ThemeKind theme_ = ThemeKind::Default;

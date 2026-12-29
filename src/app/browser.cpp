@@ -1151,7 +1151,29 @@ std::shared_ptr<dom::ScriptSession> Browser::ensure_session(const HistoryEntry& 
   }
   if (!e.scripting_needed) return nullptr;
   const std::string url = e.doc->response.url.serialize();
-  auto sess = std::make_shared<dom::ScriptSession>(e.doc->page.doc, url);
+  std::string origin = e.doc->response.url.origin();
+  if (origin.empty()) origin = url;
+  const Tab* owner_tab = nullptr;
+  for (const Tab& tab : tabs_) {
+    for (const HistoryEntry& he : tab.entries) {
+      if (&he == &e) {
+        owner_tab = &tab;
+        break;
+      }
+    }
+    if (owner_tab != nullptr) break;
+  }
+  std::shared_ptr<dom::StorageMap>& local = local_storage_[origin];
+  if (!local) local = std::make_shared<dom::StorageMap>();
+  std::shared_ptr<dom::StorageMap> session_storage;
+  if (owner_tab != nullptr) {
+    std::shared_ptr<dom::StorageMap>& sess_map = owner_tab->session_storage[origin];
+    if (!sess_map) sess_map = std::make_shared<dom::StorageMap>();
+    session_storage = sess_map;
+  } else {
+    session_storage = std::make_shared<dom::StorageMap>();
+  }
+  auto sess = std::make_shared<dom::ScriptSession>(e.doc->page.doc, url, local, session_storage);
   e.session = sess;
   e.session_rev = 0;
   sess->set_external_css(e.resources != nullptr ? e.resources->stylesheets : e.doc->page.stylesheets);

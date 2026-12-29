@@ -15,6 +15,8 @@
 
 namespace btui::dom {
 
+using StorageMap = std::map<std::string, std::string>;
+
 enum class NavKind { Navigate, Back, Forward, Reload, PushState, ReplaceState };
 
 struct Navigation {
@@ -27,8 +29,12 @@ struct Navigation {
 class ScriptSession {
  public:
   // Clones source_doc into the live DOM. document_url is the page URL used for
-  // origin checks, document.URL and relative URL resolution.
-  ScriptSession(const html::Document& source_doc, std::string document_url);
+  // origin checks, document.URL and relative URL resolution. Optional maps
+  // share Web Storage between sessions; without them each session owns fresh
+  // storage.
+  ScriptSession(const html::Document& source_doc, std::string document_url,
+                std::shared_ptr<StorageMap> local_storage = nullptr,
+                std::shared_ptr<StorageMap> session_storage = nullptr);
   ~ScriptSession();
   ScriptSession(const ScriptSession&) = delete;
   ScriptSession& operator=(const ScriptSession&) = delete;

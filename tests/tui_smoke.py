@@ -522,6 +522,19 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             self.reply(200, b'Another local page entirely.')
         elif path == '/redirect-page':
             self.reply(302, b'', extra=[('Location', '/page2')])
+        elif path == '/storage':
+            body = ('<!doctype html><html><head><title>Storage</title></head><body>'
+                    '<div id="out">loading</div><script>'
+                    "localStorage.setItem('persist','yes'); sessionStorage.setItem('tab','one');"
+                    "document.getElementById('out').textContent='STORAGE SET '+localStorage.getItem('persist');"
+                    '</script></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/storage-read':
+            body = ('<!doctype html><html><head><title>Storage Read</title></head><body>'
+                    '<div id="out">loading</div><script>'
+                    "document.getElementById('out').textContent='STORAGE L='+String(localStorage.getItem('persist'))+' S='+String(sessionStorage.getItem('tab'));"
+                    '</script></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/missing':
             self.reply(404, b'this page is missing')
         elif path == '/count':
@@ -957,6 +970,16 @@ goto(s, '%s/redirect-page' % BASE)
 check(wait_for(s, lambda: 'Another local page entirely.' in page_text(s)), 'redirected page shows the final response body')
 check(('%s/page2' % BASE) in s.g.text(1), 'address bar updates to the redirect target')
 check('redirect-page' not in s.g.text(1) and 'requested:' not in page_text(s), 'redirected entry drops the old URL and extra requested line')
+
+# a4) localStorage persists across pages and tabs; sessionStorage is per tab.
+goto(s, '%s/storage' % BASE)
+check(wait_for(s, lambda: 'STORAGE SET yes' in page_text(s)), 'page can write local and session storage')
+goto(s, '%s/storage-read' % BASE)
+check(wait_for(s, lambda: 'STORAGE L=yes S=one' in page_text(s)), 'local and session storage persist across same-tab navigation')
+s.send('t', 0.25)
+goto(s, '%s/storage-read' % BASE)
+check(wait_for(s, lambda: 'STORAGE L=yes S=null' in page_text(s)), 'localStorage is shared across tabs while sessionStorage is per tab')
+s.send('x', 0.25)
 
 # b) http 404 is shown as a page, not an error page
 goto(s, '%s/missing' % BASE)
