@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -11,6 +12,18 @@
 using namespace btui;
 
 namespace {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define BTUI_TEST_SLOW 30
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define BTUI_TEST_SLOW 30
+#else
+#define BTUI_TEST_SLOW 1
+#endif
+#else
+#define BTUI_TEST_SLOW 1
+#endif
+constexpr int kSlowFactor = BTUI_TEST_SLOW;
 int g_checks = 0;
 int g_failures = 0;
 #define CHECK(cond)                                                          \
@@ -59,6 +72,16 @@ void pump(dom::ScriptSession& s, int ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   s.tick();
+}
+
+bool pump_until(dom::ScriptSession& s, const std::function<bool()>& pred, int timeout_ms = 4000) {
+  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms * kSlowFactor);
+  for (;;) {
+    s.tick();
+    if (pred()) return true;
+    if (std::chrono::steady_clock::now() >= end) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
 }
 
 std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const std::string& url) {
@@ -1169,7 +1192,16 @@ int main() {
         vt2.finished.then(function () { changed.setAttribute('data-vt-skip', 'resolved'); }, function (e) { changed.setAttribute('data-vt-skip', e.name); });
         vt2.skipTransition();
         </script></body></html>)BTUI_HTML", "https://example.test/");
-    pump(*sp, 450);
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "a");
+      auto* bb = by_id(sp->document()->root.get(), "b");
+      auto* tt = by_id(sp->document()->root.get(), "t");
+      auto* ttm = by_id(sp->document()->root.get(), "tm");
+      return ob != nullptr && bb != nullptr && tt != nullptr && ttm != nullptr &&
+             ob->attr("data-an") && ob->attr("data-mid") && ob->attr("data-log") &&
+             ob->attr("data-vt-cb") && ob->attr("data-vt") && ob->attr("data-vt-skip") &&
+             bb->attr("data-b") && tt->attr("data-tr") && tt->attr("data-te") && ttm->attr("data-tm");
+    }, 2000);
     auto* a = by_id(sp->document()->root.get(), "a");
     auto* b = by_id(sp->document()->root.get(), "b");
     auto* t = by_id(sp->document()->root.get(), "t");
@@ -1240,7 +1272,11 @@ int main() {
         ro.observe(o);
         setTimeout(function () { box.appendChild(document.createElement('span')); }, 20);
         </script></body></html>)BTUI_HTML", "https://example.test/");
-    pump(*sp, 130);
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      const std::string* mv = ob ? ob->attr("data-obsm") : nullptr;
+      return mv != nullptr && *mv == "2";
+    }, 1000);
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-obsm") : nullptr;
     CHECK(v && *v == "2");
@@ -1301,21 +1337,30 @@ int main() {
           var round = function (n) { return Math.round(n * 1000) / 1000; };
           out.push(String(tl instanceof ScrollTimeline) + ':' + tl.currentTime + ':' + round(tl.progress));
           out.push(String(vt instanceof ViewTimeline) + ':' + round(vt.progress));
+          var stage = 0;
           setTimeout(function () {
             out.push(String(m.style.transform));
             out.push(String(m2.style.transform));
             var anims = s.getAnimations();
             out.push(String(anims.length) + ':' + String(anims[0].timeline instanceof ScrollTimeline) + ':' + (parseFloat(s.style.opacity) > 0.01 && parseFloat(s.style.opacity) < 0.03));
             mock.y = 1400;
+            stage = 1;
           }, 90);
-          setTimeout(function () {
+          setInterval(function () {
+            if (stage !== 1) return;
+            var o = document.getElementById('o');
+            if (o.getAttribute('data-motion') !== null) return;
+            if (!(parseFloat(s.style.opacity) === 1 && scrollEvents > 0)) return;
             out.push(String(parseFloat(s.style.opacity) === 1));
             out.push(String(scrollEvents > 0));
-            document.getElementById('o').setAttribute('data-motion', out.join('|'));
-          }, 230);
+            o.setAttribute('data-motion', out.join('|'));
+          }, 5);
         } catch (err) { document.getElementById('o').setAttribute('data-motion', 'ERR:' + err.name + ':' + err.message); }
         </script></body></html>)BTUI_HTML", "https://example.test/");
-    pump(*sp, 300);
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      return ob != nullptr && ob->attr("data-motion") != nullptr;
+    }, 2000);
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-motion") : nullptr;
     CHECK(v && v->find("scroll:25:0:800:600|true:25:0.018|true:0.924|") == 0);
@@ -1360,7 +1405,10 @@ int main() {
           setTimeout(function () { document.getElementById('o').setAttribute('data-geom', out.join('|')); }, 50);
         } catch (err) { document.getElementById('o').setAttribute('data-geom', 'ERR:' + err.name + ':' + err.message); }
         </script></body></html>)BTUI_HTML", "https://example.test/");
-    pump(*sp, 100);
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      return ob != nullptr && ob->attr("data-geom") != nullptr;
+    }, 1000);
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-geom") : nullptr;
     CHECK(v && v->find("r:8:16:80:80:32:80:200|") == 0);
@@ -1376,14 +1424,14 @@ int main() {
         ::view-transition { background-color: rgb(1, 2, 3); }
         ::view-transition-group(hero) { background-color: rgb(4, 5, 6); }
         ::view-transition-old(root) { opacity: 0.25; }
+        ::view-transition-old(*) { color: rgb(7, 8, 9); }
         ::view-transition-new(root) { opacity: 0.75; }
         </style></head><body><div id="card" class="card" style="view-transition-name: hero">old</div><div id="o"></div><script>
         var out = [], card = document.getElementById('card');
         try {
           var vt = document.startViewTransition(function () { card.textContent = 'new'; out.push('cb'); });
           out.push(String(vt instanceof ViewTransition) + ':' + String(vt.ready instanceof Promise) + ':' + String(vt.updateCallbackDone instanceof Promise));
-          vt.finished.then(function () { out.push('finished'); });
-          setTimeout(function () {
+          vt.ready.then(function () {
             var root = document.querySelector('[data-btui-vt-pseudo="view-transition"]');
             var groups = document.querySelectorAll('[data-btui-vt-pseudo="group"]');
             var pairs = document.querySelectorAll('[data-btui-vt-pseudo="image-pair"]');
@@ -1394,20 +1442,28 @@ int main() {
             out.push('snap:' + String(root !== null) + ':' + groups.length + ':' + pairs.length + ':' + olds.length + ':' + news.length);
             out.push('text:' + (olds[0] ? olds[0].textContent.indexOf('old') >= 0 : false) + ':' + (news[0] ? news[0].textContent.indexOf('new') >= 0 : false));
             out.push('style:' + (root ? String(root.getAttribute('style')).indexOf('position:fixed') >= 0 : false) + ':' + (hero ? String(hero.getAttribute('style')).indexOf('rgb(4, 5, 6)') >= 0 : false));
+            out.push('wild:' + (olds[0] ? String(olds[0].getAttribute('style')).indexOf('rgb(7, 8, 9)') >= 0 : false));
             out.push('anims:' + document.getAnimations().length);
-          }, 40);
-          setTimeout(function () {
+          });
+          vt.finished.then(function () {
+            out.push('finished');
             out.push('after:' + String(document.querySelector('[data-btui-vt-root]') === null));
+            out.push('anims0:' + document.getAnimations().length);
             document.getElementById('o').setAttribute('data-vt', out.join('|'));
-          }, 260);
+          });
         } catch (err) { document.getElementById('o').setAttribute('data-vt', 'ERR:' + err.name + ':' + err.message); }
         </script></body></html>)BTUI_HTML", "https://example.test/");
-    pump(*sp, 330);
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      return ob != nullptr && ob->attr("data-vt") != nullptr;
+    }, 2000);
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-vt") : nullptr;
     CHECK(v && v->find("true:true:true|") == 0 && v->find("snap:true:2:2:2:2|") != std::string::npos &&
           v->find("text:true:true|") != std::string::npos && v->find("style:true:true|") != std::string::npos &&
-          v->find("anims:2|") != std::string::npos && v->find("finished|") != std::string::npos && v->find("after:true") != std::string::npos);
+          v->find("wild:true|") != std::string::npos &&
+          v->find("anims:2|") != std::string::npos && v->find("finished|") != std::string::npos &&
+          v->find("after:true") != std::string::npos && v->find("anims0:0") != std::string::npos);
   }
   {
     // Dynamic @import CSSOM sheet and link load/error events.
@@ -1439,6 +1495,31 @@ int main() {
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-import") : nullptr;
     CHECK(v && *v == "load,onload,error,onerror|true:true:0|2:#a:#b|0");
+  }
+  {
+    // Partial text highlights keep stable Range offsets across repaint.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        ::highlight(mark) { background-color: rgb(255, 255, 0); }
+        </style></head><body><p id="h">hello</p><div id="o"></div><script>
+        var h = document.getElementById('h'), o = document.getElementById('o');
+        var r = document.createRange();
+        r.setStart(h.firstChild, 1);
+        r.setEnd(h.firstChild, 4);
+        CSS.highlights.set('mark', new Highlight(r));
+        function spans() {
+          var out = [], els = h.querySelectorAll('[data-btui-highlight]');
+          for (var i = 0; i < els.length; i++) out.push(els[i].textContent);
+          return out.join(',');
+        }
+        var first = spans();
+        CSS.highlights.get('mark').priority = 5;
+        var second = spans();
+        CSS.highlights.clear();
+        o.setAttribute('data-hlpartial', first + '|' + second + '|' + h.textContent + '|' + spans());
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-hlpartial") : nullptr;
+    CHECK(v && *v == "ell|ell|hello|");
   }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

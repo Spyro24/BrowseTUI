@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -305,7 +306,11 @@ struct ScriptSession::Impl {
   bool events_fired_ = false;
   bool scripts_dirty_ = true;
   std::chrono::steady_clock::time_point start_time_;
-  std::chrono::steady_clock::time_point last_css_sync_{};
+  uint64_t last_css_sync_rev_ = 0;
+  int last_css_sync_scroll_ = 0;
+  int last_css_sync_vw_ = -1;
+  int last_css_sync_vh_ = -1;
+  std::chrono::steady_clock::time_point last_css_scroll_tick_{};
   std::string cookie_;
 
   Impl(const html::Document& source, std::string document_url)
@@ -506,6 +511,7 @@ struct ScriptSession::Impl {
       return;
     }
     html::PageState ps;
+    ps.runtime_motion_paths = true;
     for (const auto& kv : scroll_offsets_px_) {
       html::Node* n = node_of(kv.first);
       if (n == nullptr) continue;
@@ -1353,14 +1359,23 @@ struct ScriptSession::Impl {
     }
   }
 
-  void invoke_css_sync() {
+  void invoke_css_sync(bool scroll_only = false) {
+    const char* name = scroll_only ? "__btui_sync_scroll_animations" : "__btui_sync_css_animations";
     js::Value fn;
-    if (rt_.get_property(rt_.global_object(), "__btui_sync_css_animations", fn) &&
-        rt_.is_callable_value(fn)) {
+    if (rt_.get_property(rt_.global_object(), name, fn) && rt_.is_callable_value(fn)) {
       js::Value out;
       std::string err;
       if (!rt_.invoke(fn, rt_.global_object(), {}, out, err) && !err.empty()) errors_.push_back(err);
     }
+    last_css_sync_rev_ = revision_;
+    last_css_sync_scroll_ = scroll_epoch_;
+    last_css_sync_vw_ = viewport_width_;
+    last_css_sync_vh_ = viewport_height_;
+    last_css_scroll_tick_ = std::chrono::steady_clock::now();
+  }
+  bool css_sync_due() const {
+    return revision_ != last_css_sync_rev_ || scroll_epoch_ != last_css_sync_scroll_ ||
+           viewport_width_ != last_css_sync_vw_ || viewport_height_ != last_css_sync_vh_;
   }
 
   // ------------------------------------------------------------- host ops
@@ -2248,6 +2263,15 @@ struct ScriptSession::Impl {
         }
       }
       if (title_el == nullptr) title_el = head->append(html::make_element("title"));
+      if (title_el->children.empty() && title.empty()) {
+        result = js::Value::undefined();
+        return true;
+      }
+      if (title_el->children.size() == 1 && title_el->children[0] &&
+          title_el->children[0]->type == html::NodeType::Text && title_el->children[0]->text == title) {
+        result = js::Value::undefined();
+        return true;
+      }
       set_text_content(title_el, title);
       result = js::Value::undefined();
       return true;
@@ -2286,7 +2310,9 @@ struct ScriptSession::Impl {
     if (op == "layout_metrics") {
       double id_num = 0.0;
       if (!arg_number(a, 1, id_num, err)) return false;
-      const int id = static_cast<int>(id_num);
+      const int id = (!std::isfinite(id_num) || id_num <= 0.0 || id_num > 2147483000.0)
+                        ? -1
+                        : static_cast<int>(id_num);
       html::Node* node = node_of(id);
       EstBox b;
       double lay_sl = 0.0, lay_st = 0.0;
@@ -2335,9 +2361,17 @@ struct ScriptSession::Impl {
       double id_num = 0.0, xv = 0.0, yv = 0.0;
       if (!arg_number(a, 1, id_num, err) || !arg_number(a, 2, xv, err) ||
           !arg_number(a, 3, yv, err)) return false;
-      const int id = static_cast<int>(id_num);
-      int sx = static_cast<int>(xv < 0.0 ? 0.0 : xv);
-      int sy = static_cast<int>(yv < 0.0 ? 0.0 : yv);
+      const int id = (!std::isfinite(id_num) || id_num <= 0.0 || id_num > 2147483000.0)
+                        ? -1
+                        : static_cast<int>(id_num);
+      if (id < 0) { result = js::Value::undefined(); return true; }
+      auto clamp_nonneg = [](double v) -> int {
+        if (!std::isfinite(v) || v <= 0.0) return 0;
+        if (v >= 100000000.0) return 100000000;
+        return static_cast<int>(v);
+      };
+      const int sx = clamp_nonneg(xv);
+      const int sy = clamp_nonneg(yv);
       scroll_offsets_px_[id] = {sx, sy};
       ++scroll_epoch_;
       ++revision_;
@@ -2844,7 +2878,6 @@ struct ScriptSession::Impl {
       events_fired_ = true;
       ready_state_ = "interactive";
       fire_event_id(id_of(doc_->root.get()), "DOMContentLoaded", true, false);
-      last_css_sync_ = std::chrono::steady_clock::now();
       invoke_css_sync();
       ready_state_ = "complete";
       fire_event_id(0, "load", false, false);
@@ -2858,10 +2891,13 @@ struct ScriptSession::Impl {
         pending.swap(pending_link_events_);
         for (const auto& kv : pending) invoke_link_loaded(kv.first, kv.second);
       }
-      const auto now = std::chrono::steady_clock::now();
-      if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_css_sync_).count() >= 50) {
-        last_css_sync_ = now;
+      if (css_sync_due()) {
         invoke_css_sync();
+      } else {
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_css_scroll_tick_).count() >= 50) {
+          invoke_css_sync(true);
+        }
       }
     }
     tick_timers();
@@ -3034,7 +3070,7 @@ void ScriptSession::set_scroll_state(int scroll_x_px, int scroll_y_px, int viewp
   impl_->scroll_viewport_h_px_ = vh;
   impl_->scroll_content_h_px_ = ch;
   ++impl_->scroll_epoch_;
-  if (impl_->started_ && impl_->events_fired_) impl_->invoke_css_sync();
+  if (impl_->started_ && impl_->events_fired_) impl_->invoke_css_sync(true);
 }
 
 void ScriptSession::set_scroll_offset_node(const html::Node* node, int scroll_left_px, int scroll_top_px) {
@@ -3043,6 +3079,7 @@ void ScriptSession::set_scroll_offset_node(const html::Node* node, int scroll_le
   impl_->scroll_offsets_px_[id] = {std::max(0, scroll_left_px), std::max(0, scroll_top_px)};
   ++impl_->scroll_epoch_;
   ++impl_->revision_;
+  if (impl_->started_ && impl_->events_fired_) impl_->invoke_css_sync(true);
 }
 
 std::map<const html::Node*, std::pair<int, int>> ScriptSession::scroll_offsets_cells() const {
@@ -3057,6 +3094,7 @@ std::map<const html::Node*, std::pair<int, int>> ScriptSession::scroll_offsets_c
 
 void ScriptSession::notify_stylesheet_loaded(const std::string& href, bool ok) {
   if (href.empty()) return;
+  ++impl_->revision_;
   if (!impl_->started_ || !impl_->events_fired_) {
     impl_->pending_link_events_[href] = ok;
     return;

@@ -13,6 +13,18 @@
 using namespace btui;
 
 namespace {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define BTUI_TEST_SLOW 30
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define BTUI_TEST_SLOW 30
+#else
+#define BTUI_TEST_SLOW 1
+#endif
+#else
+#define BTUI_TEST_SLOW 1
+#endif
+constexpr int kSlowFactor = BTUI_TEST_SLOW;
 int g_checks = 0;
 int g_failures = 0;
 #define CHECK(cond)                                                          \
@@ -36,16 +48,6 @@ html::Node* by_id(html::Node* n, const std::string& id) {
   return nullptr;
 }
 
-void pump(dom::ScriptSession& s, int ms) {
-  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-  for (;;) {
-    s.tick();
-    if (std::chrono::steady_clock::now() >= end) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
-  s.tick();
-}
-
 std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const std::string& url,
                                                   int vw = 0, int vh = 0, int scroll_y = 0,
                                                   int scroll_vw = 0, int scroll_vh = 0, int scroll_ch = 0) {
@@ -58,7 +60,7 @@ std::unique_ptr<dom::ScriptSession> make_session(const std::string& html, const 
 }
 
 bool pump_until(dom::ScriptSession& s, const std::function<bool()>& pred, int timeout_ms = 4000) {
-  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms * kSlowFactor);
   for (;;) {
     s.tick();
     if (pred()) return true;
@@ -105,7 +107,10 @@ int main() {
                          "https://example.test/geometry");
     CHECK(by_id(sp->document()->root.get(), "a") != nullptr);
     sp->set_scroll_state(12, 34, 640, 360, 1200);
-    pump(*sp, 50);
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "out");
+      return ob != nullptr && ob->attr("data-scroll") != nullptr;
+    });
     auto* out = by_id(sp->document()->root.get(), "out");
     const std::string* boxes = out ? out->attr("data-boxes") : nullptr;
     // lengths 8,8,8,8; a width > path width >= 0; a height > 0; b width 40;
@@ -169,10 +174,11 @@ int main() {
         }
         setTimeout(function () { o.setAttribute('data-geo2', geo()); }, 20);
         setTimeout(function () {
+          sc.scrollLeft = 5;
           sc.scrollTop = 18;
           var sm = __btui_host('layout_metrics', sc.__id);
-          o.setAttribute('data-scroll2', [sc.scrollTop, sc.scrollHeight, sc.clientHeight,
-            sm[3], sm[5], sm[6], sm[7]].join(','));
+          o.setAttribute('data-scroll2', [sc.scrollLeft, sc.scrollTop, sc.scrollHeight, sc.clientHeight,
+            sm[4], sm[5], sm[3], sm[6], sm[7]].join(','));
         }, 40);
         var firstW = null;
         setInterval(function () {
@@ -190,13 +196,36 @@ int main() {
     const std::string* geo = o ? o->attr("data-geo2") : nullptr;
     CHECK(geo && *geo == "0,0,32,36,32,36,16,18,24,18,0,36,48,36,0,0,48,72");
     const std::string* scr = o ? o->attr("data-scroll2") : nullptr;
-    CHECK(scr && *scr == "18,72,36,36,18,48,72");
+    CHECK(scr && *scr == "5,18,72,36,5,18,36,48,72");
     const std::string* w1 = o ? o->attr("data-w1") : nullptr;
     CHECK(w1 && *w1 == "160");
     sp->set_viewport(20, 5);
     pump_until(*sp, [&] { return o != nullptr && o->attr("data-w2") != nullptr; });
     const std::string* w2 = o ? o->attr("data-w2") : nullptr;
     CHECK(w2 && *w2 == "80");
+  }
+  {
+    // Descendant boxes shift with an ancestor scroll container offset.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
+        html, body { margin: 0; padding: 0; }
+        #sc { width: 10ch; height: 2lh; overflow: auto; }
+        #in { width: 5ch; height: 1lh; }
+        </style></head><body><div id="sc"><div style="height:1lh"></div><div id="in"></div></div>
+        <div id="o"></div><script>
+        var o = document.getElementById('o'), sc = document.getElementById('sc'), inn = document.getElementById('in');
+        sc.scrollTop = 18;
+        setTimeout(function () {
+          var r = inn.getBoundingClientRect();
+          o.setAttribute('data-childscroll', [r.x, r.y, r.width, r.height].join(','));
+        }, 10);
+        </script></body></html>)BTUI_HTML", "https://example.test/childscroll");
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      return ob != nullptr && ob->attr("data-childscroll") != nullptr;
+    });
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-childscroll") : nullptr;
+    CHECK(v && *v == "0,0,40,18");
   }
   {
     // LINK elements receive load/error events from external CSS updates and
@@ -358,6 +387,7 @@ int main() {
         ::view-transition { background-color: rgb(1, 2, 3); }
         ::view-transition-group(hero) { background-color: rgb(4, 5, 6); }
         ::view-transition-old(root) { opacity: 0.25; }
+        ::view-transition-old(*) { color: rgb(7, 8, 9); }
         ::view-transition-new(root) { opacity: 0.75; }
         </style></head><body><div id="card" class="card">old</div><div id="o"></div><script>
         var out = [], card = document.getElementById('card');
@@ -379,11 +409,13 @@ int main() {
               out.push('snap:' + String(root !== null) + ':' + groups.length + ':' + pairs.length + ':' + olds.length + ':' + news.length);
               out.push('text:' + (olds[0] ? olds[0].textContent.indexOf('old') >= 0 : false) + ':' + (news[0] ? news[0].textContent.indexOf('new') >= 0 : false));
               out.push('style:' + (String(root.getAttribute('style')).indexOf('position:fixed') >= 0) + ':' + (hero ? String(hero.getAttribute('style')).indexOf('rgb(4, 5, 6)') >= 0 : false));
+              out.push('wild:' + (olds[0] ? String(olds[0].getAttribute('style')).indexOf('rgb(7, 8, 9)') >= 0 : false));
               out.push('anims:' + document.getAnimations().length);
               captured = true;
             } else if (document.querySelector('[data-btui-vt-root]') === null &&
                        out.indexOf('finished') >= 0 && out.indexOf('after') < 0) {
               out.push('after:true');
+              out.push('anims0:' + document.getAnimations().length);
               document.getElementById('o').setAttribute('data-vt2', out.join('|'));
             }
           }, 5);
@@ -399,7 +431,9 @@ int main() {
     CHECK(v && v->find("snap:true:2:2:2:2|") != std::string::npos);
     CHECK(v && v->find("text:true:true|") != std::string::npos);
     CHECK(v && v->find("style:true:true|") != std::string::npos);
+    CHECK(v && v->find("wild:true|") != std::string::npos);
     CHECK(v && v->find("anims:2|") != std::string::npos && v->find("finished|") != std::string::npos && v->find("after:true") != std::string::npos);
+    CHECK(v && v->find("anims0:0") != std::string::npos);
   }
   std::printf("Runtime tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

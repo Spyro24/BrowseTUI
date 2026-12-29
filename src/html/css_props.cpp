@@ -267,7 +267,12 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "text-decoration-skip-ink") dst.deco_skip_ink = src.deco_skip_ink;
   else if (n == "letter-spacing") dst.letter_spacing = src.letter_spacing;
   else if (n == "word-spacing") dst.word_spacing = src.word_spacing;
-  else if (n == "line-height") { dst.line_height = src.line_height; dst.line_height_px = src.line_height_px; }
+  else if (n == "line-height") {
+    dst.line_height = src.line_height;
+    dst.line_height_px = src.line_height_px;
+    dst.line_height_factor_set = src.line_height_factor_set;
+    dst.line_height_factor = src.line_height_factor;
+  }
   else if (n == "white-space") { dst.pre_space = src.pre_space; dst.pre_line = src.pre_line; dst.pre_wrap = src.pre_wrap; dst.nowrap = src.nowrap; }
   else if (n == "white-space-collapse") dst.pre_space = src.pre_space;
   else if (n == "text-wrap" || n == "text-wrap-mode" || n == "text-wrap-style") { dst.nowrap = src.nowrap; dst.text_wrap = src.text_wrap; }

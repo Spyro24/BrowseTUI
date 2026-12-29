@@ -3114,6 +3114,10 @@ void recompute_font_metrics(ComputedStyle& st) {
   st.font_ex_px = m.ex_px(fs);
   st.font_cap_px = m.cap_px(fs);
   st.font_ic_px = m.ic_px(fs);
+  if (st.line_height_factor_set && st.line_height_factor > 0.0) {
+    st.line_height_px = st.line_height_factor * static_cast<double>(fs);
+    st.line_height = st.line_height_factor >= 1.75 ? 2 : 1;
+  }
   st.font_lh_px = st.line_height_px > 0.0 ? st.line_height_px : m.lh_px(fs);
   if (st.line_height_px <= 0.0) st.line_height = m.ratio_lh() >= 1.75 ? 2 : 1;
 }
@@ -3199,6 +3203,8 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
   st.font_ic_px = parent.font_ic_px;
   st.font_lh_px = parent.font_lh_px;
   st.line_height_px = parent.line_height_px;
+  st.line_height_factor_set = parent.line_height_factor_set;
+  st.line_height_factor = parent.line_height_factor;
   st.letter_spacing = parent.letter_spacing;
   st.word_spacing = parent.word_spacing;
   st.tab_size = parent.tab_size;

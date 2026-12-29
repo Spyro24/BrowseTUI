@@ -3276,26 +3276,36 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     if (lo == "normal") {
       st.line_height = 1;
       st.line_height_px = 0.0;
+      st.line_height_factor_set = false;
+      st.line_height_factor = 0.0;
       recompute_font_metrics(st);
       return true;
     }
-    double ratio = 1.2;
     double num = 0;
     if (v.back() == '%') {
       if (!parse_plain_number(v.substr(0, v.size() - 1), num)) return false;
-      ratio = num / 100.0;
+      const double ratio = num / 100.0;
+      st.line_height_factor_set = false;
+      st.line_height_factor = 0.0;
+      st.line_height_px = ratio * static_cast<double>(st.font_size_px);
+      st.line_height = ratio >= 1.75 ? 2 : 1;
     } else if (parse_plain_number(v, num)) {
-      ratio = num;
+      // Unitless line-height inherits as a factor of the descendant's font-size.
+      st.line_height_factor_set = true;
+      st.line_height_factor = num;
+      st.line_height_px = num * static_cast<double>(st.font_size_px);
+      st.line_height = num >= 1.75 ? 2 : 1;
     } else {
       const auto px = eval_length_px(v, static_cast<double>(st.font_size_px), static_cast<double>(st.font_size_px) * 1.2,
                                      env.viewport_w_px, env.viewport_h_px,
                                      static_cast<double>(env.root_font_px),
                                      env.container_w_px, env.container_h_px);
       if (!px) return false;
-      ratio = static_cast<double>(st.font_size_px) > 0 ? *px / static_cast<double>(st.font_size_px) : 1.2;
+      st.line_height_factor_set = false;
+      st.line_height_factor = 0.0;
+      st.line_height_px = *px;
+      st.line_height = st.font_size_px > 0 && *px / static_cast<double>(st.font_size_px) >= 1.75 ? 2 : 1;
     }
-    st.line_height_px = ratio * static_cast<double>(st.font_size_px);
-    st.line_height = ratio >= 1.75 ? 2 : 1;
     recompute_font_metrics(st);
     return true;
   }

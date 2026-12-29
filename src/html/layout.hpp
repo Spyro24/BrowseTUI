@@ -89,6 +89,9 @@ struct PageState {
   int focus_link = -1;  // keyboard-focused link index, or -1
   // Per-element scrolling offsets (cells) for overflow: auto/scroll containers.
   std::map<const Node*, std::pair<int, int>> scroll_offsets;
+  // When a script session handles CSS motion paths through inline transforms,
+  // layout must not apply the same offset-path transform a second time.
+  bool runtime_motion_paths = false;
 };
 
 // Viewport-relative geometry of a rendered element box, exposed for script

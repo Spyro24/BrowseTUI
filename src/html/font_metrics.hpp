@@ -145,7 +145,11 @@ inline bool parse_sfnt_metrics(const uint8_t* data, size_t size, FontMetrics& ou
   const uint16_t num_tables = font_u16(data + 4);
   if (num_tables == 0 || size < 12u + static_cast<size_t>(num_tables) * 16u) return false;
 
-  auto find_table = [&](const char tag[4]) -> const uint8_t* {
+  struct TableSpan {
+    const uint8_t* p = nullptr;
+    size_t len = 0;
+  };
+  auto find_table = [&](const char tag[4]) -> TableSpan {
     for (size_t i = 0; i < num_tables; ++i) {
       const size_t off = 12u + i * 16u;
       if (data[off] == static_cast<uint8_t>(tag[0]) && data[off + 1] == static_cast<uint8_t>(tag[1]) &&
@@ -153,98 +157,124 @@ inline bool parse_sfnt_metrics(const uint8_t* data, size_t size, FontMetrics& ou
         const uint32_t toff = font_u32(data + off + 8);
         const uint32_t tlen = font_u32(data + off + 12);
         if (static_cast<size_t>(toff) <= size && static_cast<size_t>(tlen) <= size - static_cast<size_t>(toff)) {
-          return data + toff;
+          return TableSpan{data + toff, static_cast<size_t>(tlen)};
         }
-        return nullptr;
+        return TableSpan{};
       }
     }
-    return nullptr;
+    return TableSpan{};
+  };
+  auto span_has = [](const TableSpan& t, size_t off, size_t n) {
+    return t.p != nullptr && off <= t.len && n <= t.len - off;
   };
 
-  const uint8_t* head = find_table("head");
-  const uint8_t* hhea = find_table("hhea");
-  const uint8_t* maxp = find_table("maxp");
-  const uint8_t* hmtx = find_table("hmtx");
-  const uint8_t* cmap = find_table("cmap");
-  const uint8_t* os2 = find_table("OS/2");
-  if (head == nullptr || hhea == nullptr) return false;
+  const TableSpan head = find_table("head");
+  const TableSpan hhea = find_table("hhea");
+  const TableSpan maxp = find_table("maxp");
+  const TableSpan hmtx = find_table("hmtx");
+  const TableSpan cmap = find_table("cmap");
+  const TableSpan os2 = find_table("OS/2");
+  if (!span_has(head, 18, 4) || !span_has(hhea, 4, 6)) return false;
 
   FontMetrics m;
-  const uint32_t upem = font_u32(head + 18);  // unitsPerEm
+  const uint32_t upem = font_u32(head.p + 18);  // unitsPerEm
   if (upem < 16 || upem > 65536) return false;
   m.units_per_em = static_cast<int>(upem);
-  m.ascent = font_i16(hhea + 4);
-  m.descent = font_i16(hhea + 6);
-  m.line_gap = font_i16(hhea + 8);
-  if (maxp != nullptr) m.num_glyphs = font_u16(maxp + 4);
-  m.num_hmetrics = font_u16(hhea + 34);
-  if (hmtx != nullptr && m.num_hmetrics > 0 && m.num_hmetrics <= 0x8000u) {
+  m.ascent = font_i16(hhea.p + 4);
+  m.descent = font_i16(hhea.p + 6);
+  m.line_gap = font_i16(hhea.p + 8);
+  if (span_has(maxp, 4, 2)) m.num_glyphs = font_u16(maxp.p + 4);
+  if (span_has(hhea, 34, 2)) m.num_hmetrics = font_u16(hhea.p + 34);
+  if (span_has(hmtx, 0, 2) && m.num_hmetrics > 0 && m.num_hmetrics <= 0x8000u) {
     // hmtx starts with numberOfHMetrics pairs of uint16 advance/lsb until the
-    // table end; we conservatively cap by 65536 entries.
-    const size_t n = static_cast<size_t>(m.num_hmetrics);
+    // table end; we conservatively cap by 65536 entries and by the table size.
+    const size_t n = std::min(static_cast<size_t>(m.num_hmetrics), hmtx.len / 4u);
     m.hmtx.assign(n, 0);
-    for (size_t i = 0; i < n; ++i) m.hmtx[i] = font_u16(hmtx + i * 4);
+    for (size_t i = 0; i < n; ++i) m.hmtx[i] = font_u16(hmtx.p + i * 4);
   }
-  if (os2 != nullptr) {
-    const uint16_t ver = font_u16(os2 + 0);
-    if (ver >= 2) {
-      m.x_height = font_i16(os2 + 86);
-      m.cap_height = font_i16(os2 + 88);
+  if (span_has(os2, 0, 2)) {
+    const uint16_t ver = font_u16(os2.p + 0);
+    if (ver >= 2 && span_has(os2, 86, 4)) {
+      m.x_height = font_i16(os2.p + 86);
+      m.cap_height = font_i16(os2.p + 88);
     }
   }
 
-  if (cmap != nullptr) {
-    const uint16_t num_sub = font_u16(cmap + 2);
-    const uint8_t* best4 = nullptr;
-    const uint8_t* best12 = nullptr;
-    for (size_t i = 0; i < num_sub; ++i) {
-      const size_t rec = 4u + i * 8u;
-      const uint16_t platform = font_u16(cmap + rec);
-      const uint16_t enc = font_u16(cmap + rec + 2);
-      const uint32_t off = font_u32(cmap + rec + 4);
-      const uint8_t* sub = cmap + off;
-      const uint16_t fmt = font_u16(sub);
-      const bool unicode = platform == 0 || (platform == 3 && (enc == 1 || enc == 10));
-      if (!unicode) continue;
-      if (fmt == 4 && best4 == nullptr) best4 = sub;
-      if (fmt == 12 && best12 == nullptr) best12 = sub;
-    }
-    if (best12 != nullptr) {
-      const uint32_t ngroups = font_u32(best12 + 12);
-      if (ngroups <= 0x10000u) {
-        for (uint32_t i = 0; i < ngroups; ++i) {
-          const uint8_t* g = best12 + 16u + static_cast<size_t>(i) * 12u;
-          FontMetrics::Cmap12Group gr;
-          gr.start = font_u32(g);
-          gr.end = font_u32(g + 4);
-          gr.start_glyph = font_u32(g + 8);
-          if (gr.start <= gr.end && gr.end <= 0x10ffffu) m.cmap12.push_back(gr);
+  if (span_has(cmap, 0, 4)) {
+    const uint16_t num_sub = font_u16(cmap.p + 2);
+    const size_t dir_bytes = 4u + static_cast<size_t>(num_sub) * 8u;
+    if (dir_bytes <= cmap.len) {
+      struct SubSpan {
+        const uint8_t* p = nullptr;
+        size_t len = 0;
+        uint16_t fmt = 0;
+      };
+      SubSpan best4;
+      SubSpan best12;
+      for (size_t i = 0; i < num_sub; ++i) {
+        const size_t rec = 4u + i * 8u;
+        const uint16_t platform = font_u16(cmap.p + rec);
+        const uint16_t enc = font_u16(cmap.p + rec + 2);
+        const uint32_t off = font_u32(cmap.p + rec + 4);
+        if (static_cast<size_t>(off) > cmap.len || cmap.len - static_cast<size_t>(off) < 2u) continue;
+        const uint8_t* sub = cmap.p + off;
+        const size_t avail = cmap.len - static_cast<size_t>(off);
+        const uint16_t fmt = font_u16(sub);
+        const bool unicode = platform == 0 || (platform == 3 && (enc == 1 || enc == 10));
+        if (!unicode) continue;
+        size_t sub_len = avail;
+        if (fmt == 4) {
+          if (avail < 4u) continue;
+          sub_len = std::min(static_cast<size_t>(font_u16(sub + 2)), avail);
+          if (sub_len < 14u) continue;
+          if (best4.p == nullptr) best4 = SubSpan{sub, sub_len, fmt};
+        } else if (fmt == 12) {
+          if (avail < 16u) continue;
+          const uint32_t declared = font_u32(sub + 4);
+          if (declared < 16u) continue;
+          sub_len = std::min(static_cast<size_t>(declared), avail);
+          if (best12.p == nullptr) best12 = SubSpan{sub, sub_len, fmt};
         }
       }
-    }
-    if (best4 != nullptr) {
-      const uint16_t seg_x2 = font_u16(best4 + 6);
-      if (seg_x2 >= 2 && (seg_x2 % 2) == 0) {
-        const size_t nseg = seg_x2 / 2;
-        const uint8_t* end_codes = best4 + 14;
-        const uint8_t* start_codes = end_codes + nseg * 2 + 2;
-        const uint8_t* deltas = start_codes + nseg * 2;
-        const uint8_t* range_offs = deltas + nseg * 2;
-        for (size_t i = 0; i < nseg; ++i) {
-          FontMetrics::Cmap4Seg seg;
-          seg.end = font_u16(end_codes + i * 2);
-          seg.start = font_u16(start_codes + i * 2);
-          seg.delta = font_i16(deltas + i * 2);
-          seg.range_offset = font_u16(range_offs + i * 2);
-          m.cmap4.push_back(seg);
+      if (best12.p != nullptr) {
+        const size_t ngroups = static_cast<size_t>(font_u32(best12.p + 12));
+        if (ngroups <= 0x10000u && ngroups <= (best12.len - 16u) / 12u) {
+          for (size_t i = 0; i < ngroups; ++i) {
+            const uint8_t* g = best12.p + 16u + i * 12u;
+            FontMetrics::Cmap12Group gr;
+            gr.start = font_u32(g);
+            gr.end = font_u32(g + 4);
+            gr.start_glyph = font_u32(g + 8);
+            if (gr.start <= gr.end && gr.end <= 0x10ffffu) m.cmap12.push_back(gr);
+          }
         }
-        // Copy glyphIdArray bytes as uint16 array for relative lookups.
-        const size_t off = static_cast<size_t>(range_offs - best4) + nseg * 2;
-        const uint16_t length = font_u16(best4 + 2);
-        if (off < length) {
-          const size_t n = static_cast<size_t>(length - off) / 2;
-          m.cmap4_glyph_ids.resize(n, 0);
-          for (size_t i = 0; i < n; ++i) m.cmap4_glyph_ids[i] = font_u16(best4 + off + i * 2);
+      }
+      if (best4.p != nullptr) {
+        const uint16_t seg_x2 = font_u16(best4.p + 6);
+        if (seg_x2 >= 2 && (seg_x2 % 2) == 0) {
+          const size_t nseg = static_cast<size_t>(seg_x2 / 2);
+          const size_t arrays_end = 16u + nseg * 8u;
+          if (arrays_end <= best4.len) {
+            const uint8_t* end_codes = best4.p + 14;
+            const uint8_t* start_codes = end_codes + nseg * 2 + 2;
+            const uint8_t* deltas = start_codes + nseg * 2;
+            const uint8_t* range_offs = deltas + nseg * 2;
+            for (size_t i = 0; i < nseg; ++i) {
+              FontMetrics::Cmap4Seg seg;
+              seg.end = font_u16(end_codes + i * 2);
+              seg.start = font_u16(start_codes + i * 2);
+              seg.delta = font_i16(deltas + i * 2);
+              seg.range_offset = font_u16(range_offs + i * 2);
+              m.cmap4.push_back(seg);
+            }
+            // Copy glyphIdArray bytes as uint16 array for relative lookups.
+            const size_t off = arrays_end;
+            if (off < best4.len) {
+              const size_t n = (best4.len - off) / 2;
+              m.cmap4_glyph_ids.resize(n, 0);
+              for (size_t i = 0; i < n; ++i) m.cmap4_glyph_ids[i] = font_u16(best4.p + off + i * 2);
+            }
+          }
         }
       }
     }

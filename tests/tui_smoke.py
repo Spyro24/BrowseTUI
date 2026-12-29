@@ -626,6 +626,41 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/dynimp.css':
             self.reply(200, '.dyn { color: #ff0000; }', 'text/css; charset=utf-8')
+        elif path == '/cssruntime':
+            body = ('<!doctype html><html><head><title>CSS Runtime</title>'
+                    '<link id="lk" rel="stylesheet" href="/rt.css">'
+                    '<style>html,body{margin:0;padding:0}'
+                    '#m{width:4ch;height:1lh;background:#ff0000;'
+                    'offset-path:path(\'M 0 0 L 160 0\');offset-distance:50%;offset-rotate:0deg;offset-anchor:0 0}'
+                    '#h{margin:0}'
+                    '@keyframes fade{from{opacity:0}to{opacity:1}}'
+                    '#anim{width:4ch;height:1lh;animation:fade 1000ms linear both}'
+                    '::highlight(mark){background-color:#ffff00}'
+                    '.spacer{height:30lh}</style></head><body>'
+                    '<div id="m"></div><p id="h">ABCDE</p>'
+                    '<div id="anim" style="animation-timeline: scroll()"></div><div id="out"></div>'
+                    '<div class="spacer"></div><div>TAIL</div>'
+                    '<script>'
+                    'var linkOk=false,obsOk=false,hlOk=false,vtOk=false,scrollOk=false;'
+                    'function upd(){if(linkOk&&obsOk&&hlOk&&vtOk)document.title=scrollOk?"CSS Scroll OK":"CSS Ready";}'
+                    'var lk=document.getElementById("lk");'
+                    'lk.addEventListener("load",function(){linkOk=true;upd();});'
+                    'var m=document.getElementById("m");'
+                    'var ro=new ResizeObserver(function(es){if(es&&es[0]&&Math.round(es[0].contentRect.width)===32){obsOk=true;upd();}});'
+                    'ro.observe(m);'
+                    'var h=document.getElementById("h");'
+                    'var r=document.createRange();r.setStart(h.firstChild,1);r.setEnd(h.firstChild,4);'
+                    'CSS.highlights.set("mark",new Highlight(r));'
+                    'hlOk=h.querySelectorAll("[data-btui-highlight]").length>0;'
+                    'upd();'
+                    'var vt=document.startViewTransition(function(){h.setAttribute("data-vt","1");});'
+                    'vt.finished.then(function(){vtOk=true;upd();});'
+                    'var anim=document.getElementById("anim");'
+                    'setInterval(function(){if(!scrollOk&&parseFloat(anim.style.opacity)>0.1)scrollOk=true;upd();},20);'
+                    '</script></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/rt.css':
+            self.reply(200, '.x { color: #ff0000; }', 'text/css; charset=utf-8')
         elif path == '/nested':
             rows = ''.join('<div>ROW%d</div>' % i for i in range(10))
             body = ('<!doctype html><html><head><title>Nested Scroll</title>'
@@ -1027,6 +1062,20 @@ if npos is not None:
     check(wait_for(s, lambda: 'BOTTOMPAGE' not in page_text(s)), 'Space at the container bottom starts page scrolling')
     s.send(' ', 0.3)
     check(wait_for(s, lambda: 'BOTTOMPAGE' in page_text(s)), 'further page scroll reaches content below the container')
+
+# g2a2c) browser runtime integration: link load events, ResizeObserver geometry,
+# CSS.highlights painting, View Transition cleanup, single-applied motion path
+# transform and scroll-driven CSS animation.
+goto(s, '%s/cssruntime' % BASE)
+check(wait_for(s, lambda: 'CSS Ready' in s.g.text(0)), 'browser CSS runtime reaches ready state')
+check('ABCDE' in page_text(s), 'runtime test page content is shown')
+posh = find_text(s, 'ABCDE')
+check(posh is not None and s.g.bg[posh[1]][posh[0] + 1] == 11, 'CSS.highlights paints the highlighted text')
+red_cols = sorted(set(x for y in range(2, 23) for x in range(s.g.w) if s.g.bg[y][x] == 9))
+check(red_cols == [10, 11, 12, 13], 'CSS offset-path transform is applied once at 10 cells')
+s.send('\x1b[<65;40;12M', 0.3)             # wheel down scrolls the page
+check(wait_for(s, lambda: 'CSS Scroll OK' in s.g.text(0)),
+      'scroll-driven CSS animation updates the page')
 
 # g2a2b) the layout viewport height is the visible page area (rows h-3), so
 # height media queries and position:fixed bottom use the real page height.

@@ -862,7 +862,8 @@ struct TransformedBox {
   int x_offset = 0;
 };
 
-TransformedBox apply_box_transform(const ComputedStyle& st, std::vector<PageLine> lines, int total_w) {
+TransformedBox apply_box_transform(const ComputedStyle& st, std::vector<PageLine> lines, int total_w,
+                                   bool ignore_motion_path = false) {
   TransformedBox result;
   result.lines = std::move(lines);
   if (!style_has_transform(st) || result.lines.empty()) return result;
@@ -886,7 +887,7 @@ TransformedBox apply_box_transform(const ComputedStyle& st, std::vector<PageLine
   const double ox = org.x.percent ? org.x.value / 100.0 * box_w : org.x.value / 8.0;
   const double oy = org.y.percent ? org.y.value / 100.0 * box_h : org.y.value / 16.0;
   TransformMat local = tf_mul(tf_translate(ox, oy), tf_mul(m, tf_translate(-ox, -oy)));
-  const MotionPoint mp = evaluate_motion_path(st, box_w, box_h);
+  const MotionPoint mp = ignore_motion_path ? MotionPoint{} : evaluate_motion_path(st, box_w, box_h);
   if (mp.active) {
     TransformMat motion = tf_rotate(mp.angle);
     motion.e = mp.x_cells - (motion.a * mp.anchor_x + motion.c * mp.anchor_y);
@@ -2254,6 +2255,8 @@ struct LayoutScope {
   BfcCtx* bfc = nullptr;
   int base_y = 0;
   int x_off = 0;
+  int scroll_x = 0;
+  int scroll_y = 0;
   bool positioned = false;
   int cb_x = 0;
   int cb_y = 0;
@@ -5407,8 +5410,15 @@ class Engine {
     if (n == nullptr || w <= 0 || h <= 0) return;
     BoxInfo b;
     b.node = n;
-    b.x = x;
-    b.y = y_doc - scroll_y_;
+    int acc_scroll_x = 0, acc_scroll_y = 0;
+    if (!fixed) {
+      for (const LayoutScope& sc : scopes_) {
+        acc_scroll_x += sc.scroll_x;
+        acc_scroll_y += sc.scroll_y;
+      }
+    }
+    b.x = x - acc_scroll_x;
+    b.y = y_doc - scroll_y_ - acc_scroll_y;
     b.width = w;
     b.height = h;
     b.scroll_left = scroll_left;
@@ -6697,7 +6707,8 @@ class Engine {
     std::vector<PageLine> lines = frame_box(st, std::move(flow_lines), content_w, -1);
     int box_left = g.box_left;
     if (style_has_transform(st)) {
-      TransformedBox tb = apply_box_transform(st, std::move(lines), transform_total_width(st, content_w));
+      TransformedBox tb = apply_box_transform(st, std::move(lines), transform_total_width(st, content_w),
+                                               state_.runtime_motion_paths);
       lines = std::move(tb.lines);
       box_left += tb.x_offset;
       if (box_left < 0) {
@@ -6725,15 +6736,19 @@ class Engine {
     const int frame_bottom = (st.border_bottom.visible() ? 1 : 0) + std::max(0, st.padding_bottom);
     const int origin_y = scope_base_y() + static_cast<int>(out_->size()) + pre + g.vertical_shift;
     const int origin_x = scope_x_off() + g.box_left;
-    scopes_.push_back(make_layout_scope(scopes_.empty() ? nullptr : scopes_.back().bfc,
-                                        origin_y + frame_top, origin_x + frame_left, st, origin_x, origin_y,
-                                        g.content_w, explicit_content_height(st, g.content_w)));
-    std::vector<PageLine> raw_content = box_content(n, st, g.content_w, depth, kind);
-    scopes_.pop_back();
-    if (kind == BlockContent::Normal) apply_block_pseudos(n, st, raw_content);
     const bool scroll_container = st.overflow_x == Overflow::Scroll || st.overflow_x == Overflow::Auto ||
                                   st.overflow_y == Overflow::Scroll || st.overflow_y == Overflow::Auto;
     const auto [scroll_left, scroll_top] = scroll_offset_for(n);
+    scopes_.push_back(make_layout_scope(scopes_.empty() ? nullptr : scopes_.back().bfc,
+                                        origin_y + frame_top, origin_x + frame_left, st, origin_x, origin_y,
+                                        g.content_w, explicit_content_height(st, g.content_w)));
+    if (scroll_container) {
+      scopes_.back().scroll_x = scroll_left;
+      scopes_.back().scroll_y = scroll_top;
+    }
+    std::vector<PageLine> raw_content = box_content(n, st, g.content_w, depth, kind);
+    scopes_.pop_back();
+    if (kind == BlockContent::Normal) apply_block_pseudos(n, st, raw_content);
     int raw_h = static_cast<int>(raw_content.size());
     int raw_w = 0;
     for (const PageLine& ln : raw_content) raw_w = std::max(raw_w, line_cells_used(ln));
@@ -6749,7 +6764,7 @@ class Engine {
     const int box_w = transform_total_width(st, g.content_w);
     const int box_h = static_cast<int>(lines.size());
     if (style_has_transform(st)) {
-      TransformedBox tb = apply_box_transform(st, std::move(lines), box_w);
+      TransformedBox tb = apply_box_transform(st, std::move(lines), box_w, state_.runtime_motion_paths);
       lines = std::move(tb.lines);
       box_left += tb.x_offset;
       if (box_left < 0) {
@@ -6801,7 +6816,7 @@ class Engine {
     std::vector<PageLine> lines = frame_box(st, std::move(raw), content_w, -1);
     const int total_w = content_w + pad_h;
     if (style_has_transform(st)) {
-      TransformedBox tb = apply_box_transform(st, std::move(lines), total_w);
+      TransformedBox tb = apply_box_transform(st, std::move(lines), total_w, state_.runtime_motion_paths);
       lines = std::move(tb.lines);
       int left = std::max(0, flow.base + ml) + tb.x_offset;
       if (left < 0) {
@@ -10560,7 +10575,8 @@ class Engine {
     std::vector<PageLine> lines = frame_box(st, std::move(sink), frame_w, -1);
     int box_left = g.box_left;
     if (style_has_transform(st)) {
-      TransformedBox tb = apply_box_transform(st, std::move(lines), transform_total_width(st, frame_w));
+      TransformedBox tb = apply_box_transform(st, std::move(lines), transform_total_width(st, frame_w),
+                                               state_.runtime_motion_paths);
       lines = std::move(tb.lines);
       box_left += tb.x_offset;
       if (box_left < 0) {

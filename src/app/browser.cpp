@@ -995,7 +995,9 @@ void Browser::sync_session_scroll(const HistoryEntry& e, int viewport_cols, int 
   const int vh = rows * cell_h_px_;
   int content_lines = rows;
   if (e.rendered != nullptr && !e.rendered->lines.empty()) {
-    content_lines = std::max(content_lines, static_cast<int>(e.rendered->lines.size()));
+    // The status/URL header lines above the HTML body scroll with the page,
+    // so the scrollable document height includes them as well as the body.
+    content_lines = std::max(content_lines, e.rendered_line0 + static_cast<int>(e.rendered->lines.size()));
   }
   const int content_h = std::max(vh, content_lines * cell_h_px_);
   e.session->set_scroll_state(0, std::max(0, e.view.scroll) * cell_h_px_, vw, vh, content_h);
@@ -1012,6 +1014,9 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
     if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets);
     e.state->scroll_offsets = sess->scroll_offsets_cells();
   }
+  // Scripted pages mirror CSS motion paths into inline transforms; layout
+  // applies offset-path directly only when no script session owns them.
+  e.state->runtime_motion_paths = sess != nullptr;
   const html::Document& source_doc = sess ? *sess->document() : e.doc->page.doc;
   const std::string final_url = sess ? sess->url() : e.doc->response.url.serialize();
   const std::map<std::string, html::ImageResource>* images = &e.doc->page.images;

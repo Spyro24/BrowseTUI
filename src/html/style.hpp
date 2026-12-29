@@ -520,6 +520,8 @@ struct ComputedStyle {
   double font_ic_px = 16.0;
   double font_lh_px = 16.0;
   double line_height_px = 0.0;  // resolved line-height when declared
+  bool line_height_factor_set = false;  // inherited unitless line-height factor
+  double line_height_factor = 0.0;
   int letter_spacing = 0;  // extra cells between characters (approximation)
   int word_spacing = 0;    // extra cells added to word separators
   int tab_size = 8;

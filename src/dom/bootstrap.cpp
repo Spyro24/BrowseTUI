@@ -47,7 +47,7 @@ const char* bootstrap_js() {
     if (m && typeof m.length === 'number' && m.length >= 4) return m;
     return [0, 0, 0, 0, 0, 0, 0, 0];
   }
-  var scrollState = { x: 0, y: 0, vw: 0, vh: 0, contentH: 0, known: false, ready: false };
+  var scrollState = { x: 0, y: 0, vw: 0, vh: 0, contentW: 0, contentH: 0, known: false, ready: false };
   function readScrollMetrics() {
     var m = tryHost('scroll_metrics');
     if (m && typeof m.length === 'number' && m.length >= 2) {
@@ -55,8 +55,10 @@ const char* bootstrap_js() {
       var vw = m.length > 2 ? Number(m[2]) || 0 : 0;
       var vh = m.length > 3 ? Number(m[3]) || 0 : 0;
       var ch = m.length > 4 ? Number(m[4]) || 0 : 0;
+      var cw = m.length > 5 ? Number(m[5]) || 0 : 0;
       var changed = scrollState.ready && (x !== scrollState.x || y !== scrollState.y);
-      scrollState.x = x; scrollState.y = y; scrollState.vw = vw; scrollState.vh = vh; scrollState.contentH = ch;
+      scrollState.x = x; scrollState.y = y; scrollState.vw = vw; scrollState.vh = vh;
+      scrollState.contentW = cw; scrollState.contentH = ch;
       scrollState.known = true;
       if (!scrollState.ready) { scrollState.ready = true; }
       else if (changed) {
@@ -1635,9 +1637,15 @@ const char* bootstrap_js() {
   defGet(HTMLElementProto, 'clientLeft', function () { return 0; });
   defGet(HTMLElementProto, 'clientTop', function () { return 0; });
   defGetSet(HTMLElementProto, 'scrollTop', function () { return Number(layoutMetrics(this.__id)[5]) || 0; },
-    function (v) { var n = Number(v) || 0; try { H('set_scroll_offset', this.__id, 0, n); } catch (e) {} });
+    function (v) {
+      var n = Number(v); if (!isFinite(n)) n = 0;
+      try { var m = layoutMetrics(this.__id); H('set_scroll_offset', this.__id, Number(m[4]) || 0, n); } catch (e) {}
+    });
   defGetSet(HTMLElementProto, 'scrollLeft', function () { return Number(layoutMetrics(this.__id)[4]) || 0; },
-    function (v) { var n = Number(v) || 0; try { H('set_scroll_offset', this.__id, n, 0); } catch (e) {} });
+    function (v) {
+      var n = Number(v); if (!isFinite(n)) n = 0;
+      try { var m = layoutMetrics(this.__id); H('set_scroll_offset', this.__id, n, Number(m[5]) || 0); } catch (e) {}
+    });
   defGet(HTMLElementProto, 'scrollWidth', function () { return Math.max(0, Number(layoutMetrics(this.__id)[6]) || 0); });
   defGet(HTMLElementProto, 'scrollHeight', function () { return Math.max(0, Number(layoutMetrics(this.__id)[7]) || 0); });
   defGet(HTMLElementProto, 'sheet', function () {
@@ -2764,7 +2772,7 @@ const char* bootstrap_js() {
     var m = readScrollMetrics();
     var vw = m.vw > 0 ? m.vw : (Number(H('viewport', 0)) || 0);
     var vh = m.vh > 0 ? m.vh : (Number(H('viewport', 1)) || 0);
-    return { vw: vw, vh: vh, contentH: m.contentH, scrollX: m.x, scrollY: m.y };
+    return { vw: vw, vh: vh, contentW: m.contentW, contentH: m.contentH, scrollX: m.x, scrollY: m.y };
   }
   function timelineAxisIsHorizontal(axis) {
     var a = String(axis || 'block').toLowerCase();
@@ -2810,7 +2818,7 @@ const char* bootstrap_js() {
       if (horiz) return { offset: Number(m[4]) || 0, range: maxX, viewport: vp, horizontal: true };
       return { offset: Number(m[5]) || 0, range: maxY, viewport: vp, horizontal: false };
     }
-    if (horiz) return { offset: vp.scrollX, range: Math.max(0, vp.contentH ? vp.contentH - vp.vw : 0), viewport: vp, horizontal: true };
+    if (horiz) return { offset: vp.scrollX, range: vp.contentW > 0 ? Math.max(0, vp.contentW - vp.vw) : 0, viewport: vp, horizontal: true };
     var range = vp.contentH > 0 ? Math.max(0, vp.contentH - vp.vh) : 0;
     return { offset: vp.scrollY, range: range, viewport: vp, horizontal: false };
   }
@@ -2870,7 +2878,8 @@ const char* bootstrap_js() {
     }
     var source = null;
     var argsText = m[2];
-    if (argsText.indexOf('nearest') >= 0 || argsText.indexOf('self') >= 0 || argsText.trim() === '') source = findScrollAncestor(el);
+    if (argsText.indexOf('self') >= 0) source = el;
+    else if (argsText.indexOf('nearest') >= 0 || argsText.trim() === '') source = findScrollAncestor(el);
     return new ScrollTimeline({ source: source, axis: axis });
   }
   var animNumberRe = /([-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?)/g;
@@ -3489,15 +3498,24 @@ const char* bootstrap_js() {
     }
     return false;
   }
+  function hasTimerAnimations() {
+    for (var i = 0; i < animationList.length; i++) {
+      var a = animationList[i];
+      if (!a || a.__removed || a.__state !== 'running') continue;
+      if (a.__timeline && a.__timeline.__isScrollTimeline) continue;
+      return true;
+    }
+    return false;
+  }
   function stopAnimationTimerIfIdle() {
-    if (!hasRunningAnimations() && animationTimerId) {
+    if (!hasTimerAnimations() && animationTimerId) {
       G.clearTimeout(animationTimerId);
       animationTimerId = 0;
     }
   }
   function scheduleAnimationTick() {
     if (animationTimerId) return;
-    if (!hasRunningAnimations()) return;
+    if (!hasTimerAnimations()) return;
     animationTimerId = G.setTimeout(function () { animationTimerId = 0; animationStep(); }, 16);
   }
   function animationStep() {
@@ -3545,7 +3563,7 @@ const char* bootstrap_js() {
       if (a.__finishedResolve) { var res = a.__finishedResolve; a.__finishedResolve = null; a.__finishedReject = null; res(a); }
       animationEvent(a, 'finish');
     }
-    if (hasRunningAnimations()) scheduleAnimationTick();
+    if (hasTimerAnimations()) scheduleAnimationTick();
   }
   // ---------------------------------------------- CSS animations / transitions
   var cssAnimRecords = [];
@@ -3885,31 +3903,55 @@ const char* bootstrap_js() {
     return { x: x, y: y };
   }
   var motionPathEls = new Map();
-  function applyMotionPaths() {
+  function motionStyleRaw(el, cs, name) {
+    var v = '';
+    try { if (cs) v = String(cs.getPropertyValue(name) || ''); } catch (e) {}
+    var raw = '';
+    try { raw = String(el.style.getPropertyValue(name) || ''); } catch (e) {}
+    if ((!v || /^(none|auto|normal)$/i.test(v)) && raw) v = raw;
+    return v;
+  }
+  function motionTransformFor(el, cs) {
+    var path = motionStyleRaw(el, cs, 'offset-path');
+    if (!path || /^(none|normal)$/i.test(path.trim())) return null;
+    var pts = parseMotionPathPolyline(path, el);
+    if (!pts || pts.length < 2) return null;
+    var total = motionPolylineLength(pts);
+    var distText = motionStyleRaw(el, cs, 'offset-distance') || '0%';
+    var dist = parseCssLengthValue(distText, total);
+    var p = motionPointOnPolyline(pts, dist);
+    var rotText = motionStyleRaw(el, cs, 'offset-rotate') || 'auto';
+    var angle = parseOffsetRotateDeg(rotText, p.angle);
+    var m = layoutMetrics(el.__id);
+    var anchor = parseOffsetAnchorXY(motionStyleRaw(el, cs, 'offset-anchor') || 'auto', m);
+    var tx = p.x - anchor.x, ty = p.y - anchor.y;
+    var motionTransform = 'translate(' + animFormatNumber(tx) + 'px, ' + animFormatNumber(ty) + 'px)';
+    if (isFinite(angle) && Math.abs(angle) > 1e-6) motionTransform += ' rotate(' + animFormatNumber(angle) + 'deg)';
+    return motionTransform;
+  }
+  function applyMotionPaths(knownOnly) {
     var els = [];
-    try { els = document.querySelectorAll('*'); } catch (e) { return; }
-    if (els.length > 2000) els = Array.prototype.slice.call(els, 0, 2000);
+    if (knownOnly) {
+      motionPathEls.forEach(function (rec) { if (rec && rec.el) els.push(rec.el); });
+    } else {
+      try { els = document.querySelectorAll('*'); } catch (e) { return; }
+      if (els.length > 2000) els = Array.prototype.slice.call(els, 0, 2000);
+    }
     var seen = Object.create(null);
     for (var e = 0; e < els.length; e++) {
       var el = els[e];
       if (!el || typeof el.__id !== 'number') continue;
-      var path = cssRuntimeRawValue(el, 'offset-path');
-      if (!path || /^(none|normal)$/i.test(path.trim())) continue;
-      var pts = parseMotionPathPolyline(path, el);
-      if (!pts || pts.length < 2) continue;
-      var total = motionPolylineLength(pts);
-      var distText = cssRuntimeRawValue(el, 'offset-distance') || '0%';
-      var dist = parseCssLengthValue(distText, total);
-      var p = motionPointOnPolyline(pts, dist);
-      var rotText = cssRuntimeRawValue(el, 'offset-rotate') || 'auto';
-      var angle = parseOffsetRotateDeg(rotText, p.angle);
-      var m = layoutMetrics(el.__id);
-      var anchor = parseOffsetAnchorXY(cssRuntimeRawValue(el, 'offset-anchor') || 'auto', m);
-      var tx = p.x - anchor.x, ty = p.y - anchor.y;
-      var motionTransform = 'translate(' + animFormatNumber(tx) + 'px, ' + animFormatNumber(ty) + 'px)';
-      if (isFinite(angle) && Math.abs(angle) > 1e-6) motionTransform += ' rotate(' + animFormatNumber(angle) + 'deg)';
       var rec = motionPathEls.get(el.__id);
-      if (!rec) { rec = { el: el, base: el.style.getPropertyValue('transform'), applied: null }; motionPathEls.set(el.__id, rec); }
+      var cs = rec && rec.cs ? rec.cs : null;
+      if (cs === null && !knownOnly) {
+        try { cs = getComputedStyle(el); } catch (err) { cs = null; }
+      }
+      if (cs === null) continue;
+      var motionTransform = motionTransformFor(el, cs);
+      if (motionTransform === null) continue;
+      if (!rec) { rec = { el: el, base: el.style.getPropertyValue('transform'), applied: null, cs: cs }; motionPathEls.set(el.__id, rec); }
+      rec.el = el;
+      rec.cs = cs;
       var cur = el.style.getPropertyValue('transform');
       if (cur !== rec.applied) rec.base = cur;
       var composed = rec.base && rec.base !== 'none' ? rec.base + ' ' + motionTransform : motionTransform;
@@ -3921,6 +3963,7 @@ const char* bootstrap_js() {
       rec.applied = composed;
       seen[el.__id] = true;
     }
+    if (knownOnly) return;
     var dead = [];
     motionPathEls.forEach(function (rec, id) { if (!seen[id]) dead.push(id); });
     for (var d = 0; d < dead.length; d++) {
@@ -3951,10 +3994,16 @@ const char* bootstrap_js() {
     }
     if (any) applyAnimationStylesNow();
   }
+  function syncScrollAnimations() {
+    if (typeof document === 'undefined' || !document.documentElement) return;
+    readScrollMetrics();
+    applyScrollLinkedAnimations();
+    applyMotionPaths(true);
+  }
   function syncCssAnimations() {
     if (typeof document === 'undefined' || !document.documentElement) return;
     readScrollMetrics();
-    applyMotionPaths();
+    applyMotionPaths(false);
     applyScrollLinkedAnimations();
     var keyframes = cssCollectKeyframes();
     var hasKeyframes = false;
@@ -4020,6 +4069,7 @@ const char* bootstrap_js() {
     applyScrollLinkedAnimations();
   }
   G.__btui_sync_css_animations = syncCssAnimations;
+  G.__btui_sync_scroll_animations = syncScrollAnimations;
 
   // Transition support for inline style and class changes.
   var transitionTrackedProps = ['color', 'background-color', 'opacity', 'width', 'height', 'transform', 'filter', 'border-color', 'font-size'];
@@ -4432,9 +4482,12 @@ const char* bootstrap_js() {
         var parent = sc.parentNode;
         if (!parent) return;
         if (st === 0 && en === data.length) { wrapHighlightSpan(parent, sc, name, styleText); return; }
-        var tail = null;
-        if (en < data.length) tail = sc.splitText(en);
+        if (en < data.length) sc.splitText(en);
         var mid = st > 0 ? sc.splitText(st) : sc;
+        range.__startContainer = mid;
+        range.__startOffset = 0;
+        range.__endContainer = mid;
+        range.__endOffset = String(H('node_value', mid.__id) || '').length;
         wrapHighlightSpan(parent, mid, name, styleText);
         return;
       }
@@ -4587,7 +4640,7 @@ const char* bootstrap_js() {
       var suffix = name ? '(' + name + ')' : '';
       var sel = role === 'view-transition' ? '::view-transition' : '::view-transition-' + role + suffix;
       for (var i = 0; i < arr.length; i++) {
-        if (!name || arr[i].name === name || arr[i].name === '*') apply(arr[i].node, sel);
+        if (!name || name === '*' || arr[i].name === name) apply(arr[i].node, sel);
       }
       if (name && name !== '*' && role !== 'view-transition') applyForRole(role, '*');
     }
@@ -4712,6 +4765,9 @@ const char* bootstrap_js() {
       pending--;
       if (pending > 0) return;
       vtRemoveOverlay(self);
+      var doneAnims = self.__animations;
+      self.__animations = [];
+      for (var di = 0; di < doneAnims.length; di++) { try { doneAnims[di].cancel(); } catch (e) {} }
       if (!self.__finishedDone) {
         self.__finishedDone = true;
         if (self.__finishResolve) { var fr = self.__finishResolve; self.__finishResolve = null; self.__finishReject = null; fr(self); }
