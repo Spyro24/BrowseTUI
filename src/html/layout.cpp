@@ -7424,47 +7424,52 @@ class Engine {
                                              bool widget) const {
     using namespace detail;
     if (img.width <= 0 || img.height <= 0) return {};
-    if (!grow_from_art && (area_w <= 0 || area_h <= 0)) return {};
+    (void)grow_from_art;
+    const int cell_w = std::max(1, cell_px_.w > 0 ? cell_px_.w : 8);
+    const int cell_h = std::max(1, cell_px_.h > 0 ? cell_px_.h : 18);
     const double em_px = st.font_size_px > 0 ? static_cast<double>(st.font_size_px) : 16.0;
     const int vw_px = width_ * 8;
     const int vh_px = viewport_rows_ * 16;
-    auto box_px = [&](bool vert) {
-      return static_cast<double>(std::max(1, vert ? area_h : area_w)) * (vert ? 16.0 : 8.0);
+
+    // Choose the geometry for the first URL layer when background-position /
+    // background-size have comma-separated per-layer values. A single value
+    // applies to every layer (as in the sprite sheet rules on wikipedia.org).
+    size_t url_layer = 0;
+    for (size_t i = 0; i < st.bg_layers.size(); ++i) {
+      if (st.bg_layers[i].kind == ImageLayer::Kind::Url) { url_layer = i; break; }
+    }
+    auto layer_value = [&](const std::string& raw) -> std::string_view {
+      const auto parts = split_top_level(raw, ',');
+      if (parts.empty()) return {};
+      if (parts.size() == 1) return trim_sv(parts[0]);
+      return trim_sv(parts[std::min(url_layer, parts.size() - 1)]);
     };
-    auto eval_dim = [&](std::string_view tok, bool vert) -> double {
+    const std::string_view pos_text = st.bg_position.empty() ? std::string_view("0% 0%") : layer_value(st.bg_position);
+    const std::string_view size_text = st.bg_size.empty() ? std::string_view("auto") : layer_value(st.bg_size);
+
+    const double initial_bw = static_cast<double>(std::max(1, area_w)) * 8.0;
+    const double initial_bh = static_cast<double>(std::max(1, area_h)) * 16.0;
+    auto eval_dim = [&](std::string_view tok, double box_px) -> double {
       const std::string t = lower_str(trim_sv(tok));
       if (t == "auto") return -1.0;
       if (t == "cover") return -2.0;
       if (t == "contain") return -3.0;
-      const auto px = eval_length_px(tok, em_px, box_px(vert), vw_px, vh_px);
+      const auto px = eval_length_px(tok, em_px, box_px, vw_px, vh_px);
       return px ? *px : -1.0;
     };
     double dw = -1.0, dh = -1.0;
-    const auto sz = split_top_level_ws(st.bg_size);
+    const auto sz = split_top_level_ws(size_text);
     if (!sz.empty()) {
-      const double v0 = eval_dim(sz[0], false);
+      const double v0 = eval_dim(sz[0], initial_bw);
       if (v0 == -2.0 || v0 == -3.0) {
-        const double bw = box_px(false), bh = box_px(true);
-        const double sx = bw / static_cast<double>(img.width);
-        const double sy = bh / static_cast<double>(img.height);
+        const double sx = initial_bw / static_cast<double>(img.width);
+        const double sy = initial_bh / static_cast<double>(img.height);
         const double scale = v0 == -2.0 ? std::max(sx, sy) : std::min(sx, sy);
         dw = static_cast<double>(img.width) * scale;
         dh = static_cast<double>(img.height) * scale;
       } else {
         dw = v0;
-        if (sz.size() > 1) {
-          const double v1 = eval_dim(sz[1], true);
-          if (v1 == -2.0 || v1 == -3.0) {
-            const double bw = box_px(false), bh = box_px(true);
-            const double sx = bw / static_cast<double>(img.width);
-            const double sy = bh / static_cast<double>(img.height);
-            const double scale = v1 == -2.0 ? std::max(sx, sy) : std::min(sx, sy);
-            dw = static_cast<double>(img.width) * scale;
-            dh = static_cast<double>(img.height) * scale;
-          } else {
-            dh = v1;
-          }
-        }
+        if (sz.size() > 1) dh = eval_dim(sz[1], initial_bh);
       }
     }
     if (dw <= 0.0 && dh <= 0.0) {
@@ -7475,63 +7480,151 @@ class Engine {
     } else if (dh <= 0.0) {
       dh = dw * static_cast<double>(img.height) / static_cast<double>(img.width);
     }
-    image::ArtSpec spec;
-    spec.max_cols = std::max(1, area_w > 0 ? area_w : 2000);
-    spec.max_rows = (!grow_from_art && area_h > 0) ? area_h : 0;
-    spec.cell_w = cell_px_.w;
-    spec.cell_h = cell_px_.h;
-    spec.disp_w = std::max(1, static_cast<int>(std::lround(dw)));
-    spec.disp_h = std::max(1, static_cast<int>(std::lround(dh)));
-    const image::Art art = image::render_ascii(img, spec);
-    if (art.empty()) return {};
-    if (area_w <= 0) area_w = art.cols;
-    if (area_h <= 0) area_h = art.rows;
+    if (!(dw > 0.0) || !(dh > 0.0)) return {};
 
-    auto is_vert_keyword = [](std::string_view tok) {
-      const std::string t = lower_str(trim_sv(tok));
-      return t == "top" || t == "bottom";
+    // When the caller only wants the art's natural size, size the box to the
+    // image (for icon-only buttons). Block backgrounds always supply a box.
+    if (area_w <= 0) area_w = std::max(1, static_cast<int>(std::ceil(dw / static_cast<double>(cell_w))));
+    if (area_h <= 0) area_h = std::max(1, static_cast<int>(std::ceil(dh / static_cast<double>(cell_h))));
+    const double box_w = static_cast<double>(area_w) * 8.0;
+    const double box_h = static_cast<double>(area_h) * 16.0;
+
+    auto is_pos_keyword = [](std::string_view tok) {
+      const std::string t = lower_str(tok);
+      return t == "left" || t == "right" || t == "top" || t == "bottom" || t == "center";
     };
-    auto eval_pos = [&](std::string_view tok, bool vert, bool& ok) -> double {
-      ok = true;
+    auto eval_len_px = [&](std::string_view tok, double base_px) -> double {
+      const auto px = eval_length_px(tok, em_px, base_px, vw_px, vh_px);
+      return px ? *px : 0.0;
+    };
+    auto eval_percent = [](std::string_view tok, double& out) -> bool {
       const std::string t = lower_str(trim_sv(tok));
-      if (t == "left" || t == "top") return 0.0;
-      if (t == "right" || t == "bottom") return 1.0;
-      if (t == "center") return 0.5;
-      const double bp = box_px(vert);
-      const auto px = eval_length_px(tok, em_px, bp, vw_px, vh_px);
-      if (!px) {
-        ok = false;
-        return 0.0;
+      if (t.size() < 2 || t.back() != '%') return false;
+      double num = 0.0;
+      if (!parse_css_number(std::string_view(t).substr(0, t.size() - 1), num)) return false;
+      out = num / 100.0;
+      return true;
+    };
+    double off_x = 0.0, off_y = 0.0;
+    const auto ptoks = split_top_level_ws(pos_text);
+    auto set_axis = [&](bool vertical, std::string_view tok, bool& done) {
+      const std::string t = lower_str(trim_sv(tok));
+      double box = vertical ? box_h : box_w;
+      double drawn = vertical ? dh : dw;
+      if (t == "left" || t == "top") {
+        if (vertical) off_y = 0.0; else off_x = 0.0;
+        done = true;
+      } else if (t == "right" || t == "bottom") {
+        if (vertical) off_y = box - drawn; else off_x = box - drawn;
+        done = true;
+      } else if (t == "center") {
+        if (vertical) off_y = (box - drawn) * 0.5; else off_x = (box - drawn) * 0.5;
+        done = true;
+      } else {
+        double pct = 0.0;
+        double v = 0.0;
+        if (eval_percent(tok, pct)) v = (box - drawn) * pct;
+        else v = eval_len_px(tok, box);
+        if (vertical) off_y = v; else off_x = v;
+        done = true;
       }
-      return *px / bp;
     };
-    double fx = 0.0, fy = 0.0;
-    const auto ptoks = split_top_level_ws(st.bg_position.empty() ? std::string_view("0% 0%") : std::string_view(st.bg_position));
     if (ptoks.size() == 1) {
-      bool ok = false;
-      if (is_vert_keyword(ptoks[0])) {
-        fy = eval_pos(ptoks[0], true, ok);
-        fx = 0.5;
+      const std::string t = lower_str(trim_sv(ptoks[0]));
+      if (t == "top" || t == "bottom") {
+        bool done = false;
+        set_axis(true, ptoks[0], done);
+        off_x = (box_w - dw) * 0.5;
       } else {
-        fx = eval_pos(ptoks[0], false, ok);
-        fy = 0.5;
+        bool done = false;
+        set_axis(false, ptoks[0], done);
+        off_y = (box_h - dh) * 0.5;
       }
-    } else if (ptoks.size() >= 2) {
-      bool ok = false;
-      if (is_vert_keyword(ptoks[0])) {
-        fy = eval_pos(ptoks[0], true, ok);
-        fx = eval_pos(ptoks[1], false, ok);
+    } else if (ptoks.size() == 2) {
+      const std::string t0 = lower_str(trim_sv(ptoks[0]));
+      bool vertical_first = (t0 == "top" || t0 == "bottom");
+      bool done = false;
+      if (vertical_first) {
+        set_axis(true, ptoks[0], done);
+        done = false;
+        set_axis(false, ptoks[1], done);
       } else {
-        fx = eval_pos(ptoks[0], false, ok);
-        fy = eval_pos(ptoks[1], true, ok);
+        set_axis(false, ptoks[0], done);
+        done = false;
+        set_axis(true, ptoks[1], done);
+      }
+    } else if (!ptoks.empty()) {
+      bool have_x = false, have_y = false;
+      for (size_t i = 0; i < ptoks.size(); ++i) {
+        const std::string t = lower_str(trim_sv(ptoks[i]));
+        if (t == "left" || t == "right") {
+          const double base = t == "right" ? box_w - dw : 0.0;
+          double extra = 0.0;
+          if (i + 1 < ptoks.size() && !is_pos_keyword(ptoks[i + 1])) extra = eval_len_px(ptoks[++i], box_w);
+          off_x = base + (t == "left" ? extra : -extra);
+          have_x = true;
+        } else if (t == "top" || t == "bottom") {
+          const double base = t == "bottom" ? box_h - dh : 0.0;
+          double extra = 0.0;
+          if (i + 1 < ptoks.size() && !is_pos_keyword(ptoks[i + 1])) extra = eval_len_px(ptoks[++i], box_h);
+          off_y = base + (t == "top" ? extra : -extra);
+          have_y = true;
+        } else if (t == "center") {
+          if (!have_x) { off_x = (box_w - dw) * 0.5; have_x = true; }
+          else if (!have_y) { off_y = (box_h - dh) * 0.5; have_y = true; }
+        } else {
+          bool vertical = have_x && !have_y;
+          bool done = false;
+          set_axis(vertical, ptoks[i], done);
+          if (vertical) have_y = true; else have_x = true;
+        }
       }
     }
-    fx = std::clamp(fx, 0.0, 1.0);
-    fy = std::clamp(fy, 0.0, 1.0);
-    const int ox = std::clamp(static_cast<int>(std::lround(static_cast<double>(area_w - art.cols) * fx)), 0,
-                              std::max(0, area_w - art.cols));
-    const int oy = std::clamp(static_cast<int>(std::lround(static_cast<double>(area_h - art.rows) * fy)), 0,
-                              std::max(0, area_h - art.rows));
+
+    // CSS paints only the part of the background image that intersects the
+    // painting box; sprite sheets rely on a negative background-position to
+    // select one icon or the wordmark from a tall sheet.
+    const double ix0 = std::max(0.0, off_x);
+    const double iy0 = std::max(0.0, off_y);
+    const double ix1 = std::min(box_w, off_x + dw);
+    const double iy1 = std::min(box_h, off_y + dh);
+    if (ix1 <= ix0 || iy1 <= iy0) return {};
+
+    const double sx0 = std::clamp((ix0 - off_x) / dw * static_cast<double>(img.width), 0.0,
+                                  static_cast<double>(img.width));
+    const double sy0 = std::clamp((iy0 - off_y) / dh * static_cast<double>(img.height), 0.0,
+                                  static_cast<double>(img.height));
+    const double sx1 = std::clamp((ix1 - off_x) / dw * static_cast<double>(img.width), 0.0,
+                                  static_cast<double>(img.width));
+    const double sy1 = std::clamp((iy1 - off_y) / dh * static_cast<double>(img.height), 0.0,
+                                  static_cast<double>(img.height));
+    const int src_x0 = std::clamp(static_cast<int>(std::floor(sx0 + 1e-6)), 0, img.width - 1);
+    const int src_y0 = std::clamp(static_cast<int>(std::floor(sy0 + 1e-6)), 0, img.height - 1);
+    const int src_x1 = std::clamp(static_cast<int>(std::ceil(sx1 - 1e-6)), src_x0 + 1, img.width);
+    const int src_y1 = std::clamp(static_cast<int>(std::ceil(sy1 - 1e-6)), src_y0 + 1, img.height);
+    image::Image crop;
+    crop.width = src_x1 - src_x0;
+    crop.height = src_y1 - src_y0;
+    crop.rgba.resize(static_cast<size_t>(crop.width) * static_cast<size_t>(crop.height) * 4);
+    for (int y = 0; y < crop.height; ++y) {
+      const size_t src_row = static_cast<size_t>(src_y0 + y) * static_cast<size_t>(img.width) * 4;
+      const size_t dst_row = static_cast<size_t>(y) * static_cast<size_t>(crop.width) * 4;
+      std::copy_n(img.rgba.begin() + static_cast<std::ptrdiff_t>(src_row + static_cast<size_t>(src_x0) * 4),
+                  static_cast<size_t>(crop.width) * 4, crop.rgba.begin() + static_cast<std::ptrdiff_t>(dst_row));
+    }
+    const int dst_x = std::clamp(static_cast<int>(std::llround(ix0 / 8.0)), 0, std::max(0, area_w - 1));
+    const int dst_y = std::clamp(static_cast<int>(std::llround(iy0 / 16.0)), 0, std::max(0, area_h - 1));
+    const int sub_w = std::max(1, area_w - dst_x);
+    const int sub_h = std::max(1, area_h - dst_y);
+    image::ArtSpec spec;
+    spec.max_cols = sub_w;
+    spec.max_rows = sub_h;
+    spec.cell_w = cell_w;
+    spec.cell_h = cell_h;
+    spec.disp_w = std::max(1, static_cast<int>(std::lround(ix1 - ix0)));
+    spec.disp_h = std::max(1, static_cast<int>(std::lround(iy1 - iy0)));
+    const image::Art art = image::render_ascii(crop, spec);
+    if (art.empty()) return {};
 
     term::Style base;
     base.bg = st.own_bg ? st.paint_bg : term::Color{-1};
@@ -7545,7 +7638,7 @@ class Engine {
       pad.control = control;
       pad.widget = widget;
       line.runs.push_back(std::move(pad));
-      const int ay = ry - oy;
+      const int ay = ry - dst_y;
       if (ay >= 0 && ay < art.rows) {
         PageLine artline;
         for (int x = 0; x < art.cols;) {
@@ -7568,7 +7661,7 @@ class Engine {
           artline.runs.push_back(std::move(run));
           x = xe;
         }
-        overlay_line_content(line, artline, ox);
+        overlay_line_content(line, artline, dst_x);
       }
       lines[static_cast<size_t>(ry)] = std::move(line);
     }

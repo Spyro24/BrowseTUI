@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1489,6 +1490,44 @@ void test_inline_block_explicit_width_in_shrink_to_fit() {
   }
 }
 
+void test_background_sprite_crop_position() {
+  auto sprite = std::make_shared<btui::image::Image>();
+  sprite->width = 16;
+  sprite->height = 32;
+  sprite->rgba.assign(static_cast<size_t>(sprite->width) * static_cast<size_t>(sprite->height) * 4, 0);
+  for (int y = 0; y < sprite->height; ++y) {
+    for (int x = 0; x < sprite->width; ++x) {
+      const size_t p = (static_cast<size_t>(y) * static_cast<size_t>(sprite->width) + static_cast<size_t>(x)) * 4;
+      if (y < 16) {
+        sprite->rgba[p] = 255; sprite->rgba[p + 1] = 0; sprite->rgba[p + 2] = 0;
+      } else {
+        sprite->rgba[p] = 0; sprite->rgba[p + 1] = 255; sprite->rgba[p + 2] = 0;
+      }
+      sprite->rgba[p + 3] = 255;
+    }
+  }
+  std::map<std::string, ImageResource> images;
+  ImageResource res;
+  res.image = sprite;
+  images["http://e/sprite.png"] = res;
+  PageState ps;
+  const PageContent pc = parse_page(
+      R"HTML(<!doctype html><body style="margin:0">
+      <div style="width:16px;height:16px;background-image:url(sprite.png);background-repeat:no-repeat;background-position:0 -16px"></div>
+      </body>)HTML",
+      "text/html; charset=utf-8");
+  const RenderedPage rp = layout_document(pc.doc, ps, "http://e/", 8, &images, ImageCellPixels{8, 16}, nullptr, 8);
+  maybe_dump("bg-sprite-crop", rp);
+  const int RED = rgb_to_xterm(255, 0, 0);
+  const int GREEN = rgb_to_xterm(0, 255, 0);
+  CHECK(rp.lines.size() >= 1);
+  if (!rp.lines.empty()) {
+    const btui::term::Style st = cell_style(rp, 0, 0);
+    CHECK(st.fg.v != RED && st.bg.v != RED);
+    CHECK(st.fg.v == GREEN || st.bg.v == GREEN);
+  }
+}
+
 void test_visibility_and_opacity_box_painting() {
   const int RED = rgb_to_xterm(255, 0, 0);
   const int GREEN = rgb_to_xterm(0, 255, 0);
@@ -1592,6 +1631,7 @@ int main() {
   test_visibility_and_opacity_box_painting();
   test_float_percentage_widths_and_inline_block_projects();
   test_inline_block_explicit_width_in_shrink_to_fit();
+  test_background_sprite_crop_position();
   test_border_box_fixed_height_fallback();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
