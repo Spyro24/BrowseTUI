@@ -1309,6 +1309,7 @@ std::string Browser::tab_title(size_t idx) const {
 }
 
 Browser::Browser(std::optional<std::string> start_url) {
+  dom::prewarm_script_runtime();
   search_engines_ = {
       {"DuckDuckGo", "https://html.duckduckgo.com/html/?q="},
       {"Google", "https://www.google.com/search?q="},

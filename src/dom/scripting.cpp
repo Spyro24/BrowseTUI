@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "dom/bootstrap_js.hpp"
+#include "js/ast.hpp"
 #include "html/font_face.hpp"
 #include "html/layout.hpp"
 #include "html/parser.hpp"
@@ -253,6 +255,71 @@ html::Namespace ns_from_url(std::string_view ns) {
 
 }  // namespace
 
+namespace {
+
+struct BootstrapProgramCache {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::thread worker;
+  bool started = false;
+  bool done = false;
+  std::shared_ptr<js::ast::Program> program;
+  std::string error;
+  ~BootstrapProgramCache() {
+    if (worker.joinable()) worker.join();
+  }
+};
+
+BootstrapProgramCache& bootstrap_program_cache() {
+  static BootstrapProgramCache cache;
+  return cache;
+}
+
+void parse_bootstrap_program(std::shared_ptr<js::ast::Program>& program, std::string& error) {
+  const std::u16string src = js::utf8_to_u16(bootstrap_js());
+  const std::u16string filename = js::utf8_to_u16("<btui-bootstrap>");
+  if (!js::ast::parse_program(src, filename, program, error)) program.reset();
+}
+
+std::shared_ptr<js::ast::Program> cached_bootstrap_program(std::string& err) {
+  BootstrapProgramCache& cache = bootstrap_program_cache();
+  std::unique_lock<std::mutex> lock(cache.mu);
+  if (!cache.started) {
+    cache.started = true;
+    lock.unlock();
+    std::shared_ptr<js::ast::Program> program;
+    std::string parse_error;
+    parse_bootstrap_program(program, parse_error);
+    lock.lock();
+    cache.program = std::move(program);
+    cache.error = std::move(parse_error);
+    cache.done = true;
+    cache.cv.notify_all();
+  }
+  cache.cv.wait(lock, [&cache] { return cache.done; });
+  if (!cache.program) err = cache.error;
+  return cache.program;
+}
+
+}  // namespace
+
+void prewarm_script_runtime() {
+  BootstrapProgramCache& cache = bootstrap_program_cache();
+  std::lock_guard<std::mutex> guard(cache.mu);
+  if (cache.started) return;
+  cache.started = true;
+  cache.worker = std::thread([&cache] {
+    std::shared_ptr<js::ast::Program> program;
+    std::string parse_error;
+    parse_bootstrap_program(program, parse_error);
+    std::lock_guard<std::mutex> worker_lock(cache.mu);
+    cache.program = std::move(program);
+    cache.error = std::move(parse_error);
+    cache.done = true;
+    cache.cv.notify_all();
+  });
+}
+
 struct ScriptSession::Impl {
   struct AsyncJob {
     std::mutex mu;
@@ -360,7 +427,8 @@ struct ScriptSession::Impl {
     rt_.set_config(runtime_config);
     js::Value ignored;
     std::string berr;
-    if (!rt_.eval(bootstrap_js(), "<btui-bootstrap>", ignored, berr)) {
+    std::shared_ptr<js::ast::Program> bootstrap_program = cached_bootstrap_program(berr);
+    if (!bootstrap_program || !rt_.eval_parsed(bootstrap_program, ignored, berr)) {
       errors_.push_back(berr);
     }
   }

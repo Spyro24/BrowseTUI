@@ -12,6 +12,7 @@
 
 namespace btui::js {
 
+namespace ast { struct Program; }
 struct Object;
 struct Environment;
 struct SymbolData;
@@ -177,6 +178,9 @@ class Runtime {
   bool eval(std::string_view source, const std::string& filename, Value& result,
             std::string& err);
   bool eval(std::string_view source, Value& result, std::string& err);
+  // Runs an already parsed Program (which must stay alive and unchanged).
+  bool eval_parsed(const std::shared_ptr<ast::Program>& program, Value& result,
+                   std::string& err);
 
   // Built-in console output sink.
   void set_console_callback(std::function<void(const ConsoleEntry&)> cb);

@@ -3369,18 +3369,10 @@ bool Runtime::drain_microtasks(std::string& err) {
   }
 }
 
-bool Runtime::eval(std::string_view source, const std::string& filename, Value& result,
-                   std::string& err) {
+bool Runtime::eval_parsed(const std::shared_ptr<ast::Program>& program, Value& result,
+                          std::string& err) {
   result = Value::undefined();
   err.clear();
-  std::shared_ptr<ast::Program> program;
-  std::string perr;
-  const std::u16string src = utf8_to_u16(source);
-  const std::u16string fname = utf8_to_u16(filename);
-  if (!ast::parse_program(src, fname, program, perr)) {
-    err = perr;
-    return false;
-  }
   try {
     result = impl_->eval_program(program);
     if (impl_->had_error) {
@@ -3406,6 +3398,21 @@ bool Runtime::eval(std::string_view source, const std::string& filename, Value& 
     result = Value::undefined();
     return false;
   }
+}
+
+bool Runtime::eval(std::string_view source, const std::string& filename, Value& result,
+                   std::string& err) {
+  result = Value::undefined();
+  err.clear();
+  std::shared_ptr<ast::Program> program;
+  std::string perr;
+  const std::u16string src = utf8_to_u16(source);
+  const std::u16string fname = utf8_to_u16(filename);
+  if (!ast::parse_program(src, fname, program, perr)) {
+    err = perr;
+    return false;
+  }
+  return eval_parsed(program, result, err);
 }
 
 bool Runtime::eval(std::string_view source, Value& result, std::string& err) {

@@ -166,6 +166,7 @@ class OneShotServer {
 }  // namespace
 
 int main() {
+  dom::prewarm_script_runtime();
   {
     auto sp = make_session(R"BTUI_HTML(<!doctype html><html><head><style>
         #b { width: 40px; }

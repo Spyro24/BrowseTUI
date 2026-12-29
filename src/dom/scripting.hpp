@@ -15,6 +15,10 @@
 
 namespace btui::dom {
 
+// Starts parsing the DOM/JS bootstrap script on a background thread so the
+// first scripted page does not pay the parse cost after the document arrives.
+void prewarm_script_runtime();
+
 using StorageMap = std::map<std::string, std::string>;
 
 enum class NavKind { Navigate, Back, Forward, Reload, PushState, ReplaceState };

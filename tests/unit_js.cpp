@@ -3,10 +3,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "js/ast.hpp"
 #include "js/js.hpp"
 
 using namespace btui::js;
@@ -535,6 +537,36 @@ void test_sandbox_limits() {
   }
 }
 
+void test_eval_parsed_reuse() {
+  std::u16string src = u"var parsedA = 40; parsedA + 2";
+  std::u16string filename = u"<cached-program>";
+  std::shared_ptr<ast::Program> program;
+  std::string perr;
+  CHECK(ast::parse_program(src, filename, program, perr));
+  CHECK(program != nullptr);
+  if (!program) return;
+  Runtime a, b;
+  Value out;
+  std::string err;
+  CHECK(a.eval_parsed(program, out, err));
+  CHECK(out.is_number() && out.number() == 42);
+  CHECK(a.eval_parsed(program, out, err));
+  CHECK(out.is_number() && out.number() == 42);
+  CHECK(b.eval_parsed(program, out, err));
+  CHECK(out.is_number() && out.number() == 42);
+  CHECK(a.eval("parsedA = 7; parsedA", out, err));
+  CHECK(out.is_number() && out.number() == 7);
+  CHECK(b.eval("parsedA", out, err));
+  CHECK(out.is_number() && out.number() == 40);
+  // Syntax errors from normal eval still report cleanly.
+  Value bad;
+  CHECK(!b.eval("function (", bad, err));
+  CHECK(err.find("SyntaxError") != std::string::npos);
+  // eval_parsed rejects an empty program instead of crashing.
+  std::shared_ptr<ast::Program> empty;
+  CHECK(!b.eval_parsed(empty, out, err));
+}
+
 void test_syntax_errors_and_stats() {
   Runtime rt;
   expect_fail(rt, "function (", "SyntaxError");
@@ -560,6 +592,7 @@ int main() {
   test_console_host_and_eval_gate();
   test_host_bindings();
   test_sandbox_limits();
+  test_eval_parsed_reuse();
   test_syntax_errors_and_stats();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
