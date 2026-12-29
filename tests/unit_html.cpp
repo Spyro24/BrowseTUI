@@ -4020,7 +4020,6 @@ int line_with(const RenderedPage& rp, std::string_view needle) {
   }
   return -1;
 }
-
 int cell_bg_at(const RenderedPage& rp, int row, int col) {
   if (row < 0 || row >= static_cast<int>(rp.lines.size()) || col < 0) return -999;
   int c = 0;
@@ -7167,6 +7166,43 @@ void test_css_background_images_and_shorthands() {
     const std::vector<std::string> urls = sheet.used_background_urls(pc.doc);
     CHECK(urls.size() == 1);
     if (urls.size() == 1) EXPECT_STR(urls[0], "http://e/css/img/logo.png");
+  }
+  // Background images referenced by ::before/::after rules also fetch when
+  // their originating element is present; unused pseudo rules stay unfetched.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><body><div class=\"icon\">x</div></body>", "text/html");
+    StyleSheet sheet;
+    sheet.add_css(
+        ".icon::before{background-image:url(before.png)} "
+        ".icon::after{background:no-repeat url(after.png)} "
+        ".missing::before{background-image:url(unused.png)}",
+        MediaContext{}, "http://e/css/site.css", nullptr);
+    const std::vector<std::string> urls = sheet.used_background_urls(pc.doc);
+    CHECK(urls.size() == 2);
+    if (urls.size() == 2) {
+      CHECK(std::find(urls.begin(), urls.end(), "http://e/css/before.png") != urls.end());
+      CHECK(std::find(urls.begin(), urls.end(), "http://e/css/after.png") != urls.end());
+    }
+  }
+  // Background URLs referenced through CSS custom properties are collected
+  // both from StyleSheet::used_background_urls and raw inline CSS scanning.
+  {
+    const PageContent pc = parse_page(
+        "<!doctype html><body><div class=\"logo\">x</div></body>", "text/html");
+    StyleSheet sheet;
+    sheet.add_css(
+        ":root{--bg:url(var-bg.png);--other:url(unused.png)} "
+        ".logo{background-image:var(--bg)} "
+        ".absent{background-image:var(--other)}",
+        MediaContext{}, "http://e/css/site.css", nullptr);
+    const std::vector<std::string> urls = sheet.used_background_urls(pc.doc);
+    CHECK(urls.size() == 1);
+    if (urls.size() == 1) EXPECT_STR(urls[0], "http://e/css/var-bg.png");
+    const std::vector<std::string> raw = collect_background_urls(
+        ":root{--icon:url(icon.png)} .x{background:no-repeat var(--icon)}", "http://e/css/site.css");
+    CHECK(raw.size() == 1);
+    if (raw.size() == 1) EXPECT_STR(raw[0], "http://e/css/icon.png");
   }
   // Transparent colour and font-size:0 reserve no painted text; transparent
   // text keeps its advance while font-size:0 collapses.

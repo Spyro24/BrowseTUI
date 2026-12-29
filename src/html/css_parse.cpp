@@ -2691,19 +2691,61 @@ std::vector<std::string> StyleSheet::used_background_urls(const Document& doc) c
       p = b < value.size() ? b + 1 : value.size();
     }
   };
+  std::map<std::string, std::vector<std::string_view>> custom_values;
+  for (const StyleRule& rule : rules_) {
+    for (const Declaration& d : rule.declarations) {
+      const std::string_view nm = trim_sv(d.name);
+      if (nm.size() > 2 && nm[0] == '-' && nm[1] == '-') custom_values[std::string(nm)].push_back(d.value);
+    }
+  }
+  auto scan_with_vars = [&](auto&& self, std::string_view value, int depth,
+                            std::vector<std::string>& active) -> void {
+    scan_value(value);
+    if (depth >= 8) return;
+    size_t p = 0;
+    while (p < value.size()) {
+      const size_t u = value.find("var(", p);
+      if (u == std::string_view::npos) break;
+      if (u > 0 && (is_ident_char(value[u - 1]) || value[u - 1] == '-')) { p = u + 4; continue; }
+      size_t a = u + 4;
+      while (a < value.size() && is_ws(value[a])) ++a;
+      size_t b = a;
+      while (b < value.size() && (is_ident_char(value[b]) || value[b] == '-')) ++b;
+      const std::string_view name = value.substr(a, b - a);
+      if (name.size() > 2 && name[0] == '-' && name[1] == '-') {
+        const std::string key(name);
+        if (std::find(active.begin(), active.end(), key) == active.end()) {
+          active.push_back(key);
+          const auto it = custom_values.find(key);
+          if (it != custom_values.end()) {
+            for (const std::string_view cv : it->second) self(self, cv, depth + 1, active);
+          }
+          active.pop_back();
+        }
+      }
+      p = b > u ? b : u + 4;
+    }
+  };
   const MatchState state;
   std::vector<std::pair<uint32_t, uint32_t>> matched;
   walk_elements(doc.root.get(), [&](const Node& el) {
-    matched.clear();
-    matching_rules(el, state, PseudoElement::None, matched);
-    for (const auto& m : matched) {
-      if (m.first >= rules_.size()) continue;
-      for (const Declaration& d : rules_[m.first].declarations) {
-        const std::string_view nm = trim_sv(d.name);
-        if (!ieq(nm, "background") && !ieq(nm, "background-image") &&
-            !ieq(nm, "-webkit-background-image"))
-          continue;
-        if (d.value.find("url(") != std::string::npos) scan_value(d.value);
+    for (unsigned pe = 0; pe <= static_cast<unsigned>(PseudoElement::FileSelectorButton); ++pe) {
+      const PseudoElement target = static_cast<PseudoElement>(pe);
+      if (target != PseudoElement::None && !has_pseudo_rules(target)) continue;
+      matched.clear();
+      matching_rules(el, state, target, matched);
+      for (const auto& m : matched) {
+        if (m.first >= rules_.size()) continue;
+        for (const Declaration& d : rules_[m.first].declarations) {
+          const std::string_view nm = trim_sv(d.name);
+          if (!ieq(nm, "background") && !ieq(nm, "background-image") &&
+              !ieq(nm, "-webkit-background-image"))
+            continue;
+          if (d.value.find("url(") != std::string::npos || d.value.find("var(") != std::string::npos) {
+            std::vector<std::string> active;
+            scan_with_vars(scan_with_vars, d.value, 0, active);
+          }
+        }
       }
     }
   });
@@ -3054,6 +3096,11 @@ enum class UrlDeclKind { Mask, Background, ListImage, Content };
 static std::vector<std::string> collect_decl_urls(std::string_view css, std::string_view base_url, UrlDeclKind kind) {
   std::vector<std::string> out;
   const std::string clean = strip_css_comments(css);
+  struct Entry {
+    std::string_view name;
+    std::string_view value;
+  };
+  std::vector<Entry> entries;
   int depth = 0;
   for (size_t i = 0; i < clean.size(); ++i) {
     const char c = clean[i];
@@ -3074,10 +3121,11 @@ static std::vector<std::string> collect_decl_urls(std::string_view css, std::str
     const bool is_list_prop = ieq(name, "list-style-image") || ieq(name, "list-style") ||
                               ieq(name, "list-style-type");
     const bool is_content_prop = ieq(name, "content");
-    const bool matched_prop = kind == UrlDeclKind::Mask       ? is_mask_prop
-                              : kind == UrlDeclKind::Background ? is_bg_prop
-                              : kind == UrlDeclKind::ListImage  ? is_list_prop
-                                                                : is_content_prop;
+    const bool is_custom = name.size() > 2 && name[0] == '-' && name[1] == '-';
+    const bool matched_prop = is_custom || (kind == UrlDeclKind::Mask       ? is_mask_prop
+                                            : kind == UrlDeclKind::Background ? is_bg_prop
+                                            : kind == UrlDeclKind::ListImage  ? is_list_prop
+                                                                              : is_content_prop);
     if (!matched_prop) { i = j - 1; continue; }
     size_t k = j;
     while (k < clean.size() && is_ws(clean[k])) ++k;
@@ -3102,77 +3150,105 @@ static std::vector<std::string> collect_decl_urls(std::string_view css, std::str
       }
       ++end;
     }
-    const std::string_view decl(clean.data() + k, end - k);
+    entries.push_back(Entry{name, std::string_view(clean.data() + k, end - k)});
+    i = end > i ? end - 1 : i;
+  }
+
+  std::map<std::string, std::vector<std::string_view>> custom_props;
+  for (const Entry& e : entries) {
+    if (e.name.size() > 2 && e.name[0] == '-' && e.name[1] == '-') {
+      custom_props[std::string(e.name)].push_back(e.value);
+    }
+  }
+  auto add_url = [&](std::string_view raw) {
+    const std::string_view t = trim_sv(raw);
+    if (t.empty()) return;
+    const std::string url = resolve_ref(base_url, t);
+    if (!url.empty() && std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
+  };
+  auto scan_urls = [&](std::string_view text) {
+    size_t p = 0;
+    while (p < text.size()) {
+      const size_t u = text.find("url(", p);
+      if (u == std::string_view::npos) break;
+      if (u > 0 && (is_ident_char(text[u - 1]) || text[u - 1] == '-')) { p = u + 4; continue; }
+      if (!ieq(text.substr(u, 4), "url(")) { p = u + 4; continue; }
+      size_t a = u + 4;
+      while (a < text.size() && is_ws(text[a])) ++a;
+      size_t b = a;
+      if (b < text.size() && (text[b] == '"' || text[b] == '\'')) {
+        const char q3 = text[b++];
+        a = b;
+        while (b < text.size() && text[b] != q3) ++b;
+        add_url(text.substr(a, b - a));
+        p = b < text.size() ? b + 1 : text.size();
+      } else {
+        while (b < text.size() && text[b] != ')') ++b;
+        add_url(text.substr(a, b - a));
+        p = b < text.size() ? b + 1 : text.size();
+      }
+    }
+  };
+  auto scan_with_vars = [&](auto&& self, std::string_view text, int var_depth,
+                            std::vector<std::string>& active) -> void {
+    scan_urls(text);
+    if (var_depth >= 8) return;
+    size_t p = 0;
+    while (p < text.size()) {
+      const size_t u = text.find("var(", p);
+      if (u == std::string_view::npos) break;
+      if (u > 0 && (is_ident_char(text[u - 1]) || text[u - 1] == '-')) { p = u + 4; continue; }
+      size_t a = u + 4;
+      while (a < text.size() && is_ws(text[a])) ++a;
+      size_t b = a;
+      while (b < text.size() && (is_ident_char(text[b]) || text[b] == '-')) ++b;
+      const std::string_view name = text.substr(a, b - a);
+      if (name.size() > 2 && name[0] == '-' && name[1] == '-') {
+        const std::string key(name);
+        if (std::find(active.begin(), active.end(), key) == active.end()) {
+          active.push_back(key);
+          const auto it = custom_props.find(key);
+          if (it != custom_props.end()) {
+            for (const std::string_view cv : it->second) self(self, cv, var_depth + 1, active);
+          }
+          active.pop_back();
+        }
+      }
+      p = b > u ? b : u + 4;
+    }
+  };
+
+  for (const Entry& e : entries) {
+    if (e.name.size() > 2 && e.name[0] == '-' && e.name[1] == '-') continue;
+    const bool is_mask_prop = ieq(e.name, "mask") || ieq(e.name, "mask-image") ||
+                              ieq(e.name, "-webkit-mask") || ieq(e.name, "-webkit-mask-image");
+    const bool is_bg_prop = ieq(e.name, "background") || ieq(e.name, "background-image") ||
+                            ieq(e.name, "-webkit-background-image");
+    const bool is_list_prop = ieq(e.name, "list-style-image") || ieq(e.name, "list-style") ||
+                              ieq(e.name, "list-style-type");
+    const bool is_content_prop = ieq(e.name, "content");
+    const bool matched_prop = kind == UrlDeclKind::Mask       ? is_mask_prop
+                              : kind == UrlDeclKind::Background ? is_bg_prop
+                              : kind == UrlDeclKind::ListImage  ? is_list_prop
+                                                                : is_content_prop;
+    if (!matched_prop) continue;
     if (kind == UrlDeclKind::Content) {
       bool important = false;
-      const std::string_view val = strip_important(decl, important);
+      const std::string_view val = strip_important(e.value, important);
       std::vector<ContentItem> items;
       std::string main_out, alt;
       bool has_alt = false;
       if (parse_content_value(val, items, main_out, alt, has_alt)) {
         for (const ContentItem& t : items) {
           if (t.kind != ContentItemKind::Url) continue;
-          const std::string url = resolve_ref(base_url, t.value);
-          if (!url.empty() && std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
+          add_url(t.value);
         }
       }
-      if (val.find("symbols(") != std::string_view::npos) {
-        size_t p = 0;
-        while (p < val.size()) {
-          const size_t u = val.find("url(", p);
-          if (u == std::string_view::npos) break;
-          if (u > 0 && (is_ident_char(val[u - 1]) || val[u - 1] == '-')) { p = u + 4; continue; }
-          size_t a = u + 4;
-          while (a < val.size() && is_ws(val[a])) ++a;
-          size_t b = a;
-          if (b < val.size() && (val[b] == '"' || val[b] == '\'')) {
-            const char q = val[b++];
-            a = b;
-            while (b < val.size() && val[b] != q) ++b;
-          } else {
-            while (b < val.size() && val[b] != ')') ++b;
-          }
-          const std::string_view raw = trim_sv(val.substr(a, b - a));
-          if (!raw.empty()) {
-            const std::string url = resolve_ref(base_url, raw);
-            if (!url.empty() && std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
-          }
-          p = b < val.size() ? b + 1 : val.size();
-        }
-      }
-      i = end > i ? end - 1 : i;
+      if (val.find("symbols(") != std::string_view::npos) scan_urls(val);
       continue;
     }
-    size_t p = 0;
-    while (p < decl.size()) {
-      const size_t u = decl.find("url(", p);
-      if (u == std::string_view::npos) break;
-      if (u > 0 && (is_ident_char(decl[u - 1]) || decl[u - 1] == '-')) { p = u + 4; continue; }
-      if (!ieq(decl.substr(u, 4), "url(")) { p = u + 4; continue; }
-      size_t a = u + 4;
-      while (a < decl.size() && is_ws(decl[a])) ++a;
-      size_t b = a;
-      if (b < decl.size() && (decl[b] == '"' || decl[b] == '\'')) {
-        const char q3 = decl[b++];
-        a = b;
-        while (b < decl.size() && decl[b] != q3) ++b;
-        const std::string_view raw = trim_sv(decl.substr(a, b - a));
-        if (!raw.empty()) {
-          const std::string url = resolve_ref(base_url, raw);
-          if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
-        }
-        p = b < decl.size() ? b + 1 : decl.size();
-      } else {
-        while (b < decl.size() && decl[b] != ')') ++b;
-        const std::string_view raw = trim_sv(decl.substr(a, b - a));
-        if (!raw.empty()) {
-          const std::string url = resolve_ref(base_url, raw);
-          if (std::find(out.begin(), out.end(), url) == out.end()) out.push_back(url);
-        }
-        p = b < decl.size() ? b + 1 : decl.size();
-      }
-    }
-    i = end > i ? end - 1 : i;
+    std::vector<std::string> active;
+    scan_with_vars(scan_with_vars, e.value, 0, active);
   }
   return out;
 }
