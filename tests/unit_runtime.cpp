@@ -606,6 +606,30 @@ int main() {
     CHECK(h3 && *h3 == "200");
   }
   {
+    // Fetch DELETE may carry a request body; the HTTP client must send it.
+    OneShotServer srv("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    CHECK(srv.ok());
+    const auto url = net::parse_url(srv.url("/del"));
+    CHECK(url.has_value());
+    if (url) {
+      net::FetchRequest req;
+      req.url = *url;
+      req.method = "DELETE";
+      req.has_body = true;
+      req.body = "a=1";
+      req.headers.push_back({"Content-Type", "application/x-www-form-urlencoded"});
+      const net::FetchResponse resp = net::perform_fetch(req, *url);
+      srv.join();
+      CHECK(resp.ok);
+      CHECK(resp.status == 200);
+      CHECK(resp.body == "ok");
+      const std::string& raw = srv.request();
+      CHECK(raw.rfind("DELETE /del HTTP/1.1\r\n", 0) == 0);
+      CHECK(raw.find("\r\nContent-Length: 3\r\n") != std::string::npos);
+      CHECK(raw.find("\r\n\r\na=1") != std::string::npos);
+    }
+  }
+  {
     // A HEAD response carries headers such as Content-Length but no body.
     OneShotServer srv("HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nContent-Type: text/plain\r\n\r\n");
     CHECK(srv.ok());

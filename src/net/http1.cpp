@@ -986,6 +986,7 @@ Result<Response> HttpClient::get(std::string_view url, const RequestOptions& opt
 Result<Response> HttpClient::post(std::string_view url, std::string body, std::string_view content_type, RequestOptions opts) {
   opts.method = "POST";
   opts.body = std::move(body);
+  opts.has_body = true;
   opts.content_type = std::string(content_type);
   return get(url, opts);
 }
@@ -1011,8 +1012,10 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
     }
     return true;
   };
-  const auto carries_body = [](std::string_view m) {
-    return m != "GET" && m != "HEAD" && m != "OPTIONS" && m != "DELETE";
+  const auto carries_body = [&opts](std::string_view m) {
+    if (m == "GET" || m == "HEAD") return false;
+    if (m == "OPTIONS" || m == "DELETE") return opts.has_body || !opts.body.empty();
+    return true;
   };
   std::string method = opts.method.empty() ? std::string("GET") : opts.method;
   bool send_body = carries_body(method);

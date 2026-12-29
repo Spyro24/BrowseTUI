@@ -22,12 +22,14 @@ struct RequestOptions {
   std::string user_agent = "btui/0.0.1";
   std::string accept_language = "en-US,en;q=0.9";
   // Request method (default "GET"), request body and its Content-Type.
-  // Any method token is sent as given; GET/HEAD/OPTIONS/DELETE requests carry
-  // no body (the body is sent for the other methods, even when empty).
+  // Any method token is sent as given; GET/HEAD requests never carry a body,
+  // POST/PUT/PATCH carry one even when empty, and OPTIONS/DELETE carry one
+  // when has_body is set or body is non-empty.
   // Redirects: 303 always becomes a bodyless GET; 301/302 become GET for
   // POST as browsers do; 307/308 resend the method and body.
   std::string method = "GET";
   std::string body;
+  bool has_body = false;
   std::string content_type = "application/x-www-form-urlencoded";
   // Extra request headers in addition to the defaults. Names that would
   // conflict with framing or the Host header are ignored; Content-Type,

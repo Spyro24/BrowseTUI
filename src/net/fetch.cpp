@@ -174,6 +174,7 @@ FetchResponse perform_fetch(const FetchRequest& req, const Url& document_url) {
     ro.total_timeout_ms = req.total_timeout_ms;
     ro.max_body_bytes = req.max_body_bytes;
     ro.body = cur_body;
+    ro.has_body = req.has_body || !cur_body.empty();
     for (const FetchHeader& h : headers) ro.headers.emplace_back(h.name, h.value);
     if (cross_origin) ro.headers.emplace_back("Origin", origin);
 
