@@ -348,6 +348,22 @@ int main() {
     CHECK(v && *v == "select-one:Gamma:2:3:Alpha:b|Alpha:0:true:false|b:1:true:false|c:true:1|r:false:true|r2:true:false");
   }
   {
+    // Base URL resolution for element URLs, document.currentScript and MIME params.
+    auto sp = make_session(
+        "<!doctype html><html><head><base href='/sub/'></head><body>"
+        "<a id='a' href='next.html'>next</a><img id='img' src='pic.png'>"
+        "<script id='s1' type='text/javascript; charset=utf-8'>window.cs1=document.currentScript?document.currentScript.id:'none';</script>"
+        "<script id='s2'>window.cs2=document.currentScript?document.currentScript.id:'none';"
+        "setTimeout(function(){ var cs3=document.currentScript?document.currentScript.id:'null';"
+        "var a=document.getElementById('a'), img=document.getElementById('img');"
+        "document.body.setAttribute('data-script',window.cs1+':'+window.cs2+':'+cs3+'|'+a.href+'|'+img.src+'|'+document.baseURI); },0);</script>"
+        "</body></html>", "https://example.test/dir/page");
+    pump(*sp, 10);
+    auto* body = find_tag(sp->document()->root.get(), "body");
+    const std::string* v = body ? body->attr("data-script") : nullptr;
+    CHECK(v && *v == "s1:s2:null|https://example.test/sub/next.html|https://example.test/sub/pic.png|https://example.test/sub/");
+  }
+  {
     // Event dispatch, bubbling, preventDefault, inline handlers.
     auto sp = make_session(
         "<!doctype html><html><body>"

@@ -294,6 +294,7 @@ struct ScriptSession::Impl {
   std::vector<html::Node*> id_nodes_;
   std::unordered_map<html::Node*, std::unique_ptr<html::Node>> detached_;
   std::unordered_set<const html::Node*> executed_scripts_;
+  html::Node* current_script_ = nullptr;
   std::map<const html::Node*, std::shared_ptr<AsyncJob>> script_jobs_;
   std::unordered_map<const html::Node*, std::unordered_map<std::string, InlineHandler>> inline_cache_;
   std::vector<PendingRequest> requests_;
@@ -826,15 +827,24 @@ struct ScriptSession::Impl {
 
   // ------------------------------------------------------------ url helpers
   std::string resolve_url_str(std::string_view input, const std::string& base_override = {}) {
-    net::Url override_base;
-    bool use_override = false;
+    net::Url base;
+    bool have_base = false;
     if (!base_override.empty()) {
       if (auto parsed_base = net::parse_url(base_override)) {
-        override_base = *parsed_base;
-        use_override = true;
+        base = *parsed_base;
+        have_base = true;
+      }
+    } else if (doc_ && doc_->root) {
+      if (auto parsed_base = net::parse_url(html::document_base_url(*doc_, url_))) {
+        base = *parsed_base;
+        have_base = true;
       }
     }
-    auto pu = net::parse_url(input, use_override ? &override_base : (base_ok_ ? &base_ : nullptr));
+    if (!have_base && base_ok_) {
+      base = base_;
+      have_base = true;
+    }
+    auto pu = net::parse_url(input, have_base ? &base : nullptr);
     if (!pu) return {};
     return pu->serialize();
   }
@@ -933,11 +943,14 @@ struct ScriptSession::Impl {
   }
 
   static bool is_js_type(const std::string& type) {
-    if (type.empty()) return true;
+    std::string t = lower_ascii(trim_ws(type));
+    const size_t semi = t.find(';');
+    if (semi != std::string::npos) t = trim_ws(t.substr(0, semi));
+    if (t.empty()) return true;
     static const char* const kTypes[] = {"text/javascript", "application/javascript", "application/ecmascript",
                                          "text/ecmascript", "text/jscript", "text/livescript"};
-    for (const char* t : kTypes) {
-      if (type == t) return true;
+    for (const char* k : kTypes) {
+      if (t == k) return true;
     }
     return false;
   }
@@ -991,12 +1004,18 @@ struct ScriptSession::Impl {
           errors_.push_back("Failed to load script " + resolved + ": " + serr);
           continue;
         }
+        html::Node* previous_script = current_script_;
+        current_script_ = s;
         execute_script(body, resolved);
+        current_script_ = previous_script;
         continue;
       }
       executed_scripts_.insert(s);
       const std::string code = text_content(s);
+      html::Node* previous_script = current_script_;
+      current_script_ = s;
       execute_script(code, url_);
+      current_script_ = previous_script;
     }
     return true;
   }
@@ -2433,6 +2452,10 @@ struct ScriptSession::Impl {
     }
     if (op == "base_url") {
       result = js::Value::string_utf8(html::document_base_url(*doc_, url_));
+      return true;
+    }
+    if (op == "current_script") {
+      result = js::Value::number(static_cast<double>(current_script_ != nullptr ? id_of(current_script_) : 0));
       return true;
     }
     if (op == "url_parse") {

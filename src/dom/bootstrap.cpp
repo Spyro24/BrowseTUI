@@ -5234,6 +5234,7 @@ const char* bootstrap_js() {
   defGet(DocumentProto, 'URL', function () { return H('doc_url'); });
   defGet(DocumentProto, 'documentURI', function () { return H('doc_url'); });
   defGet(DocumentProto, 'baseURI', function () { return H('base_url'); });
+  defGet(DocumentProto, 'currentScript', function () { return wrapRef(H('current_script')); });
   defGet(DocumentProto, 'readyState', function () { return H('ready_state'); });
   defGet(DocumentProto, 'location', function () { return G.location; });
   defGet(DocumentProto, 'defaultView', function () { return G; });
