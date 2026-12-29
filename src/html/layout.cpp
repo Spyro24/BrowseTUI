@@ -10695,6 +10695,11 @@ class Engine {
                         st.display == Display::Table || st.display == Display::TableRowGroup ||
                         st.display == Display::TableRow || st.display == Display::TableCell ||
                         st.display == Display::TableCaption;
+    if (!blocky && st.width >= 0) {
+      const int pad_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
+                        (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
+      return std::max(1, st.box_sizing == BoxSizing::BorderBox ? st.width - pad_h : st.width);
+    }
     auto blocky_display = [](Display d) {
       return d == Display::Block || d == Display::ListItem || d == Display::Table ||
              d == Display::TableRowGroup || d == Display::TableRow || d == Display::TableCell ||

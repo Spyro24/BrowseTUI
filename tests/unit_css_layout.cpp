@@ -1467,6 +1467,28 @@ void test_float_percentage_widths_and_inline_block_projects() {
   }
 }
 
+void test_inline_block_explicit_width_in_shrink_to_fit() {
+  const int RED = rgb_to_xterm(255, 0, 0);
+  const RenderedPage rp = layout_css(
+      R"HTML(<!doctype html><body style="margin:0">
+      <div style="width:40ch;text-align:center"><div style="display:inline-block"><span style="display:inline-block;width:22ch;height:1lh;background:#ff0000">W</span></div></div>
+      </body>)HTML",
+      40);
+  maybe_dump("inline-block-width-shrink", rp);
+  CHECK(rp.lines.size() >= 1);
+  if (!rp.lines.empty()) {
+    int first = -1, last = -1;
+    for (int c = 0; c < 40; ++c) {
+      if (bg_at(rp, 0, c) == RED) {
+        if (first < 0) first = c;
+        last = c;
+      }
+    }
+    CHECK(first == 9);
+    CHECK(last == 30);
+  }
+}
+
 void test_visibility_and_opacity_box_painting() {
   const int RED = rgb_to_xterm(255, 0, 0);
   const int GREEN = rgb_to_xterm(0, 255, 0);
@@ -1569,6 +1591,7 @@ int main() {
   test_grid_named_lines_and_subgrid();
   test_visibility_and_opacity_box_painting();
   test_float_percentage_widths_and_inline_block_projects();
+  test_inline_block_explicit_width_in_shrink_to_fit();
   test_border_box_fixed_height_fallback();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
