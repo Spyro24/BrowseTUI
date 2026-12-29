@@ -1675,8 +1675,6 @@ void Browser::apply_page_snap(PageView& v) {
 }
 
 bool Browser::scroll_nested_xy_at(int row, int col, int dx, int dy, int* rem_x, int* rem_y) {
-  if (rem_x != nullptr) *rem_x = 0;
-  if (rem_y != nullptr) *rem_y = 0;
   Tab& t = tabs_[cur_];
   HistoryEntry& e = t.entry();
   if (e.rendered == nullptr || e.state == nullptr || (dx == 0 && dy == 0)) return false;
@@ -1695,7 +1693,11 @@ bool Browser::scroll_nested_xy_at(int row, int col, int dx, int dy, int* rem_x, 
       best_area = area;
     }
   }
-  if (target == nullptr) return false;
+  if (target == nullptr) {
+    if (rem_x != nullptr) *rem_x = dx;
+    if (rem_y != nullptr) *rem_y = dy;
+    return false;
+  }
   int cur_x = target->scroll_left;
   int cur_y = target->scroll_top;
   const auto it = e.state->scroll_offsets.find(target->node);
@@ -1779,9 +1781,6 @@ void Browser::page_wheel_xy(int dx, int dy, int mx, int my, bool shift) {
       dx = rem_x;
       dy = rem_y;
       if (dx == 0 && dy == 0) return;
-    } else {
-      dx = rem_x;
-      dy = rem_y;
     }
   }
   if (dy != 0) page_scroll_by(dy);
