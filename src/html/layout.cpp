@@ -4377,7 +4377,10 @@ class Engine {
         }
         space.active = false;
         if (lb.width > 0 && lb.width + w > line_avail) new_line();
-        if (w > line_avail && lb.width == 0) {
+        // Form controls are replaced, single-line boxes: if they do not fit
+        // the available width they overflow (and are clipped by an ancestor)
+        // instead of being split across rows.
+        if (w > line_avail && lb.width == 0 && it.control < 0) {
           place_chunked(it.text, it);
         } else {
           PageRun r;
@@ -7036,7 +7039,26 @@ class Engine {
     }
     std::vector<PageLine> raw = box_content(n, st, content_w, depth, kind);
     scopes_.pop_back();
-    composite_layers(raw, item_bfc.layers);
+    const int total_w = content_w + pad_h;
+    if (raw.size() <= 1 && total_w + ml + mr <= flow.avail && !item_bfc.layers.empty()) {
+      // A single-line inline-block is represented by one terminal row, so
+      // absolute overlays inside it paint on that row instead of turning the
+      // box into a multi-line block that pushes following inline content
+      // (e.g. Wikipedia's search input + language selector + Search button)
+      // onto separate rows.
+      std::vector<FloatLayer> flat;
+      flat.reserve(item_bfc.layers.size());
+      for (const FloatLayer& ly : item_bfc.layers) {
+        if (ly.lines.empty()) continue;
+        FloatLayer copy = ly;
+        copy.y = 0;
+        copy.lines.resize(1);
+        flat.push_back(std::move(copy));
+      }
+      composite_layers(raw, flat);
+    } else {
+      composite_layers(raw, item_bfc.layers);
+    }
     pend_ = std::move(outer_pend);
     int raw_h = static_cast<int>(raw.size());
     int raw_w = 0;
@@ -7049,7 +7071,6 @@ class Engine {
       if (scroll_left > 0) crop_lines_left(raw, scroll_left);
     }
     std::vector<PageLine> lines = frame_box(st, std::move(raw), content_w, -1);
-    const int total_w = content_w + pad_h;
     if (scroll_container && n != nullptr) {
       const int box_x = scope_x_off() + flow.base + ml;
       const int box_y = scope_base_y() + static_cast<int>(out_->size());

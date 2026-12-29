@@ -6594,6 +6594,40 @@ void test_wikipedia_rendering_fixes() {
       CHECK(line_with(t46, "mode") > bm);
     }
   }
+  // Wikipedia's search field, inline language selector and Search button
+  // share one row: the selector is an absolute overlay painted on the
+  // single-row inline-block, and the clipped control atom stays on one line
+  // instead of wrapping onto another row.
+  {
+    PageState ps;
+    const RenderedPage search = layout_css(
+        "<!doctype html><head><style>"
+        "html{font-size:62.5%}"
+        ".search{width:540px;margin:0 auto;text-align:center}"
+        ".search fieldset{margin:0;padding:0;border:0}"
+        ".search .search-input{display:inline-block;position:relative;width:73%;vertical-align:top}"
+        "#searchInput{display:inline-block;box-sizing:border-box;width:100%;height:4.4rem;"
+        "padding:.8rem;font-size:1.6rem}"
+        ".styled-select{display:block;position:absolute;top:1rem;right:1.2rem;width:9.5rem;height:2.4rem}"
+        ".styled-select .hide-arrow{width:6.8rem;max-width:6.8rem;height:2.4rem;overflow:hidden;text-align:right}"
+        ".pure-button{display:inline-block;box-sizing:border-box;margin:.16rem 0;min-height:1.92rem;"
+        "min-width:1.6rem;padding:.8rem 1.6rem;font-size:1.6rem;vertical-align:top}"
+        "</style></head><body><div class=\"search\"><form><fieldset>"
+        "<div class=\"search-input\"><input id=\"searchInput\" type=\"search\">"
+        "<div class=\"styled-select no-js\"><div class=\"hide-arrow\"><select>"
+        "<option>Afrikaans</option><option selected>English</option></select></div></div>"
+        "</div><button class=\"pure-button\" type=\"submit\">Search</button>"
+        "</fieldset></form></div></body>",
+        ps, 200);
+    const int row = line_with(search, "Search");
+    CHECK(row >= 0);
+    if (row >= 0) {
+      CHECK(line_with(search, "English") == row);
+      const std::string text = line_text(search.lines[static_cast<size_t>(row)]);
+      CHECK(text.find("[") != std::string::npos);
+      CHECK(text.find("Search") != std::string::npos);
+    }
+  }
   // SVG decoding is independent of the process numeric locale.
   {
     const char* prev = std::setlocale(LC_NUMERIC, nullptr);
