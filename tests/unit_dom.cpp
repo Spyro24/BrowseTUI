@@ -1979,6 +1979,35 @@ int main() {
     const std::string* v = o ? o->attr("data-template") : nullptr;
     CHECK(v && *v == "11:|0:<b>Hello</b>:Hello|1:<i>X</i>:true:i:X:true:<i>X</i>:X|11:0:0:<i>X</i>:true");
   }
+  {
+    // Large stylesheets without @font-face or @keyframes must not be parsed
+    // into CSSOM on every CSS sync/load event, which used to exhaust the JS
+    // heap and stop timers that reveal opacity-zero portal content.
+    std::string css;
+    for (int i = 0; i < 400; ++i) {
+      css += ".r" + std::to_string(i) +
+             " .x { color: #123456; background-color: #654321; width: 40px; padding: 1px 2px 3px 4px; margin: 2px; border: 1px solid #000; font-size: 14px; line-height: 20px; }\n";
+    }
+    css += ".js-enabled .central-featured,.js-enabled .jsl10n { opacity: 0; }\n";
+    css += ".jsl10n-visible .central-featured,.jsl10n-visible .jsl10n { opacity: 1; }\n";
+    std::string page = R"BTUI_HTML(<!doctype html><html class="no-js"><head><style>@CSS@</style></head><body>
+        <div id="o" class="central-featured jsl10n">Portal</div><script>
+        document.documentElement.className = 'js-enabled';
+        setTimeout(function () { document.body.className += ' jsl10n-visible';
+          var o = document.getElementById('o');
+          o.setAttribute('data-ready', getComputedStyle(o).opacity); }, 0);
+        </script></body></html>)BTUI_HTML";
+    page.replace(page.find("@CSS@"), 5, css);
+    auto sp = make_session(page, "https://example.test/portal");
+    pump_until(*sp, [&] {
+      auto* o = by_id(sp->document()->root.get(), "o");
+      return o != nullptr && o->attr("data-ready") != nullptr;
+    });
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* ready = o ? o->attr("data-ready") : nullptr;
+    CHECK(ready && *ready == "1");
+    CHECK(sp->errors().empty());
+  }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

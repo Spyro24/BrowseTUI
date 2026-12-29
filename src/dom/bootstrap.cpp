@@ -1349,20 +1349,19 @@ const char* bootstrap_js() {
     }
   }
   function collectSheets() {
-    var out = [], root = document.documentElement;
-    function walk(n) {
-      if (!n) return;
-      if (n.hasAttribute && n.hasAttribute('data-btui-internal')) return;
+    var out = [], nodes = [];
+    try { nodes = document.querySelectorAll('style, link'); } catch (e) { nodes = []; }
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (!n || (n.hasAttribute && n.hasAttribute('data-btui-internal'))) continue;
       var tag = n.localName;
       if (tag === 'style' || (tag === 'link' && String(n.getAttribute('rel') || '').toLowerCase().split(/\s+/).indexOf('stylesheet') >= 0)) {
         var sh = n.__sheetObj;
         if (!sh) { sh = new CSSStyleSheet(null, n); Object.defineProperty(n, '__sheetObj', { value: sh, configurable: true }); }
         out.push(sh);
       }
-      var kids = n.childNodes || [];
-      for (var i = 0; i < kids.length; i++) walk(kids[i]);
     }
-    walk(root); Object.setPrototypeOf(out, StyleSheetList.prototype); return out;
+    Object.setPrototypeOf(out, StyleSheetList.prototype); return out;
   }
 
   // ------------------------------------------------------------------ Element
@@ -3837,9 +3836,32 @@ const char* bootstrap_js() {
     for (var i = 0; i < parts.length; i++) { var t = parts[i].trim(); if (t) out.push(t); }
     return out.length ? out : [fallback];
   }
+  function cssSheetRawText(sh) {
+    try { return String(sheetText(sh) || ''); } catch (e) { return null; }
+  }
+  function cssPageMayUseProperty(prop) {
+    var needle = String(prop).toLowerCase();
+    var sheets = [];
+    try { sheets = collectSheets(); } catch (e) { sheets = []; }
+    for (var i = 0; i < sheets.length; i++) {
+      var text = cssSheetRawText(sheets[i]);
+      if (text === null) continue;
+      var low = text.toLowerCase();
+      if (low.indexOf(needle) >= 0) return true;
+      if (low.indexOf('@import') >= 0) return true;
+    }
+    var styled = [];
+    try { styled = document.querySelectorAll('[style]'); } catch (e) { return true; }
+    for (var j = 0; j < styled.length; j++) {
+      var attr = '';
+      try { attr = String(styled[j].getAttribute('style') || ''); } catch (e) {}
+      if (attr.toLowerCase().indexOf(needle) >= 0) return true;
+    }
+    return false;
+  }
   function cssCollectKeyframes() {
     var map = Object.create(null);
-    function addRules(rules) {
+    function addRules(rules, target) {
       if (!rules) return;
       for (var i = 0; i < rules.length; i++) {
         var r = rules[i];
@@ -3855,11 +3877,11 @@ const char* bootstrap_js() {
             var easing = decls['animation-timing-function']; delete decls['animation-timing-function'];
             var sels = String(fr.keyText || '').split(/\s*,\s*/), offsets = [];
             for (var k = 0; k < sels.length; k++) {
-              var s = sels[k].trim().toLowerCase();
-              if (s === 'from') offsets.push(0);
-              else if (s === 'to') offsets.push(1);
-              else if (s.charAt(s.length - 1) === '%') {
-                var p = Number(s.slice(0, -1));
+              var sel = sels[k].trim().toLowerCase();
+              if (sel === 'from') offsets.push(0);
+              else if (sel === 'to') offsets.push(1);
+              else if (sel.charAt(sel.length - 1) === '%') {
+                var p = Number(sel.slice(0, -1));
                 if (isFinite(p)) offsets.push(p / 100);
               }
             }
@@ -3871,15 +3893,41 @@ const char* bootstrap_js() {
               frames.push(frame);
             }
           }
-          map[name] = frames;
+          target[name] = frames;
         } else if (r.cssRules && r.type !== 7 && r.type !== 8 && (r.cssRules.length !== undefined)) {
-          addRules(r.cssRules);
+          addRules(r.cssRules, target);
         }
       }
     }
-    var sheets = document.styleSheets || [];
+    function collectSheet(sh) {
+      if (!sh) return null;
+      var text = cssSheetRawText(sh);
+      if (text !== null) {
+        if (sh.__keyframeScanText === text && sh.__keyframeScanResult) return sh.__keyframeScanResult;
+        var low = text.toLowerCase();
+        if (low.indexOf('@keyframes') < 0 && low.indexOf('@-webkit-keyframes') < 0) {
+          var empty = Object.create(null);
+          sh.__keyframeScanText = text;
+          sh.__keyframeScanResult = empty;
+          return empty;
+        }
+      }
+      var local = Object.create(null);
+      try { addRules(sh.cssRules, local); } catch (e) {}
+      if (text !== null) {
+        sh.__keyframeScanText = text;
+        sh.__keyframeScanResult = local;
+      }
+      return local;
+    }
+    var sheets = [];
+    try { sheets = collectSheets(); } catch (e) { return map; }
     for (var si = 0; si < sheets.length; si++) {
-      try { addRules(sheets[si].cssRules); } catch (e) {}
+      var local = collectSheet(sheets[si]);
+      if (!local) continue;
+      for (var kf in local) {
+        if (Object.prototype.hasOwnProperty.call(local, kf)) map[kf] = local[kf];
+      }
     }
     return map;
   }
@@ -4256,7 +4304,7 @@ const char* bootstrap_js() {
     if (typeof document === 'undefined' || !document.documentElement) return;
     scanFontFaces();
     readScrollMetrics();
-    applyMotionPaths(false);
+    if (cssPageMayUseProperty('offset-path')) applyMotionPaths(false);
     applyScrollLinkedAnimations();
     var keyframes = cssCollectKeyframes();
     var hasKeyframes = false;
@@ -6443,13 +6491,24 @@ const char* bootstrap_js() {
       }
     }
     for (var si = 0; si < sheets.length; si++) {
+      var sheet = sheets[si];
+      var text = cssSheetRawText(sheet);
+      if (text !== null) {
+        if (sheet.__fontScanText === text) continue;
+        var low = text.toLowerCase();
+        if (low.indexOf('@font-face') < 0 && low.indexOf('@import') < 0) {
+          sheet.__fontScanText = text;
+          continue;
+        }
+      }
       var rules = null, baseURL = '';
-      try { rules = sheets[si].cssRules; } catch (e) {}
+      try { rules = sheet.cssRules; } catch (e) {}
       try {
-        if (sheets[si].href) baseURL = String(sheets[si].href);
-        else if (sheets[si].__baseURL) baseURL = String(sheets[si].__baseURL);
+        if (sheet.href) baseURL = String(sheet.href);
+        else if (sheet.__baseURL) baseURL = String(sheet.__baseURL);
       } catch (e) {}
-      walk(rules, baseURL);
+      if (rules) walk(rules, baseURL);
+      if (text !== null) sheet.__fontScanText = text;
     }
   }
   // ---------------------------------------------------------------- document
