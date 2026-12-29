@@ -881,6 +881,7 @@ const char* bootstrap_js() {
       syncImportMirror(sheet);
     }
     pruneImportMirrors(sheet);
+    if (typeof scanFontFaces === 'function') scanFontFaces();
   }
   function syncImportMirror(sheet) {
     var m = importSheetMirrors.get(sheet);
@@ -4463,11 +4464,8 @@ const char* bootstrap_js() {
         io.__records.push(cur.entry);
       }
       if (entries.length) {
-        var queued = io.__records;
         io.__records = [];
         io.__callback.call(io, entries, io);
-        // Records remain available only until delivery; callback errors must not leak queue.
-        void queued;
       }
     }, 0);
   }
@@ -5713,24 +5711,31 @@ const char* bootstrap_js() {
     this.lineGapOverride = ffaceStr(descriptors.lineGapOverride, 'normal');
     this.status = 'unloaded';
     this.__set = null;
+    this.__baseURL = '';
     this.__resolve = null;
     this.__reject = null;
+    this.__rejectedResolve = null;
+    this.__rejectedReject = null;
+    this.__loadScheduled = false;
     var self = this;
     this.loaded = new Promise(function (resolve, reject) { self.__resolve = resolve; self.__reject = reject; });
-    this.rejected = this.loaded;
+    this.rejected = new Promise(function (resolve, reject) { self.__rejectedResolve = resolve; self.__rejectedReject = reject; });
     this.loaded.catch(function () {});
+    this.rejected.catch(function () {});
   }
   FontFace.prototype.__performLoad = function () {
     var self = this;
     var res = null;
     try {
       res = H('font_load_face', this.family, this.__source, this.weight, this.style, this.stretch,
-        this.unicodeRange, this.display, this.sizeAdjust, this.ascentOverride, this.descentOverride, this.lineGapOverride);
+        this.unicodeRange, this.display, this.sizeAdjust, this.ascentOverride, this.descentOverride, this.lineGapOverride,
+        this.__baseURL || '');
     } catch (e) { res = [0, String(e && e.message ? e.message : e)]; }
     if (res && Number(res[0]) === 1) {
       this.status = 'loaded';
       this.__url = String(res[1] || '');
       if (this.__resolve) { var okResolve = this.__resolve; this.__resolve = null; this.__reject = null; okResolve(this); }
+      if (this.__rejectedResolve) { var okRejected = this.__rejectedResolve; this.__rejectedResolve = null; this.__rejectedReject = null; okRejected(this); }
       if (this.__set) this.__set.__settleLoad(this, true);
       return this.loaded;
     }
@@ -5739,15 +5744,23 @@ const char* bootstrap_js() {
     err.name = msg.indexOf('SyntaxError') === 0 ? 'SyntaxError' : 'NetworkError';
     this.status = 'error';
     if (this.__reject) { var rej = this.__reject; this.__resolve = null; this.__reject = null; rej(err); }
+    if (this.__rejectedReject) { var rejRejected = this.__rejectedReject; this.__rejectedResolve = null; this.__rejectedReject = null; rejRejected(err); }
     if (this.__set) this.__set.__settleLoad(this, false);
     return this.loaded;
+  };
+  FontFace.prototype.__startLoad = function () {
+    if (this.__loadScheduled || this.status === 'loaded' || this.status === 'error') return;
+    this.__loadScheduled = true;
+    var self = this;
+    G.setTimeout(function () { self.__loadScheduled = false; self.__performLoad(); }, 0);
   };
   FontFace.prototype.load = function () {
     if (this.status === 'loaded') return Promise.resolve(this);
     if (this.status === 'loading') return this.loaded;
     this.status = 'loading';
     if (this.__set) this.__set.__beginLoad(this);
-    return this.__performLoad();
+    this.__startLoad();
+    return this.loaded;
   };
   function FontFaceSet() {
     this.__faces = [];
@@ -5916,7 +5929,7 @@ const char* bootstrap_js() {
     if (typeof document === 'undefined' || !document.styleSheets) return;
     var sheets = [];
     try { sheets = collectSheets(); } catch (e) { return; }
-    function walk(rules) {
+    function walk(rules, baseURL) {
       if (!rules) return;
       for (var i = 0; i < rules.length; i++) {
         var r = rules[i];
@@ -5933,7 +5946,7 @@ const char* bootstrap_js() {
           var style = ffaceStr(r.style.getPropertyValue('font-style'), 'normal');
           var stretch = ffaceStr(r.style.getPropertyValue('font-stretch'), 'normal');
           var ur = ffaceStr(r.style.getPropertyValue('unicode-range'), 'U+0-10FFFF');
-          var key = [family.toLowerCase(), src, weight, style, stretch, ur].join('|');
+          var key = [baseURL || '', family.toLowerCase(), src, weight, style, stretch, ur].join('|');
           if (ffaceSeen[key]) continue;
           ffaceSeen[key] = true;
           var face = new FontFace(family, src, {
@@ -5944,18 +5957,27 @@ const char* bootstrap_js() {
             descentOverride: ffaceStr(r.style.getPropertyValue('descent-override'), 'normal'),
             lineGapOverride: ffaceStr(r.style.getPropertyValue('line-gap-override'), 'normal')
           });
+          face.__baseURL = baseURL || '';
           documentFonts.__addInternal(face);
-          face.status = 'loading';
-          documentFonts.__beginLoad(face);
-          G.setTimeout(function (f) { return function () { f.__performLoad(); }; }(face), 0);
+          face.load();
         }
-        if (r.cssRules) walk(r.cssRules);
+        if (r.cssRules) walk(r.cssRules, baseURL);
+        try {
+          if (r.styleSheet && r.styleSheet.cssRules) {
+            var impBase = r.styleSheet.href || r.styleSheet.__baseURL || baseURL || '';
+            walk(r.styleSheet.cssRules, impBase);
+          }
+        } catch (e) {}
       }
     }
     for (var si = 0; si < sheets.length; si++) {
-      var rules = null;
+      var rules = null, baseURL = '';
       try { rules = sheets[si].cssRules; } catch (e) {}
-      walk(rules);
+      try {
+        if (sheets[si].href) baseURL = String(sheets[si].href);
+        else if (sheets[si].__baseURL) baseURL = String(sheets[si].__baseURL);
+      } catch (e) {}
+      walk(rules, baseURL);
     }
   }
   // ---------------------------------------------------------------- document
@@ -6152,6 +6174,7 @@ const char* bootstrap_js() {
         try { dispatchToId(link.__id, ev); } catch (e) {}
       }
     }
+    try { scanFontFaces(); } catch (e) {}
   };
   G.__btui_viewport_changed = function () {
     var list = G.__btui_mqls || [];

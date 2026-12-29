@@ -825,8 +825,16 @@ struct ScriptSession::Impl {
   }
 
   // ------------------------------------------------------------ url helpers
-  std::string resolve_url_str(std::string_view input) {
-    auto pu = net::parse_url(input, base_ok_ ? &base_ : nullptr);
+  std::string resolve_url_str(std::string_view input, const std::string& base_override = {}) {
+    net::Url override_base;
+    bool use_override = false;
+    if (!base_override.empty()) {
+      if (auto parsed_base = net::parse_url(base_override)) {
+        override_base = *parsed_base;
+        use_override = true;
+      }
+    }
+    auto pu = net::parse_url(input, use_override ? &override_base : (base_ok_ ? &base_ : nullptr));
     if (!pu) return {};
     return pu->serialize();
   }
@@ -3058,6 +3066,10 @@ struct ScriptSession::Impl {
         if (!arg_string(a, fields[i], v, err)) return false;
         vals[i] = v;
       }
+      std::string base_override;
+      if (a.size() > 12) {
+        if (!arg_string(a, 12, base_override, err)) return false;
+      }
       desc.family = vals[0];
       desc.src = vals[1];
       desc.weight = vals[2].empty() ? "400" : vals[2];
@@ -3070,11 +3082,6 @@ struct ScriptSession::Impl {
       desc.descent_override = vals[9];
       desc.line_gap_override = vals[10];
       html::web_font_detail::normalize_descriptor(desc);
-      if (const html::LoadedWebFont* existing = html::web_font_registry().find_loaded(desc.family, desc.src)) {
-        ++revision_;
-        result = rt_.make_array({js::Value::number(1.0), js::Value::string_utf8(existing->url)});
-        return true;
-      }
       const auto sources = html::web_font_detail::parse_sources(desc.src);
       std::string last_error = "NetworkError: No usable font source";
       for (const html::WebFontSource& src : sources) {
@@ -3092,7 +3099,7 @@ struct ScriptSession::Impl {
           result = rt_.make_array({js::Value::number(1.0), js::Value::string_utf8("local(" + src.value + ")")});
           return true;
         }
-        const std::string resolved = resolve_url_str(src.value);
+        const std::string resolved = resolve_url_str(src.value, base_override);
         if (resolved.empty()) {
           last_error = "SyntaxError: Invalid font URL";
           continue;

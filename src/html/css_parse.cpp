@@ -682,10 +682,9 @@ bool eval_single_media_query(std::string_view q, const MediaContext& m) {
   return negate ? !result : result;
 }
 
-// Parses the argument of font-tech()/font-format() in @supports. BTUI can load
-// and parse SFNT (TrueType/OpenType) font metrics, so those formats and basic
-// OpenType feature/variation tech report supported; rasterization/shaping
-// capabilities stay unsupported.
+// Parses the argument of font-tech()/font-format() in @supports. BTUI loads
+// font metrics for CSS, but glyph rasterization/shaping is out of scope for the
+// terminal grid, so rendering capability queries still report unsupported.
 bool valid_font_tech(std::string_view raw) {
   const std::string t = lower_str(trim_sv(raw));
   static const char* const kTech[] = {
@@ -707,14 +706,12 @@ bool valid_font_format(std::string_view raw) {
 bool eval_font_supports_fn(std::string_view lo, std::string_view t, bool& ok) {
   if (lo.rfind("font-tech(", 0) == 0 && t.back() == ')') {
     const std::string_view arg = trim_sv(t.substr(10, t.size() - 11));
-    const std::string a = lower_str(arg);
-    ok = valid_font_tech(arg) && (a == "features-opentype" || a == "variations" || a == "incremental" || a == "color-colrv0" || a == "color-colrv1" || a == "color-svg" || a == "color-sbix" || a == "color-cbdt");
+    ok = valid_font_tech(arg) && false;
     return true;
   }
   if (lo.rfind("font-format(", 0) == 0 && t.back() == ')') {
     const std::string_view arg = trim_sv(t.substr(12, t.size() - 13));
-    const std::string a = lower_str(arg);
-    ok = valid_font_format(arg) && (a == "truetype" || a == "opentype" || a == "truetype-variations" || a == "opentype-variations");
+    ok = valid_font_format(arg) && false;
     return true;
   }
   return false;

@@ -1,10 +1,10 @@
 # CSS feature coverage and approximations in btui
 
 Audit of the CSS engine against the CSS 2024 feature set. All previously tracked
-missing items now have a working practical implementation, except the deliberate
-terminal-renderer limits noted below. There are no unchecked missing items on the
-tracked list. This document is the canonical list of approximations and
-out-of-scope behaviour so that no gap is hidden.
+items now have a working practical implementation. This document records the
+approximations and deliberate out-of-scope limits; it does not claim full CSS
+spec compliance. The entries that still say "stored only", "not applied" or "not
+rendered" are deliberate limits for the cell-grid renderer, not hidden gaps.
 
 ## At-rules
 
@@ -19,11 +19,11 @@ out-of-scope behaviour so that no gap is hidden.
 | `@container` | size queries (`min-`/`max-`/`width`/`height`/`inline-size`/`block-size`, ranges, `orientation`, `aspect-ratio`, `not`/`and`/`or`, nested parens, named containers, `container` shorthand/type), `style(--prop[: value])` and container query units; `scroll-state()` queries are not evaluated and logical container axes assume `horizontal-tb`. |
 | `@scope` | start/end selectors, nested grouped blocks, `:scope` matching, scope proximity ordering, nested roots/limits and outer-scope selectors. |
 | `@starting-style` | recognised and kept out of the static rest cascade; pre-transition state is not applied because transitions run through the inline-style/WAAPI runtime rather than cascade snapshots. |
-| `@view-transition`, `@position-try` | parsed/stored with descriptors/accessors and CSSOM classes. `document.startViewTransition()`/`skipTransition()` builds frozen cell-grid bitmap snapshot nodes (`data-btui-vt-pseudo` root/group/image-pair/old/new) captured before/after the update callback, applies matching `::view-transition*` rules, animates root old/new opacity for 120 ms and cleans up; snapshots are immutable text-cell art with frozen styles/positions, not pixel framebuffers. `@position-try` fallback layout is not applied. |
+| `@view-transition`, `@position-try` | parsed/stored with descriptors/accessors and CSSOM classes. `document.startViewTransition()`/`skipTransition()` builds frozen cell-grid text-cell bitmap snapshot nodes (`data-btui-vt-pseudo` root/group/image-pair/old/new) captured before/after the update callback, applies matching `::view-transition*` rules, animates root old/new opacity for 120 ms and cleans up; snapshots freeze direct text/input/alt runs with styles and box positions (not backgrounds, borders, images or pseudo-elements) and are not pixel framebuffers. `@position-try` fallback layout is not applied. |
 | `@charset` / stylesheet encoding | BOM precedence, HTTP charset, strict initial `@charset`, referring-document/stylesheet environment encoding and UTF-8 fallback; labels are limited to encodings btui can decode. |
 | `@keyframes` | keyframe blocks parsed/stored; stylesheet animations run through the WAAPI/inline-style runtime with events and `getAnimations()`; scroll-driven animations and motion paths use the same runtime. `animation-range-*` is applied approximately to scroll/view timeline progress; painting is cell-grid approximate with no compositor timing. |
 | `@document` / `-moz-document` | `url()`, `url-prefix()`, `domain()`, `regexp()` and `media-document()` predicates with comma OR and nested matching. |
-| `@supports` | `not`/`and`/`or`, declaration tests, `selector()` and `font-tech()`/`font-format()`; SFNT/TrueType/OpenType/WOFF basic capability reporting is approximate. |
+| `@supports` | `not`/`and`/`or`, declaration tests, `selector()` and `font-tech()`/`font-format()`; capability names are validated but report unsupported because glyph shaping/rasterization stays out of scope. |
 | `@media` / `@layer` / `@import` | implemented as described in Media queries; imports load synchronously (see CSSOM). |
 
 ## Selectors
@@ -211,9 +211,10 @@ selectors inside `:is()`/`:where()` cover the supported subset.
   polling. Named `scroll-timeline-name`/`view-timeline-name` references resolve
   at a practical level. Author-rule-only transitions and `@starting-style`
   pre-transition state are not applied; there is no compositor timing.
-- View Transitions use frozen cell-grid bitmap snapshots (immutable text/style/
-  position snapshots, old preserved after update callback, inputs/scripts/styles
-  excluded, named groups included); only root old/new snapshots animate with a
+- View Transitions use frozen cell-grid text snapshots (immutable direct text/
+  input/alt runs with style/position, old preserved after update callback,
+  inputs/scripts/styles excluded, named groups included; backgrounds, borders,
+  images and pseudo-elements are not captured); only root old/new snapshots animate with a
   120 ms WAAPI opacity transition, pseudo-elements are emulated by overlay
   nodes, duplicate names are not validated and cross-document transitions are
   not supported.
@@ -244,8 +245,7 @@ selectors inside `:is()`/`:where()` cover the supported subset.
   element transforms/sticky shifts are not reflected in reported boxes.
 - `Range`/`AbstractRange`/`StaticRange`, `Highlight`/`HighlightRegistry` and
   `CSS.highlights` exist; highlight text is wrapped in styled spans with stable
-  partial-Range offsets rather than pseudo-element painting. Web fonts are
-  exposed via `FontFace`/`FontFaceSet`/`document.fonts` as detailed above.
+  partial-Range offsets rather than pseudo-element painting. Web fonts are exposed via `FontFace`/`FontFaceSet`/`document.fonts`; loading is queued asynchronously (the underlying HTTP fetch is still synchronous on the JS thread), stylesheet font faces are rescanned when linked CSS or CSSOM rules change, and family descriptors are cached with full matching keys.
 
 ## Non-CSS gaps that affect CSS fidelity
 

@@ -251,7 +251,7 @@ class Browser {
   void page_scroll_by(int delta);
   void page_scroll_x_by(int delta);
   bool scroll_nested_at(int row, int col, int delta);
-  bool scroll_nested_xy_at(int row, int col, int dx, int dy);
+  bool scroll_nested_xy_at(int row, int col, int dx, int dy, int* rem_x = nullptr, int* rem_y = nullptr);
   void page_wheel_xy(int dx, int dy, int mx = -1, int my = -1, bool shift = false);
   void page_wheel(int delta, int mx = -1, int my = -1);
   int scroll_snap_offset(const html::BoxInfo& container, bool horizontal, int desired);

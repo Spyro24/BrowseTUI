@@ -169,7 +169,7 @@ inline bool parse_percent_ratio(const std::string& raw, double& out) {
   if (s.back() != '%') return false;
   bool ok = false;
   const double d = parse_number_token(s.substr(0, s.size() - 1), ok);
-  if (!ok || d <= 0.0) return false;
+  if (!ok || d < 0.0) return false;
   out = d / 100.0;
   return true;
 }
@@ -299,7 +299,7 @@ inline void normalize_descriptor(WebFontDescriptor& d) {
   }
   d.size_adjust_ratio = 1.0;
   double ratio = 1.0;
-  if (parse_percent_ratio(d.size_adjust, ratio)) d.size_adjust_ratio = ratio;
+  if (parse_percent_ratio(d.size_adjust, ratio) && ratio > 0.0) d.size_adjust_ratio = ratio;
   d.ascent_ratio.reset();
   d.descent_ratio.reset();
   d.line_gap_ratio.reset();
@@ -347,13 +347,6 @@ class WebFontRegistry {
   void cache_url(const std::string& url, const FontMetrics& base) {
     url_cache_[url] = base;
   }
-  const LoadedWebFont* find_loaded(const std::string& family, const std::string& src) const {
-    const std::string fam = web_font_detail::wf_lower(web_font_detail::wf_unquote(family));
-    for (const LoadedWebFont& f : faces_) {
-      if (web_font_detail::wf_lower(f.desc.family) == fam && f.desc.src == src) return &f;
-    }
-    return nullptr;
-  }
   void add_loaded(WebFontDescriptor desc, const FontMetrics& base, const std::string& url) {
     web_font_detail::normalize_descriptor(desc);
     FontMetrics adjusted = base;
@@ -364,21 +357,21 @@ class WebFontRegistry {
     face.url = url;
     const std::string fam = web_font_detail::wf_lower(face.desc.family);
     for (LoadedWebFont& f : faces_) {
-      if (web_font_detail::wf_lower(f.desc.family) == fam && f.desc.src == face.desc.src &&
+      const bool same = web_font_detail::wf_lower(f.desc.family) == fam && f.desc.src == face.desc.src &&
           f.desc.weight_min == face.desc.weight_min && f.desc.weight_max == face.desc.weight_max &&
-          f.desc.italic == face.desc.italic && f.desc.stretch_min == face.desc.stretch_min) {
+          f.desc.italic == face.desc.italic && f.desc.oblique == face.desc.oblique &&
+          f.desc.stretch_min == face.desc.stretch_min && f.desc.stretch_max == face.desc.stretch_max &&
+          f.desc.unicode_ranges == face.desc.unicode_ranges &&
+          f.desc.size_adjust_ratio == face.desc.size_adjust_ratio &&
+          f.desc.ascent_ratio == face.desc.ascent_ratio &&
+          f.desc.descent_ratio == face.desc.descent_ratio &&
+          f.desc.line_gap_ratio == face.desc.line_gap_ratio;
+      if (same) {
         f = std::move(face);
         return;
       }
     }
     faces_.push_back(std::move(face));
-  }
-  bool has_loaded_family(std::string_view family) const {
-    const std::string fam = web_font_detail::wf_lower(web_font_detail::wf_unquote(family));
-    for (const LoadedWebFont& f : faces_) {
-      if (web_font_detail::wf_lower(f.desc.family) == fam) return true;
-    }
-    return false;
   }
   bool match(const std::vector<std::string>& families, int weight, bool italic, double stretch_percent,
              FontMetrics& out) const {

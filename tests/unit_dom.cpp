@@ -1706,7 +1706,7 @@ int main() {
     pump_until(*sp, [&] { auto* o = by_id(sp->document()->root.get(), "o"); return o && o->attr("data-tl"); });
     auto* o = by_id(sp->document()->root.get(), "o");
     const std::string* v = o ? o->attr("data-tl") : nullptr;
-    CHECK(v && v->find("true:20px:true:true:") == 0);
+    CHECK(v && v->find("true:20px:false:false:") == 0);
   }
   {
     // animation-range restricts scroll-driven progress.
@@ -1734,6 +1734,26 @@ int main() {
     });
     const std::string* endv = o ? o->attr("data-ar") : nullptr;
     CHECK(mid && endv && std::abs(std::atof(endv->c_str()) - 1.0) < 0.01);
+  }
+  {
+    // CSSOM @font-face insertion is rescanned, loads asynchronously, and keeps
+    // distinct descriptors that share one family and source.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body><div id="o"></div><style id="st"></style><script>
+        var sh = document.getElementById('st').sheet;
+        sh.insertRule('@font-face { font-family: "DynFont"; src: local(monospace); font-weight: 700; size-adjust: 200%; }', 0);
+        sh.insertRule('@font-face { font-family: "DynFont"; src: local(monospace); font-weight: 400; }', 1);
+        document.fonts.ready.then(function () {
+          document.getElementById('o').setAttribute('data-dynfont',
+            String(document.fonts.size) + ':' + String(document.fonts.check('700 16px DynFont')));
+        });
+        </script></body></html>)BTUI_HTML", "https://example.test/");
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      return ob != nullptr && ob->attr("data-dynfont") != nullptr;
+    });
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-dynfont") : nullptr;
+    CHECK(v && *v == "2:true");
   }
   std::printf("DOM tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

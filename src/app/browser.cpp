@@ -1674,7 +1674,9 @@ void Browser::apply_page_snap(PageView& v) {
   }
 }
 
-bool Browser::scroll_nested_xy_at(int row, int col, int dx, int dy) {
+bool Browser::scroll_nested_xy_at(int row, int col, int dx, int dy, int* rem_x, int* rem_y) {
+  if (rem_x != nullptr) *rem_x = 0;
+  if (rem_y != nullptr) *rem_y = 0;
   Tab& t = tabs_[cur_];
   HistoryEntry& e = t.entry();
   if (e.rendered == nullptr || e.state == nullptr || (dx == 0 && dy == 0)) return false;
@@ -1705,12 +1707,44 @@ bool Browser::scroll_nested_xy_at(int row, int col, int dx, int dy) {
   const int max_y = std::max(0, target->scroll_height - target->height);
   int new_x = dx != 0 ? std::clamp(cur_x + dx, 0, max_x) : cur_x;
   int new_y = dy != 0 ? std::clamp(cur_y + dy, 0, max_y) : cur_y;
-  if (dx != 0 && target->snap_x) new_x = scroll_snap_offset(*target, true, new_x);
-  if (dy != 0 && target->snap_y) new_y = scroll_snap_offset(*target, false, new_y);
-  if (new_x == cur_x && new_y == cur_y) {
-    // overscroll-behavior: contain/none stops chaining at the boundary.
-    if (dy != 0 && (target->overscroll_contain_y || target->overscroll_none_y)) return true;
-    if (dx != 0 && (target->overscroll_contain_x || target->overscroll_none_x)) return true;
+  bool snap_applied_x = false, snap_applied_y = false;
+  if (dx != 0 && target->snap_x) {
+    const int snapped_x = scroll_snap_offset(*target, true, new_x);
+    snap_applied_x = snapped_x != new_x;
+    new_x = snapped_x;
+  }
+  if (dy != 0 && target->snap_y) {
+    const int snapped_y = scroll_snap_offset(*target, false, new_y);
+    snap_applied_y = snapped_y != new_y;
+    new_y = snapped_y;
+  }
+  const bool moved_x = new_x != cur_x;
+  const bool moved_y = new_y != cur_y;
+  int left_x = dx, left_y = dy;
+  if (dx != 0) {
+    if (target->overscroll_contain_x || target->overscroll_none_x) left_x = 0;
+    else if (snap_applied_x) left_x = 0;
+    else left_x = dx - (new_x - cur_x);
+  }
+  if (dy != 0) {
+    if (target->overscroll_contain_y || target->overscroll_none_y) left_y = 0;
+    else if (snap_applied_y) left_y = 0;
+    else left_y = dy - (new_y - cur_y);
+  }
+  if (!moved_x && !moved_y) {
+    // Boundary: contain/none consumes the delta; auto chains the remainder.
+    if (dy != 0 && (target->overscroll_contain_y || target->overscroll_none_y)) {
+      if (rem_x != nullptr) *rem_x = 0;
+      if (rem_y != nullptr) *rem_y = 0;
+      return true;
+    }
+    if (dx != 0 && (target->overscroll_contain_x || target->overscroll_none_x)) {
+      if (rem_x != nullptr) *rem_x = 0;
+      if (rem_y != nullptr) *rem_y = 0;
+      return true;
+    }
+    if (rem_x != nullptr) *rem_x = left_x;
+    if (rem_y != nullptr) *rem_y = left_y;
     return false;
   }
   if (e.session != nullptr) {
@@ -1720,6 +1754,8 @@ bool Browser::scroll_nested_xy_at(int row, int col, int dx, int dy) {
     e.state->scroll_offsets[target->node] = {new_x, new_y};
   }
   e.rendered_dirty = true;
+  if (rem_x != nullptr) *rem_x = left_x;
+  if (rem_y != nullptr) *rem_y = left_y;
   return true;
 }
 
@@ -1738,7 +1774,15 @@ void Browser::page_wheel_xy(int dx, int dy, int mx, int my, bool shift) {
   if (mx >= 0 && my >= layout_.page_y0) {
     const int row = my - layout_.page_y0;
     const int col = mx - layout_.page_x0 + (tabs_[cur_].entry().view.scroll_x);
-    if (scroll_nested_xy_at(row, col, dx, dy)) return;
+    int rem_x = dx, rem_y = dy;
+    if (scroll_nested_xy_at(row, col, dx, dy, &rem_x, &rem_y)) {
+      dx = rem_x;
+      dy = rem_y;
+      if (dx == 0 && dy == 0) return;
+    } else {
+      dx = rem_x;
+      dy = rem_y;
+    }
   }
   if (dy != 0) page_scroll_by(dy);
   if (dx != 0) page_scroll_x_by(dx);
