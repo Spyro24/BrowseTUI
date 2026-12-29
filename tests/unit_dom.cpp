@@ -349,6 +349,27 @@ int main() {
     CHECK(v && *v == "select-one:Gamma:2:3:Alpha:b|Alpha:0:true:false|b:1:true:false|c:true:1|r:false:true|r2:true:false");
   }
   {
+    // Option selectedness stays consistent for explicit none and multiple select.
+    auto sp = make_session(R"BTUI_HTML(<!doctype html><html><body>
+        <select id="s"><option>A</option><option>B</option><option selected>C</option></select>
+        <select id="m" multiple><option value="a">A</option><option value="b">B</option><option value="c">C</option></select>
+        <div id="o"></div><script>
+        var s=document.getElementById('s'), m=document.getElementById('m'), out=[];
+        out.push(String(s.options[0].selected)+':'+String(s.options[2].selected)+':'+s.selectedIndex);
+        s.value='missing'; out.push(s.value+':'+s.selectedIndex+':'+s.selectedOptions.length);
+        s.selectedIndex=-1; out.push(s.value+':'+s.selectedIndex+':'+String(s.options[0].selected));
+        s.selectedIndex=1; out.push(s.value+':'+s.selectedIndex+':'+String(s.options[1].selected));
+        s.options[1].selected=false; out.push('idx'+s.selectedIndex+':'+String(s.options[1].selected));
+        m.options[0].selected=true; m.options[2].selected=true; out.push('multi:'+m.selectedOptions.length);
+        m.value='b'; out.push('mv:'+m.value+':'+m.selectedOptions.length+':'+String(m.options[0].selected)+':'+String(m.options[1].selected)+':'+String(m.options[2].selected));
+        document.getElementById('o').setAttribute('data-sel2', out.join('|'));
+        </script></body></html>)BTUI_HTML", "https://example.test/sel2");
+    pump(*sp, 10);
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* v = o ? o->attr("data-sel2") : nullptr;
+    CHECK(v && *v == "false:true:2|:-1:0|:-1:false|B:1:true|idx-1:false|multi:2|mv:b:1:false:true:false");
+  }
+  {
     // Base URL resolution for element URLs, document.currentScript and MIME params.
     auto sp = make_session(
         "<!doctype html><html><head><base href='/sub/'></head><body>"
