@@ -297,6 +297,34 @@ int main() {
         "1:1,2:x y:a=1&a=2&b=x+y|a=1&a=2&b=x+y|b=x+y&c=3|4:x,x,x,z:1,2,3,a b");
   }
   {
+    // localStorage/sessionStorage boot APIs and per-session isolation.
+    auto sp = make_session(
+        "<!doctype html><html><body><script>"
+        "localStorage.setItem('theme','dark'); localStorage.setItem('count','2');"
+        "var a=localStorage.length+':'+localStorage.getItem('theme')+':'+localStorage.key(0)+':'+localStorage.key(9)+':'+String(localStorage.getItem('missing'));"
+        "localStorage.removeItem('theme');"
+        "var b=localStorage.length+':'+String(localStorage.getItem('theme'));"
+        "localStorage.clear();"
+        "var c=localStorage.length+':'+String(localStorage.getItem('count'));"
+        "sessionStorage.setItem('s','1');"
+        "localStorage.flash='yes';"
+        "var d=sessionStorage.getItem('s')+':'+String(localStorage.getItem('s'))+':'+String(localStorage.getItem('flash'))+':'+localStorage.flash;"
+        "document.body.setAttribute('data-storage',a+'|'+b+'|'+c+'|'+d);"
+        "</script></body></html>", "https://example.test/");
+    pump(*sp, 10);
+    auto* body = find_tag(sp->document()->root.get(), "body");
+    const std::string* v = body ? body->attr("data-storage") : nullptr;
+    CHECK(v && *v == "2:dark:theme:null:null|1:null|0:null|1:null:yes:yes");
+    // A second session has its own storage objects.
+    auto sp2 = make_session(
+        "<!doctype html><html><body><script>document.body.setAttribute('data-storage',String(localStorage.getItem('flash')));</script></body></html>",
+        "https://example.test/");
+    pump(*sp2, 10);
+    auto* body2 = find_tag(sp2->document()->root.get(), "body");
+    const std::string* v2 = body2 ? body2->attr("data-storage") : nullptr;
+    CHECK(v2 && *v2 == "null");
+  }
+  {
     // Event dispatch, bubbling, preventDefault, inline handlers.
     auto sp = make_session(
         "<!doctype html><html><body>"

@@ -5316,6 +5316,70 @@ const char* bootstrap_js() {
   G.prompt = function (m, d) { return d === undefined ? null : String(d); };
   G.performance = { now: function () { return H('now_ms'); } };
 
+  // --------------------------------------------------------------- Web Storage
+  var storageReserved = ['getItem','setItem','removeItem','clear','key','length'];
+  function storageKeyReserved(k) {
+    for (var i = 0; i < storageReserved.length; i++) if (storageReserved[i] === k) return true;
+    return false;
+  }
+  function Storage() {
+    this.__data = Object.create(null);
+    this.__keys = [];
+  }
+  defMethod(Storage.prototype, 'getItem', function (key) {
+    key = String(key);
+    if (Object.prototype.hasOwnProperty.call(this.__data, key)) return this.__data[key];
+    if (!storageKeyReserved(key) && Object.prototype.hasOwnProperty.call(this, key) && typeof this[key] !== 'function')
+      return String(this[key]);
+    return null;
+  });
+  defMethod(Storage.prototype, 'setItem', function (key, value) {
+    key = String(key);
+    value = String(value);
+    if (!Object.prototype.hasOwnProperty.call(this.__data, key)) this.__keys.push(key);
+    this.__data[key] = value;
+    if (!storageKeyReserved(key) && !Object.prototype.hasOwnProperty.call(this, key)) {
+      var self = this;
+      try {
+        Object.defineProperty(this, key, {
+          configurable: true, enumerable: true,
+          get: function () { return self.__data[key]; },
+          set: function (v) {
+            if (!Object.prototype.hasOwnProperty.call(self.__data, key)) self.__keys.push(key);
+            self.__data[key] = String(v);
+          }
+        });
+      } catch (e) {}
+    }
+  });
+  defMethod(Storage.prototype, 'removeItem', function (key) {
+    key = String(key);
+    delete this.__data[key];
+    var ix = this.__keys.indexOf(key);
+    if (ix >= 0) this.__keys.splice(ix, 1);
+    if (!storageKeyReserved(key) && Object.prototype.hasOwnProperty.call(this, key)) {
+      try { delete this[key]; } catch (e) {}
+    }
+  });
+  defMethod(Storage.prototype, 'clear', function () {
+    for (var i = 0; i < this.__keys.length; i++) {
+      var key = this.__keys[i];
+      delete this.__data[key];
+      if (!storageKeyReserved(key) && Object.prototype.hasOwnProperty.call(this, key)) {
+        try { delete this[key]; } catch (e) {}
+      }
+    }
+    this.__keys = [];
+  });
+  defMethod(Storage.prototype, 'key', function (index) {
+    var i = Number(index);
+    if (!isFinite(i) || Math.floor(i) !== i || i < 0 || i >= this.__keys.length) return null;
+    return this.__keys[i];
+  });
+  defGet(Storage.prototype, 'length', function () { return this.__keys.length; });
+  G.localStorage = new Storage();
+  G.sessionStorage = new Storage();
+
   // ---------------------------------------------------------------- URL API
   function urlDecodePart(s) {
     s = String(s).replace(/\+/g, ' ');
