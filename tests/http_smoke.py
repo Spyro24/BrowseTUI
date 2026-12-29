@@ -456,6 +456,11 @@ def r_304(sock, req):
 
 
 @go(ROUTES)
+def r_205_cl(sock, req):
+    send_all(sock, b"HTTP/1.1 205 Reset Content\r\nContent-Length: 10\r\n\r\n")
+
+
+@go(ROUTES)
 def r_binary(sock, req):
     body = bytes(range(256)) * 4 + b"\r\n\x00end"
     send_all(sock, response(200, body))
@@ -719,6 +724,7 @@ def main():
     expect_ok("204 has no body", base + "/204", b"")
     expect_ok("204 ignores Content-Length", base + "/204_cl", b"")
     expect_ok("304 has no body", base + "/304", b"")
+    expect_ok("205 ignores Content-Length", base + "/205_cl", b"")
     expect_ok("binary body preserved exactly", base + "/binary", bytes(range(256)) * 4 + b"\r\n\x00end")
     expect_ok("empty 200 body", base + "/empty", b"")
     expect_ok("LF-only response headers tolerated", base + "/lf_only", b"hello")

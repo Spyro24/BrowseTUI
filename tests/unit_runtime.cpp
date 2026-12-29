@@ -1,7 +1,15 @@
 // Unit tests for script host integration: layout geometry, scroll metrics and
 // stylesheet link events.
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -9,6 +17,8 @@
 
 #include "dom/scripting.hpp"
 #include "html/parser.hpp"
+#include "net/fetch.hpp"
+#include "net/http1.hpp"
 
 using namespace btui;
 
@@ -68,6 +78,91 @@ bool pump_until(dom::ScriptSession& s, const std::function<bool()>& pred, int ti
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
 }
+
+// One-connection local HTTP server for exercising the network client directly.
+class OneShotServer {
+ public:
+  explicit OneShotServer(std::string response) : response_(std::move(response)) {
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd_ < 0) return;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || ::listen(listen_fd_, 1) != 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+      return;
+    }
+    socklen_t len = sizeof addr;
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return;
+    port_ = ntohs(addr.sin_port);
+    worker_ = std::thread([this] { serve(); });
+  }
+  ~OneShotServer() { join(); }
+  OneShotServer(const OneShotServer&) = delete;
+  OneShotServer& operator=(const OneShotServer&) = delete;
+
+  bool ok() const { return listen_fd_ >= 0; }
+  std::string url(const std::string& path = "/") const {
+    return "http://127.0.0.1:" + std::to_string(port_) + path;
+  }
+  void join() {
+    if (worker_.joinable()) worker_.join();
+  }
+  const std::string& request() const { return request_; }
+
+ private:
+  void serve() {
+    const int fd = ::accept(listen_fd_, nullptr, nullptr);
+    if (fd < 0) return;
+    std::string req;
+    char buf[4096];
+    while (req.find("\r\n\r\n") == std::string::npos) {
+      const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+      if (n <= 0) break;
+      req.append(buf, static_cast<size_t>(n));
+      if (req.size() > 65536) break;
+    }
+    const size_t head_end = req.find("\r\n\r\n");
+    if (head_end != std::string::npos) {
+      const std::string head = req.substr(0, head_end);
+      size_t cl = 0;
+      std::string low = head;
+      for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      const size_t clpos = low.find("\r\ncontent-length:");
+      if (clpos != std::string::npos) {
+        size_t p = clpos + 16;
+        while (p < low.size() && (low[p] == ' ' || low[p] == '\t')) ++p;
+        while (p < low.size() && low[p] >= '0' && low[p] <= '9') {
+          cl = cl * 10 + static_cast<size_t>(low[p] - '0');
+          ++p;
+        }
+      }
+      const size_t body_start = head_end + 4;
+      while (req.size() - body_start < cl) {
+        const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+        if (n <= 0) break;
+        req.append(buf, static_cast<size_t>(n));
+      }
+    }
+    request_ = req;
+    size_t off = 0;
+    while (off < response_.size()) {
+      const ssize_t n = ::send(fd, response_.data() + off, response_.size() - off, MSG_NOSIGNAL);
+      if (n <= 0) break;
+      off += static_cast<size_t>(n);
+    }
+    ::shutdown(fd, SHUT_WR);
+    ::close(fd);
+  }
+
+  int listen_fd_ = -1;
+  uint16_t port_ = 0;
+  std::string response_;
+  std::string request_;
+  std::thread worker_;
+};
 }  // namespace
 
 int main() {
@@ -509,6 +604,25 @@ int main() {
     CHECK(h2 && *h2 == "160,0.333");
     const std::string* h3 = o ? o->attr("data-h3") : nullptr;
     CHECK(h3 && *h3 == "200");
+  }
+  {
+    // A HEAD response carries headers such as Content-Length but no body.
+    OneShotServer srv("HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nContent-Type: text/plain\r\n\r\n");
+    CHECK(srv.ok());
+    net::RequestOptions ro;
+    ro.method = "HEAD";
+    ro.connect_timeout_ms = 800;
+    ro.idle_timeout_ms = 800;
+    ro.total_timeout_ms = 800;
+    net::HttpClient client;
+    const auto res = client.get(srv.url("/head"), ro);
+    srv.join();
+    CHECK(res.ok());
+    if (res) {
+      CHECK(res->status == 200);
+      CHECK(res->body.empty());
+    }
+    CHECK(srv.request().rfind("HEAD /head HTTP/1.1\r\n", 0) == 0);
   }
   std::printf("Runtime tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

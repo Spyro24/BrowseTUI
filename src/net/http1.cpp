@@ -1140,7 +1140,10 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
     resp.headers = std::move(head.headers);
     resp.url = cur;
 
-    const bool bodyless = (head.status >= 100 && head.status < 200) || head.status == 204 || head.status == 304;
+    // Responses to HEAD never carry a body, even when Content-Length or
+    // Transfer-Encoding is present; the same is true for null-body statuses.
+    const bool bodyless = eq_ci(method, "HEAD") || (head.status >= 100 && head.status < 200) ||
+                          head.status == 204 || head.status == 205 || head.status == 304;
     if (!bodyless) {
       TransferEncoding te;
       if (!parse_transfer_encoding(resp.headers, te, e)) return e;
