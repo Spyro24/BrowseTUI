@@ -3791,6 +3791,183 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
     else st.overflow_y = ov;
     return true;
   }
+  if (n == "scroll-snap-type") {
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty()) return false;
+    if (toks.size() == 1 && ieq(toks[0], "none")) {
+      st.scroll_snap_axis = ScrollSnapAxis::None;
+      return true;
+    }
+    ScrollSnapAxis axis = ScrollSnapAxis::None;
+    ScrollSnapStrictness strict = ScrollSnapStrictness::Proximity;
+    bool has_axis = false;
+    for (std::string_view tok : toks) {
+      const std::string t = lower_str(tok);
+      if (t == "x") { axis = ScrollSnapAxis::X; has_axis = true; }
+      else if (t == "y") { axis = ScrollSnapAxis::Y; has_axis = true; }
+      else if (t == "block") { axis = ScrollSnapAxis::Block; has_axis = true; }
+      else if (t == "inline") { axis = ScrollSnapAxis::Inline; has_axis = true; }
+      else if (t == "both") { axis = ScrollSnapAxis::Both; has_axis = true; }
+      else if (t == "mandatory") strict = ScrollSnapStrictness::Mandatory;
+      else if (t == "proximity") strict = ScrollSnapStrictness::Proximity;
+      else return false;
+    }
+    if (!has_axis) return false;
+    st.scroll_snap_axis = axis;
+    st.scroll_snap_strictness = strict;
+    return true;
+  }
+  if (n == "scroll-snap-align") {
+    auto parse_align = [](std::string_view tok, ScrollSnapAlignKind& out) -> bool {
+      const std::string t = lower_str(tok);
+      if (t == "none") out = ScrollSnapAlignKind::None;
+      else if (t == "start") out = ScrollSnapAlignKind::Start;
+      else if (t == "center") out = ScrollSnapAlignKind::Center;
+      else if (t == "end") out = ScrollSnapAlignKind::End;
+      else return false;
+      return true;
+    };
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty() || toks.size() > 2) return false;
+    ScrollSnapAlignKind block = ScrollSnapAlignKind::None;
+    ScrollSnapAlignKind inline_axis = ScrollSnapAlignKind::None;
+    if (!parse_align(toks[0], block)) return false;
+    inline_axis = block;
+    if (toks.size() == 2 && !parse_align(toks[1], inline_axis)) return false;
+    st.scroll_snap_align_y = block;
+    st.scroll_snap_align_x = inline_axis;
+    return true;
+  }
+  if (n == "scroll-snap-stop") {
+    if (lo == "normal") st.scroll_snap_stop_always = false;
+    else if (lo == "always") st.scroll_snap_stop_always = true;
+    else return false;
+    return true;
+  }
+  if (n == "overscroll-behavior" || n == "overscroll-behavior-x" || n == "overscroll-behavior-y") {
+    auto parse_ob = [&](std::string_view tok, OverscrollBehavior& out) -> bool {
+      const std::string t = lower_str(tok);
+      if (t == "auto") out = OverscrollBehavior::Auto;
+      else if (t == "contain") out = OverscrollBehavior::Contain;
+      else if (t == "none") out = OverscrollBehavior::None;
+      else return false;
+      return true;
+    };
+    if (n == "overscroll-behavior-x") return parse_ob(trim_sv(v), st.overscroll_x);
+    if (n == "overscroll-behavior-y") return parse_ob(trim_sv(v), st.overscroll_y);
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty() || toks.size() > 2) return false;
+    OverscrollBehavior x = OverscrollBehavior::Auto, y = OverscrollBehavior::Auto;
+    if (!parse_ob(toks[0], x)) return false;
+    y = x;
+    if (toks.size() == 2 && !parse_ob(toks[1], y)) return false;
+    st.overscroll_x = x;
+    st.overscroll_y = y;
+    return true;
+  }
+  if (n == "scrollbar-width") {
+    if (lo == "auto") st.scrollbar_width = ScrollbarWidth::Auto;
+    else if (lo == "thin") st.scrollbar_width = ScrollbarWidth::Thin;
+    else if (lo == "none") st.scrollbar_width = ScrollbarWidth::None;
+    else return false;
+    return true;
+  }
+  if (n == "scrollbar-color") {
+    if (lo == "auto") {
+      st.scrollbar_color_auto = true;
+      st.scrollbar_thumb = term::Color{-1};
+      st.scrollbar_track = term::Color{-1};
+      return true;
+    }
+    const auto toks = split_top_level_ws(v);
+    if (toks.size() != 2) return false;
+    const auto thumb = resolve_color(trim_sv(toks[0]), env, st.fg);
+    const auto track = resolve_color(trim_sv(toks[1]), env, st.fg);
+    if (!thumb || !track) return false;
+    st.scrollbar_color_auto = false;
+    st.scrollbar_thumb = *thumb;
+    st.scrollbar_track = *track;
+    return true;
+  }
+  if (n == "scrollbar-gutter") {
+    const auto toks = split_top_level_ws(v);
+    if (toks.empty() || toks.size() > 2) return false;
+    ScrollbarGutter gutter = ScrollbarGutter::Auto;
+    bool both = false;
+    bool has_stable = false;
+    for (std::string_view tok : toks) {
+      const std::string t = lower_str(tok);
+      if (t == "auto") {
+        if (toks.size() != 1) return false;
+        gutter = ScrollbarGutter::Auto;
+      } else if (t == "stable") {
+        gutter = ScrollbarGutter::Stable;
+        has_stable = true;
+      } else if (t == "both-edges") {
+        both = true;
+      } else return false;
+    }
+    if (both && !has_stable) return false;
+    if (both && (toks.size() != 2 || lower_str(toks[0]) != "stable")) return false;
+    st.scrollbar_gutter = gutter;
+    st.scrollbar_gutter_both = both;
+    return true;
+  }
+  if (n == "scroll-behavior") {
+    if (lo == "auto") st.scroll_behavior = ScrollBehavior::Auto;
+    else if (lo == "smooth") st.scroll_behavior = ScrollBehavior::Smooth;
+    else return false;
+    return true;
+  }
+  if (n == "scroll-padding" || n == "scroll-margin") {
+    auto parse_box = [&](std::string_view box_value, const char* which) -> bool {
+      const auto toks = split_top_level_ws(box_value);
+      if (toks.empty() || toks.size() > 4) return false;
+      int vals[4] = {0, 0, 0, 0};
+      for (size_t i = 0; i < toks.size(); ++i) {
+        if (ieq(trim_sv(toks[i]), "auto") && std::string_view(which) == "padding") {
+          vals[i] = 0;
+          continue;
+        }
+        // CSS order: top, right, bottom, left. Vertical lengths use lines.
+        const bool vertical = i == 0 || i == 2;
+        const auto cells = len_cells(toks[i], vertical, env, st, false);
+        if (!cells) return false;
+        vals[i] = std::max(0, *cells);
+      }
+      int t = vals[0], r = vals[0], b = vals[0], l = vals[0];
+      if (toks.size() == 2) { r = l = vals[1]; b = vals[0]; }
+      else if (toks.size() == 3) { r = l = vals[1]; b = vals[2]; }
+      else if (toks.size() == 4) { t = vals[0]; r = vals[1]; b = vals[2]; l = vals[3]; }
+      if (std::string_view(which) == "padding") {
+        st.scroll_pad_top = t; st.scroll_pad_right = r; st.scroll_pad_bottom = b; st.scroll_pad_left = l;
+      } else {
+        st.scroll_margin_top = t; st.scroll_margin_right = r; st.scroll_margin_bottom = b; st.scroll_margin_left = l;
+      }
+      return true;
+    };
+    return parse_box(v, n == "scroll-padding" ? "padding" : "margin");
+  }
+  if (n == "scroll-padding-top" || n == "scroll-padding-right" || n == "scroll-padding-bottom" ||
+      n == "scroll-padding-left" || n == "scroll-margin-top" || n == "scroll-margin-right" ||
+      n == "scroll-margin-bottom" || n == "scroll-margin-left") {
+    if (lo == "auto" && n.rfind("scroll-padding", 0) == 0) return true;
+    const bool top = n.size() >= 6 && n.compare(n.size() - 6, 6, "-top") == 0;
+    const bool bottom = n.size() >= 7 && n.compare(n.size() - 7, 7, "-bottom") == 0;
+    const bool vertical = top || bottom;
+    const auto cells = len_cells(v, vertical, env, st, false);
+    if (!cells) return false;
+    const int val = std::max(0, *cells);
+    if (n == "scroll-padding-top") st.scroll_pad_top = val;
+    else if (n == "scroll-padding-right") st.scroll_pad_right = val;
+    else if (n == "scroll-padding-bottom") st.scroll_pad_bottom = val;
+    else if (n == "scroll-padding-left") st.scroll_pad_left = val;
+    else if (n == "scroll-margin-top") st.scroll_margin_top = val;
+    else if (n == "scroll-margin-right") st.scroll_margin_right = val;
+    else if (n == "scroll-margin-bottom") st.scroll_margin_bottom = val;
+    else if (n == "scroll-margin-left") st.scroll_margin_left = val;
+    return true;
+  }
   // Flexbox.
   if (n == "flex-direction") {
     if (lo == "row") st.flex_direction = FlexDirection::Row;
@@ -4466,11 +4643,11 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       "transition-timing-function", "transition-delay", "animation", "animation-name", "animation-duration",
       "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction",
       "animation-fill-mode", "animation-play-state", "cursor", "user-select", "pointer-events", "resize",
-      "appearance", "accent-color", "caret-color", "scroll-behavior", "scrollbar-color", "scrollbar-width",
+      "appearance", "accent-color", "caret-color",
       "break-before", "break-after", "break-inside", "contain", "content-visibility", "will-change", "isolation",
       "mix-blend-mode", "mask", "perspective", "backface-visibility", "writing-mode", "unicode-bidi",
       "zoom", "box-orient", "box-flex", "box-align", "box-pack", "user-drag", "tap-highlight-color",
-      "text-size-adjust", "touch-action", "overscroll-behavior", "scroll-margin", "scroll-padding", "image-rendering",
+      "text-size-adjust", "touch-action", "image-rendering",
       "overflow-anchor", "forced-color-adjust", "color-scheme", "print-color-adjust", "text-rendering",
       "font-synthesis", "font-feature-settings", "font-kerning",
   };

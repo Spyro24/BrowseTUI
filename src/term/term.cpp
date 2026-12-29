@@ -198,17 +198,33 @@ void Terminal::parse_buffer() {
       Event e;
       e.type = EventType::Mouse;
       if ((b & 64) != 0) {
-        e.mouse.kind = (b & 1) != 0 ? MouseEvent::Kind::WheelDown : MouseEvent::Kind::WheelUp;
+        const int wheel = b & 3;
+        e.mouse.kind = wheel == 1 ? MouseEvent::Kind::WheelDown
+                       : wheel == 2 ? MouseEvent::Kind::WheelLeft
+                       : wheel == 3 ? MouseEvent::Kind::WheelRight
+                                    : MouseEvent::Kind::WheelUp;
         e.mouse.button = 0;
+        e.mouse.shift = (b & 4) != 0;
+        e.mouse.alt = (b & 8) != 0;
+        e.mouse.ctrl = (b & 16) != 0;
       } else if ((b & 32) != 0) {
         e.mouse.kind = MouseEvent::Kind::Move;
         e.mouse.button = b & 3;
+        e.mouse.shift = (b & 4) != 0;
+        e.mouse.alt = (b & 8) != 0;
+        e.mouse.ctrl = (b & 16) != 0;
       } else if (fin == 'm' || (b & 3) == 3) {
         e.mouse.kind = MouseEvent::Kind::Release;
         e.mouse.button = b & 3;
+        e.mouse.shift = (b & 4) != 0;
+        e.mouse.alt = (b & 8) != 0;
+        e.mouse.ctrl = (b & 16) != 0;
       } else {
         e.mouse.kind = MouseEvent::Kind::Press;
         e.mouse.button = b & 3;
+        e.mouse.shift = (b & 4) != 0;
+        e.mouse.alt = (b & 8) != 0;
+        e.mouse.ctrl = (b & 16) != 0;
       }
       e.mouse.x = nums[1] - 1;
       e.mouse.y = nums[2] - 1;

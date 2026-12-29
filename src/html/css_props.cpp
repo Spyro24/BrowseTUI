@@ -179,6 +179,40 @@ void copy_property(ComputedStyle& dst, const ComputedStyle& src, std::string_vie
   else if (n == "vertical-align") dst.vertical_align = src.vertical_align;
   else if (n == "overflow-x") dst.overflow_x = src.overflow_x;
   else if (n == "overflow-y") dst.overflow_y = src.overflow_y;
+  else if (n == "scroll-snap-type") {
+    dst.scroll_snap_axis = src.scroll_snap_axis;
+    dst.scroll_snap_strictness = src.scroll_snap_strictness;
+  }
+  else if (n == "scroll-snap-align") {
+    dst.scroll_snap_align_x = src.scroll_snap_align_x;
+    dst.scroll_snap_align_y = src.scroll_snap_align_y;
+  }
+  else if (n == "scroll-snap-stop") dst.scroll_snap_stop_always = src.scroll_snap_stop_always;
+  else if (n == "overscroll-behavior") {
+    dst.overscroll_x = src.overscroll_x;
+    dst.overscroll_y = src.overscroll_y;
+  }
+  else if (n == "overscroll-behavior-x") dst.overscroll_x = src.overscroll_x;
+  else if (n == "overscroll-behavior-y") dst.overscroll_y = src.overscroll_y;
+  else if (n == "scrollbar-width") dst.scrollbar_width = src.scrollbar_width;
+  else if (n == "scrollbar-color") {
+    dst.scrollbar_color_auto = src.scrollbar_color_auto;
+    dst.scrollbar_thumb = src.scrollbar_thumb;
+    dst.scrollbar_track = src.scrollbar_track;
+  }
+  else if (n == "scrollbar-gutter") {
+    dst.scrollbar_gutter = src.scrollbar_gutter;
+    dst.scrollbar_gutter_both = src.scrollbar_gutter_both;
+  }
+  else if (n == "scroll-behavior") dst.scroll_behavior = src.scroll_behavior;
+  else if (n == "scroll-padding-top") dst.scroll_pad_top = src.scroll_pad_top;
+  else if (n == "scroll-padding-right") dst.scroll_pad_right = src.scroll_pad_right;
+  else if (n == "scroll-padding-bottom") dst.scroll_pad_bottom = src.scroll_pad_bottom;
+  else if (n == "scroll-padding-left") dst.scroll_pad_left = src.scroll_pad_left;
+  else if (n == "scroll-margin-top") dst.scroll_margin_top = src.scroll_margin_top;
+  else if (n == "scroll-margin-right") dst.scroll_margin_right = src.scroll_margin_right;
+  else if (n == "scroll-margin-bottom") dst.scroll_margin_bottom = src.scroll_margin_bottom;
+  else if (n == "scroll-margin-left") dst.scroll_margin_left = src.scroll_margin_left;
   else if (n == "box-shadow") dst.box_shadows = src.box_shadows;
   else if (n == "text-shadow") dst.text_shadows = src.text_shadows;
   else if (n == "clip-path" || n == "clip") { dst.clip_path = src.clip_path; dst.clip_hidden = src.clip_hidden; }
@@ -653,6 +687,10 @@ void apply_all(ComputedStyle& st, int keyword, const ComputedStyle& base, const 
       "grid-row-start", "grid-row-end", "transform", "translate", "rotate", "scale", "transform-origin",
       "offset-path", "offset-distance", "offset-rotate", "offset-anchor", "offset-position", "view-transition-name",
       "scroll-timeline-name", "scroll-timeline-axis", "view-timeline-name", "view-timeline-axis", "view-timeline-inset",
+      "scroll-snap-type", "scroll-snap-align", "scroll-snap-stop", "overscroll-behavior-x", "overscroll-behavior-y",
+      "scrollbar-width", "scrollbar-color", "scrollbar-gutter", "scroll-behavior",
+      "scroll-padding-top", "scroll-padding-right", "scroll-padding-bottom", "scroll-padding-left",
+      "scroll-margin-top", "scroll-margin-right", "scroll-margin-bottom", "scroll-margin-left",
       "content", "string-set", "quotes", "counter-reset", "counter-increment",
       "counter-set", "filter", "backdrop-filter", "mix-blend-mode", "isolation", "box-shadow", "text-shadow", "column-fill",
       "content-visibility", "contain", "overflow-clip-margin", "zoom", "will-change", "writing-mode", "text-orientation",

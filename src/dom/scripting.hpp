@@ -68,7 +68,9 @@ class ScriptSession {
   void set_external_css(std::map<std::string, std::string> css);
   // Page scroll/viewport metrics exposed to script as CSS pixels.
   void set_scroll_state(int scroll_x_px, int scroll_y_px, int viewport_w_px,
-                        int viewport_h_px, int content_height_px);
+                        int viewport_h_px, int content_height_px, int content_width_px = 0);
+  // Page scroll requested by window.scrollTo/scrollBy from script.
+  bool take_page_scroll_request(int& scroll_x_px, int& scroll_y_px);
   // Dispatches a load/error event for matching stylesheet links.
   void notify_stylesheet_loaded(const std::string& href, bool ok);
   // Per-element scroll offsets (CSS pixels) for nested scroll containers.

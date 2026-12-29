@@ -217,7 +217,7 @@ bool known_property(std::string_view name) {
       "animation-timeline", "animation-range-start", "animation-range-end",
       "opacity-filter", "zoom", "line-clamp",
       "box-orient", "box-flex", "box-align", "box-pack", "user-drag", "tap-highlight-color", "text-size-adjust",
-      "touch-action", "overscroll-behavior", "scroll-margin", "scroll-padding", "image-rendering", "overflow-anchor",
+      "touch-action", "image-rendering", "overflow-anchor",
       "forced-color-adjust", "color-scheme", "print-color-adjust", "text-rendering", "font-synthesis",
       // shorthands handled by expand_shorthand
       "margin", "padding", "inset", "border", "border-top", "border-right", "border-bottom", "border-left",

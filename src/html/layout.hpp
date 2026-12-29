@@ -108,6 +108,32 @@ struct BoxInfo {
   int scroll_height = 0;
   bool scroll_container = false;
   bool fixed = false;
+  // Scroll snapping / overflow behaviour copied from the computed style.
+  bool snap_x = false;
+  bool snap_y = false;
+  bool snap_mandatory_x = false;
+  bool snap_mandatory_y = false;
+  bool snap_stop_always = false;
+  int snap_align_x = 0;  // 0 none, 1 start, 2 center, 3 end
+  int snap_align_y = 0;
+  int scroll_pad_top = 0;
+  int scroll_pad_right = 0;
+  int scroll_pad_bottom = 0;
+  int scroll_pad_left = 0;
+  int scroll_margin_top = 0;
+  int scroll_margin_right = 0;
+  int scroll_margin_bottom = 0;
+  int scroll_margin_left = 0;
+  bool overscroll_contain_x = false;
+  bool overscroll_contain_y = false;
+  bool overscroll_none_x = false;
+  bool overscroll_none_y = false;
+  bool scrollbar_none = false;
+  bool scrollbar_thin = false;
+  bool scrollbar_custom_color = false;
+  int scrollbar_thumb = -1;
+  int scrollbar_track = -1;
+  int scrollbar_gutter = 0;  // 0 auto, 1 stable, 2 stable both-edges
 };
 
 struct RenderedPage {
@@ -116,6 +142,9 @@ struct RenderedPage {
   std::vector<ControlInfo> controls;
   std::vector<FormInfo> forms;
   std::vector<BoxInfo> boxes;
+  // Widest laid-out line in cells, including lines wider than the viewport
+  // (used for horizontal page scroll metrics and ScrollTimeline ranges).
+  int content_width = 0;
   // True when the stylesheet depends on live focus/text control state, so
   // changing focus or text requires a full re-layout.
   bool live_focus_styles = false;

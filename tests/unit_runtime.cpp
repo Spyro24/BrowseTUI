@@ -458,6 +458,58 @@ int main() {
     CHECK(v && v->find("anims:2|") != std::string::npos && v->find("finished|") != std::string::npos && v->find("after:true") != std::string::npos);
     CHECK(v && v->find("anims0:0") != std::string::npos);
   }
+  {
+    // Horizontal page scrolling, page horizontal ScrollTimeline range and
+    // computed scroll-snap/overscroll/scrollbar styles.
+    auto parsed = html::parse_html(R"BTUI_HTML(<!doctype html><html><head><style>
+        html, body { margin: 0; padding: 0; }
+        #snap { width: 10ch; scroll-snap-type: x mandatory; scroll-snap-align: end start;
+                scroll-snap-stop: always; overscroll-behavior: contain none;
+                scrollbar-width: thin; scrollbar-color: #ff0000 #0000ff;
+                scrollbar-gutter: stable both-edges; scroll-behavior: smooth;
+                scroll-padding: 1ch 2ch; scroll-margin: 2ch 1ch; }
+        </style></head><body><div id="snap"></div><div id="o"></div><script>
+        var o = document.getElementById('o'), snap = document.getElementById('snap');
+        var tl = new ScrollTimeline({ axis: 'x' });
+        var de = document.documentElement, ev = 0;
+        window.addEventListener('scroll', function () { ev++; });
+        var cs = getComputedStyle(snap);
+        o.setAttribute('data-css', [
+          cs.getPropertyValue('scroll-snap-type'), cs.getPropertyValue('scroll-snap-align'),
+          cs.getPropertyValue('scroll-snap-stop'), cs.getPropertyValue('overscroll-behavior'),
+          cs.getPropertyValue('scrollbar-width'), cs.getPropertyValue('scrollbar-gutter'),
+          cs.getPropertyValue('scroll-behavior'), cs.getPropertyValue('overflow-x')
+        ].join('|'));
+        window.scrollTo({ left: 120, top: 0 });
+        setTimeout(function () {
+          o.setAttribute('data-h1', [window.scrollX, round3(tl.progress), de.scrollLeft, de.scrollWidth, de.clientWidth, ev > 0].join(','));
+          window.scrollBy(40, 0);
+          setTimeout(function () {
+            o.setAttribute('data-h2', window.scrollX + ',' + round3(tl.progress));
+            de.scrollLeft = 200;
+            setTimeout(function () { o.setAttribute('data-h3', String(window.scrollX)); }, 15);
+          }, 15);
+        }, 15);
+        function round3(n) { return Math.round(n * 1000) / 1000; }
+        </script></body></html>)BTUI_HTML", {.scripting = true});
+    auto sp = std::make_unique<dom::ScriptSession>(parsed.doc, "https://example.test/hscroll");
+    sp->set_viewport(40, 10);
+    sp->set_scroll_state(0, 0, 320, 180, 1200, 800);
+    sp->start();
+    pump_until(*sp, [&] {
+      auto* ob = by_id(sp->document()->root.get(), "o");
+      return ob != nullptr && ob->attr("data-h3") != nullptr;
+    });
+    auto* o = by_id(sp->document()->root.get(), "o");
+    const std::string* css = o ? o->attr("data-css") : nullptr;
+    CHECK(css && *css == "x mandatory|end start|always|contain none|thin|stable both-edges|smooth|visible");
+    const std::string* h1 = o ? o->attr("data-h1") : nullptr;
+    CHECK(h1 && *h1 == "120,0.25,120,800,320,true");
+    const std::string* h2 = o ? o->attr("data-h2") : nullptr;
+    CHECK(h2 && *h2 == "160,0.333");
+    const std::string* h3 = o ? o->attr("data-h3") : nullptr;
+    CHECK(h3 && *h3 == "200");
+  }
   std::printf("Runtime tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

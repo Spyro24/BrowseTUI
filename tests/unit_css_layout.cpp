@@ -1196,6 +1196,136 @@ void test_motion_timelines_pseudos_and_fonts() {
   }
 }
 
+void test_scroll_features() {
+  {
+    // Flex, grid, table and multicol boxes honour overflow scroll containers.
+    const Node* flexn = nullptr;
+    const Node* gridn = nullptr;
+    const Node* celln = nullptr;
+    const Node* multin = nullptr;
+    const PageContent pc = parse_page(
+        "<!doctype html><body style='margin:0'>"
+        "<div id='fl' style='display:flex;width:10ch'><div id='fi' style='width:6ch;height:2lh;overflow:auto'>A<br>B<br>C<br>D</div></div>"
+        "<div id='gr' style='display:grid;grid-template-columns:6ch'><div id='gi' style='width:6ch;height:2lh;overflow:auto'>E<br>F<br>G</div></div>"
+        "<table style='width:10ch'><tr><td id='tc' style='width:6ch;height:2lh;overflow:auto'>H<br>I<br>J</td></tr></table>"
+        "<div id='mc' style='columns:2;width:12ch;height:2lh;overflow:auto'>K<br>L<br>M<br>N<br>O</div>"
+        "</body>", "text/html; charset=utf-8");
+    flexn = find_node_by_id(pc.doc.root.get(), "fi");
+    gridn = find_node_by_id(pc.doc.root.get(), "gi");
+    celln = find_node_by_id(pc.doc.root.get(), "tc");
+    multin = find_node_by_id(pc.doc.root.get(), "mc");
+    PageState ps;
+    const RenderedPage base = layout_document(pc.doc, ps, "http://e/", 30, nullptr, {}, nullptr, 20);
+    auto box_for = [](const RenderedPage& p, const Node* n) {
+      for (const BoxInfo& b : p.boxes) if (b.node == n) return &b;
+      return static_cast<const BoxInfo*>(nullptr);
+    };
+    const BoxInfo* fb = box_for(base, flexn);
+    const BoxInfo* gb = box_for(base, gridn);
+    const BoxInfo* tb = box_for(base, celln);
+    const BoxInfo* mb = box_for(base, multin);
+    CHECK(fb != nullptr && fb->scroll_container && fb->scroll_height == 4 && fb->height == 2);
+    CHECK(gb != nullptr && gb->scroll_container && gb->scroll_height == 3 && gb->height == 2);
+    CHECK(tb != nullptr && tb->scroll_container && tb->scroll_height >= 3 && tb->height == 2);
+    CHECK(mb != nullptr && mb->scroll_container && mb->scroll_height >= 3 && mb->height == 2);
+    if (flexn != nullptr) ps.scroll_offsets[flexn] = {0, 1};
+    if (gridn != nullptr) ps.scroll_offsets[gridn] = {0, 1};
+    if (multin != nullptr) ps.scroll_offsets[multin] = {0, 1};
+    const RenderedPage shifted = layout_document(pc.doc, ps, "http://e/", 30, nullptr, {}, nullptr, 20);
+    CHECK(line_with(shifted, "A") == -1);
+    CHECK(line_with(shifted, "C") >= 0);
+    CHECK(line_with(shifted, "G") >= 0);
+  }
+  {
+    // Flex-item scroll container snap boxes expose alignment and child boxes.
+    const PageContent pc = parse_page(
+        "<!doctype html><html><head><style>html,body{margin:0;padding:0}"
+        "#fl{display:flex;width:20ch}"
+        "#box{width:20ch;height:3lh;overflow:auto;scroll-snap-type:y mandatory;"
+        "overscroll-behavior:contain none;scrollbar-width:thin;scrollbar-color:#ff0000 #0000ff}"
+        "#box div{height:2lh;scroll-snap-align:start}</style></head><body>"
+        "<div id='fl'><div id='box'><div>S0</div><div>S1</div><div>S2</div></div></div></body></html>",
+        "text/html; charset=utf-8");
+    const Node* boxn = find_node_by_id(pc.doc.root.get(), "box");
+    const Node* s1n = nullptr;
+    if (boxn != nullptr) {
+      int elem_index = 0;
+      for (const auto& ch : boxn->children) {
+        if (ch && ch->type == NodeType::Element) {
+          if (elem_index == 1) { s1n = ch.get(); break; }
+          ++elem_index;
+        }
+      }
+    }
+    PageState ps;
+    const RenderedPage rp = layout_document(pc.doc, ps, "http://e/", 40, nullptr, {}, nullptr, 10);
+    const BoxInfo* bb = nullptr;
+    const BoxInfo* sb = nullptr;
+    for (const BoxInfo& b : rp.boxes) {
+      if (b.node == boxn) bb = &b;
+      if (b.node == s1n) sb = &b;
+    }
+    CHECK(bb != nullptr && bb->scroll_container && bb->snap_y && bb->snap_mandatory_y);
+    CHECK(bb != nullptr && bb->overscroll_contain_x && bb->overscroll_none_y);
+    CHECK(bb != nullptr && bb->scrollbar_thin && bb->scrollbar_custom_color);
+    CHECK(bb != nullptr && bb->height == 3 && bb->scroll_height == 6);
+    CHECK(sb != nullptr && sb->snap_align_y == 1 && sb->y == 2);
+    if (boxn != nullptr) ps.scroll_offsets[boxn] = {0, 2};
+    const RenderedPage scrolled = layout_document(pc.doc, ps, "http://e/", 40, nullptr, {}, nullptr, 10);
+    CHECK(!scrolled.lines.empty() && line_with(scrolled, "S1") >= 0);
+    const std::string s0 = scrolled.lines.empty() ? std::string() : line_text(scrolled.lines[0]);
+    CHECK(s0.find("\xE2\x96\x88") != std::string::npos || s0.find("\xE2\x94\x82") != std::string::npos);
+  }
+  {
+    // Wide preformatted content records its real content width for horizontal
+    // page scrolling and ScrollTimeline ranges.
+    const PageContent pc = parse_page(
+        "<!doctype html><html><body style='margin:0'><div style='width:160ch;white-space:pre'>"
+        "LEFTAREA" + std::string(81, ' ') + "RIGHTAREA" + std::string(50, ' ') + "TAIL</div></body></html>",
+        "text/html; charset=utf-8");
+    PageState ps;
+    const RenderedPage rp = layout_document(pc.doc, ps, "http://e/", 40, nullptr, {}, nullptr, 10);
+    CHECK(rp.content_width >= 150);
+  }
+  {
+    // Explicit scrollbar-width/color paints a character-cell thumb and track.
+    const RenderedPage rp = layout_css(
+        "<!doctype html><body style='margin:0'><div id='sb' style='width:5ch;height:2lh;overflow:auto;"
+        "scrollbar-width:thin;scrollbar-color:#ff0000 #0000ff'>A<br>B<br>C<br>D</div></body>", 20);
+    CHECK(!rp.lines.empty());
+    const std::string txt = rp.lines.empty() ? std::string() : line_text(rp.lines[0]);
+    CHECK(txt.find("\xE2\x96\x88") != std::string::npos || txt.find("\xE2\x94\x82") != std::string::npos);
+  }
+  {
+    // Scroll snap and overscroll CSS values parse into computed style.
+    const PageContent pc = parse_page(
+        "<!doctype html><body style='margin:0'><div id='s' style=\"scroll-snap-type:x mandatory;"
+        "scroll-snap-align:end start;scroll-snap-stop:always;overscroll-behavior:contain none;"
+        "scrollbar-width:thin;scrollbar-color:#ff0000 #0000ff;scrollbar-gutter:stable both-edges;"
+        "scroll-behavior:smooth;scroll-padding:1ch 2ch;scroll-margin:2ch 1ch\"></div></body>",
+        "text/html; charset=utf-8");
+    const Node* sn = find_node_by_id(pc.doc.root.get(), "s");
+    CHECK(sn != nullptr);
+    if (sn != nullptr) {
+      ComputedStyle root = root_style();
+      ComputedStyle st = ua_style(*sn, root);
+      const std::string* inline_style = sn->attr("style");
+      StyleSheet sheet;
+      CascadeContext ctx;
+      ctx.parent = &root;
+      sheet.apply_cascade(*sn, st, ctx, inline_style != nullptr ? *inline_style : std::string_view{});
+      CHECK(st.scroll_snap_axis == ScrollSnapAxis::X && st.scroll_snap_strictness == ScrollSnapStrictness::Mandatory);
+      CHECK(st.scroll_snap_align_y == ScrollSnapAlignKind::End && st.scroll_snap_align_x == ScrollSnapAlignKind::Start);
+      CHECK(st.scroll_snap_stop_always);
+      CHECK(st.overscroll_x == OverscrollBehavior::Contain && st.overscroll_y == OverscrollBehavior::None);
+      CHECK(st.scrollbar_width == ScrollbarWidth::Thin && !st.scrollbar_color_auto);
+      CHECK(st.scrollbar_gutter == ScrollbarGutter::Stable && st.scrollbar_gutter_both);
+      CHECK(st.scroll_behavior == ScrollBehavior::Smooth);
+      CHECK(st.scroll_pad_top > 0 && st.scroll_pad_right > 0 && st.scroll_margin_top > 0);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1214,6 +1344,7 @@ int main() {
   test_css_wide_keywords_and_shorthands();
   test_fixed_and_sticky_scroll_offsets();
   test_motion_timelines_pseudos_and_fonts();
+  test_scroll_features();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

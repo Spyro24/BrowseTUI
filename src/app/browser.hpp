@@ -60,6 +60,7 @@ struct PagePos {
 // an optional text selection running from the anchor to the cursor.
 struct PageView {
   int scroll = 0;
+  int scroll_x = 0;
   int cur_line = 0;
   int cur_col = 0;
   bool sel = false;  // selection anchor active; the range is anchor..cursor
@@ -189,6 +190,7 @@ class Browser {
     int page_tw = 0;        // text width in cells
     int page_rows = 0;      // visible rows (excludes the status row)
     int page_nlines = 0;    // document line count
+    int page_content_w = 0; // widest page line in cells (horizontal scroll range)
     std::vector<int> page_line_w;  // visible text width per document line
   };
 
@@ -247,8 +249,13 @@ class Browser {
   void page_move_cursor(int dline, int dcol, bool extend);
   void page_move_line_edge(bool to_end, bool extend);
   void page_scroll_by(int delta);
+  void page_scroll_x_by(int delta);
   bool scroll_nested_at(int row, int col, int delta);
+  bool scroll_nested_xy_at(int row, int col, int dx, int dy);
+  void page_wheel_xy(int dx, int dy, int mx = -1, int my = -1, bool shift = false);
   void page_wheel(int delta, int mx = -1, int my = -1);
+  int scroll_snap_offset(const html::BoxInfo& container, bool horizontal, int desired);
+  void apply_page_snap(PageView& v);
   void page_click(int mx, int my);
   void page_drag_to(int mx, int my);
   void page_finish_drag();

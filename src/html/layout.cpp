@@ -2406,6 +2406,22 @@ uint64_t style_fingerprint(const ComputedStyle& s) {
   add(static_cast<uint64_t>(s.clear_mode));
   add(static_cast<uint64_t>(s.overflow_x));
   add(static_cast<uint64_t>(s.overflow_y));
+  add(static_cast<uint64_t>(s.scroll_snap_axis));
+  add(static_cast<uint64_t>(s.scroll_snap_strictness));
+  add(static_cast<uint64_t>(s.scroll_snap_align_x));
+  add(static_cast<uint64_t>(s.scroll_snap_align_y));
+  add(s.scroll_snap_stop_always ? 1u : 0u);
+  add(static_cast<uint64_t>(s.overscroll_x));
+  add(static_cast<uint64_t>(s.overscroll_y));
+  add(static_cast<uint64_t>(s.scrollbar_width));
+  add(s.scrollbar_color_auto ? 1u : 0u);
+  add_i(s.scrollbar_thumb.v);
+  add_i(s.scrollbar_track.v);
+  add(static_cast<uint64_t>(s.scrollbar_gutter));
+  add(s.scrollbar_gutter_both ? 1u : 0u);
+  add(static_cast<uint64_t>(s.scroll_behavior));
+  add_i(s.scroll_pad_top); add_i(s.scroll_pad_right); add_i(s.scroll_pad_bottom); add_i(s.scroll_pad_left);
+  add_i(s.scroll_margin_top); add_i(s.scroll_margin_right); add_i(s.scroll_margin_bottom); add_i(s.scroll_margin_left);
   add_i(s.line_clamp);
   add(s.clip_hidden ? 1u : 0u);
   add(static_cast<uint64_t>(s.clip_path.kind));
@@ -3340,6 +3356,9 @@ class Engine {
     if (state_.focus < -1 || state_.focus >= static_cast<int>(page_.controls.size())) state_.focus = -1;
     if (state_.focus_link < -1 || state_.focus_link >= static_cast<int>(page_.links.size())) state_.focus_link = -1;
     if (page_.lines.size() > kMaxLines) page_.lines.resize(kMaxLines);
+    int content_w = width_;
+    for (const PageLine& ln : page_.lines) content_w = std::max(content_w, line_cells_used(ln));
+    page_.content_width = content_w;
   }
 
   RenderedPage run() {
@@ -5405,8 +5424,23 @@ class Engine {
   }
 
   // --------------------------------------------------------------- boxes
+  static int align_kind_to_int(ScrollSnapAlignKind k) {
+    switch (k) {
+      case ScrollSnapAlignKind::Start: return 1;
+      case ScrollSnapAlignKind::Center: return 2;
+      case ScrollSnapAlignKind::End: return 3;
+      default: return 0;
+    }
+  }
+
+  static bool style_is_scroll_container(const ComputedStyle& st) {
+    return st.overflow_x == Overflow::Scroll || st.overflow_x == Overflow::Auto ||
+           st.overflow_y == Overflow::Scroll || st.overflow_y == Overflow::Auto;
+  }
+
   void add_box_info(const Node* n, int x, int y_doc, int w, int h, int scroll_left, int scroll_top,
-                    int scroll_w, int scroll_h, bool scroll_container, bool fixed) {
+                    int scroll_w, int scroll_h, bool scroll_container, bool fixed,
+                    const ComputedStyle* style = nullptr) {
     if (n == nullptr || w <= 0 || h <= 0) return;
     BoxInfo b;
     b.node = n;
@@ -5427,7 +5461,96 @@ class Engine {
     b.scroll_height = scroll_h;
     b.scroll_container = scroll_container;
     b.fixed = fixed;
+    if (style != nullptr) {
+      const bool snap_x = style->scroll_snap_axis == ScrollSnapAxis::X ||
+                          style->scroll_snap_axis == ScrollSnapAxis::Inline ||
+                          style->scroll_snap_axis == ScrollSnapAxis::Both;
+      const bool snap_y = style->scroll_snap_axis == ScrollSnapAxis::Y ||
+                          style->scroll_snap_axis == ScrollSnapAxis::Block ||
+                          style->scroll_snap_axis == ScrollSnapAxis::Both;
+      b.snap_x = snap_x;
+      b.snap_y = snap_y;
+      b.snap_mandatory_x = snap_x && style->scroll_snap_strictness == ScrollSnapStrictness::Mandatory;
+      b.snap_mandatory_y = snap_y && style->scroll_snap_strictness == ScrollSnapStrictness::Mandatory;
+      b.snap_stop_always = style->scroll_snap_stop_always;
+      b.snap_align_x = align_kind_to_int(style->scroll_snap_align_x);
+      b.snap_align_y = align_kind_to_int(style->scroll_snap_align_y);
+      b.scroll_pad_top = style->scroll_pad_top;
+      b.scroll_pad_right = style->scroll_pad_right;
+      b.scroll_pad_bottom = style->scroll_pad_bottom;
+      b.scroll_pad_left = style->scroll_pad_left;
+      b.scroll_margin_top = style->scroll_margin_top;
+      b.scroll_margin_right = style->scroll_margin_right;
+      b.scroll_margin_bottom = style->scroll_margin_bottom;
+      b.scroll_margin_left = style->scroll_margin_left;
+      b.overscroll_contain_x = style->overscroll_x == OverscrollBehavior::Contain;
+      b.overscroll_contain_y = style->overscroll_y == OverscrollBehavior::Contain;
+      b.overscroll_none_x = style->overscroll_x == OverscrollBehavior::None;
+      b.overscroll_none_y = style->overscroll_y == OverscrollBehavior::None;
+      b.scrollbar_none = style->scrollbar_width == ScrollbarWidth::None;
+      b.scrollbar_thin = style->scrollbar_width == ScrollbarWidth::Thin;
+      b.scrollbar_custom_color = !style->scrollbar_color_auto;
+      b.scrollbar_thumb = style->scrollbar_thumb.v;
+      b.scrollbar_track = style->scrollbar_track.v;
+      b.scrollbar_gutter = style->scrollbar_gutter == ScrollbarGutter::Stable
+                               ? (style->scrollbar_gutter_both ? 2 : 1)
+                               : 0;
+    }
     page_.boxes.push_back(b);
+  }
+
+  void update_scroll_box_position(const Node* n, int x, int y_doc, int w, int h) {
+    if (n == nullptr) return;
+    for (auto it = page_.boxes.rbegin(); it != page_.boxes.rend(); ++it) {
+      if (it->node != n || !it->scroll_container) continue;
+      if (it->x == 0 && it->y == 0) {
+        int acc_scroll_x = 0, acc_scroll_y = 0;
+        for (const LayoutScope& sc : scopes_) {
+          acc_scroll_x += sc.scroll_x;
+          acc_scroll_y += sc.scroll_y;
+        }
+        it->x = x - acc_scroll_x;
+        it->y = y_doc - scroll_y_ - acc_scroll_y;
+        it->width = w;
+        it->height = h;
+      }
+      break;
+    }
+  }
+
+  void translate_item_boxes(size_t start, const Node* skip_node, int dx, int dy) {
+    if (dx == 0 && dy == 0) return;
+    for (size_t i = start; i < page_.boxes.size(); ++i) {
+      if (page_.boxes[i].node == skip_node) continue;
+      page_.boxes[i].x += dx;
+      page_.boxes[i].y += dy;
+    }
+  }
+
+  // Applies overflow:auto/scroll clipping to a laid-out item/cell content block.
+  // Returns the raw content size before clipping in raw_w/raw_h.
+  void apply_scroll_offsets_and_record(const Node* n, const ComputedStyle& st, std::vector<PageLine>& lines,
+                                       int avail_w, int max_content_h, int& raw_w, int& raw_h) {
+    raw_h = static_cast<int>(lines.size());
+    raw_w = 0;
+    for (const PageLine& ln : lines) raw_w = std::max(raw_w, line_cells_used(ln));
+    if (!style_is_scroll_container(st)) return;
+    const auto [sl, stp] = scroll_offset_for(n);
+    if (stp > 0) {
+      const size_t drop = std::min(static_cast<size_t>(stp), lines.size());
+      lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+    if (sl > 0) crop_lines_left(lines, sl);
+    if (max_content_h >= 0 && static_cast<int>(lines.size()) > max_content_h) {
+      lines.resize(static_cast<size_t>(max_content_h));
+    }
+    const int pad_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
+                      (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
+    const int scroll_w = std::max(avail_w, raw_w + pad_h);
+    const int scroll_h = std::max(max_content_h >= 0 ? max_content_h : raw_h, raw_h);
+    const int box_w = std::max(1, avail_w);
+    const int box_h = max_content_h >= 0 ? std::max(1, max_content_h) : std::max(1, static_cast<int>(lines.size()));
+    add_box_info(n, 0, 0, box_w, box_h, sl, stp, scroll_w, scroll_h, true, false, &st);
   }
 
   std::pair<int, int> scroll_offset_for(const Node* n) const {
@@ -6435,9 +6558,70 @@ class Engine {
   // and the scroll offset shifts the viewport window).
   int sticky_top_shift(const ComputedStyle& st) const {
     if (st.position != Position::Sticky || !st.has_top) return 0;
+    int nested_scroll = 0;
+    for (const LayoutScope& sc : scopes_) nested_scroll += sc.scroll_y;
+    if (nested_scroll > 0) {
+      const int cur_local_y = static_cast<int>(out_->size());
+      const int want_local_y = nested_scroll + std::max(0, st.top);
+      return std::max(0, want_local_y - cur_local_y);
+    }
     const int cur_doc_y = scope_base_y() + static_cast<int>(out_->size());
     const int want_doc_y = scroll_y_ + std::max(0, st.top);
     return std::max(0, want_doc_y - cur_doc_y);
+  }
+
+  // Paints character-cell scrollbar thumbs/tracks for overflow containers.
+  // To keep legacy text-only output unchanged, scrollbars paint only when the
+  // page asks for them with scrollbar-width: thin or scrollbar-color.
+  void paint_scrollbars(const ComputedStyle& st, std::vector<PageLine>& lines, int content_w, int content_h,
+                        int scroll_left, int scroll_top, int raw_w, int raw_h, int left_inset, int top_inset) {
+    if (st.scrollbar_width == ScrollbarWidth::None) return;
+    if (st.scrollbar_width != ScrollbarWidth::Thin && st.scrollbar_color_auto) return;
+    if (lines.empty() || content_w <= 0 || content_h <= 0) return;
+    const int total_h = static_cast<int>(lines.size());
+    const bool vbar = raw_h > content_h;
+    const bool hbar = raw_w > content_w;
+    auto make_style = [&](bool thumb) {
+      term::Style s;
+      if (!st.scrollbar_color_auto) {
+        s.fg = thumb ? st.scrollbar_thumb : st.scrollbar_track;
+      } else {
+        s.fg = st.fg;
+        s.reverse = thumb;
+      }
+      return s;
+    };
+    if (vbar) {
+      const int col = left_inset + std::max(0, content_w - 1);
+      const int track_h = std::max(1, content_h);
+      const int thumb_h = std::clamp((track_h * track_h) / std::max(1, raw_h), 1, track_h);
+      const int max_scroll = std::max(1, raw_h - content_h);
+      const int thumb_top = std::clamp((scroll_top * (track_h - thumb_h)) / max_scroll, 0, track_h - thumb_h);
+      for (int r = 0; r < track_h; ++r) {
+        const int line = top_inset + r;
+        if (line < 0 || line >= total_h || col < 0) continue;
+        PageRun run;
+        run.text = (r >= thumb_top && r < thumb_top + thumb_h) ? "\xE2\x96\x88" : "\xE2\x94\x82";
+        run.style = make_style(r >= thumb_top && r < thumb_top + thumb_h);
+        place_run_at(lines[static_cast<size_t>(line)], col, run);
+      }
+    }
+    if (hbar) {
+      const int row = top_inset + std::max(0, content_h - 1);
+      if (row >= 0 && row < total_h) {
+        const int track_w = std::max(1, content_w - (vbar ? 1 : 0));
+        const int thumb_w = std::clamp((track_w * track_w) / std::max(1, raw_w), 1, track_w);
+        const int max_scroll = std::max(1, raw_w - content_w);
+        const int thumb_left = std::clamp((scroll_left * (track_w - thumb_w)) / max_scroll, 0, track_w - thumb_w);
+        for (int c = 0; c < track_w; ++c) {
+          const bool thumb = c >= thumb_left && c < thumb_left + thumb_w;
+          PageRun run;
+          run.text = thumb ? "\xE2\x96\x88" : "\xE2\x94\x80";
+          run.style = make_style(thumb);
+          place_run_at(lines[static_cast<size_t>(row)], left_inset + c, run);
+        }
+      }
+    }
   }
 
   void append_shifted_lines(std::vector<PageLine>&& lines, int left, bool blank_ok,
@@ -6634,11 +6818,18 @@ class Engine {
     const int pre = (st.margin_before > 0 && !out_->empty() && !out_->back().runs.empty()) ? 1 : 0;
     const int frame_top = (st.border_top.visible() ? 1 : 0) + std::max(0, st.padding_top);
     const int frame_left = (st.border_left.visible() ? 1 : 0) + std::max(0, st.padding_left);
+    const int frame_bottom = (st.border_bottom.visible() ? 1 : 0) + std::max(0, st.padding_bottom);
     const int origin_y = scope_base_y() + static_cast<int>(out_->size()) + pre + g.vertical_shift;
     const int origin_x = scope_x_off() + g.box_left;
+    const bool scroll_container = style_is_scroll_container(st);
+    const auto [scroll_left, scroll_top] = scroll_offset_for(n);
     scopes_.push_back(make_layout_scope(scopes_.empty() ? nullptr : scopes_.back().bfc,
                                         origin_y + frame_top, origin_x + frame_left, st, origin_x, origin_y,
                                         g.content_w, explicit_content_height(st, g.content_w)));
+    if (scroll_container) {
+      scopes_.back().scroll_x = scroll_left;
+      scopes_.back().scroll_y = scroll_top;
+    }
     bool has_span = false;
     if (ncols > 1 && n != nullptr) {
       for (const auto& ch : n->children) {
@@ -6704,10 +6895,22 @@ class Engine {
       flow_lines = std::move(combined);
     }
     scopes_.pop_back();
+    int raw_h = static_cast<int>(flow_lines.size());
+    int raw_w = 0;
+    for (const PageLine& ln : flow_lines) raw_w = std::max(raw_w, line_cells_used(ln));
+    if (scroll_container) {
+      if (scroll_top > 0) {
+        const size_t drop = std::min(static_cast<size_t>(scroll_top), flow_lines.size());
+        flow_lines.erase(flow_lines.begin(), flow_lines.begin() + static_cast<std::ptrdiff_t>(drop));
+      }
+      if (scroll_left > 0) crop_lines_left(flow_lines, scroll_left);
+    }
     std::vector<PageLine> lines = frame_box(st, std::move(flow_lines), content_w, -1);
     int box_left = g.box_left;
+    const int box_w = transform_total_width(st, content_w);
+    const int box_h = static_cast<int>(lines.size());
     if (style_has_transform(st)) {
-      TransformedBox tb = apply_box_transform(st, std::move(lines), transform_total_width(st, content_w),
+      TransformedBox tb = apply_box_transform(st, std::move(lines), box_w,
                                                state_.runtime_motion_paths);
       lines = std::move(tb.lines);
       box_left += tb.x_offset;
@@ -6715,6 +6918,17 @@ class Engine {
         crop_lines_left(lines, -box_left);
         box_left = 0;
       }
+    }
+    if (n != nullptr) {
+      const int pad_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
+                        (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
+      if (scroll_container) {
+        paint_scrollbars(st, lines, content_w, std::max(1, box_h - frame_top - frame_bottom),
+                         scroll_left, scroll_top, raw_w + pad_h, raw_h, frame_left, frame_top);
+      }
+      add_box_info(n, origin_x, origin_y, box_w, box_h, scroll_left, scroll_top,
+                   std::max(box_w, raw_w + pad_h), std::max(box_h, raw_h + frame_top + frame_bottom),
+                   scroll_container, false, &st);
     }
     flush();
     space_before(st.margin_before);
@@ -6776,8 +6990,12 @@ class Engine {
                       (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
     const int scroll_w = std::max(box_w, raw_w + pad_h);
     const int scroll_h = std::max(box_h, raw_h + frame_top + frame_bottom);
+    if (scroll_container) {
+      paint_scrollbars(st, lines, g.content_w, std::max(1, static_cast<int>(lines.size()) - frame_top - frame_bottom),
+                       scroll_left, scroll_top, raw_w + pad_h, raw_h, frame_left, frame_top);
+    }
     add_box_info(n, origin_x, origin_y, box_w, box_h, scroll_left, scroll_top, scroll_w, scroll_h,
-                 scroll_container, false);
+                 scroll_container, false, &st);
     flush();
     space_before(st.margin_before);
     const int sticky = sticky_top_shift(st);
@@ -6807,14 +7025,42 @@ class Engine {
     std::vector<InlineItem> outer_pend = std::move(pend_);
     pend_.clear();
     BfcCtx item_bfc;
+    const bool scroll_container = style_is_scroll_container(st);
+    const auto [scroll_left, scroll_top] = scroll_offset_for(n);
     scopes_.push_back(make_layout_scope(&item_bfc, 0, 0, st, 0, 0, content_w,
                                         explicit_content_height(st, content_w)));
+    if (scroll_container) {
+      scopes_.back().scroll_x = scroll_left;
+      scopes_.back().scroll_y = scroll_top;
+    }
     std::vector<PageLine> raw = box_content(n, st, content_w, depth, kind);
     scopes_.pop_back();
     composite_layers(raw, item_bfc.layers);
     pend_ = std::move(outer_pend);
+    int raw_h = static_cast<int>(raw.size());
+    int raw_w = 0;
+    for (const PageLine& ln : raw) raw_w = std::max(raw_w, line_cells_used(ln));
+    if (scroll_container) {
+      if (scroll_top > 0) {
+        const size_t drop = std::min(static_cast<size_t>(scroll_top), raw.size());
+        raw.erase(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(drop));
+      }
+      if (scroll_left > 0) crop_lines_left(raw, scroll_left);
+    }
     std::vector<PageLine> lines = frame_box(st, std::move(raw), content_w, -1);
     const int total_w = content_w + pad_h;
+    if (scroll_container && n != nullptr) {
+      const int box_x = scope_x_off() + flow.base + ml;
+      const int box_y = scope_base_y() + static_cast<int>(out_->size());
+      const int frame_top = (st.border_top.visible() ? 1 : 0) + std::max(0, st.padding_top);
+      const int frame_left = (st.border_left.visible() ? 1 : 0) + std::max(0, st.padding_left);
+      const int frame_bottom = (st.border_bottom.visible() ? 1 : 0) + std::max(0, st.padding_bottom);
+      paint_scrollbars(st, lines, content_w, std::max(1, static_cast<int>(lines.size()) - frame_top - frame_bottom),
+                       scroll_left, scroll_top, raw_w + pad_h, raw_h, frame_left, frame_top);
+      add_box_info(n, box_x, box_y, total_w, static_cast<int>(lines.size()), scroll_left, scroll_top,
+                   std::max(total_w, raw_w + pad_h), std::max(static_cast<int>(lines.size()), raw_h),
+                   true, false, &st);
+    }
     if (style_has_transform(st)) {
       TransformedBox tb = apply_box_transform(st, std::move(lines), total_w, state_.runtime_motion_paths);
       lines = std::move(tb.lines);
@@ -6909,6 +7155,19 @@ class Engine {
     s.z_index_auto = true;
     s.overflow_x = Overflow::Visible;
     s.overflow_y = Overflow::Visible;
+    s.scroll_snap_axis = ScrollSnapAxis::None;
+    s.scroll_snap_align_x = ScrollSnapAlignKind::None;
+    s.scroll_snap_align_y = ScrollSnapAlignKind::None;
+    s.scroll_snap_stop_always = false;
+    s.overscroll_x = OverscrollBehavior::Auto;
+    s.overscroll_y = OverscrollBehavior::Auto;
+    s.scrollbar_width = ScrollbarWidth::Auto;
+    s.scrollbar_color_auto = true;
+    s.scrollbar_gutter = ScrollbarGutter::Auto;
+    s.scrollbar_gutter_both = false;
+    s.scroll_behavior = ScrollBehavior::Auto;
+    s.scroll_pad_top = s.scroll_pad_right = s.scroll_pad_bottom = s.scroll_pad_left = 0;
+    s.scroll_margin_top = s.scroll_margin_right = s.scroll_margin_bottom = s.scroll_margin_left = 0;
     s.text_ellipsis = false;
     s.flex_direction = FlexDirection::Row;
     s.flex_wrap = FlexWrap::NoWrap;
@@ -7735,11 +7994,25 @@ class Engine {
 
   std::vector<PageLine> layout_item_bfc(const FlexItem& it, int content_w, int depth) {
     BfcCtx item_bfc;
+    const auto [sl, stp] = it.node != nullptr ? scroll_offset_for(it.node) : std::pair<int, int>{0, 0};
     scopes_.push_back(make_layout_scope(&item_bfc, 0, 0, it.cs, 0, 0, content_w,
                                         explicit_content_height(it.cs, content_w)));
+    if (it.node != nullptr && style_is_scroll_container(it.cs)) {
+      scopes_.back().scroll_x = sl;
+      scopes_.back().scroll_y = stp;
+    }
     std::vector<PageLine> lines = layout_item_content(it, content_w, depth);
     scopes_.pop_back();
     composite_layers(lines, item_bfc.layers);
+    if (it.node != nullptr && style_is_scroll_container(it.cs)) {
+      int raw_w = 0, raw_h = 0;
+      const int max_h = explicit_content_height(it.cs, content_w);
+      apply_scroll_offsets_and_record(it.node, it.cs, lines, content_w, max_h, raw_w, raw_h);
+      const int pad_h = std::max(0, it.cs.padding_left) + std::max(0, it.cs.padding_right) +
+                        (it.cs.border_left.visible() ? 1 : 0) + (it.cs.border_right.visible() ? 1 : 0);
+      paint_scrollbars(it.cs, lines, content_w, max_h >= 0 ? max_h : std::max(1, static_cast<int>(lines.size())),
+                       sl, stp, raw_w + pad_h, raw_h, 0, 0);
+    }
     return lines;
   }
 
@@ -7994,10 +8267,12 @@ class Engine {
         std::vector<std::vector<PageLine>> raw(cnt);
         std::vector<std::vector<PageLine>> natural(cnt);
         std::vector<int> cws(cnt, 1);
+        std::vector<size_t> item_box_start(cnt, 0);
         int row_h = 0;
         for (size_t k = 0; k < cnt; ++k) {
           const ComputedStyle& cs = items[row[k]].cs;
           cws[k] = std::max(1, widths[k] - item_pad_h(cs));
+          item_box_start[k] = page_.boxes.size();
           raw[k] = layout_item_bfc(items[row[k]], cws[k], depth);
           natural[k] = frame_box(cs, raw[k], cws[k], -1);
           row_h = std::max(row_h, static_cast<int>(natural[k].size()));
@@ -8049,7 +8324,18 @@ class Engine {
           if (sa == SelfAlign::Baseline) off = max_baseline - baselines[k];
           else if (sa == SelfAlign::Center) off = (row_h - static_cast<int>(ln.size())) / 2;
           else if (sa == SelfAlign::FlexEnd) off = row_h - static_cast<int>(ln.size());
-          place_lines_at(row_lines, ln, xs[k], std::max(0, off), content_w);
+          off = std::max(0, off);
+          place_lines_at(row_lines, ln, xs[k], off, content_w);
+          if (items[row[k]].node != nullptr && style_is_scroll_container(cs)) {
+            const int row_base_y = scope_base_y() + static_cast<int>(result.size()) + (ri > 0 ? st.row_gap : 0);
+            const int item_x = scope_x_off() + xs[k];
+            const int item_y = row_base_y + off;
+            update_scroll_box_position(items[row[k]].node, item_x, item_y,
+                                       widths[k], static_cast<int>(ln.size()));
+            const int frame_l = (cs.border_left.visible() ? 1 : 0) + std::max(0, cs.padding_left);
+            const int frame_t = (cs.border_top.visible() ? 1 : 0) + std::max(0, cs.padding_top);
+            translate_item_boxes(item_box_start[k], items[row[k]].node, item_x + frame_l, item_y + frame_t);
+          }
         }
         if (ri > 0) {
           for (int g = 0; g < st.row_gap; ++g) result.emplace_back();
@@ -8082,10 +8368,12 @@ class Engine {
     std::vector<std::vector<PageLine>> contents(cnt);
     std::vector<int> cws(cnt, 1);
     std::vector<int> natural_h(cnt, 0);
+    std::vector<size_t> col_box_start(cnt, 0);
     long long total_h = gap * static_cast<long long>(cnt > 1 ? cnt - 1 : 0);
     for (size_t i = 0; i < cnt; ++i) {
       const ComputedStyle& cs = items[i].cs;
       cws[i] = std::max(1, outer_w[i] - item_pad_h(cs));
+      col_box_start[i] = page_.boxes.size();
       contents[i] = layout_item_bfc(items[i], cws[i], depth);
       natural_h[i] = static_cast<int>(frame_box(cs, contents[i], cws[i], -1).size());
       total_h += natural_h[i];
@@ -8163,10 +8451,19 @@ class Engine {
         for (int g = 0; g < extra_gaps[i - 1]; ++g) result.emplace_back();
       }
       const ComputedStyle& cs = items[i].cs;
+      const int item_base_y = scope_base_y() + static_cast<int>(result.size());
       std::vector<PageLine> ln;
       const int wanted_h = natural_h[i] + extra_h[i];
       if (extra_h[i] > 0) ln = frame_box(cs, contents[i], cws[i], wanted_h);
       else ln = frame_box(cs, contents[i], cws[i], -1);
+      if (items[i].node != nullptr && style_is_scroll_container(cs)) {
+        const int item_x = scope_x_off() + xs[i];
+        update_scroll_box_position(items[i].node, item_x, item_base_y,
+                                   outer_w[i], static_cast<int>(ln.size()));
+        const int frame_l = (cs.border_left.visible() ? 1 : 0) + std::max(0, cs.padding_left);
+        const int frame_t = (cs.border_top.visible() ? 1 : 0) + std::max(0, cs.padding_top);
+        translate_item_boxes(col_box_start[i], items[i].node, item_x + frame_l, item_base_y + frame_t);
+      }
       if (xs[i] > 0) {
         std::vector<PageLine> placed(ln.size());
         place_lines_at(placed, ln, xs[i], 0, content_w);
@@ -8646,9 +8943,11 @@ class Engine {
       int natural_h = 0;
     };
     std::vector<GridItemBox> boxes(items.size());
+    std::vector<size_t> grid_box_start(items.size(), 0);
     for (size_t i = 0; i < items.size(); ++i) {
       const ComputedStyle& cs = items[i].cs;
       const GridPlace& pl = places[i];
+      grid_box_start[i] = page_.boxes.size();
       const int area_w = std::max(1, span_width(pl.col, pl.col_span));
       const int pad_h = item_pad_h(cs);
       const SelfAlign js = cs.justify_self != SelfAlign::Auto ? cs.justify_self : st.justify_items;
@@ -8772,6 +9071,15 @@ class Engine {
       const int x = col_x(pl.col) + boxes[i].x_off;
       const int y = row_y(pl.row) + y_off;
       place_lines_at(grid_lines, ln, x, y, content_w);
+      if (items[i].node != nullptr && style_is_scroll_container(cs)) {
+        const int item_x = scope_x_off() + x;
+        const int item_y = scope_base_y() + y;
+        update_scroll_box_position(items[i].node, item_x, item_y,
+                                   boxes[i].outer_w, static_cast<int>(ln.size()));
+        const int frame_l = (cs.border_left.visible() ? 1 : 0) + std::max(0, cs.padding_left);
+        const int frame_t = (cs.border_top.visible() ? 1 : 0) + std::max(0, cs.padding_top);
+        translate_item_boxes(grid_box_start[i], items[i].node, item_x + frame_l, item_y + frame_t);
+      }
     }
     render_abs_children_of(n, st, content_w, total_h, depth);
     return grid_lines;
@@ -10473,6 +10781,12 @@ class Engine {
     flush();
     scopes_.pop_back();
     composite_layers(sink, cell_bfc.layers);
+    if (cell != nullptr && style_is_scroll_container(cst)) {
+      int raw_w = 0, raw_h = 0;
+      const int max_h = explicit_content_height(cst, col_width);
+      apply_scroll_offsets_and_record(cell, cst, sink, cf.avail, max_h, raw_w, raw_h);
+      for (PageLine& ln : sink) clip_line_cells(ln, cf.avail, cst.text_ellipsis);
+    }
     out_ = saved_out;
     cur_flow_ = saved_flow;
     return sink;
@@ -10572,10 +10886,30 @@ class Engine {
     out_ = saved_out;
     cur_flow_ = saved_flow;
     const int frame_w = st.width >= 0 ? g.content_w : std::max(1, used_w);
+    const int pre = (st.margin_before > 0 && !out_->empty() && !out_->back().runs.empty()) ? 1 : 0;
+    const int frame_top = (st.border_top.visible() ? 1 : 0) + std::max(0, st.padding_top);
+    const int frame_left = (st.border_left.visible() ? 1 : 0) + std::max(0, st.padding_left);
+    const int frame_bottom = (st.border_bottom.visible() ? 1 : 0) + std::max(0, st.padding_bottom);
+    const int origin_y = scope_base_y() + static_cast<int>(out_->size()) + pre + g.vertical_shift;
+    const int origin_x = scope_x_off() + g.box_left;
+    const bool scroll_container = style_is_scroll_container(st);
+    const auto [scroll_left, scroll_top] = scroll_offset_for(table);
+    int raw_h = static_cast<int>(sink.size());
+    int raw_w = 0;
+    for (const PageLine& ln : sink) raw_w = std::max(raw_w, line_cells_used(ln));
+    if (scroll_container) {
+      if (scroll_top > 0) {
+        const size_t drop = std::min(static_cast<size_t>(scroll_top), sink.size());
+        sink.erase(sink.begin(), sink.begin() + static_cast<std::ptrdiff_t>(drop));
+      }
+      if (scroll_left > 0) crop_lines_left(sink, scroll_left);
+    }
     std::vector<PageLine> lines = frame_box(st, std::move(sink), frame_w, -1);
     int box_left = g.box_left;
+    const int box_w = transform_total_width(st, frame_w);
+    const int box_h = static_cast<int>(lines.size());
     if (style_has_transform(st)) {
-      TransformedBox tb = apply_box_transform(st, std::move(lines), transform_total_width(st, frame_w),
+      TransformedBox tb = apply_box_transform(st, std::move(lines), box_w,
                                                state_.runtime_motion_paths);
       lines = std::move(tb.lines);
       box_left += tb.x_offset;
@@ -10583,6 +10917,17 @@ class Engine {
         crop_lines_left(lines, -box_left);
         box_left = 0;
       }
+    }
+    if (table != nullptr) {
+      const int pad_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
+                        (st.border_left.visible() ? 1 : 0) + (st.border_right.visible() ? 1 : 0);
+      if (scroll_container) {
+        paint_scrollbars(st, lines, frame_w, std::max(1, box_h - frame_top - frame_bottom),
+                         scroll_left, scroll_top, raw_w + pad_h, raw_h, frame_left, frame_top);
+      }
+      add_box_info(table, origin_x, origin_y, box_w, box_h, scroll_left, scroll_top,
+                   std::max(box_w, raw_w + pad_h), std::max(box_h, raw_h + frame_top + frame_bottom),
+                   scroll_container, false, &st);
     }
     space_before(st.margin_before);
     for (PageLine& ln : top_caps) out_->push_back(std::move(ln));
@@ -11110,6 +11455,9 @@ class Engine {
       const int content_h = static_cast<int>(p.lines.size());
       const int y = y0 + cell_valign_offset(p.style.vertical_align, span_h, content_h);
       overlay_cell_lines(grid_lines, p.lines, x, y, cell_bottom(p.row, p.row_span), has_bg, p.style.paint_bg);
+      if (p.node != nullptr && style_is_scroll_container(p.style)) {
+        update_scroll_box_position(p.node, scope_x_off() + x, scope_base_y() + y, w, span_h);
+      }
     }
 
     if (any_border && grid_w > 0) {

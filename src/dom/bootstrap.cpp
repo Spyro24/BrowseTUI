@@ -47,7 +47,7 @@ const char* bootstrap_js() {
     if (m && typeof m.length === 'number' && m.length >= 4) return m;
     return [0, 0, 0, 0, 0, 0, 0, 0];
   }
-  var scrollState = { x: 0, y: 0, vw: 0, vh: 0, contentH: 0, known: false, ready: false };
+  var scrollState = { x: 0, y: 0, vw: 0, vh: 0, contentH: 0, contentW: 0, known: false, ready: false };
   function readScrollMetrics() {
     var m = tryHost('scroll_metrics');
     if (m && typeof m.length === 'number' && m.length >= 2) {
@@ -55,9 +55,11 @@ const char* bootstrap_js() {
       var vw = m.length > 2 ? Number(m[2]) || 0 : 0;
       var vh = m.length > 3 ? Number(m[3]) || 0 : 0;
       var ch = m.length > 4 ? Number(m[4]) || 0 : 0;
+      var cw = Number(tryHost('scroll_width')) || 0;
+      if (!cw && m.length > 5) cw = Number(m[5]) || 0;
       var changed = scrollState.ready && (x !== scrollState.x || y !== scrollState.y);
       scrollState.x = x; scrollState.y = y; scrollState.vw = vw; scrollState.vh = vh;
-      scrollState.contentH = ch;
+      scrollState.contentH = ch; scrollState.contentW = cw || vw;
       scrollState.known = true;
       if (!scrollState.ready) { scrollState.ready = true; }
       else if (changed) {
@@ -1635,15 +1637,28 @@ const char* bootstrap_js() {
   });
   defGet(HTMLElementProto, 'clientLeft', function () { return 0; });
   defGet(HTMLElementProto, 'clientTop', function () { return 0; });
+  function isPageScroller(el) {
+    var tag = '';
+    try { tag = String(H('local_name', el.__id) || '').toLowerCase(); } catch (e) {}
+    return tag === 'html' || tag === 'body';
+  }
   defGetSet(HTMLElementProto, 'scrollTop', function () { return Number(layoutMetrics(this.__id)[5]) || 0; },
     function (v) {
       var n = Number(v); if (!isFinite(n)) n = 0;
-      try { var m = layoutMetrics(this.__id); H('set_scroll_offset', this.__id, Number(m[4]) || 0, n); } catch (e) {}
+      try {
+        var m = layoutMetrics(this.__id);
+        if (isPageScroller(this)) H('set_page_scroll', Number(m[4]) || 0, n);
+        else H('set_scroll_offset', this.__id, Number(m[4]) || 0, n);
+      } catch (e) {}
     });
   defGetSet(HTMLElementProto, 'scrollLeft', function () { return Number(layoutMetrics(this.__id)[4]) || 0; },
     function (v) {
       var n = Number(v); if (!isFinite(n)) n = 0;
-      try { var m = layoutMetrics(this.__id); H('set_scroll_offset', this.__id, n, Number(m[5]) || 0); } catch (e) {}
+      try {
+        var m = layoutMetrics(this.__id);
+        if (isPageScroller(this)) H('set_page_scroll', n, Number(m[5]) || 0);
+        else H('set_scroll_offset', this.__id, n, Number(m[5]) || 0);
+      } catch (e) {}
     });
   defGet(HTMLElementProto, 'scrollWidth', function () { return Math.max(0, Number(layoutMetrics(this.__id)[6]) || 0); });
   defGet(HTMLElementProto, 'scrollHeight', function () { return Math.max(0, Number(layoutMetrics(this.__id)[7]) || 0); });
@@ -2771,7 +2786,7 @@ const char* bootstrap_js() {
     var m = readScrollMetrics();
     var vw = m.vw > 0 ? m.vw : (Number(H('viewport', 0)) || 0);
     var vh = m.vh > 0 ? m.vh : (Number(H('viewport', 1)) || 0);
-    return { vw: vw, vh: vh, contentH: m.contentH, scrollX: m.x, scrollY: m.y };
+    return { vw: vw, vh: vh, contentH: m.contentH, contentW: m.contentW || vw, scrollX: m.x, scrollY: m.y };
   }
   function timelineAxisIsHorizontal(axis) {
     var a = String(axis || 'block').toLowerCase();
@@ -2817,7 +2832,10 @@ const char* bootstrap_js() {
       if (horiz) return { offset: Number(m[4]) || 0, range: maxX, viewport: vp, horizontal: true };
       return { offset: Number(m[5]) || 0, range: maxY, viewport: vp, horizontal: false };
     }
-    if (horiz) return { offset: vp.scrollX, range: 0, viewport: vp, horizontal: true };
+    if (horiz) {
+      var hrange = vp.contentW > 0 ? Math.max(0, vp.contentW - vp.vw) : 0;
+      return { offset: vp.scrollX, range: hrange, viewport: vp, horizontal: true };
+    }
     var range = vp.contentH > 0 ? Math.max(0, vp.contentH - vp.vh) : 0;
     return { offset: vp.scrollY, range: range, viewport: vp, horizontal: false };
   }
@@ -4957,6 +4975,25 @@ const char* bootstrap_js() {
   defGet(G, 'scrollY', function () { return readScrollMetrics().y; });
   defGet(G, 'pageXOffset', function () { return readScrollMetrics().x; });
   defGet(G, 'pageYOffset', function () { return readScrollMetrics().y; });
+  function pageScrollTo(x, y) {
+    var s = readScrollMetrics();
+    var nx = x === undefined || x === null ? s.x : Number(x);
+    var ny = y === undefined || y === null ? s.y : Number(y);
+    if (!isFinite(nx)) nx = s.x;
+    if (!isFinite(ny)) ny = s.y;
+    H('set_page_scroll', nx, ny);
+    readScrollMetrics();
+  }
+  G.scrollTo = function (x, y) {
+    if (x && typeof x === 'object') pageScrollTo(x.left, x.top);
+    else pageScrollTo(x, y);
+  };
+  G.scroll = G.scrollTo;
+  G.scrollBy = function (x, y) {
+    var s = readScrollMetrics();
+    if (x && typeof x === 'object') pageScrollTo(s.x + (Number(x.left) || 0), s.y + (Number(x.top) || 0));
+    else pageScrollTo(s.x + (Number(x) || 0), s.y + (Number(y) || 0));
+  };
   defGet(G, 'innerWidth', function () { var s = readScrollMetrics(); return s.vw || (Number(H('viewport', 0)) || 0); });
   defGet(G, 'innerHeight', function () { var s = readScrollMetrics(); return s.vh || (Number(H('viewport', 1)) || 0); });
   G.self = G; G.top = G; G.parent = G; G.frames = G; G.window = G;

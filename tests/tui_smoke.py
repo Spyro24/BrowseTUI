@@ -672,6 +672,27 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
                     '<div id="box">' + rows + '</div><div id="below"><div style="height:45lh"></div>BOTTOMPAGE</div>'
                     '</body></html>')
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/scrollx':
+            body = ('<!doctype html><html><head><title>Scroll X</title>'
+                    '<style>html,body{margin:0;padding:0}'
+                    '#wide{width:160ch;white-space:pre}#out{height:1lh}</style></head><body>'
+                    '<div id="wide">LEFTAREA' + (' ' * 81) + 'RIGHTAREA' + (' ' * 50) + 'TAIL</div>'
+                    '<div id="out">SX=0</div><script>'
+                    'window.addEventListener("scroll",function(){'
+                    'document.title="SX="+Math.round(window.scrollX);});'
+                    'setTimeout(function(){ window.scrollTo(200,0); }, 30);'
+                    '</script></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/scrollsnap':
+            items = ''.join('<div>S%d</div>' % i for i in range(6))
+            body = ('<!doctype html><html><head><title>Scroll Snap</title>'
+                    '<style>html,body{margin:0;padding:0}'
+                    '#fl{display:flex;width:20ch}'
+                    '#box{width:20ch;height:3lh;overflow:auto;scroll-snap-type:y mandatory;'
+                    'scrollbar-width:thin;scrollbar-color:#ff0000 #0000ff}'
+                    '#box div{height:2lh;scroll-snap-align:start}</style></head><body>'
+                    '<div id="fl"><div id="box">' + items + '</div></div></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/narrow.css':
             self.reply(200, '.m { background-color: #00ff00; }', 'text/css; charset=utf-8')
         elif path == '/prog':
@@ -1064,6 +1085,28 @@ if npos is not None:
     check(wait_for(s, lambda: 'BOTTOMPAGE' not in page_text(s)), 'Space at the container bottom starts page scrolling')
     s.send(' ', 0.3)
     check(wait_for(s, lambda: 'BOTTOMPAGE' in page_text(s)), 'further page scroll reaches content below the container')
+
+# g2a2a3) horizontal page scroll (programmatic, Ctrl+Right, wheel right) and
+# flex-container scroll snap with explicit character-cell scrollbars.
+goto(s, '%s/scrollx' % BASE)
+check(wait_for(s, lambda: 'RIGHTAREA' in page_text(s) and 'SX=200' in s.g.text(0)),
+      'horizontal page scrollTo updates page offset and scroll metrics')
+check('LEFTAREA' not in page_text(s), 'horizontal scroll moves left content out of view')
+check('RIGHTAREA' in page_text(s), 'horizontal scroll reveals content to the right')
+s.send('\x1b[1;5C', 0.3)                      # Ctrl+Right
+check(wait_for(s, lambda: 'SX=520' in s.g.text(0)), 'Ctrl+Right scrolls the page horizontally')
+s.send('\x1b[<67;10;5M', 0.3)                 # wheel right
+check(wait_for(s, lambda: 'SX=544' in s.g.text(0)), 'horizontal wheel scrolls the page horizontally')
+goto(s, '%s/scrollsnap' % BASE)
+check(wait_for(s, lambda: 'S0' in page_text(s)), 'scroll snap page is shown')
+s0pos = find_text(s, 'S0')
+check(s0pos is not None, 'scroll snap first item is visible')
+if s0pos is not None:
+    sx0, sy0 = s0pos
+    s.send('\x1b[<65;%d;%dM' % (sx0 + 2, sy0 + 1), 0.35)  # wheel down inside the flex scroll box
+    check(wait_for(s, lambda: 'S1' in s.g.text(sy0)), 'mandatory scroll snap aligns item S1 to the container start')
+    check('S0' not in s.g.text(sy0), 'scroll snap scrolls past S0')
+    check(any(ch in s.g.text(sy0) for ch in '█│'), 'explicit scrollbar paints a thumb or track cell')
 
 # g2a2c) browser runtime integration: link load events, ResizeObserver geometry,
 # CSS.highlights painting, View Transition cleanup, single-applied motion path

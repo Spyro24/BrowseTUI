@@ -299,34 +299,37 @@ void copy_to_clipboard(const std::string& text) {
 // Draw one page row: the text, then any selection cells [hl0, hl1) and the
 // cursor cell (cur_col < 0 means no cursor). Columns are relative to the row.
 void draw_page_row(term::Screen& s, const Palette& p, int x, int y, int tw, std::string_view text,
-                   const Style& base, int hl0, int hl1, int cur_col) {
+                   const Style& base, int hl0, int hl1, int cur_col, int skip_cols = 0) {
   int col = 0;
   size_t i = 0;
   while (i < text.size()) {
     const char32_t cp = term::next_cp(text, i);
     const int cw = term::char_width(cp);
     if (cw <= 0) continue;
-    if (col + cw > tw) break;
+    if (col + cw <= skip_cols) { col += cw; continue; }
+    const int vcol = col - skip_cols;
+    if (vcol + cw > tw) break;
     Style st = base;
     if (hl1 > hl0 && col >= hl0 && col < hl1) st = p.page_selection;
     if (cur_col >= col && cur_col < col + cw) {
       st = base;
       st.reverse = !st.reverse;
     }
-    s.set(x + col, y, cp, st);
-    if (cw == 2) s.set(x + col + 1, y, 0, st);
+    s.set(x + vcol, y, cp, st);
+    if (cw == 2) s.set(x + vcol + 1, y, 0, st);
     col += cw;
   }
-  for (; col < tw; ++col) {
-    const bool cur = col == cur_col;
-    const bool hl = hl1 > hl0 && col >= hl0 && col < hl1;
+  for (int vcol = std::max(0, col - skip_cols); vcol < tw; ++vcol) {
+    const int lcol = vcol + skip_cols;
+    const bool cur = lcol == cur_col;
+    const bool hl = hl1 > hl0 && lcol >= hl0 && lcol < hl1;
     if (!cur && !hl) {
-      if (cur_col < 0 || col > cur_col) break;  // nothing left to draw
+      if (cur_col < 0 || lcol > cur_col) break;  // nothing left to draw
       continue;
     }
     Style st = cur ? base : p.page_selection;
     if (cur) st.reverse = !st.reverse;
-    s.set(x + col, y, U' ', st);
+    s.set(x + vcol, y, U' ', st);
   }
 }
 
@@ -335,7 +338,7 @@ void draw_page_row(term::Screen& s, const Palette& p, int x, int y, int tw, std:
 // focused control index or -1: a focused control's frame and caret cell are
 // drawn reversed. mono strips CSS colours (the Mono theme is monochrome).
 void draw_page_runs(term::Screen& s, const Palette& p, int x, int y, int tw, const std::vector<html::PageRun>& runs,
-                    int hl0, int hl1, int cur_col, int focus_ctl, bool mono) {
+                    int hl0, int hl1, int cur_col, int focus_ctl, bool mono, int skip_cols = 0) {
   int col = 0;
   bool full = false;
   for (const html::PageRun& run : runs) {
@@ -350,7 +353,9 @@ void draw_page_runs(term::Screen& s, const Palette& p, int x, int y, int tw, con
       const char32_t cp = term::next_cp(run.text, i);
       const int cw = term::char_width(cp);
       if (cw <= 0) continue;
-      if (col + cw > tw) {
+      if (col + cw <= skip_cols) { col += cw; continue; }
+      const int vcol = col - skip_cols;
+      if (vcol + cw > tw) {
         full = true;
         break;
       }
@@ -363,22 +368,23 @@ void draw_page_runs(term::Screen& s, const Palette& p, int x, int y, int tw, con
         st = base;
         st.reverse = !st.reverse;
       }
-      s.set(x + col, y, cp, st);
-      if (cw == 2) s.set(x + col + 1, y, 0, st);
+      s.set(x + vcol, y, cp, st);
+      if (cw == 2) s.set(x + vcol + 1, y, 0, st);
       col += cw;
     }
     if (full) break;
   }
-  for (; col < tw; ++col) {
-    const bool cur = col == cur_col;
-    const bool hl = hl1 > hl0 && col >= hl0 && col < hl1;
+  for (int vcol = std::max(0, col - skip_cols); vcol < tw; ++vcol) {
+    const int lcol = vcol + skip_cols;
+    const bool cur = lcol == cur_col;
+    const bool hl = hl1 > hl0 && lcol >= hl0 && lcol < hl1;
     if (!cur && !hl) {
-      if (cur_col < 0 || col > cur_col) break;
+      if (cur_col < 0 || lcol > cur_col) break;
       continue;
     }
     term::Style st = cur ? p.page : p.page_selection;
     if (cur) st.reverse = !st.reverse;
-    s.set(x + col, y, U' ', st);
+    s.set(x + vcol, y, U' ', st);
   }
 }
 
@@ -1000,7 +1006,12 @@ void Browser::sync_session_scroll(const HistoryEntry& e, int viewport_cols, int 
     content_lines = std::max(content_lines, e.rendered_line0 + static_cast<int>(e.rendered->lines.size()));
   }
   const int content_h = std::max(vh, content_lines * cell_h_px_);
-  e.session->set_scroll_state(0, std::max(0, e.view.scroll) * cell_h_px_, vw, vh, content_h);
+  int content_cols = cols;
+  if (e.rendered != nullptr) content_cols = std::max(content_cols, e.rendered->content_width);
+  if (e.rendered == nullptr && layout_.page_content_w > 0) content_cols = std::max(content_cols, layout_.page_content_w);
+  const int content_w = std::max(vw, content_cols * cell_w_px_);
+  e.session->set_scroll_state(std::max(0, e.view.scroll_x) * cell_w_px_,
+                              std::max(0, e.view.scroll) * cell_h_px_, vw, vh, content_h, content_w);
 }
 
 void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
@@ -1371,11 +1382,22 @@ void Browser::tick() {
     if (tab.entries.empty() || tab.hist >= tab.entries.size()) continue;
     HistoryEntry& e = tab.entries[tab.hist];
     if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) continue;
+    const int vw_cols = layout_.page_tw > 0 ? layout_.page_tw : std::max(8, layout_.w);
+    const int vh_rows = layout_.page_rows > 0 ? layout_.page_rows : std::max(1, layout_.h - 3);
+    ensure_rendered(e, vw_cols, vh_rows);
     auto sess = ensure_session(e);
     if (sess == nullptr) continue;
-    sync_session_scroll(e, layout_.page_tw > 0 ? layout_.page_tw : 80,
-                        layout_.page_rows > 0 ? layout_.page_rows : 24);
+    sync_session_scroll(e, vw_cols, vh_rows);
     sess->tick();
+    int req_x = 0, req_y = 0;
+    if (sess->take_page_scroll_request(req_x, req_y)) {
+      const int content_cols = e.rendered != nullptr ? std::max(vw_cols, e.rendered->content_width) : vw_cols;
+      const int content_lines = e.rendered != nullptr ? e.rendered_line0 + static_cast<int>(e.rendered->lines.size()) : 0;
+      e.view.scroll_x = std::clamp(req_x / cell_w_px_, 0, std::max(0, content_cols - vw_cols));
+      e.view.scroll = std::clamp(req_y / cell_h_px_, 0, std::max(0, content_lines - vh_rows));
+      sync_session_scroll(e, vw_cols, vh_rows);
+      e.rendered_dirty = true;
+    }
     sync_session_revision(e);
     std::vector<dom::Navigation> navs = sess->take_navigations();
     if (!navs.empty()) process_session_navigations(ti, navs);
@@ -1515,6 +1537,12 @@ void Browser::page_clamp(PageView& v) const {
   // wheel/Space scrolling is not pulled back to the cursor line.
   const int max_scroll = std::max(0, n - vh);
   v.scroll = std::clamp(v.scroll, 0, max_scroll);
+  if (l.page_content_w > 0) {
+    const int max_scroll_x = std::max(0, l.page_content_w - l.page_tw);
+    v.scroll_x = std::clamp(v.scroll_x, 0, max_scroll_x);
+  } else if (v.scroll_x < 0) {
+    v.scroll_x = 0;
+  }
 }
 
 void Browser::page_keep_cursor_visible(PageView& v) const {
@@ -1571,19 +1599,92 @@ void Browser::page_scroll_by(int delta) {
   PageView& v = tabs_[cur_].view();
   v.scroll += delta;
   page_clamp(v);
+  apply_page_snap(v);
   sync_session_scroll(tabs_[cur_].entry(), layout_.page_tw > 0 ? layout_.page_tw : 80,
                       layout_.page_rows > 0 ? layout_.page_rows : 24);
 }
 
-bool Browser::scroll_nested_at(int row, int col, int delta) {
+void Browser::page_scroll_x_by(int delta) {
+  PageView& v = tabs_[cur_].view();
+  v.scroll_x += delta;
+  page_clamp(v);
+  apply_page_snap(v);
+  sync_session_scroll(tabs_[cur_].entry(), layout_.page_tw > 0 ? layout_.page_tw : 80,
+                      layout_.page_rows > 0 ? layout_.page_rows : 24);
+}
+
+static bool box_is_descendant(const html::Node* child, const html::Node* anc) {
+  if (child == nullptr || anc == nullptr) return false;
+  for (const html::Node* p = child; p != nullptr; p = p->parent) {
+    if (p == anc) return true;
+    if (p->type == html::NodeType::Document) break;
+  }
+  return false;
+}
+
+int Browser::scroll_snap_offset(const html::BoxInfo& container, bool horizontal, int desired) {
   Tab& t = tabs_[cur_];
   HistoryEntry& e = t.entry();
-  if (e.rendered == nullptr || e.state == nullptr || delta == 0) return false;
+  if (e.rendered == nullptr) return desired;
+  const bool snap_axis = horizontal ? container.snap_x : container.snap_y;
+  if (!snap_axis) return desired;
+  const int view_size = horizontal ? container.width : container.height;
+  const int max_scroll = std::max(0, (horizontal ? container.scroll_width : container.scroll_height) - view_size);
+  const int cur_scroll = horizontal ? container.scroll_left : container.scroll_top;
+  const int pad_lo = horizontal ? container.scroll_pad_left : container.scroll_pad_top;
+  const int pad_hi = horizontal ? container.scroll_pad_right : container.scroll_pad_bottom;
+  const bool mandatory = horizontal ? container.snap_mandatory_x : container.snap_mandatory_y;
+  int best = desired;
+  int best_dist = 1 << 30;
+  for (const html::BoxInfo& c : e.rendered->boxes) {
+    if (c.node == nullptr || c.node == container.node) continue;
+    if (!box_is_descendant(c.node, container.node)) continue;
+    const int align = horizontal ? c.snap_align_x : c.snap_align_y;
+    if (align == 0) continue;
+    const int base_pos = horizontal ? c.x - container.x : c.y - container.y;
+    const int margin_lo = horizontal ? c.scroll_margin_left : c.scroll_margin_top;
+    const int margin_hi = horizontal ? c.scroll_margin_right : c.scroll_margin_bottom;
+    const int size = horizontal ? c.width : c.height;
+    const int content_lo = base_pos + cur_scroll + margin_lo;
+    const int content_hi = base_pos + cur_scroll + size - margin_hi;
+    const int view_hi = std::max(1, view_size - pad_lo - pad_hi);
+    int snap = desired;
+    if (align == 1) snap = content_lo - pad_lo;
+    else if (align == 2) snap = content_lo + (content_hi - content_lo) / 2 - view_hi / 2 - pad_lo;
+    else snap = content_hi - view_hi - pad_lo;
+    snap = std::clamp(snap, 0, max_scroll);
+    const int dist = std::abs(snap - desired);
+    if (dist < best_dist) { best_dist = dist; best = snap; }
+  }
+  if (best_dist == 1 << 30) return desired;
+  if (mandatory) return best;
+  const int tolerance = std::max(1, view_size / 2);
+  return best_dist <= tolerance ? best : desired;
+}
+
+void Browser::apply_page_snap(PageView& v) {
+  HistoryEntry& e = tabs_[cur_].entry();
+  if (e.rendered == nullptr) return;
+  for (const html::BoxInfo& b : e.rendered->boxes) {
+    if (!b.scroll_container || b.node == nullptr || b.node->type != html::NodeType::Element ||
+        b.node->ns != html::Namespace::Html || (b.node->name != "html" && b.node->name != "body")) continue;
+    if (b.snap_x) v.scroll_x = scroll_snap_offset(b, true, v.scroll_x);
+    if (b.snap_y) v.scroll = scroll_snap_offset(b, false, v.scroll);
+  }
+}
+
+bool Browser::scroll_nested_xy_at(int row, int col, int dx, int dy) {
+  Tab& t = tabs_[cur_];
+  HistoryEntry& e = t.entry();
+  if (e.rendered == nullptr || e.state == nullptr || (dx == 0 && dy == 0)) return false;
+  row -= e.rendered_line0;
   const html::BoxInfo* target = nullptr;
   int best_area = 0;
   for (const html::BoxInfo& b : e.rendered->boxes) {
     if (!b.scroll_container || b.width <= 0 || b.height <= 0) continue;
-    if (b.scroll_height <= b.height) continue;
+    const bool can_y = dy != 0 && b.scroll_height > b.height;
+    const bool can_x = dx != 0 && b.scroll_width > b.width;
+    if (!can_y && !can_x) continue;
     if (col < b.x || col >= b.x + b.width || row < b.y || row >= b.y + b.height) continue;
     const int area = b.width * b.height;
     if (target == nullptr || area < best_area) {
@@ -1599,32 +1700,51 @@ bool Browser::scroll_nested_at(int row, int col, int delta) {
     cur_x = it->second.first;
     cur_y = it->second.second;
   }
+  const int max_x = std::max(0, target->scroll_width - target->width);
   const int max_y = std::max(0, target->scroll_height - target->height);
-  const int new_y = std::clamp(cur_y + delta, 0, max_y);
-  if (new_y == cur_y) return false;
+  int new_x = dx != 0 ? std::clamp(cur_x + dx, 0, max_x) : cur_x;
+  int new_y = dy != 0 ? std::clamp(cur_y + dy, 0, max_y) : cur_y;
+  if (dx != 0 && target->snap_x) new_x = scroll_snap_offset(*target, true, new_x);
+  if (dy != 0 && target->snap_y) new_y = scroll_snap_offset(*target, false, new_y);
+  if (new_x == cur_x && new_y == cur_y) {
+    // overscroll-behavior: contain/none stops chaining at the boundary.
+    if (dy != 0 && (target->overscroll_contain_y || target->overscroll_none_y)) return true;
+    if (dx != 0 && (target->overscroll_contain_x || target->overscroll_none_x)) return true;
+    return false;
+  }
   if (e.session != nullptr) {
-    e.session->set_scroll_offset_node(target->node, cur_x * 8, new_y * 18);
+    e.session->set_scroll_offset_node(target->node, new_x * 8, new_y * 18);
     e.session_rev = e.session->revision();
   } else {
-    e.state->scroll_offsets[target->node] = {cur_x, new_y};
+    e.state->scroll_offsets[target->node] = {new_x, new_y};
   }
   e.rendered_dirty = true;
   return true;
 }
 
-void Browser::page_wheel(int delta, int mx, int my) {
+bool Browser::scroll_nested_at(int row, int col, int delta) {
+  return scroll_nested_xy_at(row, col, 0, delta);
+}
+
+void Browser::page_wheel_xy(int dx, int dy, int mx, int my, bool shift) {
   Tab& t = tabs_[cur_];
   if (t.lock_mouse) {
     notice_ = "Mouse locked by page — Shift+Esc releases";
     return;
   }
   dragging_ = false;
+  if (shift && dx == 0) { dx = dy; dy = 0; }
   if (mx >= 0 && my >= layout_.page_y0) {
     const int row = my - layout_.page_y0;
-    const int col = mx - layout_.page_x0;
-    if (scroll_nested_at(row, col, delta)) return;
+    const int col = mx - layout_.page_x0 + (tabs_[cur_].entry().view.scroll_x);
+    if (scroll_nested_xy_at(row, col, dx, dy)) return;
   }
-  page_scroll_by(delta);
+  if (dy != 0) page_scroll_by(dy);
+  if (dx != 0) page_scroll_x_by(dx);
+}
+
+void Browser::page_wheel(int delta, int mx, int my) {
+  page_wheel_xy(0, delta, mx, my, false);
 }
 
 PagePos Browser::page_hit(int mx, int my) const {
@@ -1635,7 +1755,7 @@ PagePos Browser::page_hit(int mx, int my) const {
   const int row = std::clamp(my - l.page_y0, 0, vh - 1);
   PagePos pt;
   pt.line = std::clamp(t.view().scroll + row, 0, n - 1);
-  pt.col = std::clamp(mx - l.page_x0, 0, std::max(0, l.page_tw - 1));
+  pt.col = std::clamp(mx - l.page_x0 + t.view().scroll_x, 0, std::max(0, l.page_content_w - 1));
   return pt;
 }
 
@@ -2320,11 +2440,12 @@ std::string Browser::page_selection_text(const Tab& tab) const {
   const Palette& p = palette();
   const std::vector<PageLine> lines = build_page(p, tab, layout_.w, layout_.page_rows);
   const int tw = std::max(0, layout_.page_tw);
+  const int skip_x = std::max(0, v.scroll_x);
   std::string out;
   for (int li = a.line; li <= b.line && li < static_cast<int>(lines.size()); ++li) {
-    const std::string fitted = term::fit_text(lines[static_cast<size_t>(li)].text, tw);
-    const int c0 = (li == a.line) ? a.col : 0;
-    const int c1 = (li == b.line) ? b.col : tw;
+    const std::string fitted = term::fit_text(lines[static_cast<size_t>(li)].text, skip_x + tw);
+    const int c0 = (li == a.line) ? a.col : skip_x;
+    const int c1 = (li == b.line) ? b.col : skip_x + tw;
     std::string part = slice_cols(fitted, std::min(c0, c1), c1);
     while (!part.empty() && part.back() == ' ') part.pop_back();
     if (li > a.line) out.push_back('\n');
@@ -2360,7 +2481,8 @@ bool Browser::handle(const term::Event& ev, bool& quit) {
     case term::EventType::Mouse:
       // Release/motion must not swallow the notice a drag or locked click set.
       if (ev.mouse.kind == term::MouseEvent::Kind::Press || ev.mouse.kind == term::MouseEvent::Kind::WheelUp ||
-          ev.mouse.kind == term::MouseEvent::Kind::WheelDown) {
+          ev.mouse.kind == term::MouseEvent::Kind::WheelDown || ev.mouse.kind == term::MouseEvent::Kind::WheelLeft ||
+          ev.mouse.kind == term::MouseEvent::Kind::WheelRight) {
         notice_.clear();
       }
       on_mouse(ev.mouse);
@@ -2482,6 +2604,16 @@ void Browser::on_page_key(const term::KeyEvent& k, bool& quit) {
     return;
   }
 
+  // Ctrl+Left/Right scroll the page horizontally (Shift+wheel also works).
+  if (k.ctrl && (k.kind == KeyKind::Left || k.kind == KeyKind::Right)) {
+    if (tabs_[cur_].lock_keys) {
+      notice_ = "Keys locked by page — Shift+Esc releases";
+      return;
+    }
+    const int page = std::max(1, layout_.page_tw / 2);
+    page_scroll_x_by(k.kind == KeyKind::Left ? -page : page);
+    return;
+  }
   // Arrow and page keys move the page cursor, unless the page holds the keys.
   const bool nav = k.kind == KeyKind::Left || k.kind == KeyKind::Right || k.kind == KeyKind::Up ||
                    k.kind == KeyKind::Down || k.kind == KeyKind::Home || k.kind == KeyKind::End ||
@@ -2758,9 +2890,12 @@ void Browser::on_mouse(const term::MouseEvent& m) {
     }
   }
 
-  if (m.kind == Kind::WheelUp || m.kind == Kind::WheelDown) {
+  if (m.kind == Kind::WheelUp || m.kind == Kind::WheelDown ||
+      m.kind == Kind::WheelLeft || m.kind == Kind::WheelRight) {
     if (menu_open_ || my < layout_.page_y0) return;
-    page_wheel(m.kind == Kind::WheelUp ? -3 : +3, mx, my);
+    if (m.kind == Kind::WheelLeft) page_wheel_xy(-3, 0, mx, my, false);
+    else if (m.kind == Kind::WheelRight) page_wheel_xy(+3, 0, mx, my, false);
+    else page_wheel_xy(0, m.kind == Kind::WheelUp ? -3 : +3, mx, my, m.shift);
     return;
   }
   if (m.kind != Kind::Press) return;
@@ -3027,10 +3162,13 @@ void Browser::render_page(term::Screen& s, const Palette& p) {
     const int n = static_cast<int>(lines.size());
     layout_.page_nlines = n;
     layout_.page_line_w.resize(static_cast<size_t>(n));
+    int content_w = tw;
     for (int i = 0; i < n; ++i) {
       const std::string fitted = term::fit_text(lines[static_cast<size_t>(i)].text, tw);
       layout_.page_line_w[static_cast<size_t>(i)] = std::min(tw, disp_width(fitted));
+      content_w = std::max(content_w, disp_width(lines[static_cast<size_t>(i)].text));
     }
+    layout_.page_content_w = content_w;
     // Clamp scroll/cursor/selection to the current document and viewport.
     page_clamp(v);
 
@@ -3040,25 +3178,25 @@ void Browser::render_page(term::Screen& s, const Palette& p) {
     PagePos b = v.cursor();
     if (b.line < a.line || (b.line == a.line && b.col < a.col)) std::swap(a, b);
 
+    const int skip_x = v.scroll_x;
     for (int r = 0; r < vh; ++r) {
       const int li = v.scroll + r;
       if (li >= n) break;
       const PageLine& ln = lines[static_cast<size_t>(li)];
-      const std::string fitted = term::fit_text(ln.text, tw);
       int hl0 = 0;
       int hl1 = 0;
       if (has_sel && li >= a.line && li <= b.line) {
-        hl0 = std::clamp((li == a.line) ? a.col : 0, 0, tw);
-        hl1 = std::clamp((li == b.line) ? b.col : tw, 0, tw);
+        hl0 = std::clamp((li == a.line) ? a.col : 0, skip_x, skip_x + tw);
+        hl1 = std::clamp((li == b.line) ? b.col : skip_x + tw, skip_x, skip_x + tw);
         if (hl1 < hl0) std::swap(hl0, hl1);
       }
       const int cur_col = (focus && li == v.cur_line) ? v.cur_col : -1;
       if (!ln.runs.empty()) {
         const html::PageState* st = entry_state(tab.entry());
         const int fctl = (focus && st != nullptr) ? st->focus : -1;
-        draw_page_runs(s, p, x_left, y0 + r, tw, ln.runs, hl0, hl1, cur_col, fctl, theme_ == ThemeKind::Mono);
+        draw_page_runs(s, p, x_left, y0 + r, tw, ln.runs, hl0, hl1, cur_col, fctl, theme_ == ThemeKind::Mono, skip_x);
       } else {
-        draw_page_row(s, p, x_left, y0 + r, tw, fitted, ln.style, hl0, hl1, cur_col);
+        draw_page_row(s, p, x_left, y0 + r, tw, ln.text, ln.style, hl0, hl1, cur_col, skip_x);
       }
     }
   }

@@ -58,6 +58,13 @@ enum class AlignItems { Stretch, FlexStart, FlexEnd, Center, Baseline };
 enum class AlignContent { Stretch, FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly };
 enum class SelfAlign { Auto, Stretch, FlexStart, FlexEnd, Center, Baseline };
 enum class Overflow { Visible, Hidden, Clip, Scroll, Auto };
+enum class ScrollSnapAxis : uint8_t { None, X, Y, Block, Inline, Both };
+enum class ScrollSnapStrictness : uint8_t { Proximity, Mandatory };
+enum class ScrollSnapAlignKind : uint8_t { None, Start, Center, End };
+enum class OverscrollBehavior : uint8_t { Auto, Contain, None };
+enum class ScrollbarWidth : uint8_t { Auto, Thin, None };
+enum class ScrollBehavior : uint8_t { Auto, Smooth };
+enum class ScrollbarGutter : uint8_t { Auto, Stable };
 enum class TextTransform { None, Uppercase, Lowercase, Capitalize };
 enum class TextDecorationStyle : uint8_t { Solid, Double, Dotted, Dashed, Wavy };
 enum class TextDecorationThicknessKind : uint8_t { Auto, FromFont, Length };
@@ -595,6 +602,29 @@ struct ComputedStyle {
   ClipShape clip_path{};     // parsed clip-path basic shape / geometry box
   ClipFillRule clip_rule = ClipFillRule::NonZero;  // inherited clip-rule fill rule
   int overflow_clip_margin = 0;  // cells beyond the clip edge (approximate)
+  // Scrolling behaviour (cell-grid approximations documented in docs/PARITY.md).
+  ScrollSnapAxis scroll_snap_axis = ScrollSnapAxis::None;
+  ScrollSnapStrictness scroll_snap_strictness = ScrollSnapStrictness::Proximity;
+  ScrollSnapAlignKind scroll_snap_align_x = ScrollSnapAlignKind::None;
+  ScrollSnapAlignKind scroll_snap_align_y = ScrollSnapAlignKind::None;
+  bool scroll_snap_stop_always = false;
+  OverscrollBehavior overscroll_x = OverscrollBehavior::Auto;
+  OverscrollBehavior overscroll_y = OverscrollBehavior::Auto;
+  ScrollbarWidth scrollbar_width = ScrollbarWidth::Auto;
+  bool scrollbar_color_auto = true;
+  term::Color scrollbar_thumb{-1};
+  term::Color scrollbar_track{-1};
+  ScrollbarGutter scrollbar_gutter = ScrollbarGutter::Auto;
+  bool scrollbar_gutter_both = false;
+  ScrollBehavior scroll_behavior = ScrollBehavior::Auto;
+  int scroll_pad_top = 0;
+  int scroll_pad_right = 0;
+  int scroll_pad_bottom = 0;
+  int scroll_pad_left = 0;
+  int scroll_margin_top = 0;
+  int scroll_margin_right = 0;
+  int scroll_margin_bottom = 0;
+  int scroll_margin_left = 0;
   int zoom_percent = 100;        // CSS zoom; scales lengths/font cells approximately
   bool contain_paint = false;
   bool contain_layout = false;

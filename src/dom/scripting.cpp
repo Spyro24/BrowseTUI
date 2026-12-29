@@ -307,6 +307,9 @@ struct ScriptSession::Impl {
   int scroll_viewport_w_px_ = 0;
   int scroll_viewport_h_px_ = 0;
   int scroll_content_h_px_ = 0;
+  int scroll_content_w_px_ = 0;
+  int pending_scroll_x_px_ = -1;
+  int pending_scroll_y_px_ = -1;
   std::map<int, std::pair<int, int>> scroll_offsets_px_;
   int scroll_epoch_ = 0;
   std::map<std::string, bool> pending_link_events_;
@@ -1578,7 +1581,51 @@ struct ScriptSession::Impl {
       put("border-bottom-left-radius", html::detail::border_radius_corner_string(st.border_radius[3]));
       put("text-align", st.align == html::TextAlign::Center ? "center" : st.align == html::TextAlign::Right ? "right" : st.align == html::TextAlign::Justify ? "justify" : "left");
       put("white-space", st.nowrap ? "nowrap" : st.pre_space ? "pre" : st.pre_line ? "pre-line" : "normal");
-      put("overflow-x", "visible"); put("overflow-y", "visible");
+      static const char* overflows[] = {"visible", "hidden", "clip", "scroll", "auto"};
+      put("overflow-x", overflows[static_cast<int>(st.overflow_x)]);
+      put("overflow-y", overflows[static_cast<int>(st.overflow_y)]);
+      {
+        static const char* snap_axes[] = {"none", "x", "y", "block", "inline", "both"};
+        std::string sst = snap_axes[static_cast<int>(st.scroll_snap_axis)];
+        if (st.scroll_snap_axis != html::ScrollSnapAxis::None)
+          sst += st.scroll_snap_strictness == html::ScrollSnapStrictness::Mandatory ? " mandatory" : " proximity";
+        put("scroll-snap-type", sst);
+        auto align_name = [](html::ScrollSnapAlignKind k) -> const char* {
+          switch (k) {
+            case html::ScrollSnapAlignKind::Start: return "start";
+            case html::ScrollSnapAlignKind::Center: return "center";
+            case html::ScrollSnapAlignKind::End: return "end";
+            default: return "none";
+          }
+        };
+        put("scroll-snap-align", std::string(align_name(st.scroll_snap_align_y)) + " " + align_name(st.scroll_snap_align_x));
+        put("scroll-snap-stop", st.scroll_snap_stop_always ? "always" : "normal");
+        auto ob_name = [](html::OverscrollBehavior b) -> const char* {
+          switch (b) {
+            case html::OverscrollBehavior::Contain: return "contain";
+            case html::OverscrollBehavior::None: return "none";
+            default: return "auto";
+          }
+        };
+        put("overscroll-behavior", std::string(ob_name(st.overscroll_x)) + " " + ob_name(st.overscroll_y));
+        put("overscroll-behavior-x", ob_name(st.overscroll_x));
+        put("overscroll-behavior-y", ob_name(st.overscroll_y));
+        static const char* bar_widths[] = {"auto", "thin", "none"};
+        put("scrollbar-width", bar_widths[static_cast<int>(st.scrollbar_width)]);
+        put("scrollbar-color", st.scrollbar_color_auto ? "auto" : color(st.scrollbar_thumb) + " " + color(st.scrollbar_track));
+        std::string gutter = st.scrollbar_gutter == html::ScrollbarGutter::Stable ? "stable" : "auto";
+        if (st.scrollbar_gutter == html::ScrollbarGutter::Stable && st.scrollbar_gutter_both) gutter += " both-edges";
+        put("scrollbar-gutter", gutter);
+        put("scroll-behavior", st.scroll_behavior == html::ScrollBehavior::Smooth ? "smooth" : "auto");
+        put("scroll-padding-top", px(st.scroll_pad_top));
+        put("scroll-padding-right", px(st.scroll_pad_right));
+        put("scroll-padding-bottom", px(st.scroll_pad_bottom));
+        put("scroll-padding-left", px(st.scroll_pad_left));
+        put("scroll-margin-top", px(st.scroll_margin_top));
+        put("scroll-margin-right", px(st.scroll_margin_right));
+        put("scroll-margin-bottom", px(st.scroll_margin_bottom));
+        put("scroll-margin-left", px(st.scroll_margin_left));
+      }
       static const char* object_fits[] = {"fill", "contain", "cover", "none", "scale-down"};
       put("object-fit", object_fits[static_cast<int>(st.object_fit)]);
       auto axis_text = [](const html::ObjectPositionAxis& ax, const char* lo, const char* hi) {
@@ -2326,6 +2373,12 @@ struct ScriptSession::Impl {
                                js::Value::number(static_cast<double>(ch))});
       return true;
     }
+    if (op == "scroll_width") {
+      const int vw = scroll_viewport_w_px_ > 0 ? scroll_viewport_w_px_ : viewport_width_ * 8;
+      const int cw = scroll_content_w_px_ > 0 ? scroll_content_w_px_ : vw;
+      result = js::Value::number(static_cast<double>(cw));
+      return true;
+    }
     if (op == "layout_metrics") {
       double id_num = 0.0;
       if (!arg_number(a, 1, id_num, err)) return false;
@@ -2356,6 +2409,21 @@ struct ScriptSession::Impl {
           const auto it = boxes.find(node);
           if (it != boxes.end()) b = it->second;
         }
+        if (node->type == html::NodeType::Element && node->ns == html::Namespace::Html &&
+            (node->name == "html" || node->name == "body")) {
+          const double page_w = static_cast<double>(scroll_content_w_px_ > 0 ? scroll_content_w_px_ : scroll_viewport_w_px_);
+          const double page_h = static_cast<double>(scroll_content_h_px_ > 0 ? scroll_content_h_px_ : scroll_viewport_h_px_);
+          const double view_w = static_cast<double>(scroll_viewport_w_px_ > 0 ? scroll_viewport_w_px_ : viewport_width_ * 8);
+          const double view_h = static_cast<double>(scroll_viewport_h_px_ > 0 ? scroll_viewport_h_px_ : viewport_height_ * 16);
+          b.present = true;
+          b.w = std::max(1, static_cast<int>(view_w / 8.0));
+          b.h = std::max(1, static_cast<int>(view_h / 18.0));
+          b.scroll_w = std::max(b.w, static_cast<int>(page_w / 8.0));
+          b.scroll_h = std::max(b.h, static_cast<int>(page_h / 18.0));
+          b.scroll_container = true;
+          lay_sl = static_cast<double>(scroll_x_px_);
+          lay_st = static_cast<double>(scroll_y_px_);
+        }
       }
       const auto off = scroll_offsets_px_.find(id);
       if (off != scroll_offsets_px_.end()) {
@@ -2374,6 +2442,28 @@ struct ScriptSession::Impl {
                                js::Value::number(sw), js::Value::number(sh),
                                js::Value::number(sl), js::Value::number(st),
                                js::Value::number(scw), js::Value::number(sch)});
+      return true;
+    }
+    if (op == "set_page_scroll") {
+      double xv = 0.0, yv = 0.0;
+      if (!arg_number(a, 1, xv, err) || !arg_number(a, 2, yv, err)) return false;
+      const int vw = scroll_viewport_w_px_ > 0 ? scroll_viewport_w_px_ : viewport_width_ * 8;
+      const int vh = scroll_viewport_h_px_ > 0 ? scroll_viewport_h_px_ : viewport_height_ * 16;
+      const int ch = scroll_content_h_px_ > 0 ? scroll_content_h_px_ : vh;
+      const int cw = scroll_content_w_px_ > 0 ? scroll_content_w_px_ : vw;
+      auto clamp_px = [](double v, int max_v) -> int {
+        if (!std::isfinite(v) || v <= 0.0) return 0;
+        const double max_d = static_cast<double>(std::max(0, max_v));
+        if (v >= max_d) return std::max(0, max_v);
+        return static_cast<int>(v);
+      };
+      scroll_x_px_ = scroll_content_w_px_ > 0 ? clamp_px(xv, std::max(0, cw - vw)) : clamp_px(xv, 100000000);
+      scroll_y_px_ = scroll_content_h_px_ > 0 ? clamp_px(yv, std::max(0, ch - vh)) : clamp_px(yv, 100000000);
+      pending_scroll_x_px_ = scroll_x_px_;
+      pending_scroll_y_px_ = scroll_y_px_;
+      ++scroll_epoch_;
+      if (started_ && events_fired_) invoke_css_sync(true);
+      result = js::Value::undefined();
       return true;
     }
     if (op == "set_scroll_offset") {
@@ -3072,15 +3162,16 @@ void ScriptSession::set_external_css(std::map<std::string, std::string> css) {
 }
 
 void ScriptSession::set_scroll_state(int scroll_x_px, int scroll_y_px, int viewport_w_px,
-                                     int viewport_h_px, int content_height_px) {
+                                     int viewport_h_px, int content_height_px, int content_width_px) {
   const int sx = std::max(0, scroll_x_px);
   const int sy = std::max(0, scroll_y_px);
   const int vw = std::max(1, viewport_w_px);
   const int vh = std::max(1, viewport_h_px);
   const int ch = std::max(vh, content_height_px);
+  const int cw = std::max(vw, content_width_px);
   if (impl_->scroll_x_px_ == sx && impl_->scroll_y_px_ == sy &&
       impl_->scroll_viewport_w_px_ == vw && impl_->scroll_viewport_h_px_ == vh &&
-      impl_->scroll_content_h_px_ == ch) {
+      impl_->scroll_content_h_px_ == ch && impl_->scroll_content_w_px_ == cw) {
     return;
   }
   impl_->scroll_x_px_ = sx;
@@ -3088,8 +3179,18 @@ void ScriptSession::set_scroll_state(int scroll_x_px, int scroll_y_px, int viewp
   impl_->scroll_viewport_w_px_ = vw;
   impl_->scroll_viewport_h_px_ = vh;
   impl_->scroll_content_h_px_ = ch;
+  impl_->scroll_content_w_px_ = cw;
   ++impl_->scroll_epoch_;
   if (impl_->started_ && impl_->events_fired_) impl_->invoke_css_sync(true);
+}
+
+bool ScriptSession::take_page_scroll_request(int& scroll_x_px, int& scroll_y_px) {
+  if (impl_->pending_scroll_x_px_ < 0 && impl_->pending_scroll_y_px_ < 0) return false;
+  scroll_x_px = std::max(0, impl_->pending_scroll_x_px_);
+  scroll_y_px = std::max(0, impl_->pending_scroll_y_px_);
+  impl_->pending_scroll_x_px_ = -1;
+  impl_->pending_scroll_y_px_ = -1;
+  return true;
 }
 
 void ScriptSession::set_scroll_offset_node(const html::Node* node, int scroll_left_px, int scroll_top_px) {
