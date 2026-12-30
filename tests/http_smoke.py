@@ -653,6 +653,7 @@ def expect_err(name, url, *words, **kw):
 
 PTY_GIF = base64.b64decode("R0lGODdhBAACAIIAAP8AAAD/AAAA////AAoUHgAAAAAAAAAAACwAAAAABAACAAAIDAABBBAwgMAAAQECAgA7")
 IMAGE_HITS = {}
+STYLE_HITS = {}
 
 
 def hit_gif(sock, req):
@@ -694,6 +695,21 @@ def r_pty_csscontent(sock, req):
     send_all(sock, response(200, body, content_type="text/html; charset=utf-8"))
 
 
+def r_pty_manystyles(sock, req):
+    links = "".join(f'<link rel="stylesheet" href="/style{i}.css">' for i in range(30))
+    body = ('<!doctype html><html><head><title>Many Styles</title>' + links +
+            '</head><body><p class="st">MANYSTYLE-END</p></body></html>')
+    send_all(sock, response(200, body, content_type="text/html; charset=utf-8"))
+
+
+def r_pty_stylefile(sock, req):
+    path = req.get("target", "").split("?", 1)[0]
+    STYLE_HITS[path] = STYLE_HITS.get(path, 0) + 1
+    n = int(path.rsplit("/", 1)[1].split(".", 1)[0].replace("style", ""))
+    css = f'.st::after{{content:"S{n:02d}"}}'
+    send_all(sock, response(200, css, content_type="text/css", headers=["Connection: close"]))
+
+
 ROUTES["manyimg"] = r_pty_manyimg
 ROUTES["webporder"] = r_pty_webporder
 ROUTES["webporder.jpg.webp"] = r_pty_webp_missing
@@ -703,6 +719,9 @@ ROUTES["sfxt.webp"] = r_pty_webp_missing
 ROUTES["sfxt"] = hit_gif
 ROUTES["csscontent"] = r_pty_csscontent
 ROUTES["bgasset.gif"] = hit_gif
+ROUTES["manystyles"] = r_pty_manystyles
+for _s in range(30):
+    ROUTES[f"style{_s}.css"] = r_pty_stylefile
 for _i in range(70):
     ROUTES[f"img{_i}.gif"] = hit_gif
 
@@ -1024,6 +1043,19 @@ def run_resource_tests(base):
     try:
         loaded = s.wait_for(lambda t: "CC-MARK" in t and IMAGE_HITS.get("/bgasset.gif", 0) > 0, 8.0)
         check("inline CSS content image is still fetched", loaded, f"hits={IMAGE_HITS}")
+    finally:
+        s.close()
+
+    # All declared stylesheets load, with no per-page cap, and cascade in
+    # document order (the last sheet's generated content wins).
+    STYLE_HITS.clear()
+    s = _PtySession(base + "/manystyles")
+    try:
+        styled = s.wait_for(lambda t: "MANYSTYLE-END" in t and "S29" in t and
+                            len(STYLE_HITS) == 30, 10.0)
+        check("all 30 declared stylesheets load beyond the old 16 cap", styled,
+              f"hits={len(STYLE_HITS)} text={s.g.text()[:120]!r}")
+        check("external stylesheets cascade in document order", "S29" in s.g.text() and "S00" not in s.g.text())
     finally:
         s.close()
 

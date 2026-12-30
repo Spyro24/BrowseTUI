@@ -28,8 +28,7 @@ constexpr size_t kMaxImageBytes = 4u * 1024u * 1024u;
 constexpr int kImageTimeoutMs = 6000;   // per image, connect / idle / total
 constexpr int kImageBudgetMs = 12000;   // whole page's image loading
 constexpr size_t kImageWorkers = 8;
-constexpr size_t kMaxStylesheets = 16;
-constexpr size_t kCssWorkers = 4;
+constexpr size_t kCssWorkers = 8;
 constexpr size_t kMaxStylesheetBytes = 1024u * 1024u;
 constexpr int kCssTimeoutMs = 5000;
 constexpr int kCssBudgetMs = 10000;
@@ -327,7 +326,6 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
   size_t active = 0;
   size_t started = 0;
   for (const std::string& u : initial) {
-    if (queue.size() >= kMaxStylesheets) break;
     if (seen.insert(u).second) queue.push_back(Pending{u, 0, environment});
   }
   if (queue.empty()) return;
@@ -337,8 +335,8 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
       Pending cur;
       {
         std::unique_lock<std::mutex> lock(mu);
-        cv.wait(lock, [&] { return !queue.empty() || active == 0 || started >= kMaxStylesheets; });
-        if (queue.empty() || started >= kMaxStylesheets) return;
+        cv.wait(lock, [&] { return !queue.empty() || active == 0; });
+        if (queue.empty()) return;
         cur = std::move(queue.front());
         queue.pop_front();
         ++active;
@@ -399,7 +397,6 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
         --active;
         if (fetched && cur.depth < kMaxCssImportDepth) {
           for (const std::string& imp : imports) {
-            if (started + queue.size() + active >= kMaxStylesheets) break;
             if (seen.insert(imp).second) queue.push_back(Pending{imp, cur.depth + 1, used_environment});
           }
         }
