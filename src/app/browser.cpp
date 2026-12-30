@@ -1238,7 +1238,7 @@ std::shared_ptr<dom::ScriptSession> Browser::ensure_session(const HistoryEntry& 
   auto sess = std::make_shared<dom::ScriptSession>(e.doc->page.doc, url, local, session_storage);
   e.session = sess;
   e.session_rev = 0;
-  sess->set_external_css(e.resources != nullptr ? e.resources->stylesheets : e.doc->page.stylesheets);
+  sess->set_external_css(e.resources != nullptr ? e.resources->stylesheets : e.doc->page.stylesheets, true);
   sess->start();
   if (e.resources != nullptr) {
     for (const std::string& failed : e.resources->failed_stylesheets) {
@@ -1308,7 +1308,7 @@ std::shared_ptr<dom::ScriptSession> Browser::ensure_frame_session(const HistoryE
   fs.session = sess;
   fs.session_rev = 0;
   sess->set_viewport(std::max(1, fs.viewport_w), std::max(1, fs.viewport_h));
-  sess->set_external_css(fs.resources != nullptr ? fs.resources->stylesheets : fs.doc->page.stylesheets);
+  sess->set_external_css(fs.resources != nullptr ? fs.resources->stylesheets : fs.doc->page.stylesheets, true);
   sess->start();
   if (fs.resources != nullptr) {
     for (const std::string& failed : fs.resources->failed_stylesheets) {

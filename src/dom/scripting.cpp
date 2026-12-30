@@ -385,6 +385,7 @@ struct ScriptSession::Impl {
   std::map<int, std::pair<int, int>> scroll_offsets_px_;
   int scroll_epoch_ = 0;
   std::map<std::string, bool> pending_link_events_;
+  std::set<std::string> js_link_event_urls_;
   std::map<std::string, std::string> external_css_;
   std::map<const html::Node*, std::string> link_css_overrides_;
   std::map<std::string, html::PropertyRegistration> registered_props_;
@@ -3583,7 +3584,8 @@ struct ScriptSession::Impl {
             break;
           }
           did_work = true;
-          fire_link_event_direct(it->first, it->second);
+          if (js_link_event_urls_.erase(it->first) > 0) invoke_link_loaded(it->first, it->second);
+          else fire_link_event_direct(it->first, it->second);
         }
       }
       if (css_sync_due() && !slice_over()) {
@@ -3785,11 +3787,26 @@ void ScriptSession::set_external_css(std::map<std::string, std::string> css, boo
   for (const auto& kv : impl_->external_css_) {
     if (css.find(kv.first) == css.end()) events.emplace_back(kv.first, false);
   }
+  bool has_font_face = false;
+  size_t total_css = 0;
+  for (const auto& kv : css) {
+    total_css += kv.second.size();
+    if (kv.second.find("@font-face") != std::string::npos) has_font_face = true;
+  }
+  // Keep the JS FontFace scan (document.fonts) for normally sized sheets with
+  // @font-face; large CSS collections use the C++ scanner + direct events so
+  // the interpreter does not walk megabytes of rules on the UI thread.
+  const bool js_font_scan = has_font_face && total_css <= 256u * 1024u;
   if (defer_link_events) {
     for (const auto& ev : events) {
-      if (!ev.second) continue;
+      if (!ev.second) {
+        impl_->js_link_event_urls_.erase(ev.first);
+        continue;
+      }
       const auto it = css.find(ev.first);
       if (it != css.end()) impl_->scan_css_font_faces(it->second, ev.first);
+      if (js_font_scan) impl_->js_link_event_urls_.insert(ev.first);
+      else impl_->js_link_event_urls_.erase(ev.first);
     }
   }
   impl_->external_css_ = std::move(css);

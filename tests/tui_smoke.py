@@ -881,6 +881,16 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             if idx == 7:
                 js += "document.title='Slice Done';"
             self.reply(200, js, 'application/javascript')
+        elif path == '/fontcss.css':
+            self.reply(200, '@font-face{font-family:ExtFont;src:local(monospace)} body{color:#123456}', 'text/css')
+        elif path == '/extfont':
+            body = ("<!doctype html><html><head><title>Ext font</title>"
+                    "<link id='fl' rel='stylesheet' href='/fontcss.css'></head><body>"
+                    "<div id='out'>font-wait</div><script>"
+                    "document.getElementById('fl').addEventListener('load',function(){"
+                    "setTimeout(function(){document.getElementById('out').textContent='fontfaces='+document.fonts.size;},120);});"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/cssslice':
             links = ''.join("<link rel='stylesheet' href='/cssslice/%d.css'>" % i for i in range(8))
             fillers = ''.join("<p>CFILL-%d</p>" % i for i in range(40))
@@ -1769,6 +1779,10 @@ check('External JS' in s.g.text(0), 'external script updates the title')
 goto(s, '%s/manyjs' % BASE)
 want_many = 'many scripts ran:18:' + ','.join(str(i) for i in range(18)) + ','
 check(wait_for(s, lambda: want_many in page_text(s), 6.0), 'more than 16 external scripts all execute in document order')
+
+goto(s, '%s/extfont' % BASE)
+check(wait_for(s, lambda: 'fontfaces=1' in page_text(s), 3.0),
+      'external @font-face still registers with document.fonts for normal sheets')
 
 goto(s, '%s/cssslice' % BASE)
 check(wait_for(s, lambda: 'CSS-FILLER-TOP' in page_text(s), 2.0),
