@@ -321,6 +321,7 @@ void prewarm_script_runtime() {
 }
 
 struct ScriptSession::Impl {
+  using Clock = std::chrono::steady_clock;
   struct AsyncJob {
     std::mutex mu;
     bool done = false;
@@ -390,6 +391,7 @@ struct ScriptSession::Impl {
   std::string ready_state_ = "loading";
   bool started_ = false;
   bool events_fired_ = false;
+  int event_phase_ = 0;
   bool scripts_dirty_ = true;
   std::chrono::steady_clock::time_point start_time_;
   uint64_t last_css_sync_rev_ = 0;
@@ -1048,7 +1050,7 @@ struct ScriptSession::Impl {
   // Returns false when an external script fetch is still pending. External
   // scripts are fetched in parallel (up to a small cap) and executed in
   // document order once their bytes have arrived.
-  bool advance_scripts() {
+  bool advance_scripts(Clock::time_point deadline, bool& did_work) {
     if (!scripts_dirty_ && script_jobs_.empty()) return true;
     scripts_dirty_ = false;
     std::vector<html::Node*> scripts = collect_scripts();
@@ -1085,6 +1087,10 @@ struct ScriptSession::Impl {
       }
       const std::string* src_attr = s->attr("src");
       if (src_attr != nullptr && !trim_ws(*src_attr).empty()) {
+        if (did_work && Clock::now() >= deadline) {
+          scripts_dirty_ = true;
+          return false;
+        }
         const std::string resolved = resolve_url_str(*src_attr);
         if (resolved.empty()) {
           executed_scripts_.insert(s);
@@ -1117,14 +1123,20 @@ struct ScriptSession::Impl {
         }
         html::Node* previous_script = current_script_;
         current_script_ = s;
+        did_work = true;
         execute_script(body, resolved);
         current_script_ = previous_script;
         continue;
+      }
+      if (did_work && Clock::now() >= deadline) {
+        scripts_dirty_ = true;
+        return false;
       }
       executed_scripts_.insert(s);
       const std::string code = text_content(s);
       html::Node* previous_script = current_script_;
       current_script_ = s;
+      did_work = true;
       execute_script(code, url_);
       current_script_ = previous_script;
     }
@@ -1482,7 +1494,7 @@ struct ScriptSession::Impl {
   }
 
   // --------------------------------------------------------------- timers
-  void tick_timers() {
+  void tick_timers(Clock::time_point deadline, bool& did_work) {
     const auto now = std::chrono::steady_clock::now();
     std::vector<int> due;
     for (auto& kv : timers_) {
@@ -1496,6 +1508,7 @@ struct ScriptSession::Impl {
       return a < b;
     });
     for (int id : due) {
+      if (did_work && Clock::now() >= deadline) break;
       auto it = timers_.find(id);
       if (it == timers_.end()) continue;
       std::shared_ptr<Timer> t = it->second;
@@ -1505,6 +1518,7 @@ struct ScriptSession::Impl {
       } else {
         timers_.erase(it);
       }
+      did_work = true;
       js::Value out;
       std::string err;
       if (t->has_func) {
@@ -3387,39 +3401,70 @@ struct ScriptSession::Impl {
   void tick() {
     if (!started_) return;
     html::ScopedWebFontRegistry font_scope(&font_registry_);
-    const bool scripts_done = advance_scripts();
-    deliver_requests();
+    // Keep each UI iteration short: script execution, lifecycle events,
+    // timers and request callbacks share a small wall-clock slice. Work that
+    // does not fit is resumed on the next tick (the browser polls every 1 ms
+    // while the session has pending work).
+    const auto deadline = Clock::now() + std::chrono::milliseconds(10);
+    bool did_work = false;
+    const auto expired = [&]() { return Clock::now() >= deadline; };
+    const auto slice_over = [&]() { return did_work && expired(); };
+    const bool scripts_done = advance_scripts(deadline, did_work);
+    if (!slice_over()) deliver_requests();
     if (scripts_done && !events_fired_) {
-      events_fired_ = true;
-      ready_state_ = "interactive";
-      fire_event_id(id_of(doc_->root.get()), "DOMContentLoaded", true, false);
-      invoke_css_sync();
-      ready_state_ = "complete";
-      fire_event_id(0, "load", false, false);
-      if (const html::Node* body = html::find_first(doc_->root.get(), "body")) {
-        if (body->has_attr("onload")) fire_event_id(id_of(body), "load", false, false);
+      if (event_phase_ == 0 && !slice_over()) {
+        did_work = true;
+        event_phase_ = 1;
+        ready_state_ = "interactive";
+        fire_event_id(id_of(doc_->root.get()), "DOMContentLoaded", true, false);
+      }
+      if (event_phase_ == 1 && !slice_over()) {
+        did_work = true;
+        event_phase_ = 2;
+        invoke_css_sync();
+      }
+      if (event_phase_ == 2 && !slice_over()) {
+        did_work = true;
+        event_phase_ = 3;
+        ready_state_ = "complete";
+        fire_event_id(0, "load", false, false);
+        if (const html::Node* body = html::find_first(doc_->root.get(), "body")) {
+          if (body->has_attr("onload")) fire_event_id(id_of(body), "load", false, false);
+        }
+        events_fired_ = true;
       }
     }
-    if (events_fired_) {
+    if (events_fired_ && !slice_over()) {
       if (!pending_link_events_.empty()) {
         std::map<std::string, bool> pending;
         pending.swap(pending_link_events_);
-        for (const auto& kv : pending) invoke_link_loaded(kv.first, kv.second);
+        for (auto it = pending.begin(); it != pending.end(); ++it) {
+          if (slice_over()) {
+            for (; it != pending.end(); ++it) pending_link_events_[it->first] = it->second;
+            break;
+          }
+          did_work = true;
+          invoke_link_loaded(it->first, it->second);
+        }
       }
-      if (css_sync_due()) {
+      if (css_sync_due() && !slice_over()) {
+        did_work = true;
         invoke_css_sync();
-      } else if (scroll_sync_work_) {
+      } else if (scroll_sync_work_ && !slice_over()) {
         const auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_css_scroll_tick_).count() >= 50) {
+          did_work = true;
           invoke_css_sync(true);
         }
       }
     }
-    tick_timers();
-    js::Value ignored;
-    std::string merr;
-    if (!rt_.drain_microtasks(merr)) errors_.push_back(merr);
-    (void)ignored;
+    if (!slice_over()) tick_timers(deadline, did_work);
+    if (!slice_over()) {
+      js::Value ignored;
+      std::string merr;
+      if (!rt_.drain_microtasks(merr)) errors_.push_back(merr);
+      (void)ignored;
+    }
   }
 
   bool has_async_requests() const {

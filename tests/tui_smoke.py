@@ -858,6 +858,20 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             body = ("<!doctype html><html><head><title>Ext</title></head><body>"
                     "<script src='/ext.js'></script></body></html>")
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/scriptslice':
+            scripts = ''.join("<script src='/scriptslice/%d.js'></script>" % i for i in range(8))
+            fillers = ''.join("<p>FILLER-%d</p>" % i for i in range(40))
+            body = ("<!doctype html><html><head><title>Script slice</title></head><body style='margin:0'>"
+                    "<p>FILLER-TOP</p><div id='out'>slice-wait</div>" + fillers + scripts + "</body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path.startswith('/scriptslice/') and path.endswith('.js'):
+            idx = int(path[len('/scriptslice/'):-3])
+            js = ("var __until=performance.now()+200; while(performance.now()<__until){};"
+                  "window.__slice=(window.__slice||'')+'%d,';"
+                  "document.getElementById('out').textContent=window.__slice;" % idx)
+            if idx == 7:
+                js += "document.title='Slice Done';"
+            self.reply(200, js, 'application/javascript')
         elif path == '/manyjs':
             scripts = ''.join("<script src='/manyjs/%d.js'></script>" % i for i in range(18))
             body = ("<!doctype html><html><head><title>Many JS</title></head><body>"
@@ -1714,6 +1728,24 @@ check('External JS' in s.g.text(0), 'external script updates the title')
 goto(s, '%s/manyjs' % BASE)
 want_many = 'many scripts ran:18:' + ','.join(str(i) for i in range(18)) + ','
 check(wait_for(s, lambda: want_many in page_text(s), 6.0), 'more than 16 external scripts all execute in document order')
+
+goto(s, '%s/scriptslice' % BASE)
+check(wait_for(s, lambda: 'FILLER-TOP' in page_text(s), 2.0),
+      'script-heavy page shows content before external scripts finish')
+t_scroll = time.time()
+os.write(s.fd, b' ')
+scrolled = False
+while time.time() - t_scroll < 1.2:
+    s.read(0.02)
+    if 'FILLER-TOP' not in page_text(s):
+        scrolled = True
+        break
+scroll_delay = time.time() - t_scroll
+check(scrolled and scroll_delay < 0.9,
+      'page scrolls while external scripts are still executing (%.2fs)' % scroll_delay)
+check('Slice Done' not in s.g.text(0), 'scripts have not all finished when the scroll is handled')
+check(wait_for(s, lambda: 'Slice Done' in s.g.text(0), 6.0),
+      'all time-sliced external scripts still run in order')
 
 goto(s, '%s/jsfetch' % BASE)
 check(wait_for(s, lambda: 'got:api-data' in page_text(s), 4.0), 'fetch() resolves a same-origin response')
