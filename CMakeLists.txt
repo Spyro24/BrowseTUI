@@ -85,6 +85,17 @@ if(BUILD_TESTING AND BTUI_BUILD_TESTS)
   endif()
   add_test(NAME unit_url COMMAND btui_url_test)
 
+  add_executable(btui_screen_test tests/unit_screen.cpp src/term/screen.cpp)
+  target_include_directories(btui_screen_test PRIVATE src)
+  target_compile_options(btui_screen_test PRIVATE
+    -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+  )
+  if(BTUI_SANITIZE)
+    target_compile_options(btui_screen_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(btui_screen_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME unit_screen COMMAND btui_screen_test)
+
   add_executable(btui_wasm_test tests/unit_wasm.cpp
     src/wasm/decode.cpp
     src/wasm/validate.cpp

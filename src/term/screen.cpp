@@ -1,5 +1,6 @@
 #include "term/screen.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <clocale>
 #include <cwchar>
@@ -11,6 +12,7 @@ namespace btui::term {
 int char_width(char32_t cp) {
   if (cp == 0) return 0;
   if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  if (cp < 0x7f) return 1;
   const int w = ::wcwidth(static_cast<wchar_t>(cp));
   if (w < 0) return 1;
   return w;
@@ -88,18 +90,31 @@ int text_width(std::string_view s) {
 
 std::string fit_text(std::string_view s, int max_w) {
   if (max_w <= 0) return {};
+  bool ascii = true;
+  for (const char c : s) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (u < 0x20 || u >= 0x7f) {
+      ascii = false;
+      break;
+    }
+  }
+  if (ascii) {
+    if (static_cast<int>(s.size()) <= max_w) return std::string(s);
+    std::string out(s.substr(0, static_cast<size_t>(max_w - 1)));
+    append_utf8(out, U'…');
+    return out;
+  }
   if (text_width(s) <= max_w) return std::string(s);
 
   std::string out;
+  out.reserve(static_cast<size_t>(max_w) * 2);
   int w = 0;
   const int budget = max_w - 1;
   size_t i = 0;
   while (i < s.size()) {
-    const size_t before = i;
     const char32_t cp = next_cp(s, i);
-    if (text_width(std::string_view(s).substr(before, i - before)) > 1) continue;
     const int cw = char_width(cp);
-    if (cw == 0) continue;
+    if (cw > 1 || cw == 0) continue;
     if (w + cw > budget) break;
     append_utf8(out, cp);
     w += cw;
@@ -127,10 +142,7 @@ void Screen::resize(int w, int h) {
   full_ = true;
 }
 
-void Screen::clear_all() {
-  const Style st{};
-  for (Cell& c : back_) c = Cell{U' ', st};
-}
+void Screen::clear_all() { std::fill(back_.begin(), back_.end(), Cell{}); }
 
 const Cell& Screen::at(int x, int y) const { return front(x, y); }
 
@@ -142,13 +154,17 @@ void Screen::set(int x, int y, char32_t ch, const Style& st) {
 }
 
 void Screen::fill(int x, int y, int w, int h, char32_t ch, const Style& st) {
-  for (int yy = y; yy < y + h; ++yy) {
-    for (int xx = x; xx < x + w; ++xx) {
-      if (xx < 0 || yy < 0 || xx >= w_ || yy >= h_) continue;
-      Cell& c = back(xx, yy);
-      c.ch = ch;
-      c.st = st;
-    }
+  if (w <= 0 || h <= 0) return;
+  const int x0 = std::max(0, x);
+  const int y0 = std::max(0, y);
+  const int x1 = std::min(w_, x + w);
+  const int y1 = std::min(h_, y + h);
+  if (x0 >= x1 || y0 >= y1) return;
+  const Cell cell{ch, st};
+  const int count = x1 - x0;
+  for (int yy = y0; yy < y1; ++yy) {
+    std::fill_n(back_.data() + static_cast<size_t>(yy) * static_cast<size_t>(w_) + static_cast<size_t>(x0),
+                count, cell);
   }
 }
 
@@ -156,6 +172,26 @@ int Screen::put(int x, int y, std::string_view utf8, const Style& st, int max_w)
   if (y < 0 || y >= h_) return x;
   int cx = x;
   const int limit = x + max_w;
+  bool ascii = true;
+  for (const char c : utf8) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (u < 0x20 || u >= 0x7f) {
+      ascii = false;
+      break;
+    }
+  }
+  if (ascii) {
+    for (const char c : utf8) {
+      if (cx + 1 > limit) break;
+      if (cx >= 0 && cx < w_) {
+        Cell& cell = back(cx, y);
+        cell.ch = static_cast<char32_t>(static_cast<unsigned char>(c));
+        cell.st = st;
+      }
+      ++cx;
+    }
+    return cx;
+  }
   size_t i = 0;
   while (i < utf8.size()) {
     const char32_t cp = next_cp(utf8, i);
