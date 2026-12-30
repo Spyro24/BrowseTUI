@@ -178,7 +178,7 @@ bool looks_like_image(std::string_view body, std::string_view content_type) {
 std::vector<std::string> collect_image_urls(const Document& doc, std::string_view document_url) {
   std::vector<std::string> out;
   if (doc.root == nullptr) return out;
-  constexpr size_t kMaxImages = 64;
+  constexpr size_t kMaxImages = 256;
   constexpr size_t kMaxVisited = 200000;
 
   net::Url base;

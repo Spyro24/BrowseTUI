@@ -23,17 +23,149 @@ namespace btui::app {
 
 namespace {
 
-constexpr size_t kMaxRemoteImages = 16;
+constexpr size_t kMaxRemoteImages = 128;
 constexpr size_t kMaxImageBytes = 4u * 1024u * 1024u;
 constexpr int kImageTimeoutMs = 6000;   // per image, connect / idle / total
 constexpr int kImageBudgetMs = 12000;   // whole page's image loading
-constexpr size_t kImageWorkers = 4;
+constexpr size_t kImageWorkers = 8;
 constexpr size_t kMaxStylesheets = 16;
 constexpr size_t kCssWorkers = 4;
 constexpr size_t kMaxStylesheetBytes = 1024u * 1024u;
 constexpr int kCssTimeoutMs = 5000;
 constexpr int kCssBudgetMs = 10000;
 constexpr int kMaxCssImportDepth = 4;
+
+bool is_http_url(std::string_view url) {
+  const auto has_prefix = [url](std::string_view p) {
+    if (url.size() < p.size()) return false;
+    for (size_t i = 0; i < p.size(); ++i) {
+      const char c = url[i];
+      const char lc = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+      if (lc != p[i]) return false;
+    }
+    return true;
+  };
+  return has_prefix("http://") || has_prefix("https://");
+}
+
+bool ends_with_ci(std::string_view text, std::string_view suffix) {
+  if (text.size() < suffix.size()) return false;
+  const size_t off = text.size() - suffix.size();
+  for (size_t i = 0; i < suffix.size(); ++i) {
+    char c = text[off + i];
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (c != suffix[i]) return false;
+  }
+  return true;
+}
+
+// True when a CSS text can reference a fetchable image/asset. It skips
+// comments and @font-face blocks (whose URLs are font files, never images)
+// and ignores data:, #fragment and about:/blob: URLs. Used to avoid walking
+// the whole document for matched background/list/content URLs on stylesheets
+// that contain no such URLs at all (Wikis' inline styles, for example).
+bool css_has_image_url(std::string_view css) {
+  const auto lower_at = [&](size_t pos, std::string_view lit) {
+    if (pos + lit.size() > css.size()) return false;
+    for (size_t i = 0; i < lit.size(); ++i) {
+      char c = css[pos + i];
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      if (c != lit[i]) return false;
+    }
+    return true;
+  };
+  const auto ident_char = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+  };
+  const auto skip_string = [&](size_t j) {
+    const char q = css[j++];
+    while (j < css.size()) {
+      if (css[j] == '\\' && j + 1 < css.size()) {
+        j += 2;
+        continue;
+      }
+      if (css[j] == q) return j + 1;
+      ++j;
+    }
+    return j;
+  };
+  size_t i = 0;
+  while (i < css.size()) {
+    if (css[i] == '/' && i + 1 < css.size() && css[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < css.size() && !(css[i] == '*' && css[i + 1] == '/')) ++i;
+      i = i + 1 < css.size() ? i + 2 : css.size();
+      continue;
+    }
+    if (css[i] == '@' && lower_at(i, "@font-face") &&
+        (i + 10 >= css.size() || !ident_char(css[i + 10]))) {
+      size_t j = i + 10;
+      while (j < css.size() && css[j] != '{' && css[j] != ';' && css[j] != '}') {
+        if (css[j] == '/' && j + 1 < css.size() && css[j + 1] == '*') {
+          j += 2;
+          while (j + 1 < css.size() && !(css[j] == '*' && css[j + 1] == '/')) ++j;
+          j = j + 1 < css.size() ? j + 2 : css.size();
+          continue;
+        }
+        if (css[j] == '"' || css[j] == '\'') {
+          j = skip_string(j);
+          continue;
+        }
+        ++j;
+      }
+      if (j < css.size() && css[j] == '{') {
+        int depth = 0;
+        while (j < css.size()) {
+          if (css[j] == '/' && j + 1 < css.size() && css[j + 1] == '*') {
+            j += 2;
+            while (j + 1 < css.size() && !(css[j] == '*' && css[j + 1] == '/')) ++j;
+            j = j + 1 < css.size() ? j + 2 : css.size();
+            continue;
+          }
+          if (css[j] == '"' || css[j] == '\'') {
+            j = skip_string(j);
+            continue;
+          }
+          if (css[j] == '{') ++depth;
+          else if (css[j] == '}') {
+            --depth;
+            if (depth == 0) {
+              ++j;
+              break;
+            }
+          }
+          ++j;
+        }
+        i = j;
+        continue;
+      }
+      i = j > i ? j : i + 1;
+      continue;
+    }
+    if ((css[i] == 'u' || css[i] == 'U') && lower_at(i, "url(") &&
+        (i == 0 || !ident_char(css[i - 1]))) {
+      size_t j = i + 4;
+      while (j < css.size() && (css[j] == ' ' || css[j] == '\t' || css[j] == '\n' || css[j] == '\r' || css[j] == '\f')) ++j;
+      const char q = j < css.size() && (css[j] == '"' || css[j] == '\'') ? css[j++] : 0;
+      while (j < css.size() && (css[j] == ' ' || css[j] == '\t' || css[j] == '\n' || css[j] == '\r' || css[j] == '\f')) ++j;
+      const size_t start = j;
+      while (j < css.size()) {
+        if (q != 0 && css[j] == q) break;
+        if (q == 0 && (css[j] == ')' || css[j] == ' ' || css[j] == '\t' || css[j] == '\n' || css[j] == '\r' || css[j] == '\f')) break;
+        ++j;
+      }
+      const std::string_view raw = css.substr(start, j - start);
+      if (!raw.empty() && raw[0] != '#' && !lower_at(start, "data:") && !lower_at(start, "about:") &&
+          !lower_at(start, "blob:")) {
+        return true;
+      }
+      i = j < css.size() ? j + 1 : css.size();
+      continue;
+    }
+    ++i;
+  }
+  return false;
+}
 
 void publish_image(LoadJob& job, const std::string& url, html::ImageResource res) {
   std::lock_guard<std::mutex> lock(job.mu);
@@ -67,23 +199,56 @@ void publish_stylesheet_failed(LoadJob& job, const std::string& url) {
 // Fetches the document's remote <img src> images (PNG/GIF/JPEG/SVG) and
 // decodes them. Runs on background worker threads while the page is already
 // displayed; each finished image bumps the resource revision so the UI can redraw.
-void fetch_page_images(const std::vector<std::string>& urls, LoadJob& job) {
+void fetch_page_images(const std::vector<std::string>& requested, LoadJob& job) {
+  std::vector<std::string> urls;
+  urls.reserve(requested.size());
+  for (const std::string& url : requested) {
+    if (is_http_url(url)) urls.push_back(url);
+  }
   if (urls.empty()) return;
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kImageBudgetMs);
   std::atomic<size_t> next{0};
 
-  // CDNs often append .webp to a JPEG/PNG URL. Without a WebP decoder, try
-  // the original URL first and fall back to the same URL without the suffix
-  // when the original cannot be fetched or decoded.
-  const auto without_webp = [](const std::string& url) {
+  // CDNs such as BBC append .webp to a JPEG/PNG URL. Our decoder cannot read
+  // WebP, so when the pre-.webp suffix is a decodable format (pic.jpg.webp)
+  // request the original JPEG/PNG first and avoid a wasted WebP transfer and
+  // failed decode. Other .webp URLs keep the original-first order with a
+  // suffix-less fallback (e.g. /photo.webp -> /photo).
+  const auto image_candidates = [](const std::string& url) {
+    std::vector<std::string> out;
     const size_t query = url.find_first_of("?#");
     const std::string_view path = std::string_view(url).substr(0, query);
-    if (path.size() < 5) return std::string();
-    const std::string_view tail = path.substr(path.size() - 5);
-    if (tail != ".webp" && tail != ".WEBP") return std::string();
-    return std::string(path.substr(0, path.size() - 5)) +
-           (query == std::string::npos ? std::string() : url.substr(query));
+    if (path.size() < 5 || !ends_with_ci(path, ".webp")) {
+      out.push_back(url);
+      return out;
+    }
+    const std::string_view stem = path.substr(0, path.size() - 5);
+    const size_t dot = stem.rfind('.');
+    const size_t slash = stem.rfind('/');
+    const bool decodable_stem = dot != std::string_view::npos && (slash == std::string_view::npos || dot > slash) &&
+                                (ends_with_ci(stem, ".jpg") || ends_with_ci(stem, ".jpeg") ||
+                                 ends_with_ci(stem, ".png") || ends_with_ci(stem, ".gif"));
+    if (query == std::string_view::npos) {
+      const std::string alt(stem);
+      if (decodable_stem) {
+        out.push_back(alt);
+        out.push_back(url);
+      } else {
+        out.push_back(url);
+        out.push_back(alt);
+      }
+      return out;
+    }
+    const std::string alt = std::string(stem) + url.substr(query);
+    if (decodable_stem) {
+      out.push_back(alt);
+      out.push_back(url);
+    } else {
+      out.push_back(url);
+      out.push_back(alt);
+    }
+    return out;
   };
 
   const auto worker = [&]() {
@@ -91,10 +256,7 @@ void fetch_page_images(const std::vector<std::string>& urls, LoadJob& job) {
       const size_t idx = next.fetch_add(1);
       if (idx >= urls.size()) return;
       html::ImageResource res;
-      std::vector<std::string> candidates;
-      candidates.push_back(urls[idx]);
-      const std::string alt = without_webp(urls[idx]);
-      if (!alt.empty()) candidates.push_back(alt);
+      const std::vector<std::string> candidates = image_candidates(urls[idx]);
       for (const std::string& candidate : candidates) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
@@ -206,16 +368,20 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
       }
       std::vector<std::string> imports;
       if (fetched) {
+        // Publish the stylesheet before scanning the document for CSS image
+        // assets: matching every rule against every element can take hundreds
+        // of milliseconds and must not delay the page's styles.
+        publish_stylesheet(job, cur.url, body);
         if (cur.depth < kMaxCssImportDepth) imports = html::collect_import_urls(body, cur.url);
         std::vector<std::string> assets = html::collect_mask_urls(body, cur.url);
-        if (doc != nullptr) {
+        if (doc != nullptr && css_has_image_url(body)) {
           html::StyleSheet sheet;
           sheet.add_css(body, html::MediaContext{}, cur.url, nullptr);
           for (std::string& u : sheet.used_background_urls(*doc)) assets.push_back(std::move(u));
           for (std::string& u : sheet.used_list_image_urls(*doc)) assets.push_back(std::move(u));
           for (std::string& u : sheet.used_content_urls(*doc)) assets.push_back(std::move(u));
           for (std::string& u : sheet.used_counter_style_image_urls(*doc)) assets.push_back(std::move(u));
-        } else {
+        } else if (doc == nullptr) {
           for (std::string& u : html::collect_background_urls(body, cur.url)) assets.push_back(std::move(u));
           for (std::string& u : html::collect_list_image_urls(body, cur.url)) assets.push_back(std::move(u));
           for (std::string& u : html::collect_content_urls(body, cur.url)) assets.push_back(std::move(u));
@@ -225,7 +391,6 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
           std::lock_guard<std::mutex> lock(job.mu);
           for (std::string& m : assets) mask_urls.push_back(std::move(m));
         }
-        publish_stylesheet(job, cur.url, std::move(body));
       } else {
         publish_stylesheet_failed(job, cur.url);
       }
@@ -271,15 +436,18 @@ void finish_job(const std::shared_ptr<LoadJob>& job, net::Result<net::Response> 
         for (const std::string& imp : html::collect_import_urls(inline_css, base)) initial_css.push_back(imp);
         auto add_image = [&](const std::string& u) {
           if (image_urls.size() >= kMaxRemoteImages) return;
+          if (!is_http_url(u)) return;
           if (std::find(image_urls.begin(), image_urls.end(), u) == image_urls.end()) image_urls.push_back(u);
         };
         for (const std::string& u : html::collect_mask_urls(inline_css, base)) add_image(u);
         for (const std::string& u : html::collect_background_urls(inline_css, base)) add_image(u);
-        html::StyleSheet inline_sheet;
-        inline_sheet.add_css(inline_css, html::MediaContext{}, base, nullptr);
-        for (const std::string& u : inline_sheet.used_list_image_urls(fr.page.doc)) add_image(u);
-        for (const std::string& u : inline_sheet.used_content_urls(fr.page.doc)) add_image(u);
-        for (const std::string& u : inline_sheet.used_counter_style_image_urls(fr.page.doc)) add_image(u);
+        if (css_has_image_url(inline_css)) {
+          html::StyleSheet inline_sheet;
+          inline_sheet.add_css(inline_css, html::MediaContext{}, base, nullptr);
+          for (const std::string& u : inline_sheet.used_list_image_urls(fr.page.doc)) add_image(u);
+          for (const std::string& u : inline_sheet.used_content_urls(fr.page.doc)) add_image(u);
+          for (const std::string& u : inline_sheet.used_counter_style_image_urls(fr.page.doc)) add_image(u);
+        }
         for (const std::string& u : html::collect_counter_style_urls(inline_css, base)) add_image(u);
       }
     }
@@ -317,6 +485,7 @@ void finish_job(const std::shared_ptr<LoadJob>& job, net::Result<net::Response> 
   // CSS mask images found in stylesheets are fetched after the CSS arrives.
   std::vector<std::string> extra_images;
   for (const std::string& u : mask_urls) {
+    if (!is_http_url(u)) continue;
     if (std::find(image_urls.begin(), image_urls.end(), u) != image_urls.end()) continue;
     if (std::find(extra_images.begin(), extra_images.end(), u) != extra_images.end()) continue;
     if (image_urls.size() + extra_images.size() >= kMaxRemoteImages) break;

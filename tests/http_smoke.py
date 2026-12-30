@@ -8,16 +8,23 @@ and CLI errors. Run via CTest or directly:
     python3 tests/http_smoke.py ./build/btui
 """
 
+import base64
+import fcntl
 import gzip
 import os
+import pty
+import select
 import socket
 import socketserver
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
+import unicodedata
 import zlib
 
 BTUI = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.abspath("build/btui")
@@ -644,6 +651,306 @@ def expect_err(name, url, *words, **kw):
     check(name, ok, f"code={code} err={err.strip()!r}")
 
 
+PTY_GIF = base64.b64decode("R0lGODdhBAACAIIAAP8AAAD/AAAA////AAoUHgAAAAAAAAAAACwAAAAABAACAAAIDAABBBAwgMAAAQECAgA7")
+IMAGE_HITS = {}
+
+
+def hit_gif(sock, req):
+    path = req.get("target", "").split("?", 1)[0]
+    IMAGE_HITS[path] = IMAGE_HITS.get(path, 0) + 1
+    send_all(sock, response(200, PTY_GIF, content_type="image/gif", headers=["Connection: close"]))
+
+
+def r_pty_manyimg(sock, req):
+    imgs = " ".join(f'<img src="/img{i}.gif" alt="M{i:02d}">' for i in range(70))
+    body = ('<!doctype html><html><head><title>Many Images</title></head>'
+            '<body style="margin:0">' + imgs + '<p>MANYIMG-END</p></body></html>')
+    send_all(sock, response(200, body, content_type="text/html; charset=utf-8"))
+
+
+def r_pty_webporder(sock, req):
+    body = ('<!doctype html><html><head><title>WebP Order</title></head><body><p>WB-MARK</p>'
+            '<img src="/webporder.jpg.webp" alt="WBALT"></body></html>')
+    send_all(sock, response(200, body, content_type="text/html; charset=utf-8"))
+
+
+def r_pty_webp_missing(sock, req):
+    path = req.get("target", "").split("?", 1)[0]
+    IMAGE_HITS[path] = IMAGE_HITS.get(path, 0) + 1
+    send_all(sock, response(404, b"no webp variant", reason="Not Found", headers=["Connection: close"]))
+
+
+def r_pty_suffiximg(sock, req):
+    body = ('<!doctype html><html><head><title>Suffix Image</title></head><body><p>SF-MARK</p>'
+            '<img src="/sfxt.webp" alt="SFALT"></body></html>')
+    send_all(sock, response(200, body, content_type="text/html; charset=utf-8"))
+
+
+def r_pty_csscontent(sock, req):
+    host = req["headers"].get("host", f"127.0.0.1:{sock.getsockname()[1]}")
+    body = ('<!doctype html><html><head><title>CSS Content</title>'
+            '<style>.cc::before{content:url(http://' + host + '/bgasset.gif)}</style></head>'
+            '<body><p class="cc">CC-MARK</p></body></html>')
+    send_all(sock, response(200, body, content_type="text/html; charset=utf-8"))
+
+
+ROUTES["manyimg"] = r_pty_manyimg
+ROUTES["webporder"] = r_pty_webporder
+ROUTES["webporder.jpg.webp"] = r_pty_webp_missing
+ROUTES["webporder.jpg"] = hit_gif
+ROUTES["sfximg"] = r_pty_suffiximg
+ROUTES["sfxt.webp"] = r_pty_webp_missing
+ROUTES["sfxt"] = hit_gif
+ROUTES["csscontent"] = r_pty_csscontent
+ROUTES["bgasset.gif"] = hit_gif
+for _i in range(70):
+    ROUTES[f"img{_i}.gif"] = hit_gif
+
+
+class _PtyGrid:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.cells = [[" "] * w for _ in range(h)]
+        self.cx = self.cy = 0
+
+    def clear(self):
+        self.cells = [[" "] * self.w for _ in range(self.h)]
+
+    def put(self, ch):
+        if 0 <= self.cy < self.h and 0 <= self.cx < self.w:
+            self.cells[self.cy][self.cx] = ch
+        self.cx += 1
+
+    def text(self):
+        return "\n".join("".join(row).rstrip() for row in self.cells)
+
+
+class _PtyAnsi:
+    def __init__(self, grid):
+        self.g = grid
+        self.buf = b""
+        self.state = 0
+        self.csi = b""
+
+    def feed(self, data):
+        b = self.buf + data
+        i, n = 0, len(b)
+        while i < n:
+            c = b[i]
+            if self.state == 0:
+                if c == 0x1B:
+                    self.state = 1
+                    i += 1
+                elif c == 0x0D:
+                    self.g.cx = 0
+                    i += 1
+                elif c == 0x0A:
+                    self.g.cy += 1
+                    i += 1
+                elif c < 0x20:
+                    i += 1
+                else:
+                    ln = 4 if c >= 0xF0 else 3 if c >= 0xE0 else 2 if c >= 0xC0 else 1
+                    if i + ln > n:
+                        break
+                    try:
+                        ch = b[i:i + ln].decode("utf-8")
+                    except UnicodeDecodeError:
+                        ch, ln = "?", 1
+                    wide = unicodedata.east_asian_width(ch[0]) in ("W", "F")
+                    self.g.put(ch)
+                    if wide:
+                        self.g.put("")
+                    i += ln
+            elif self.state == 1:
+                if c == ord("["):
+                    self.state = 2
+                    self.csi = b""
+                    i += 1
+                elif c == ord("]"):
+                    self.state = 3
+                    i += 1
+                else:
+                    self.state = 0
+                    i += 1
+            elif self.state == 2:
+                if 0x40 <= c <= 0x7E:
+                    self.handle_csi(self.csi.decode("latin1"), chr(c))
+                    self.state = 0
+                    i += 1
+                else:
+                    self.csi += bytes([c])
+                    i += 1
+            else:
+                if c == 0x07:
+                    self.state = 0
+                    i += 1
+                elif c == 0x1B:
+                    self.state = 1
+                    i += 1
+                else:
+                    i += 1
+        self.buf = b[i:]
+
+    def handle_csi(self, params, fin):
+        g = self.g
+        if fin in "Hf":
+            parts = params.split(";") if params else ["1", "1"]
+            try:
+                g.cy = (int(parts[0]) if parts[0] else 1) - 1
+                g.cx = (int(parts[1]) if len(parts) > 1 and parts[1] else 1) - 1
+            except ValueError:
+                g.cy, g.cx = 0, 0
+        elif fin == "J":
+            if params in ("", "2", "3"):
+                g.clear()
+            elif g.cy < g.h:
+                for x in range(max(0, g.cx), g.w):
+                    g.cells[g.cy][x] = " "
+                for y in range(g.cy + 1, g.h):
+                    g.cells[y] = [" "] * g.w
+        elif fin == "K":
+            if g.cy < g.h:
+                if params in ("", "0"):
+                    for x in range(max(0, g.cx), g.w):
+                        g.cells[g.cy][x] = " "
+                elif params == "2":
+                    g.cells[g.cy] = [" "] * g.w
+        elif fin == "G":
+            try:
+                g.cx = max(0, int(params or "1") - 1)
+            except ValueError:
+                pass
+        elif fin == "d":
+            try:
+                g.cy = max(0, int(params or "1") - 1)
+            except ValueError:
+                pass
+        elif fin in "ABCD":
+            try:
+                n = max(1, int(params or "1"))
+            except ValueError:
+                n = 1
+            if fin == "A":
+                g.cy = max(0, g.cy - n)
+            elif fin == "B":
+                g.cy = min(g.h - 1, g.cy + n)
+            elif fin == "C":
+                g.cx += n
+            else:
+                g.cx = max(0, g.cx - n)
+
+
+class _PtySession:
+    def __init__(self, url, w=80, h=24):
+        self.home = tempfile.mkdtemp()
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            env = dict(os.environ)
+            env["TERM"] = "xterm-256color"
+            env["COLORTERM"] = "truecolor"
+            env["HOME"] = self.home
+            env.pop("NO_COLOR", None)
+            os.execve(BTUI, [BTUI, url], env)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", h, w, 0, 0))
+        self.g = _PtyGrid(w, h)
+        self.ansi = _PtyAnsi(self.g)
+
+    def read(self, timeout=0.05):
+        end = time.time() + timeout
+        while True:
+            rem = end - time.time()
+            if rem <= 0:
+                break
+            r, _, _ = select.select([self.fd], [], [], rem)
+            if not r:
+                break
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            self.ansi.feed(data)
+
+    def wait_for(self, pred, timeout=8.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            self.read(0.05)
+            if pred(self.g.text()):
+                return True
+        return pred(self.g.text())
+
+    def close(self):
+        try:
+            os.write(self.fd, b"q")
+        except OSError:
+            pass
+        time.sleep(0.1)
+        try:
+            pid, _ = os.waitpid(self.pid, os.WNOHANG)
+            if pid == 0:
+                os.kill(self.pid, 9)
+                os.waitpid(self.pid, 0)
+        except OSError:
+            pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+def run_resource_tests(base):
+    # More than the old 16-image loader cap (and 64-image collector cap):
+    # every image on the page must be fetched and replace its alt text.
+    s = _PtySession(base + "/manyimg")
+    try:
+        shown = s.wait_for(lambda t: "MANYIMG-END" in t, 4.0)
+        check("image-heavy page shows its document", shown)
+        gone = s.wait_for(lambda t: all(f"M{i:02d}" not in t for i in range(70)), 10.0)
+        shown_grid = s.g.text()
+        missing = [f"M{i:02d}" for i in range(70) if f"M{i:02d}" in shown_grid]
+        check("all 70 page images load beyond old 16/64 caps", gone,
+              f"still showing alt text: {missing[:8]} ({len(missing)} missing)")
+    finally:
+        s.close()
+
+    # A CDN-suffixed .jpg.webp URL must request the original JPEG directly
+    # instead of transferring an undecodable WebP first and falling back.
+    IMAGE_HITS.clear()
+    s = _PtySession(base + "/webporder")
+    try:
+        drawn = s.wait_for(lambda t: "WB-MARK" in t and "WBALT" not in t, 8.0)
+        check("suffixed .jpg.webp image draws", drawn)
+        check("suffixed .jpg.webp requests the JPEG before the .webp URL",
+              IMAGE_HITS.get("/webporder.jpg", 0) == 1 and IMAGE_HITS.get("/webporder.jpg.webp", 0) == 0,
+              f"hits={IMAGE_HITS}")
+    finally:
+        s.close()
+
+    # Non-image stems keep the original-first behavior and suffix fallback.
+    IMAGE_HITS.clear()
+    s = _PtySession(base + "/sfximg")
+    try:
+        drawn = s.wait_for(lambda t: "SF-MARK" in t and "SFALT" not in t, 8.0)
+        check("suffix-less .webp fallback still loads", drawn)
+        check("non-extension .webp tries the URL before its suffix-less fallback",
+              IMAGE_HITS.get("/sfxt.webp", 0) == 1 and IMAGE_HITS.get("/sfxt", 0) == 1,
+              f"hits={IMAGE_HITS}")
+    finally:
+        s.close()
+
+    # Inline CSS content:url(...) still triggers the document scan and image
+    # load (the no-URL fast path must not skip real CSS images).
+    IMAGE_HITS.clear()
+    s = _PtySession(base + "/csscontent")
+    try:
+        loaded = s.wait_for(lambda t: "CC-MARK" in t and IMAGE_HITS.get("/bgasset.gif", 0) > 0, 8.0)
+        check("inline CSS content image is still fetched", loaded, f"hits={IMAGE_HITS}")
+    finally:
+        s.close()
+
+
 def main():
     if not os.path.exists(BTUI):
         print(f"btui binary not found: {BTUI}")
@@ -796,6 +1103,9 @@ def main():
     expect_err("space in host rejected", "http://exa mple.com/", "invalid url")
     expect_err("bad port rejected", "http://example.com:99999/", "port out of range")
     expect_err("empty scheme target rejected", "https:///", "invalid")
+
+    # ---- interactive resource loading (images, fallbacks, inline CSS assets)
+    run_resource_tests(base)
 
     # ---- CLI validation
     code, out, err, _ = run(["--timeout", "1"])
