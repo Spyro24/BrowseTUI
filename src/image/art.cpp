@@ -55,15 +55,38 @@ void scale_rgba(const Image& img, int tw, int th, std::vector<uint8_t>& out) {
       if (x1 <= x0) x1 = x0 + 1;
       if (x1 > sw) x1 = sw;
       uint64_t sr = 0, sg = 0, sb = 0, sa = 0, n = 0;
-      for (size_t y = y0; y < y1; ++y) {
-        for (size_t x = x0; x < x1; ++x) {
-          const uint8_t* p = &img.rgba[(y * sw + x) * 4];
-          const uint64_t a = p[3];
-          sr += static_cast<uint64_t>(p[0]) * a;
-          sg += static_cast<uint64_t>(p[1]) * a;
-          sb += static_cast<uint64_t>(p[2]) * a;
-          sa += a;
-          ++n;
+      const size_t rh = y1 - y0;
+      const size_t rw = x1 - x0;
+      if (rh <= 8 && rw <= 8) {
+        for (size_t y = y0; y < y1; ++y) {
+          for (size_t x = x0; x < x1; ++x) {
+            const uint8_t* p = &img.rgba[(y * sw + x) * 4];
+            const uint64_t a = p[3];
+            sr += static_cast<uint64_t>(p[0]) * a;
+            sg += static_cast<uint64_t>(p[1]) * a;
+            sb += static_cast<uint64_t>(p[2]) * a;
+            sa += a;
+            ++n;
+          }
+        }
+      } else {
+        // Large downscale: sample an 8x8 grid across the source region. At
+        // terminal-cell scale the average colour and alpha stay representative
+        // while huge photos become cheap to draw.
+        const size_t sy_n = std::min<size_t>(8, rh);
+        const size_t sx_n = std::min<size_t>(8, rw);
+        for (size_t iy = 0; iy < sy_n; ++iy) {
+          const size_t y = y0 + (iy * rh + rh / 2) / sy_n;
+          for (size_t ix = 0; ix < sx_n; ++ix) {
+            const size_t x = x0 + (ix * rw + rw / 2) / sx_n;
+            const uint8_t* p = &img.rgba[(y * sw + x) * 4];
+            const uint64_t a = p[3];
+            sr += static_cast<uint64_t>(p[0]) * a;
+            sg += static_cast<uint64_t>(p[1]) * a;
+            sb += static_cast<uint64_t>(p[2]) * a;
+            sa += a;
+            ++n;
+          }
         }
       }
       uint8_t* d = &out[(static_cast<size_t>(ty) * static_cast<size_t>(tw) + static_cast<size_t>(tx)) * 4];
@@ -93,11 +116,24 @@ int quantize_color(int r, int g, int b) {
   r = std::clamp(r, 0, 255);
   g = std::clamp(g, 0, 255);
   b = std::clamp(b, 0, 255);
+  // Exact direct-mapped memoization: quantize_color is a pure function of the
+  // RGB triple and the palette, and glyph fitting calls it millions of times
+  // on repeated colours.
+  constexpr size_t kCacheSize = 1u << 16;
+  thread_local std::array<uint32_t, kCacheSize> cache_keys{};
+  thread_local std::array<uint8_t, kCacheSize> cache_vals{};
+  const uint32_t key = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+  const size_t slot = ((key * 2654435761u) >> 8) & (kCacheSize - 1);
+  const uint32_t tag = key + 1;
+  if (cache_keys[slot] == tag) return cache_vals[slot];
+
   const auto& table = html::xterm_palette();
   int best = 0;
-  long long best_d = LLONG_MAX;
+  int best_d = INT_MAX;
   auto consider = [&](int idx) {
-    const long long d = html::xterm_color_error(r, g, b, table[static_cast<size_t>(idx)]);
+    const html::XtermRgb& c = table[static_cast<size_t>(idx)];
+    const int dr = r - c.r, dg = g - c.g, db = b - c.b;
+    const int d = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
     if (d < best_d) {
       best_d = d;
       best = idx;
@@ -105,19 +141,24 @@ int quantize_color(int r, int g, int b) {
   };
   for (int i = 0; i < 16; ++i) consider(i);
   static constexpr int kLevels[6] = {0, 95, 135, 175, 215, 255};
-  auto nearest_level = [](int v) {
-    int best_i = 0;
-    long long level_best = LLONG_MAX;
-    for (int i = 0; i < 6; ++i) {
-      const long long d = static_cast<long long>(v - kLevels[i]) * static_cast<long long>(v - kLevels[i]);
-      if (d < level_best) {
-        level_best = d;
-        best_i = i;
+  static const std::array<uint8_t, 256> kNearest = [] {
+    std::array<uint8_t, 256> t{};
+    for (int v = 0; v < 256; ++v) {
+      int bi = 0;
+      int bd = INT_MAX;
+      for (int i = 0; i < 6; ++i) {
+        const int d = (v - kLevels[i]) * (v - kLevels[i]);
+        if (d < bd) {
+          bd = d;
+          bi = i;
+        }
       }
+      t[static_cast<size_t>(v)] = static_cast<uint8_t>(bi);
     }
-    return best_i;
-  };
-  consider(16 + 36 * nearest_level(r) + 6 * nearest_level(g) + nearest_level(b));
+    return t;
+  }();
+  consider(16 + 36 * kNearest[static_cast<size_t>(r)] + 6 * kNearest[static_cast<size_t>(g)] +
+           kNearest[static_cast<size_t>(b)]);
   // Grey ramp: minimises 9v^2 - 2(2r+4g+3b)v, so with v = 8 + 10i the best
   // index is one of the two integers around (2r+4g+3b-72)/90. Checking the
   // floor and next index in ascending order keeps the lowest-index tie-break.
@@ -126,6 +167,8 @@ int quantize_color(int r, int g, int b) {
   if (gi > 23) gi = 23;
   consider(232 + gi);
   if (gi < 23) consider(232 + gi + 1);
+  cache_keys[slot] = tag;
+  cache_vals[slot] = static_cast<uint8_t>(best);
   return best;
 }
 
@@ -146,6 +189,7 @@ struct Glyph {
   double sum_w = 0.0;
   double sum_ww = 0.0;
   std::array<uint8_t, kSampleCount> active_idx{};
+  std::array<double, kSampleCount> active_w{};
   int active_count = 0;
 };
 
@@ -247,13 +291,27 @@ std::vector<Glyph> make_glyphs() {
       const uint8_t cov = static_cast<uint8_t>(q * 17u);
       g.ink[static_cast<size_t>(i)] = cov;
       if (cov != 0) {
-        g.active_idx[static_cast<size_t>(g.active_count++)] = static_cast<uint8_t>(i);
         const double w = static_cast<double>(cov) / 255.0;
+        g.active_idx[static_cast<size_t>(g.active_count)] = static_cast<uint8_t>(i);
+        g.active_w[static_cast<size_t>(g.active_count)] = w;
+        ++g.active_count;
         g.sum_w += w;
         g.sum_ww += w * w;
       }
     }
     glyphs.push_back(std::move(g));
+  }
+  // Non-fractional glyphs use binary masks; record their inked samples so
+  // fits only visit the nonzero coverage positions.
+  for (Glyph& g : glyphs) {
+    if (g.fractional) continue;
+    for (int i = 0; i < kSampleCount; ++i) {
+      if (g.ink[static_cast<size_t>(i)] != 0) {
+        g.active_idx[static_cast<size_t>(g.active_count)] = static_cast<uint8_t>(i);
+        g.active_w[static_cast<size_t>(g.active_count)] = 1.0;
+        ++g.active_count;
+      }
+    }
   }
   return glyphs;
 }
@@ -322,8 +380,24 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
         // every ASCII glyph as a fractional-coverage fit. The glyph's inked
         // samples use the foreground colour, the rest the background colour.
         // Pick the split with the smallest palette error.
+        bool uniform = true;
+        for (int i = 1; i < kSampleCount; ++i) {
+          if (sr[i] != sr[0] || sg[i] != sg[0] || sb[i] != sb[0]) {
+            uniform = false;
+            break;
+          }
+        }
+        if (uniform) {
+          const int idx = quantize_color(sr[0], sg[0], sb[0]);
+          cell.ch = U'\x2588';
+          cell.fg = term::Color{idx};
+          cell.bg = term::Color{idx};
+          continue;
+        }
         double s1_r = 0.0, s1_g = 0.0, s1_b = 0.0;
         double s2_r = 0.0, s2_g = 0.0, s2_b = 0.0;
+        long long t1_r = 0, t1_g = 0, t1_b = 0;
+        long long t2_r = 0, t2_g = 0, t2_b = 0;
         for (int i = 0; i < kSampleCount; ++i) {
           const double r = static_cast<double>(sr[i]);
           const double g = static_cast<double>(sg[i]);
@@ -334,6 +408,12 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
           s2_r += r * r;
           s2_g += g * g;
           s2_b += b * b;
+          t1_r += sr[i];
+          t1_g += sg[i];
+          t1_b += sb[i];
+          t2_r += static_cast<long long>(sr[i]) * sr[i];
+          t2_g += static_cast<long long>(sg[i]) * sg[i];
+          t2_b += static_cast<long long>(sb[i]) * sb[i];
         }
         double best_err = 1e300;
         char32_t best_ch = U' ';
@@ -347,7 +427,7 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
             double sw_r = 0.0, sw_g = 0.0, sw_b = 0.0;
             for (int ai = 0; ai < g.active_count; ++ai) {
               const int i = g.active_idx[static_cast<size_t>(ai)];
-              const double w = static_cast<double>(g.ink[static_cast<size_t>(i)]) / 255.0;
+              const double w = g.active_w[static_cast<size_t>(ai)];
               sw_r += w * static_cast<double>(sr[i]);
               sw_g += w * static_cast<double>(sg[i]);
               sw_b += w * static_cast<double>(sb[i]);
@@ -355,6 +435,22 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
             if (g.sum_w <= 1e-9) continue;
             const double n = static_cast<double>(kSampleCount);
             const double denom = n * g.sum_ww - g.sum_w * g.sum_w;
+            if (denom > 1e-9) {
+              // The unquantized least-squares fit is a lower bound for this
+              // glyph's palette error, so skip glyphs that cannot beat the
+              // current best before quantizing two colours.
+              const double nr = n * sw_r - g.sum_w * s1_r;
+              const double ng = n * sw_g - g.sum_w * s1_g;
+              const double nb = n * sw_b - g.sum_w * s1_b;
+              auto continuous_residual = [&](double s1, double s2, double num) {
+                const double res = s2 - s1 * s1 / n - num * num / (n * denom);
+                return res > 0.0 ? res : 0.0;
+              };
+              const double cont_err = 2.0 * continuous_residual(s1_r, s2_r, nr) +
+                                      4.0 * continuous_residual(s1_g, s2_g, ng) +
+                                      3.0 * continuous_residual(s1_b, s2_b, nb);
+              if (cont_err > best_err * (1.0 + 1e-9) + 1e-6) continue;
+            }
             int fg_idx = 0;
             int bg_idx = 0;
             if (denom > 1e-9) {
@@ -397,21 +493,17 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
             }
             continue;
           }
-          long long fr = 0, fg = 0, fb = 0, br = 0, bg = 0, bb = 0;
+          long long fr = 0, fg = 0, fb = 0;
           int nf = 0;
-          for (int i = 0; i < kSampleCount; ++i) {
-            if (g.ink[static_cast<size_t>(i)] != 0) {
-              fr += sr[i];
-              fg += sg[i];
-              fb += sb[i];
-              ++nf;
-            } else {
-              br += sr[i];
-              bg += sg[i];
-              bb += sb[i];
-            }
+          for (int ai = 0; ai < g.active_count; ++ai) {
+            const int i = g.active_idx[static_cast<size_t>(ai)];
+            fr += sr[i];
+            fg += sg[i];
+            fb += sb[i];
+            ++nf;
           }
           if (nf == 0) continue;
+          const long long br = t1_r - fr, bg = t1_g - fg, bb = t1_b - fb;
           int fg_idx = 0;
           int bg_idx = 0;
           if (nf == kSampleCount) {
@@ -424,16 +516,20 @@ Art render_ascii(const Image& img, const ArtSpec& spec) {
           }
           const html::XtermRgb& fgc = palette[static_cast<size_t>(fg_idx)];
           const html::XtermRgb& bgc = palette[static_cast<size_t>(bg_idx)];
-          long long err = 0;
-          for (int i = 0; i < kSampleCount; ++i) {
-            const html::XtermRgb& ref = g.ink[static_cast<size_t>(i)] != 0 ? fgc : bgc;
-            err += html::xterm_color_error(sr[i], sg[i], sb[i], ref);
-          }
+          const long long nb = kSampleCount - nf;
+          auto chan_error = [](long long t2, long long ink_sum, long long bg_sum, int nfi, int nbi, int fgv, int bgv) {
+            return t2 - 2LL * fgv * ink_sum - 2LL * bgv * bg_sum + static_cast<long long>(nfi) * fgv * fgv +
+                   static_cast<long long>(nbi) * bgv * bgv;
+          };
+          const long long err = 2LL * chan_error(t2_r, fr, br, nf, static_cast<int>(nb), fgc.r, bgc.r) +
+                                4LL * chan_error(t2_g, fg, bg, nf, static_cast<int>(nb), fgc.g, bgc.g) +
+                                3LL * chan_error(t2_b, fb, bb, nf, static_cast<int>(nb), fgc.b, bgc.b);
           if (static_cast<double>(err) < best_err) {
             best_err = static_cast<double>(err);
             best_ch = g.ch;
             best_fg = fg_idx;
             best_bg = bg_idx;
+            if (err == 0) break;
           }
         }
         cell.ch = best_ch;
