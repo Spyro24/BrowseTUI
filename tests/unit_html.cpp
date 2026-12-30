@@ -2892,6 +2892,26 @@ void test_layout_wrap_align() {
     EXPECT_STR(line_text(rp.lines[2]), "                  end");
   }
   {
+    // white-space: nowrap must not align or size a line to the huge internal
+    // wrapping width; right/centre alignment stays inside the real box.
+    const RenderedPage rp = layout_html(
+        "<!doctype html><head><style>"
+        ".a{width:20ch;white-space:nowrap;text-align:right;background:#ff0000}"
+        ".b{width:20ch;white-space:nowrap;text-align:center}"
+        "</style></head><body><div class=\"a\">end</div><div class=\"b\">mid</div></body>",
+        st, "http://example.com/", 20);
+    CHECK(rp.content_width <= 20);
+    CHECK(rp.lines.size() >= 2);
+    if (rp.lines.size() >= 2) {
+      EXPECT_STR(trimmed(line_text(rp.lines[0])), "end");
+      EXPECT_STR(trimmed(line_text(rp.lines[1])), "mid");
+      CHECK(line_width(rp.lines[0]) <= 20);
+      CHECK(line_width(rp.lines[1]) <= 20);
+      EXPECT_STR(line_text(rp.lines[0]), "                 end");
+      EXPECT_STR(line_text(rp.lines[1]), "        mid");
+    }
+  }
+  {
     // Presentational hint: the align attribute on old pages.
     const RenderedPage rp = layout_html(
         "<div align=\"center\">mid</div><p align=right>end</p><p align=left>left</p>", st,

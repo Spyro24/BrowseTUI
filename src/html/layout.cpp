@@ -4163,7 +4163,9 @@ class Engine {
         WrappedLine wl;
         wl.lb = std::move(lb);
         wl.line_left = line_left;
-        wl.line_avail = full_avail;
+        // white-space: nowrap uses a large wrapping width so text never breaks,
+        // but alignment and background fill must stay inside the real line box.
+        wl.line_avail = flow.nowrap ? std::max(1, flow.avail - (line_left - flow.base)) : full_avail;
         wl.skipped_before = pending_skipped;
         wl.last = last;
         result.push_back(std::move(wl));
