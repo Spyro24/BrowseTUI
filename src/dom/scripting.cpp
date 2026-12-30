@@ -397,6 +397,7 @@ struct ScriptSession::Impl {
   int last_css_sync_vw_ = -1;
   int last_css_sync_vh_ = -1;
   std::chrono::steady_clock::time_point last_css_scroll_tick_{};
+  bool scroll_sync_work_ = false;
   std::shared_ptr<StorageMap> local_storage_;
   std::shared_ptr<StorageMap> session_storage_;
 
@@ -1526,6 +1527,7 @@ struct ScriptSession::Impl {
       js::Value out;
       std::string err;
       if (!rt_.invoke(fn, rt_.global_object(), {}, out, err) && !err.empty()) errors_.push_back(err);
+      scroll_sync_work_ = out.is_boolean() && out.boolean();
     }
     last_css_sync_scroll_ = scroll_epoch_;
     if (!scroll_only) {
@@ -3406,7 +3408,7 @@ struct ScriptSession::Impl {
       }
       if (css_sync_due()) {
         invoke_css_sync();
-      } else {
+      } else if (scroll_sync_work_) {
         const auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_css_scroll_tick_).count() >= 50) {
           invoke_css_sync(true);

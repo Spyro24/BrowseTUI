@@ -1034,8 +1034,10 @@ void Browser::sync_session_scroll(const HistoryEntry& e, int viewport_cols, int 
 void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) return;
   if (e.state == nullptr) e.state = std::make_shared<html::PageState>();
+  const bool scroll_layout = e.rendered != nullptr && e.rendered_scroll != e.view.scroll &&
+                             e.rendered->scroll_dependent;
   if (e.rendered != nullptr && e.rendered_w == tw && e.rendered_h == rows &&
-      e.rendered_scroll == e.view.scroll && !e.rendered_dirty) return;
+      !scroll_layout && !e.rendered_dirty) return;
   auto sess = ensure_session(e);
   html::ScopedWebFontRegistry font_scope(sess ? sess->font_registry() : nullptr);
   if (sess) {
@@ -1770,6 +1772,7 @@ bool Browser::scroll_nested_xy_at(int row, int col, int dx, int dy, int* rem_x, 
   HistoryEntry& e = t.entry();
   if (e.rendered == nullptr || e.state == nullptr || (dx == 0 && dy == 0)) return false;
   row -= e.rendered_line0;
+  row += e.view.scroll - e.rendered_scroll;
   const html::BoxInfo* target = nullptr;
   int best_area = 0;
   for (const html::BoxInfo& b : e.rendered->boxes) {

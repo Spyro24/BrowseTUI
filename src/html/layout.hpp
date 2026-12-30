@@ -145,6 +145,9 @@ struct RenderedPage {
   // Widest laid-out line in cells, including lines wider than the viewport
   // (used for horizontal page scroll metrics and ScrollTimeline ranges).
   int content_width = 0;
+  // True when laid-out content depends on the page scroll offset (fixed or
+  // sticky boxes), so scrolling needs a fresh layout.
+  bool scroll_dependent = false;
   // True when the stylesheet depends on live focus/text control state, so
   // changing focus or text requires a full re-layout.
   bool live_focus_styles = false;

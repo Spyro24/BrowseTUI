@@ -885,6 +885,7 @@ void test_fixed_and_sticky_scroll_offsets() {
   maybe_dump("fixed-5", f5);
   CHECK(line_with(f0, "FIX") == 1);
   CHECK(line_with(f5, "FIX") == 6);
+  CHECK(f0.scroll_dependent);
 
   const std::string sticky_html =
       "<!doctype html><body style=\"margin:0\"><div style=\"height:10lh\"></div>"
@@ -895,6 +896,15 @@ void test_fixed_and_sticky_scroll_offsets() {
   maybe_dump("sticky-12", s12);
   CHECK(line_with(s0, "STICK") == 10);
   CHECK(line_with(s12, "STICK") == 13);
+  CHECK(s0.scroll_dependent);
+
+  // Sticky/fixed rules that no visible element uses must not force a fresh
+  // layout on every scroll.
+  const std::string static_html =
+      "<!doctype html><head><style>.sticky{position:sticky;top:0}.fixed{position:fixed}</style></head>"
+      "<body style=\"margin:0\"><div>plain content</div><div style=\"height:30lh\"></div></body>";
+  const RenderedPage plain = layout_css_scroll(static_html, 20, 10, 0);
+  CHECK(!plain.scroll_dependent);
 }
 
 void test_motion_timelines_pseudos_and_fonts() {

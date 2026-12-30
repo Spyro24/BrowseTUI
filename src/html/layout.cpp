@@ -3330,6 +3330,7 @@ class Engine {
   void run_pass() {
     match_cache_.clear();
     style_cache_.clear();
+    scroll_dependent_ = false;
     counters_.clear();
     quote_depth_ = 0;
     named_strings_.clear();
@@ -3361,6 +3362,7 @@ class Engine {
     int content_w = width_;
     for (const PageLine& ln : page_.lines) content_w = std::max(content_w, line_cells_used(ln));
     page_.content_width = content_w;
+    page_.scroll_dependent = scroll_dependent_;
   }
 
   RenderedPage run() {
@@ -6566,6 +6568,7 @@ class Engine {
   // and the scroll offset shifts the viewport window).
   int sticky_top_shift(const ComputedStyle& st) const {
     if (st.position != Position::Sticky || !st.has_top) return 0;
+    scroll_dependent_ = true;
     int nested_scroll = 0;
     for (const LayoutScope& sc : scopes_) nested_scroll += sc.scroll_y;
     if (nested_scroll > 0) {
@@ -12089,6 +12092,7 @@ class Engine {
     if (!st.visible) return;
     flush();
     const bool fixed = st.position == Position::Fixed;
+    if (fixed) scroll_dependent_ = true;
     const int ml = std::max(0, st.margin_left);
     const int mr = std::max(0, st.margin_right);
     const int box_h = std::max(0, st.padding_left) + std::max(0, st.padding_right) +
@@ -12699,6 +12703,7 @@ class Engine {
   const std::map<const Node*, std::string>* node_stylesheets_ = nullptr;
   int viewport_rows_ = 24;
   int scroll_y_ = 0;
+  mutable bool scroll_dependent_ = false;
   MediaContext media_;
   MatchState match_state_;
   std::map<const Node*, int> node_to_control_;

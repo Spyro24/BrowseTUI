@@ -3841,14 +3841,32 @@ const char* bootstrap_js() {
   }
   function cssPageMayUseProperty(prop) {
     var needle = String(prop).toLowerCase();
+    function sheetUses(sh, seen) {
+      if (!sh || seen.indexOf(sh) >= 0) return false;
+      seen.push(sh);
+      var text = cssSheetRawText(sh);
+      if (text === null) return true;
+      var low = text.toLowerCase();
+      if (low.indexOf(needle) >= 0) return true;
+      if (low.indexOf('@import') < 0) return false;
+      var rules = [];
+      try { rules = sh.cssRules || []; } catch (e) { return true; }
+      for (var ri = 0; ri < rules.length; ri++) {
+        var r = rules[ri];
+        if (!r) continue;
+        if (r.type === 3 || r.styleSheet) {
+          var imported = null;
+          try { imported = r.styleSheet || null; } catch (e) { imported = null; }
+          if (!imported) return true;
+          if (sheetUses(imported, seen)) return true;
+        }
+      }
+      return false;
+    }
     var sheets = [];
     try { sheets = collectSheets(); } catch (e) { sheets = []; }
     for (var i = 0; i < sheets.length; i++) {
-      var text = cssSheetRawText(sheets[i]);
-      if (text === null) continue;
-      var low = text.toLowerCase();
-      if (low.indexOf(needle) >= 0) return true;
-      if (low.indexOf('@import') >= 0) return true;
+      if (sheetUses(sheets[i], [])) return true;
     }
     var styled = [];
     try { styled = document.querySelectorAll('[style]'); } catch (e) { return true; }
@@ -4293,25 +4311,36 @@ const char* bootstrap_js() {
     }
     if (any) applyAnimationStylesNow();
   }
+  function hasScrollSyncWork() {
+    for (var i = 0; i < animationList.length; i++) {
+      var a = animationList[i];
+      if (!a || a.__removed || a.__state !== 'running') continue;
+      if (a.__timeline && a.__timeline.__isScrollTimeline) return true;
+    }
+    if (motionPathEls.size > 0) return true;
+    return intersectionObservers.length > 0;
+  }
   function syncScrollAnimations() {
-    if (typeof document === 'undefined' || !document.documentElement) return;
+    if (typeof document === 'undefined' || !document.documentElement) return false;
     readScrollMetrics();
     applyScrollLinkedAnimations();
     applyMotionPaths(true);
     for (var si = 0; si < intersectionObservers.length; si++) scheduleIntersectionObserver(intersectionObservers[si]);
+    return hasScrollSyncWork();
   }
   function syncCssAnimations() {
-    if (typeof document === 'undefined' || !document.documentElement) return;
+    if (typeof document === 'undefined' || !document.documentElement) return false;
     scanFontFaces();
     readScrollMetrics();
     if (cssPageMayUseProperty('offset-path')) applyMotionPaths(false);
     applyScrollLinkedAnimations();
+    for (var oi = 0; oi < intersectionObservers.length; oi++) scheduleIntersectionObserver(intersectionObservers[oi]);
     var keyframes = cssCollectKeyframes();
     var hasKeyframes = false;
     for (var kfName in keyframes) { if (Object.prototype.hasOwnProperty.call(keyframes, kfName)) { hasKeyframes = true; break; } }
-    if (!hasKeyframes && cssAnimRecords.length === 0) return;
+    if (!hasKeyframes && cssAnimRecords.length === 0) return hasScrollSyncWork();
     var elements = [];
-    try { elements = document.querySelectorAll('*'); } catch (e) { return; }
+    try { elements = document.querySelectorAll('*'); } catch (e) { return hasScrollSyncWork(); }
     if (elements.length > 4000) elements = Array.prototype.slice.call(elements, 0, 4000);
     var wanted = Object.create(null);
     for (var ei = 0; ei < elements.length; ei++) {
@@ -4372,6 +4401,7 @@ const char* bootstrap_js() {
       unregisterAnimation(rec.anim);
     }
     applyScrollLinkedAnimations();
+    return hasScrollSyncWork();
   }
   G.__btui_sync_css_animations = syncCssAnimations;
   G.__btui_sync_scroll_animations = syncScrollAnimations;
