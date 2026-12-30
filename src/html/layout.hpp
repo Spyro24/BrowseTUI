@@ -29,6 +29,7 @@ struct PageRun {
   term::Style style;
   int link = -1;            // index into RenderedPage::links, or -1
   int control = -1;         // index into RenderedPage::controls, or -1
+  const Node* node = nullptr;  // source element under this cell (hit testing/events)
   bool widget = false;      // part of an interactive control's box
   bool field_text = false;  // the editable text part of a text control
   bool caret = false;       // the one-cell caret inside a focused text control

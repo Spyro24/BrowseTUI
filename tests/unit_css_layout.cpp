@@ -1648,6 +1648,39 @@ void test_visibility_and_opacity_box_painting() {
   }
 }
 
+void test_inline_hit_target_nodes() {
+  const std::string html =
+      "<!doctype html><body style=\"margin:0\">"
+      "<div id=outer>prefix <span id=tag onclick=\"x()\">SPAN</span> suffix</div>"
+      "<div><span id=box style=\"display:inline-block;width:8ch;height:2lh\">X</span></div>"
+      "</body>";
+  PageState ps;
+  const PageContent pc = parse_page(html, "text/html; charset=utf-8");
+  const RenderedPage rp = layout_document(pc.doc, ps, "http://e/", 40);
+  const Node* tag = find_node_by_id(pc.doc.root.get(), "tag");
+  const Node* box = find_node_by_id(pc.doc.root.get(), "box");
+  CHECK(tag != nullptr && box != nullptr);
+  bool found_tag_text = false;
+  for (const PageLine& ln : rp.lines) {
+    for (const PageRun& r : ln.runs) {
+      if (r.text.find("SPAN") != std::string::npos) {
+        found_tag_text = true;
+        CHECK(r.node == tag);
+      }
+    }
+  }
+  CHECK(found_tag_text);
+  bool found_box = false;
+  for (const BoxInfo& b : rp.boxes) {
+    if (b.node == box) {
+      found_box = true;
+      CHECK(b.width >= 8);
+      CHECK(b.height >= 2);
+    }
+  }
+  CHECK(found_box);
+}
+
 void test_revert_through_var() {
   const ComputedStyle base = style_with_css("");
   const ComputedStyle st = style_with_css(
@@ -1675,6 +1708,7 @@ int main() {
   test_layout_gaps_table_columns_grid_fit_caption_and_multicol();
   test_css_wide_keywords_and_shorthands();
   test_fixed_and_sticky_scroll_offsets();
+  test_inline_hit_target_nodes();
   test_revert_through_var();
   test_motion_timelines_pseudos_and_fonts();
   test_scroll_features();

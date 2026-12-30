@@ -2192,6 +2192,7 @@ struct InlineItem {
   bool widget = false;
   bool field = false;
   bool caret = false;
+  const Node* node = nullptr;
   std::vector<TextShadowPaint> text_shadows;
 };
 
@@ -2204,6 +2205,7 @@ struct PendingSpace {
   int control = -1;
   bool widget = false;
   bool field = false;
+  const Node* node = nullptr;
 };
 
 // The inline formatting context of the block currently being laid out. base is
@@ -3699,12 +3701,14 @@ class Engine {
     it.control = control;
     it.widget = widget;
     it.field = field;
+    it.node = cur_node_;
     it.text_shadows = std::move(shadows);
     pend_.push_back(std::move(it));
   }
 
   void push_atom(std::string text, const term::Style& st, int link, int control, bool widget, bool field,
-                 bool caret = false, std::vector<TextShadowPaint> shadows = {}) {
+                 bool caret = false, std::vector<TextShadowPaint> shadows = {},
+                 const Node* node_override = nullptr) {
     if (text.empty()) return;
     if (link < 0 && control < 0) link = cur_link_;
     InlineItem it;
@@ -3716,6 +3720,7 @@ class Engine {
     it.widget = widget;
     it.field = field;
     it.caret = caret;
+    it.node = node_override != nullptr ? node_override : cur_node_;
     it.text_shadows = std::move(shadows);
     pend_.push_back(std::move(it));
   }
@@ -3737,6 +3742,7 @@ class Engine {
     it.control = control;
     it.widget = widget;
     it.field = field;
+    it.node = cur_node_;
     pend_.push_back(std::move(it));
   }
 
@@ -3891,6 +3897,7 @@ class Engine {
     if (run.text.empty()) return;
     if (!run.leader && !lb.runs.empty() && !lb.runs.back().leader && lb.runs.back().style == run.style &&
         lb.runs.back().link == run.link && lb.runs.back().control == run.control &&
+        lb.runs.back().node == run.node &&
         lb.runs.back().widget == run.widget && lb.runs.back().field_text == run.field_text &&
         lb.runs.back().caret == run.caret && lb.runs.back().text_shadows == run.text_shadows) {
       lb.runs.back().text += run.text;
@@ -4198,6 +4205,7 @@ class Engine {
             r.style = it.st;
             r.link = it.link;
             r.control = it.control;
+            r.node = it.node;
             r.widget = it.widget;
             r.field_text = it.field;
             r.caret = it.caret;
@@ -4216,6 +4224,7 @@ class Engine {
           r.style = it.st;
           r.link = it.link;
           r.control = it.control;
+          r.node = it.node;
           r.widget = it.widget;
           r.field_text = it.field;
           r.caret = it.caret;
@@ -4237,6 +4246,7 @@ class Engine {
               sr.style = space.st;
               sr.link = space.link;
               sr.control = space.control;
+              sr.node = space.node;
               sr.widget = space.widget;
               sr.field_text = space.field;
               sr.text_shadows = space.text_shadows;
@@ -4257,6 +4267,7 @@ class Engine {
               r.style = it.st;
               r.link = it.link;
               r.control = it.control;
+              r.node = it.node;
               r.widget = it.widget;
               r.field_text = it.field;
               r.caret = it.caret;
@@ -4275,6 +4286,7 @@ class Engine {
             r.style = it.st;
             r.link = it.link;
             r.control = it.control;
+            r.node = it.node;
             r.widget = it.widget;
             r.field_text = it.field;
             r.caret = it.caret;
@@ -4293,6 +4305,7 @@ class Engine {
           sr.style = space.st;
           sr.link = space.link;
           sr.control = space.control;
+          sr.node = space.node;
           sr.widget = space.widget;
           sr.field_text = space.field;
           sr.text_shadows = space.text_shadows;
@@ -4308,6 +4321,7 @@ class Engine {
         r.style = it.st;
         r.link = it.link;
         r.control = it.control;
+        r.node = it.node;
         r.widget = it.widget;
         r.field_text = it.field;
         r.caret = it.caret;
@@ -4332,6 +4346,7 @@ class Engine {
                 space.st = it.st;
                 space.link = it.link;
                 space.control = it.control;
+                space.node = it.node;
                 space.widget = it.widget;
                 space.field = it.field;
                 space.text_shadows = it.text_shadows;
@@ -4353,6 +4368,7 @@ class Engine {
           r.style = it.st;
           r.link = it.link;
           r.control = it.control;
+          r.node = it.node;
           r.widget = it.widget;
           r.field_text = it.field;
           r.caret = it.caret;
@@ -4377,6 +4393,7 @@ class Engine {
             sr.style = space.st;
             sr.link = -1;
             sr.control = -1;
+            sr.node = space.node;
             sr.text_shadows = space.text_shadows;
             append_run(lb, sr);
           }
@@ -4394,6 +4411,7 @@ class Engine {
           r.style = it.st;
           r.link = it.link;
           r.control = it.control;
+          r.node = it.node;
           r.widget = it.widget;
           r.field_text = it.field;
           r.caret = it.caret;
@@ -7135,6 +7153,11 @@ class Engine {
         left = 0;
       }
       flush();
+      if (n != nullptr && total_w > 0 && !lines.empty()) {
+        add_box_info(n, scope_x_off() + left, scope_base_y() + static_cast<int>(out_->size()), total_w,
+                     static_cast<int>(lines.size()), 0, 0, total_w, static_cast<int>(lines.size()), false,
+                     false, &st);
+      }
       append_shifted_lines(std::move(lines), left, true, flow.bg);
       return;
     }
@@ -7144,7 +7167,7 @@ class Engine {
       if (ml > 0) push_atom(std::string(static_cast<size_t>(ml), ' '), gap_style, -1, -1, false, false);
       if (!lines.empty() && !lines[0].runs.empty()) {
         for (const PageRun& r : lines[0].runs) {
-          push_atom(r.text, r.style, r.link, r.control, r.widget, r.field_text, r.caret);
+          push_atom(r.text, r.style, r.link, r.control, r.widget, r.field_text, r.caret, r.text_shadows, r.node);
         }
         const int used = line_cells_used(lines[0]);
         if (used < total_w) {
@@ -7189,6 +7212,11 @@ class Engine {
     if (flow.align == TextAlign::Center) align_off = std::max(0, (room_w - need_w) / 2);
     else if (flow.align == TextAlign::Right) align_off = std::max(0, room_w - need_w);
     const int block_left = std::max(0, room_l + ml + align_off);
+    if (n != nullptr && total_w > 0 && !lines.empty()) {
+      add_box_info(n, scope_x_off() + block_left, scope_base_y() + static_cast<int>(out_->size()), total_w,
+                   static_cast<int>(lines.size()), 0, 0, std::max(total_w, raw_w), static_cast<int>(lines.size()),
+                   false, false, &st);
+    }
     append_shifted_lines(std::move(lines), block_left, true, flow.bg);
   }
 
@@ -12362,6 +12390,12 @@ class Engine {
       return;
     }
     if (n->type != NodeType::Element) return;
+    struct NodeRestore {
+      Engine* e;
+      const Node* saved;
+      ~NodeRestore() { e->cur_node_ = saved; }
+    } node_restore{this, cur_node_};
+    cur_node_ = n;
 
     // SVG: a nested <svg> renders as an art block; other SVG-namespace nodes at
     // this level have no text.
@@ -12693,6 +12727,7 @@ class Engine {
   Flow cur_flow_;
   int cur_form_ = -1;
   int cur_link_ = -1;
+  const Node* cur_node_ = nullptr;
   bool base_ok_ = false;
   bool base_pending_ = true;
   int list_depth_ = 0;

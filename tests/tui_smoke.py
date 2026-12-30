@@ -921,6 +921,20 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
                     "history.pushState({},'','/state-path'); document.getElementById('h').textContent='pushed';});"
                     "</script></body></html>")
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/inlineclick':
+            body = ("<!doctype html><html><head><title>Inline click</title></head><body>"
+                    "<div id='outer'>prefix <span id='tag'>SPAN TARGET</span> suffix</div>"
+                    "<div><span id='box' style='display:inline-block;width:8ch;height:2lh'>BOX</span></div>"
+                    "<p id='out'>out=none</p><p id='outerout'>outer=none</p><p id='boxout'>box=none</p>"
+                    "<script>"
+                    "document.getElementById('tag').addEventListener('click',function(e){"
+                    "document.getElementById('out').textContent='span:'+e.target.id;});"
+                    "document.getElementById('outer').addEventListener('click',function(e){"
+                    "document.getElementById('outerout').textContent='outer:'+e.target.id;});"
+                    "document.getElementById('box').addEventListener('click',function(e){"
+                    "document.getElementById('boxout').textContent='box:'+e.target.id;});"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/jsclicks':
             filler = ''.join('<p>spacer %d</p>' % i for i in range(40))
             body = ("<!doctype html><html><head><title>Clicks</title></head><body>"
@@ -1690,6 +1704,19 @@ if pos is not None:
     click(s, pos[0] + 1, pos[1])
     check(wait_for(s, lambda: 'Another local page entirely.' in page_text(s)),
           'clicking a link after scrolling hits the scrolled cell')
+goto(s, '%s/inlineclick' % BASE)
+check(wait_for(s, lambda: 'SPAN TARGET' in page_text(s)), 'inline click test page loads')
+pos = find_text(s, 'SPAN TARGET')
+check(pos is not None, 'inline span is visible')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: 'span:tag' in page_text(s)), 'click targets the real inline span element')
+    check(wait_for(s, lambda: 'outer:tag' in page_text(s)), 'inline click bubbles from the span to its enclosing block')
+pos = find_text(s, 'BOX')
+check(pos is not None, 'inline-block box is visible')
+if pos is not None:
+    click(s, pos[0] + 5, pos[1] + 1)
+    check(wait_for(s, lambda: 'box:box' in page_text(s)), 'click in an inline-block box blank area targets the box')
 os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
 
 # h) URL given on the command line loads at startup
