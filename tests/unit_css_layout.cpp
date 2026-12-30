@@ -1806,6 +1806,50 @@ void test_iframe_nested_layout() {
   }
 }
 
+void test_inline_iframe_flow() {
+  const PageContent pc_inner = parse_page(
+      "<!doctype html><body style=\"margin:0\">INNER</body>", "text/html; charset=utf-8");
+  PageState inner_state;
+  std::map<std::string, std::string> empty_sheets;
+  std::map<std::string, ImageResource> empty_images;
+  FrameDocumentResolver resolver = [&](const Node*, const std::string& src, int, int,
+                                       FrameDocumentView& out) {
+    out.doc = &pc_inner.doc;
+    out.url = src;
+    out.images = &empty_images;
+    out.stylesheets = &empty_sheets;
+    out.node_stylesheets = nullptr;
+    out.state = &inner_state;
+    out.loaded = true;
+    return true;
+  };
+  // A one-row iframe stays in the inline flow between its surrounding text
+  // instead of flushing to its own block rows.
+  const PageContent pc_parent = parse_page(
+      "<!doctype html><body style=\"margin:0\"><p style=\"margin:0\">"
+      "before <iframe src=\"inner.html\" style=\"width:12ch;height:1lh;border:0;margin:0;"
+      "padding:0\"></iframe> after</p></body>",
+      "text/html; charset=utf-8");
+  PageState parent_state;
+  const RenderedPage rp = layout_document(pc_parent.doc, parent_state, "http://e/", 80, nullptr, {}, nullptr, 10,
+                                          nullptr, 0, &resolver);
+  const int before_row = line_with(rp, "before");
+  const int inner_row = line_with(rp, "INNER");
+  const int after_row = line_with(rp, "after");
+  CHECK(before_row >= 0);
+  CHECK(inner_row == before_row);
+  CHECK(after_row == before_row);
+  if (before_row >= 0) {
+    CHECK(col_of(rp, before_row, "INNER") > col_of(rp, before_row, "before"));
+    CHECK(col_of(rp, before_row, "after") > col_of(rp, before_row, "INNER"));
+  }
+  CHECK(rp.frames.size() == 1);
+  if (!rp.frames.empty()) {
+    CHECK(rp.frames[0].x == col_of(rp, 0, "INNER"));
+    CHECK(rp.frames[0].y == inner_row);
+  }
+}
+
 void test_revert_through_var() {
   const ComputedStyle base = style_with_css("");
   const ComputedStyle st = style_with_css(
@@ -1836,6 +1880,7 @@ int main() {
   test_scroll_compose_reuses_layers();
   test_inline_hit_target_nodes();
   test_iframe_nested_layout();
+  test_inline_iframe_flow();
   test_revert_through_var();
   test_motion_timelines_pseudos_and_fonts();
   test_scroll_features();

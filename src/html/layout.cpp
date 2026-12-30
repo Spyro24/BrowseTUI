@@ -10020,7 +10020,6 @@ class Engine {
   }
 
   void render_iframe(const Node* n, const ComputedStyle& st, const Flow& flow) {
-    flush();
     const int cell_w = cell_px_.w > 0 ? cell_px_.w : 8;
     const int cell_h = cell_px_.h > 0 ? cell_px_.h : 18;
     const int pad_l = std::max(0, st.padding_left);
@@ -10062,11 +10061,21 @@ class Engine {
     if (flow.align == TextAlign::Center) align_off = std::max(0, (flow.avail - need_w) / 2);
     else if (flow.align == TextAlign::Right) align_off = std::max(0, flow.avail - need_w);
     const int left = std::max(0, g.box_left + align_off);
-
-    flush();
-    space_before(st.margin_before);
-    for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
-    const int origin_x = scope_x_off() + left;
+    // A one-row inline-level iframe stays in the surrounding line instead of
+    // flushing the line and occupying block rows of its own (other inline
+    // boxes behave the same in this cell-grid layout).
+    const bool inline_level = (st.display == Display::Inline || st.display == Display::InlineBlock) && total_h == 1;
+    int pending_cells = 0;
+    if (inline_level) {
+      for (const InlineItem& it : pend_) {
+        if (it.kind != InlineItem::Kind::Break) pending_cells += cells_of(it.text);
+      }
+    } else {
+      flush();
+      space_before(st.margin_before);
+      for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
+    }
+    const int origin_x = scope_x_off() + (inline_level ? flow.base + ml + pending_cells : left);
     const int origin_y = scope_base_y() + static_cast<int>(out_->size());
     const int content_x0 = origin_x + bl + pad_l;
     const int content_y0 = origin_y + bt + pad_t;
@@ -10206,6 +10215,22 @@ class Engine {
     const int box_h = static_cast<int>(boxed.size());
     if (n != nullptr) {
       add_box_info(n, origin_x, origin_y, box_w, box_h, 0, 0, box_w, box_h, false, false, &st);
+    }
+    if (inline_level && box_h <= 1) {
+      term::Style gap_style;
+      gap_style.bg = flow.bg;
+      if (ml > 0) push_atom(std::string(static_cast<size_t>(ml), ' '), gap_style, -1, -1, false, false);
+      if (box_h == 1 && !boxed[0].runs.empty()) {
+        for (const PageRun& r : boxed[0].runs) {
+          push_atom(r.text, r.style, r.link, r.control, r.widget, r.field_text, r.caret, r.text_shadows, r.node);
+        }
+        const int used = line_cells_used(boxed[0]);
+        if (used < total_w) push_atom(std::string(static_cast<size_t>(total_w - used), ' '), gap_style, -1, -1, false, false);
+      } else {
+        push_atom(std::string(static_cast<size_t>(total_w), ' '), gap_style, -1, -1, false, false);
+      }
+      if (mr > 0) push_atom(std::string(static_cast<size_t>(mr), ' '), gap_style, -1, -1, false, false);
+      return;
     }
     append_shifted_lines(std::move(boxed), left, true, flow.bg);
     space_after(st.margin_after);
