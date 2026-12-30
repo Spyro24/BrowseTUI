@@ -1254,17 +1254,17 @@ struct StyleQueryParser {
     if (colon == std::string_view::npos) {
       if (d.size() < 2 || d[0] != '-' || d[1] != '-') return CqTri::Unknown;
       if (props == nullptr) return CqTri::False;
-      return props->find(std::string(d)) != props->end() ? CqTri::True : CqTri::False;
+      return props->get(d) != nullptr ? CqTri::True : CqTri::False;
     }
     const std::string_view prop = trim_sv(d.substr(0, colon));
     const std::string_view expected = trim_sv(d.substr(colon + 1));
     if (prop.size() < 2 || prop[0] != '-' || prop[1] != '-') return CqTri::Unknown;
     const bool is_initial = ieq(expected, "initial");
     if (props == nullptr) return is_initial ? CqTri::True : CqTri::False;
-    const auto it = props->find(std::string(prop));
-    if (it == props->end()) return is_initial ? CqTri::True : CqTri::False;
+    const std::string* prop_val = props->get(prop);
+    if (prop_val == nullptr) return is_initial ? CqTri::True : CqTri::False;
     if (is_initial) return CqTri::False;
-    return trim_sv(it->second) == expected ? CqTri::True : CqTri::False;
+    return trim_sv(*prop_val) == expected ? CqTri::True : CqTri::False;
   }
   CqTri parse_or() {
     CqTri left = parse_and();

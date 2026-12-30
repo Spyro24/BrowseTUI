@@ -138,7 +138,7 @@ bool parse_declaration(std::string_view segment, Declaration& out);
 std::string_view strip_important(std::string_view value, bool& important);
 // Substitutes var(--x, fallback) references using props (already resolved);
 // returns false when a reference cannot be resolved and has no fallback.
-bool expand_vars(std::string_view value, const std::map<std::string, std::string>& props, std::string& out);
+bool expand_vars(std::string_view value, const ComputedStyle::CustomProps& props, std::string& out);
 // Generic var() substitution: resolve(name, out) returns the value of --name.
 // Fallbacks are substituted recursively with the same resolver.
 bool substitute_vars(std::string_view value, const std::function<bool(std::string_view, std::string&)>& resolve,
@@ -149,7 +149,7 @@ bool substitute_vars(std::string_view value, const std::function<bool(std::strin
 // effect or was a recognised no-op.
 bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string_view value, const PropEnv& env,
                        const ComputedStyle& base, const ComputedStyle* parent,
-                       const std::map<std::string, std::string>* custom);
+                       const ComputedStyle::CustomProps* custom);
 // Resolves typed attr() and env() calls in a declaration value.
 bool substitute_attr_env(std::string_view value, const PropEnv& env, std::string& out, bool allow_attr);
 // Applies every longhand of the `all` shorthand.

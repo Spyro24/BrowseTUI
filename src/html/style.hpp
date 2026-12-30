@@ -804,8 +804,15 @@ struct ComputedStyle {
                                         : transition_behaviors[i % transition_behaviors.size()];
   }
 
-  // custom properties resolved on this element (inherited)
-  using CustomProps = std::map<std::string, std::string>;
+  // custom properties resolved on this element (inherited). Linked overlays
+  // keep descendant maps cheap: a child only stores the properties it changes
+  // instead of copying every inherited custom property.
+  struct CustomProps {
+    std::shared_ptr<const CustomProps> parent;
+    std::map<std::string, std::optional<std::string>, std::less<>> changes;
+    const std::string* get(std::string_view name) const;
+    std::map<std::string, std::string, std::less<>> flatten() const;
+  };
   std::shared_ptr<const CustomProps> custom_props;
 
   // Ancestor query container chain (includes this element when it establishes
@@ -1303,7 +1310,7 @@ struct PositionTryRule {
 class StyleSheet {
  public:
   bool register_property(PropertyRegistration registration);
-  const std::map<std::string, PropertyRegistration>& property_registrations() const { return property_registrations_; }
+  const std::map<std::string, PropertyRegistration, std::less<>>& property_registrations() const { return property_registrations_; }
   // Parses css and appends its rules. Uses a default 80x24 media context.
   void add_css(std::string_view css);
   // Parses css with an explicit media context; @import rules resolve through
@@ -1438,7 +1445,7 @@ class StyleSheet {
   std::map<std::string, int> layer_ids_;
   std::map<int, int> layer_order_;
   std::map<std::string, KeyframeRuleSet> keyframes_;
-  std::map<std::string, PropertyRegistration> property_registrations_;
+  std::map<std::string, PropertyRegistration, std::less<>> property_registrations_;
   std::map<std::string, CounterStyle> counter_styles_;
   std::vector<PageRule> page_rules_;
   std::vector<FontFaceRule> font_face_rules_;

@@ -139,7 +139,7 @@ std::string_view normalize_property_sv(std::string_view name, std::string& buf) 
       }
     }
   }
-  static const std::pair<const char*, const char*> kAliases[] = {
+  static const std::pair<std::string_view, std::string_view> kAliases[] = {
       {"margin-inline-start", "margin-left"},     {"margin-inline-end", "margin-right"},
       {"margin-block-start", "margin-top"},       {"margin-block-end", "margin-bottom"},
       {"padding-inline-start", "padding-left"},   {"padding-inline-end", "padding-right"},
@@ -165,9 +165,9 @@ std::string_view normalize_property_sv(std::string_view name, std::string& buf) 
       {"word-wrap", "overflow-wrap"},             {"grid-row-gap", "row-gap"},
       {"grid-column-gap", "column-gap"},          {"grid-gap", "gap"},
   };
-  for (const auto& al : kAliases) {
-    if (s == al.first) return al.second;
-  }
+  static const std::unordered_map<std::string_view, std::string_view> kAliasMap(std::begin(kAliases), std::end(kAliases));
+  const auto it = kAliasMap.find(s);
+  if (it != kAliasMap.end()) return it->second;
   return s;
 }
 

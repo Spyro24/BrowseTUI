@@ -69,6 +69,29 @@ int rgb_to_xterm(int r, int g, int b) {
   return best;
 }
 
+const std::string* ComputedStyle::CustomProps::get(std::string_view name) const {
+  for (const CustomProps* cur = this; cur != nullptr; cur = cur->parent.get()) {
+    const auto it = cur->changes.find(name);
+    if (it != cur->changes.end()) {
+      return it->second ? &*it->second : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+std::map<std::string, std::string, std::less<>> ComputedStyle::CustomProps::flatten() const {
+  std::vector<const CustomProps*> chain;
+  for (const CustomProps* cur = this; cur != nullptr; cur = cur->parent.get()) chain.push_back(cur);
+  std::map<std::string, std::string, std::less<>> out;
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    for (const auto& kv : (*it)->changes) {
+      if (kv.second) out[kv.first] = *kv.second;
+      else out.erase(kv.first);
+    }
+  }
+  return out;
+}
+
 namespace {
 
 struct FilterRgba {
@@ -1895,8 +1918,6 @@ struct Candidate {
   uint32_t order = 0;
   uint32_t seq = 0;
   const Declaration* decl = nullptr;
-  std::string inline_name;
-  std::string inline_value;
 };
 
 constexpr long long kLayerBig = 1000000;
@@ -1926,10 +1947,10 @@ bool candidate_less(const Candidate& a, const Candidate& b) {
 }
 
 std::string_view candidate_name(const Candidate& c) {
-  return c.decl != nullptr ? std::string_view(c.decl->name) : std::string_view(c.inline_name);
+  return c.decl != nullptr ? std::string_view(c.decl->name) : std::string_view();
 }
 std::string_view candidate_value(const Candidate& c) {
-  return c.decl != nullptr ? std::string_view(c.decl->value) : std::string_view(c.inline_value);
+  return c.decl != nullptr ? std::string_view(c.decl->value) : std::string_view();
 }
 
 long long normal_layer_order(const Candidate& c, const std::map<int, int>& layer_orders) {
@@ -1999,19 +2020,29 @@ void collect_rule_candidates(const std::vector<StyleRule>& rules,
                              const std::vector<std::pair<uint32_t, uint32_t>>& matched, PseudoElement target,
                              const std::map<int, int>& layer_orders, const Node& element, const MatchState& state,
                              std::vector<Candidate>& out, uint32_t& seq) {
+  size_t reserve_n = 0;
+  for (const auto& hit : matched) {
+    if (hit.first >= rules.size()) continue;
+    const StyleRule& rule = rules[hit.first];
+    if (rule.pseudo != target || rule.starting_style) continue;
+    reserve_n += rule.declarations.size();
+  }
+  out.reserve(out.size() + reserve_n);
   for (const auto& hit : matched) {
     if (hit.first >= rules.size()) continue;
     const StyleRule& rule = rules[hit.first];
     if (rule.pseudo != target || rule.starting_style) continue;
     const uint32_t best_spec = hit.second;
     const uint32_t proximity = scope_proximity_of(rule, element, state);
+    const long long normal_rank = layer_rank_of(rule.layer, false, false, layer_orders);
+    const long long important_rank = layer_rank_of(rule.layer, true, false, layer_orders);
     for (const Declaration& d : rule.declarations) {
       if (d.important) continue;
       Candidate c;
       c.important = false;
       c.inline_style = false;
       c.layer = rule.layer;
-      c.layer_rank = layer_rank_of(rule.layer, false, false, layer_orders);
+      c.layer_rank = normal_rank;
       c.spec = best_spec;
       c.scope_proximity = proximity;
       c.order = rule.order;
@@ -2025,7 +2056,7 @@ void collect_rule_candidates(const std::vector<StyleRule>& rules,
       c.important = true;
       c.inline_style = false;
       c.layer = rule.layer;
-      c.layer_rank = layer_rank_of(rule.layer, true, false, layer_orders);
+      c.layer_rank = important_rank;
       c.spec = best_spec;
       c.scope_proximity = proximity;
       c.order = rule.order;
@@ -2055,7 +2086,7 @@ void collect_inline_candidates(const std::vector<Declaration>& decls, const std:
 std::shared_ptr<const ComputedStyle::CustomProps> resolve_custom_props(
     const std::vector<Candidate>& sorted,
     const std::shared_ptr<const ComputedStyle::CustomProps>& inherited_ptr,
-    const std::map<std::string, PropertyRegistration>& registrations,
+    const std::map<std::string, PropertyRegistration, std::less<>>& registrations,
     const PropEnv* prop_env = nullptr) {
   const ComputedStyle::CustomProps* inherited = inherited_ptr.get();
   bool any_custom = false;
@@ -2067,13 +2098,162 @@ std::shared_ptr<const ComputedStyle::CustomProps> resolve_custom_props(
     }
   }
   if (!any_custom && registrations.empty()) return inherited_ptr;
+
+  // Fast path: plain custom-property declarations whose final values match
+  // what the element already inherits. Utility resets on every element take
+  // this path and avoid building custom-property maps at all.
+  {
+    struct FastEntry {
+      std::string_view name;
+      std::string_view value;
+      bool suppressed = false;
+      bool reset = false;
+    };
+    thread_local std::vector<FastEntry> entries;
+    thread_local std::vector<int32_t> slots;
+    entries.clear();
+    if (slots.size() < 256) slots.assign(256, -1);
+    std::fill(slots.begin(), slots.end(), -1);
+    auto hash_name = [](std::string_view s) {
+      uint64_t h = 1469598103934665603ull;
+      for (char c : s) {
+        h ^= static_cast<unsigned char>(c);
+        h *= 1099511628211ull;
+      }
+      return static_cast<size_t>(h);
+    };
+    auto contains_fn = [](std::string_view v) {
+      for (size_t i = 0; i < v.size(); ++i) {
+        char c0 = v[i];
+        if (c0 >= 'A' && c0 <= 'Z') c0 = static_cast<char>(c0 - 'A' + 'a');
+        if (c0 == 'v' && i + 3 < v.size()) {
+          char c1 = v[i + 1], c2 = v[i + 2];
+          if (c1 >= 'A' && c1 <= 'Z') c1 = static_cast<char>(c1 - 'A' + 'a');
+          if (c2 >= 'A' && c2 <= 'Z') c2 = static_cast<char>(c2 - 'A' + 'a');
+          if (c1 == 'a' && c2 == 'r' && v[i + 3] == '(') return true;
+        } else if (c0 == 'a' && i + 4 < v.size()) {
+          char c1 = v[i + 1], c2 = v[i + 2], c3 = v[i + 3];
+          if (c1 >= 'A' && c1 <= 'Z') c1 = static_cast<char>(c1 - 'A' + 'a');
+          if (c2 >= 'A' && c2 <= 'Z') c2 = static_cast<char>(c2 - 'A' + 'a');
+          if (c3 >= 'A' && c3 <= 'Z') c3 = static_cast<char>(c3 - 'A' + 'a');
+          if (c1 == 't' && c2 == 't' && c3 == 'r' && v[i + 4] == '(') return true;
+        } else if (c0 == 'e' && i + 3 < v.size()) {
+          char c1 = v[i + 1], c2 = v[i + 2];
+          if (c1 >= 'A' && c1 <= 'Z') c1 = static_cast<char>(c1 - 'A' + 'a');
+          if (c2 >= 'A' && c2 <= 'Z') c2 = static_cast<char>(c2 - 'A' + 'a');
+          if (c1 == 'n' && c2 == 'v' && v[i + 3] == '(') return true;
+        }
+      }
+      return false;
+    };
+    auto ensure_slots = [&](size_t need) {
+      if (need <= slots.size()) return;
+      size_t ns = slots.size();
+      while (ns < need) ns *= 2;
+      slots.assign(ns, -1);
+      for (size_t i = 0; i < entries.size(); ++i) {
+        size_t h = hash_name(entries[i].name) & (ns - 1);
+        while (slots[h] != -1) h = (h + 1) & (ns - 1);
+        slots[h] = static_cast<int32_t>(i);
+      }
+    };
+    bool fast_ok = true;
+    for (const Candidate& c : sorted) {
+      const std::string_view nm = candidate_name(c);
+      if (nm.size() < 2 || nm[0] != '-' || nm[1] != '-') continue;
+      const std::string_view raw = candidate_value(c);
+      const std::string_view vv = trim_sv(raw);
+      const int kw = wide_keyword(vv);
+      if (kw == 5 || contains_fn(vv)) {
+        fast_ok = false;
+        break;
+      }
+      ensure_slots((entries.size() + 1) * 2);
+      size_t h = hash_name(nm) & (slots.size() - 1);
+      size_t idx = entries.size();
+      while (slots[h] != -1) {
+        const int32_t eidx = slots[h];
+        if (entries[static_cast<size_t>(eidx)].name == nm) {
+          idx = static_cast<size_t>(eidx);
+          break;
+        }
+        h = (h + 1) & (slots.size() - 1);
+      }
+      if (idx == entries.size()) {
+        entries.push_back(FastEntry{nm, {}, false, false});
+        slots[h] = static_cast<int32_t>(idx);
+      }
+      FastEntry& e = entries[idx];
+      if (kw == 1 || kw == 3 || kw == 4) {  // inherit / unset / revert
+        e.value = {};
+        e.suppressed = false;
+        e.reset = true;
+      } else if (kw == 2) {  // initial: guaranteed-invalid, no inheritance
+        e.value = {};
+        e.suppressed = true;
+        e.reset = false;
+      } else if (kw == 0) {
+        e.value = raw;
+        e.suppressed = false;
+        e.reset = false;
+      }
+    }
+    if (fast_ok) {
+      bool unchanged = true;
+      for (const FastEntry& e : entries) {
+        const auto rit = registrations.find(e.name);
+        const PropertyRegistration* reg = rit == registrations.end() ? nullptr : &rit->second;
+        const std::string* inh = inherited != nullptr ? inherited->get(e.name) : nullptr;
+        if (e.reset) {
+          if (reg == nullptr) continue;  // back to inherited value
+          if (!reg->inherits) {
+            if (reg->initial_value) {
+              if (inh == nullptr || *inh != *reg->initial_value) { unchanged = false; break; }
+            } else if (inh != nullptr) { unchanged = false; break; }
+          } else if (inh == nullptr && reg->initial_value) {
+            unchanged = false; break;
+          }
+          continue;
+        }
+        if (e.suppressed) {
+          if (reg == nullptr) {
+            if (inh != nullptr) { unchanged = false; break; }
+          } else if (reg->initial_value) {
+            if (inh == nullptr || *inh != *reg->initial_value) { unchanged = false; break; }
+          } else if (inh != nullptr) {
+            unchanged = false; break;
+          }
+          continue;
+        }
+        if (reg != nullptr) {
+          if (!reg->initial_value || *reg->initial_value != e.value) { fast_ok = false; break; }
+        }
+        if (inh == nullptr || std::string_view(*inh) != e.value) { unchanged = false; break; }
+      }
+      if (fast_ok && unchanged) {
+        for (const auto& kv : registrations) {
+          const PropertyRegistration& reg = kv.second;
+          const std::string* inh = inherited != nullptr ? inherited->get(reg.name) : nullptr;
+          if (!reg.inherits) {
+            if (reg.initial_value) {
+              if (inh == nullptr || *inh != *reg.initial_value) { unchanged = false; break; }
+            } else if (inh != nullptr) { unchanged = false; break; }
+          } else if (inh == nullptr && reg.initial_value) {
+            unchanged = false; break;
+          }
+        }
+      }
+      if (fast_ok && unchanged) return inherited_ptr;
+    }
+  }
+
   struct Entry {
     long long rank = 0;
     bool important = false;
-    std::string value;
+    std::string_view value;
   };
   std::map<std::string, std::vector<Entry>> stacks;
-  std::set<std::string> invalid;
+  std::set<std::string, std::less<>> invalid;
   for (const Candidate& c : sorted) {
     const std::string_view nm = candidate_name(c);
     if (nm.size() < 2 || nm[0] != '-' || nm[1] != '-') continue;
@@ -2100,15 +2280,14 @@ std::shared_ptr<const ComputedStyle::CustomProps> resolve_custom_props(
     }
     if (kw != 0) continue;
     invalid.erase(key);
-    stacks[key].push_back(Entry{c.layer_rank, c.important, std::string(candidate_value(c))});
+    stacks[key].push_back(Entry{c.layer_rank, c.important, candidate_value(c)});
   }
-  std::map<std::string, std::string> own;
+  std::map<std::string, std::string_view, std::less<>> own;
   for (const auto& kv : stacks) {
-    if (!kv.second.empty()) own[kv.first] = kv.second.back().value;
+    if (!kv.second.empty()) own.emplace(kv.first, kv.second.back().value);
   }
-  auto suppresses_inherit = [&](const std::string& name) { return invalid.count(name) != 0; };
-  auto base_lookup = [&](const std::string& name, std::string& out) -> bool {
-    const bool suppressed = suppresses_inherit(name);
+  auto base_lookup = [&](std::string_view name, std::string& out) -> bool {
+    const bool suppressed = invalid.find(name) != invalid.end();
     const auto reg = registrations.find(name);
     if (reg != registrations.end()) {
       if (!reg->second.inherits) {
@@ -2118,25 +2297,24 @@ std::shared_ptr<const ComputedStyle::CustomProps> resolve_custom_props(
         }
         return false;
       }
-      const bool missing = suppressed || inherited == nullptr || inherited->find(name) == inherited->end();
+      const bool missing = suppressed || inherited == nullptr || inherited->get(name) == nullptr;
       if (reg->second.initial_value && missing) {
         out = *reg->second.initial_value;
         return true;
       }
     }
     if (!suppressed && inherited != nullptr) {
-      const auto inh = inherited->find(name);
-      if (inh != inherited->end()) {
-        out = inh->second;
+      if (const std::string* v = inherited->get(name)) {
+        out = *v;
         return true;
       }
     }
     return false;
   };
-  std::map<std::string, std::string> own_res;
-  std::set<std::string> visiting;
-  std::function<bool(const std::string&, std::string&)> resolve_one = [&](const std::string& name,
-                                                                           std::string& out) -> bool {
+  std::map<std::string, std::string, std::less<>> own_res;
+  std::vector<std::string_view> visiting;
+  std::function<bool(std::string_view, std::string&)> resolve_one = [&](std::string_view name,
+                                                                        std::string& out) -> bool {
     const auto cit = own_res.find(name);
     if (cit != own_res.end()) {
       out = cit->second;
@@ -2144,10 +2322,13 @@ std::shared_ptr<const ComputedStyle::CustomProps> resolve_custom_props(
     }
     const auto it = own.find(name);
     if (it == own.end()) return base_lookup(name, out);
-    if (!visiting.insert(name).second) return false;  // cycle
+    for (const std::string_view v : visiting) {
+      if (v == name) return false;
+    }
+    visiting.push_back(name);
     std::string tmp;
     auto resolver = [&](std::string_view ref, std::string& repl) -> bool {
-      return resolve_one(std::string(ref), repl);
+      return resolve_one(ref, repl);
     };
     bool ok = substitute_vars(it->second, resolver, tmp);
     if (ok && prop_env != nullptr && prop_env->element != nullptr) {
@@ -2155,9 +2336,9 @@ std::shared_ptr<const ComputedStyle::CustomProps> resolve_custom_props(
       if (!substitute_attr_env(tmp, *prop_env, substituted, true)) ok = false;
       else tmp = std::move(substituted);
     }
-    visiting.erase(name);
+    visiting.pop_back();
     if (!ok) return false;
-    own_res[name] = tmp;
+    own_res.emplace(std::string(name), tmp);
     out = tmp;
     return true;
   };
@@ -2165,23 +2346,16 @@ std::shared_ptr<const ComputedStyle::CustomProps> resolve_custom_props(
   for (const auto& reg : registrations) {
     std::string expected, actual;
     const bool has_expected = base_lookup(reg.first, expected);
-    bool has_actual = false;
-    if (inherited != nullptr) {
-      const auto inh = inherited->find(reg.first);
-      if (inh != inherited->end()) {
-        has_actual = true;
-        actual = inh->second;
-      }
-    }
+    const std::string* inh = inherited != nullptr ? inherited->get(reg.first) : nullptr;
     if (!has_expected) {
-      if (has_actual) changed = true;
-    } else if (!has_actual || actual != expected) {
+      if (inh != nullptr) changed = true;
+    } else if (inh == nullptr || *inh != expected) {
       changed = true;
     }
   }
   std::vector<std::pair<std::string, std::string>> applied;
   std::vector<std::string> erased_own;
-  applied.reserve(own.size() + registrations.size());
+  applied.reserve(own.size());
   for (const auto& kv : own) {
     std::string value;
     bool ok = resolve_one(kv.first, value);
@@ -2203,28 +2377,35 @@ std::shared_ptr<const ComputedStyle::CustomProps> resolve_custom_props(
     }
   }
   for (const auto& key : invalid) {
-    std::string expected, actual;
+    std::string expected;
     const bool has_expected = base_lookup(key, expected);
-    bool has_actual = false;
-    if (inherited != nullptr) {
-      const auto inh = inherited->find(key);
-      if (inh != inherited->end()) {
-        has_actual = true;
-        actual = inh->second;
-      }
-    }
-    if (has_expected != has_actual || (has_expected && expected != actual)) changed = true;
+    const std::string* inh = inherited != nullptr ? inherited->get(key) : nullptr;
+    if (has_expected != (inh != nullptr) || (has_expected && expected != *inh)) changed = true;
   }
   if (!changed) return inherited_ptr;
-  ComputedStyle::CustomProps resolved = inherited != nullptr ? *inherited : ComputedStyle::CustomProps{};
-  for (const std::string& key : invalid) resolved.erase(key);
+  auto out = std::make_shared<ComputedStyle::CustomProps>();
+  out->parent = inherited_ptr;
+  auto effective = [&](std::string_view name) -> const std::string* {
+    const auto pit = out->changes.find(name);
+    if (pit != out->changes.end()) return pit->second ? &*pit->second : nullptr;
+    return inherited != nullptr ? inherited->get(name) : nullptr;
+  };
+  auto set_change = [&](std::string_view name, std::optional<std::string> val) {
+    const std::string* cur = effective(name);
+    if ((cur == nullptr && !val) || (cur != nullptr && val && *cur == *val)) return;
+    out->changes[std::string(name)] = std::move(val);
+  };
+  for (const std::string& key : invalid) set_change(key, std::nullopt);
   for (const auto& reg : registrations) {
-    if (!reg.second.inherits) resolved.erase(reg.first);
-    if (reg.second.initial_value && resolved.find(reg.first) == resolved.end()) resolved[reg.first] = *reg.second.initial_value;
+    if (!reg.second.inherits) {
+      set_change(reg.first, reg.second.initial_value ? std::optional<std::string>(*reg.second.initial_value) : std::nullopt);
+    } else if (reg.second.initial_value && effective(reg.first) == nullptr) {
+      set_change(reg.first, *reg.second.initial_value);
+    }
   }
-  for (const std::string& key : erased_own) resolved.erase(key);
-  for (const auto& kv : applied) resolved[kv.first] = kv.second;
-  return std::make_shared<const ComputedStyle::CustomProps>(std::move(resolved));
+  for (const std::string& key : erased_own) set_change(key, std::nullopt);
+  for (const auto& kv : applied) set_change(kv.first, kv.second);
+  return out;
 }
 
 }  // namespace
@@ -2627,7 +2808,7 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
     collect_inline_candidates(inline_decls, layer_order_, cands, seq);
   }
   if (cands.empty()) return;
-  std::stable_sort(cands.begin(), cands.end(), candidate_less);
+  std::sort(cands.begin(), cands.end(), candidate_less);
 
   const ComputedStyle* parent_style = ctx.parent != nullptr ? ctx.parent : &st;
   PropEnv env;
@@ -2742,7 +2923,7 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
   std::vector<Candidate> cands;
   uint32_t seq = 0;
   collect_rule_candidates(rules_, *matched, pe, layer_order_, element, state, cands, seq);
-  std::stable_sort(cands.begin(), cands.end(), candidate_less);
+  std::sort(cands.begin(), cands.end(), candidate_less);
   bool pseudo_custom = false;
   for (const Candidate& c : cands) {
     const std::string_view cn = candidate_name(c);

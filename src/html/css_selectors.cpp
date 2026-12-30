@@ -617,13 +617,16 @@ bool parse_compound(std::string_view s, size_t& i, CompoundSelector& out, bool& 
 }
 
 bool ws_token_equals(std::string_view list, std::string_view want) {
-  size_t i = 0;
-  while (i < list.size()) {
-    while (i < list.size() && is_ws(list[i])) ++i;
-    const size_t start = i;
-    while (i < list.size() && !is_ws(list[i])) ++i;
-    const size_t len = i - start;
-    if (len == want.size() && list.compare(start, len, want) == 0) return true;
+  if (want.empty()) return false;
+  size_t pos = 0;
+  while (pos < list.size()) {
+    const size_t hit = list.find(want, pos);
+    if (hit == std::string_view::npos) return false;
+    const bool left_ok = hit == 0 || is_ws(list[hit - 1]);
+    const size_t end = hit + want.size();
+    const bool right_ok = end == list.size() || is_ws(list[end]);
+    if (left_ok && right_ok) return true;
+    pos = hit + 1;
   }
   return false;
 }
@@ -1283,6 +1286,7 @@ bool matches_compound(const CompoundSelector& comp, const Node& el, const MatchS
           }
           case PseudoClassKind::InRange:
           case PseudoClassKind::OutOfRange: {
+            if (!ieq(el.name, "input")) return false;
             const ValidState vs = compute_validity(el, state);
             if (!vs.has_range) return false;
             if (pk == PseudoClassKind::InRange && vs.out_of_range) return false;

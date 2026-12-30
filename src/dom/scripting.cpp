@@ -2199,7 +2199,7 @@ struct ScriptSession::Impl {
       } else {
         put("content", "none");
       }
-      if (st.custom_props) for (const auto& kv : *st.custom_props) put(kv.first.c_str(), kv.second);
+      if (st.custom_props) for (const auto& kv : st.custom_props->flatten()) put(kv.first.c_str(), kv.second.c_str());
       result = obj; return true;
     }
 

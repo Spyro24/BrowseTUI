@@ -47,12 +47,16 @@ void recompute_indent(ComputedStyle& st) {
 
 int wide_keyword(std::string_view value) {
   const std::string_view v = trim_sv(value);
-  if (ieq(v, "inherit")) return 1;
-  if (ieq(v, "initial")) return 2;
-  if (ieq(v, "unset")) return 3;
-  if (ieq(v, "revert")) return 4;
-  if (ieq(v, "revert-layer")) return 5;
-  return 0;
+  switch (v.size()) {
+    case 5: return ieq(v, "unset") ? 3 : 0;
+    case 6: return ieq(v, "revert") ? 4 : 0;
+    case 7:
+      if (ieq(v, "inherit")) return 1;
+      if (ieq(v, "initial")) return 2;
+      return 0;
+    case 12: return ieq(v, "revert-layer") ? 5 : 0;
+    default: return 0;
+  }
 }
 
 bool is_inherited(std::string_view prop) {
@@ -636,11 +640,11 @@ bool substitute_vars(std::string_view value, const std::function<bool(std::strin
   return true;
 }
 
-bool expand_vars(std::string_view value, const std::map<std::string, std::string>& props, std::string& out) {
+bool expand_vars(std::string_view value, const ComputedStyle::CustomProps& props, std::string& out) {
   auto resolver = [&props](std::string_view name, std::string& repl) -> bool {
-    const auto it = props.find(std::string(name));
-    if (it == props.end()) return false;
-    repl = it->second;
+    const std::string* v = props.get(name);
+    if (v == nullptr) return false;
+    repl = *v;
     return true;
   };
   return substitute_vars(value, resolver, out);
@@ -1289,11 +1293,11 @@ bool eval_if_condition(std::string_view raw, const PropEnv& env, int depth = 0) 
     const size_t colon = find_top_level_colon(inner);
     const std::string_view name = trim_sv(colon == std::string_view::npos ? inner : inner.substr(0, colon));
     if (name.size() < 3 || name[0] != '-' || name[1] != '-' || env.custom_props == nullptr) return false;
-    const auto it = env.custom_props->find(std::string(name));
-    if (it == env.custom_props->end()) return false;
+    const std::string* prop_val = env.custom_props->get(name);
+    if (prop_val == nullptr) return false;
     if (colon == std::string_view::npos) return true;
     const std::string_view want = trim_sv(inner.substr(colon + 1));
-    return trim_sv(it->second) == want;
+    return trim_sv(*prop_val) == want;
   }
   return false;
 }
@@ -1394,11 +1398,18 @@ bool substitute_attr_env_impl(std::string_view value, const PropEnv& env, std::s
 }
 
 bool has_attr_env_function(std::string_view value) {
-  for (size_t i = 0; i < value.size(); ++i) {
+  const size_t n = value.size();
+  if (n < 3) return false;
+  for (size_t i = 0; i + 3 <= n; ++i) {
     if (i > 0 && is_ident_char(value[i - 1])) continue;
-    if (i + 5 <= value.size() && ieq(value.substr(i, 5), "attr(")) return true;
-    if (i + 4 <= value.size() && ieq(value.substr(i, 4), "env(")) return true;
-    if (i + 3 <= value.size() && ieq(value.substr(i, 3), "if(")) return true;
+    const char c = value[i] | 0x20;
+    if (c == 'a') {
+      if (i + 5 <= n && ieq(value.substr(i, 5), "attr(")) return true;
+    } else if (c == 'e') {
+      if (i + 4 <= n && ieq(value.substr(i, 4), "env(")) return true;
+    } else if (c == 'i') {
+      if (i + 3 <= n && ieq(value.substr(i, 3), "if(")) return true;
+    }
   }
   return false;
 }
@@ -1411,7 +1422,7 @@ bool substitute_attr_env(std::string_view value, const PropEnv& env, std::string
 
 bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string_view value, const PropEnv& env,
                        const ComputedStyle& base, const ComputedStyle* parent,
-                       const std::map<std::string, std::string>* custom) {
+                       const ComputedStyle::CustomProps* custom) {
   std::string nbuf;
   std::string_view name = trim_sv(raw_name);
   if (name.empty()) return false;
@@ -1427,7 +1438,7 @@ bool apply_declaration(ComputedStyle& st, std::string_view raw_name, std::string
   }
   // var() substitution: an invalid substitution makes the declaration behave as unset.
   if (val.find("var(") != std::string_view::npos || val.find("VAR(") != std::string_view::npos) {
-    static const std::map<std::string, std::string> kEmptyCustom;
+    static const ComputedStyle::CustomProps kEmptyCustom;
     const bool ok = expand_vars(val, custom != nullptr ? *custom : kEmptyCustom, resolved_storage);
     if (!ok) {
       apply_declaration(st, name, "unset", env, base, parent, nullptr);
