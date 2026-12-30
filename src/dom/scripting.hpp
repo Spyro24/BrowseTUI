@@ -86,7 +86,9 @@ class ScriptSession {
   void set_document_url(const std::string& url);
   // Updates the CSS/media viewport in terminal cells.
   void set_viewport(int width, int height);
-  void set_external_css(std::map<std::string, std::string> css);
+  // With defer_link_events the load/error events are queued for the next
+  // tick slices instead of running synchronously inside the setter.
+  void set_external_css(std::map<std::string, std::string> css, bool defer_link_events = false);
   // Page scroll/viewport metrics exposed to script as CSS pixels.
   void set_scroll_state(int scroll_x_px, int scroll_y_px, int viewport_w_px,
                         int viewport_h_px, int content_height_px, int content_width_px = 0);

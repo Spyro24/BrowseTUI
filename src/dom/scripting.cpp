@@ -1556,6 +1556,205 @@ struct ScriptSession::Impl {
            viewport_width_ != last_css_sync_vw_ || viewport_height_ != last_css_sync_vh_;
   }
 
+  // Loads one @font-face descriptor into the layout font registry. Used by
+  // the JS FontFace host operation and by the browser's lightweight CSS scan.
+  js::Value load_font_descriptor(html::WebFontDescriptor desc, const std::string& base_override,
+                                 bool bump_revision) {
+    html::web_font_detail::normalize_descriptor(desc);
+    const auto sources = html::web_font_detail::parse_sources(desc.src);
+    std::string last_error = "NetworkError: No usable font source";
+    for (const html::WebFontSource& src : sources) {
+      if (src.local) {
+        const std::string loc = net::lower_ascii(src.value);
+        static const std::set<std::string> known = {"monospace", "serif", "sans-serif", "system-ui",
+          "ui-monospace", "ui-serif", "ui-sans-serif", "courier", "courier new", "arial", "times", "georgia"};
+        if (loc.empty() || known.count(loc) == 0) {
+          last_error = "NetworkError: Local font is not available";
+          continue;
+        }
+        const html::FontMetrics base = html::font_metrics_for_style({src.value}, 400, false);
+        font_registry_.add_loaded(desc, base, "local(" + src.value + ")");
+        if (bump_revision) ++revision_;
+        return rt_.make_array({js::Value::number(1.0), js::Value::string_utf8("local(" + src.value + ")")});
+      }
+      const std::string resolved = resolve_url_str(src.value, base_override);
+      if (resolved.empty()) {
+        last_error = "SyntaxError: Invalid font URL";
+        continue;
+      }
+      auto pu = net::parse_url(resolved);
+      if (!pu) {
+        last_error = "SyntaxError: Invalid font URL";
+        continue;
+      }
+      const html::FontMetrics* base = font_registry_.cached_url(resolved);
+      if (base == nullptr) {
+        if (!pu->is_http()) {
+          last_error = "NetworkError: Unsupported font URL scheme";
+          continue;
+        }
+        net::FetchRequest req;
+        req.url = *pu;
+        req.mode = net::CorsMode::Cors;
+        req.credentials = net::CredentialsMode::SameOrigin;
+        req.connect_timeout_ms = 4000;
+        req.idle_timeout_ms = 4000;
+        req.total_timeout_ms = 6000;
+        net::FetchResponse resp = net::perform_fetch(req, base_ok_ ? base_ : *pu);
+        if (!resp.ok || resp.status < 200 || resp.status >= 300 || resp.body.empty()) {
+          last_error = resp.ok ? "NetworkError: Font request failed" : (resp.error.empty() ? "NetworkError: Font request failed" : resp.error);
+          continue;
+        }
+        html::FontMetrics parsed;
+        if (!html::parse_sfnt_metrics(reinterpret_cast<const uint8_t*>(resp.body.data()), resp.body.size(), parsed)) {
+          last_error = "SyntaxError: Unsupported font data";
+          continue;
+        }
+        font_registry_.cache_url(resolved, parsed);
+        base = font_registry_.cached_url(resolved);
+      }
+      if (base == nullptr) continue;
+      font_registry_.add_loaded(desc, *base, resolved);
+      if (bump_revision) ++revision_;
+      return rt_.make_array({js::Value::number(1.0), js::Value::string_utf8(resolved)});
+    }
+    return rt_.make_array({js::Value::number(0.0), js::Value::string_utf8(last_error)});
+  }
+
+  // Parses @font-face rules directly from external CSS so scriptless pages
+  // still get real font metrics without the JS CSSOM scanner walking every
+  // rule of large stylesheets.
+  void scan_css_font_faces(const std::string& css, const std::string& base_url) {
+    auto lower_at = [](std::string_view text, size_t from) -> size_t {
+      static constexpr std::string_view kNeedle = "@font-face";
+      for (size_t i = from; i + kNeedle.size() <= text.size(); ++i) {
+        bool ok = true;
+        for (size_t k = 0; k < kNeedle.size(); ++k) {
+          char c = text[i + k];
+          if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+          if (c != kNeedle[k]) { ok = false; break; }
+        }
+        if (ok) return i;
+      }
+      return std::string::npos;
+    };
+    size_t pos = 0;
+    while (true) {
+      const size_t at = lower_at(css, pos);
+      if (at == std::string::npos) break;
+      const size_t open = css.find('{', at);
+      if (open == std::string::npos) break;
+      size_t close = open + 1;
+      int depth = 1;
+      char quote = 0;
+      while (close < css.size() && depth > 0) {
+        const char c = css[close];
+        if (quote != 0) {
+          if (c == '\\' && close + 1 < css.size()) { close += 2; continue; }
+          if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+          quote = c;
+        } else if (c == '{') {
+          ++depth;
+        } else if (c == '}') {
+          --depth;
+        }
+        ++close;
+      }
+      if (depth != 0) break;
+      const std::string_view body(css.data() + open + 1, close - open - 2);
+      // Split declarations at top-level semicolons and fill the descriptor.
+      std::string family, src, weight, style, stretch, unicode_range, display, size_adjust;
+      std::string ascent, descent, line_gap;
+      size_t start = 0;
+      int paren = 0;
+      quote = 0;
+      for (size_t i = 0; i <= body.size(); ++i) {
+        const char c = i < body.size() ? body[i] : ';';
+        if (quote != 0) {
+          if (c == '\\' && i + 1 < body.size()) { ++i; continue; }
+          if (c == quote) quote = 0;
+          continue;
+        }
+        if (c == '"' || c == '\'') { quote = c; continue; }
+        if (c == '(') { ++paren; continue; }
+        if (c == ')') { if (paren > 0) --paren; continue; }
+        if (c != ';' || paren > 0) continue;
+        std::string_view decl = body.substr(start, i - start);
+        start = i + 1;
+        const size_t colon = decl.find(':');
+        if (colon == std::string_view::npos) continue;
+        const std::string name = net::lower_ascii(net::trim_ws(decl.substr(0, colon)));
+        std::string value = net::trim_ws(decl.substr(colon + 1));
+        const size_t bang = value.rfind('!');
+        if (bang != std::string::npos) {
+          std::string imp = net::lower_ascii(net::trim_ws(std::string_view(value).substr(bang + 1)));
+          if (imp == "important") value = net::trim_ws(std::string_view(value).substr(0, bang));
+        }
+        if (name == "font-family") family = html::web_font_detail::wf_arg_text(value);
+        else if (name == "src") src = value;
+        else if (name == "font-weight") weight = value;
+        else if (name == "font-style") style = value;
+        else if (name == "font-stretch") stretch = value;
+        else if (name == "unicode-range") unicode_range = value;
+        else if (name == "font-display") display = value;
+        else if (name == "size-adjust") size_adjust = value;
+        else if (name == "ascent-override") ascent = value;
+        else if (name == "descent-override") descent = value;
+        else if (name == "line-gap-override") line_gap = value;
+      }
+      pos = close;
+      if (family.empty() || src.empty()) continue;
+      html::WebFontDescriptor desc;
+      desc.family = family;
+      desc.src = src;
+      desc.weight = weight.empty() ? "400" : weight;
+      desc.style = style.empty() ? "normal" : style;
+      desc.stretch = stretch.empty() ? "100%" : stretch;
+      desc.unicode_range = unicode_range;
+      desc.display = display.empty() ? "auto" : display;
+      desc.size_adjust = size_adjust;
+      desc.ascent_override = ascent;
+      desc.descent_override = descent;
+      desc.line_gap_override = line_gap;
+      load_font_descriptor(std::move(desc), base_url, false);
+    }
+  }
+
+  // Dispatches a link load/error event without invoking the default
+  // __btui_link_loaded scanner. Used when no page script has run yet.
+  void fire_link_event_direct(const std::string& href, bool ok) {
+    if (!doc_ || !doc_->root) return;
+    std::vector<html::Node*> stack;
+    stack.push_back(doc_->root.get());
+    const std::string event = ok ? "load" : "error";
+    while (!stack.empty()) {
+      html::Node* n = stack.back();
+      stack.pop_back();
+      if (n == nullptr) continue;
+      if (n->type == html::NodeType::Element && n->is_html("link")) {
+        const std::string* rel = n->attr("rel");
+        bool stylesheet = false;
+        if (rel != nullptr) {
+          std::string r = net::lower_ascii(*rel);
+          for (char& c : r) if (std::isspace(static_cast<unsigned char>(c))) c = ' ';
+          stylesheet = (" " + r + " ").find(" stylesheet ") != std::string::npos;
+        }
+        const std::string* raw = n->attr("href");
+        if (stylesheet && raw != nullptr) {
+          const std::string raw_trim = net::trim_ws(*raw);
+          const std::string resolved = resolve_url_str(raw_trim);
+          if (resolved == href || raw_trim == href) {
+            fire_event_id(id_of(n), event, false, false);
+          }
+        }
+      }
+      for (auto it = n->children.rbegin(); it != n->children.rend(); ++it) {
+        if (*it) stack.push_back(it->get());
+      }
+    }
+  }
+
   // ------------------------------------------------------------- host ops
   bool host_call(const std::vector<js::Value>& a, js::Value& result, std::string& err) {
     html::ScopedWebFontRegistry font_scope(&font_registry_);
@@ -3329,67 +3528,7 @@ struct ScriptSession::Impl {
       desc.ascent_override = vals[8];
       desc.descent_override = vals[9];
       desc.line_gap_override = vals[10];
-      html::web_font_detail::normalize_descriptor(desc);
-      const auto sources = html::web_font_detail::parse_sources(desc.src);
-      std::string last_error = "NetworkError: No usable font source";
-      for (const html::WebFontSource& src : sources) {
-        if (src.local) {
-          const std::string loc = net::lower_ascii(src.value);
-          static const std::set<std::string> known = {"monospace", "serif", "sans-serif", "system-ui",
-            "ui-monospace", "ui-serif", "ui-sans-serif", "courier", "courier new", "arial", "times", "georgia"};
-          if (loc.empty() || known.count(loc) == 0) {
-            last_error = "NetworkError: Local font is not available";
-            continue;
-          }
-          const html::FontMetrics base = html::font_metrics_for_style({src.value}, 400, false);
-          font_registry_.add_loaded(desc, base, "local(" + src.value + ")");
-          ++revision_;
-          result = rt_.make_array({js::Value::number(1.0), js::Value::string_utf8("local(" + src.value + ")")});
-          return true;
-        }
-        const std::string resolved = resolve_url_str(src.value, base_override);
-        if (resolved.empty()) {
-          last_error = "SyntaxError: Invalid font URL";
-          continue;
-        }
-        auto pu = net::parse_url(resolved);
-        if (!pu) {
-          last_error = "SyntaxError: Invalid font URL";
-          continue;
-        }
-        const html::FontMetrics* base = font_registry_.cached_url(resolved);
-        if (base == nullptr) {
-          if (!pu->is_http()) {
-            last_error = "NetworkError: Unsupported font URL scheme";
-            continue;
-          }
-          net::FetchRequest req;
-          req.url = *pu;
-          req.mode = net::CorsMode::Cors;
-          req.credentials = net::CredentialsMode::SameOrigin;
-          req.connect_timeout_ms = 4000;
-          req.idle_timeout_ms = 4000;
-          req.total_timeout_ms = 6000;
-          net::FetchResponse resp = net::perform_fetch(req, base_ok_ ? base_ : *pu);
-          if (!resp.ok || resp.status < 200 || resp.status >= 300 || resp.body.empty()) {
-            last_error = resp.ok ? "NetworkError: Font request failed" : (resp.error.empty() ? "NetworkError: Font request failed" : resp.error);
-            continue;
-          }
-          html::FontMetrics parsed;
-          if (!html::parse_sfnt_metrics(reinterpret_cast<const uint8_t*>(resp.body.data()), resp.body.size(), parsed)) {
-            last_error = "SyntaxError: Unsupported font data";
-            continue;
-          }
-          font_registry_.cache_url(resolved, parsed);
-          base = font_registry_.cached_url(resolved);
-        }
-        if (base == nullptr) continue;
-        font_registry_.add_loaded(desc, *base, resolved);
-        ++revision_;
-        result = rt_.make_array({js::Value::number(1.0), js::Value::string_utf8(resolved)});
-        return true;
-      }
-      result = rt_.make_array({js::Value::number(0.0), js::Value::string_utf8(last_error)});
+      result = load_font_descriptor(std::move(desc), base_override, true);
       return true;
     }
 
@@ -3444,7 +3583,7 @@ struct ScriptSession::Impl {
             break;
           }
           did_work = true;
-          invoke_link_loaded(it->first, it->second);
+          fire_link_event_direct(it->first, it->second);
         }
       }
       if (css_sync_due() && !slice_over()) {
@@ -3498,6 +3637,7 @@ void ScriptSession::tick() { impl_->tick(); }
 bool ScriptSession::has_pending_work() const {
   if (!impl_->started_) return false;
   if (!impl_->events_fired_) return true;
+  if (!impl_->pending_link_events_.empty()) return true;
   if (!impl_->timers_.empty()) return true;
   return impl_->has_async_requests();
 }
@@ -3505,6 +3645,7 @@ bool ScriptSession::has_pending_work() const {
 int ScriptSession::next_timeout_ms() const {
   if (!impl_->started_) return -1;
   if (!impl_->events_fired_) return impl_->has_async_requests() ? 10 : 0;
+  if (!impl_->pending_link_events_.empty()) return 1;
   if (impl_->has_async_requests()) return 25;
   if (impl_->timers_.empty()) return -1;
   const auto now = std::chrono::steady_clock::now();
@@ -3633,7 +3774,7 @@ void ScriptSession::set_viewport(int width, int height) {
   if (impl_->started_ && impl_->events_fired_) impl_->invoke_css_sync();
 }
 
-void ScriptSession::set_external_css(std::map<std::string, std::string> css) {
+void ScriptSession::set_external_css(std::map<std::string, std::string> css, bool defer_link_events) {
   if (impl_->external_css_ == css) return;
   std::vector<std::pair<std::string, bool>> events;
   for (const auto& kv : css) {
@@ -3644,10 +3785,17 @@ void ScriptSession::set_external_css(std::map<std::string, std::string> css) {
   for (const auto& kv : impl_->external_css_) {
     if (css.find(kv.first) == css.end()) events.emplace_back(kv.first, false);
   }
+  if (defer_link_events) {
+    for (const auto& ev : events) {
+      if (!ev.second) continue;
+      const auto it = css.find(ev.first);
+      if (it != css.end()) impl_->scan_css_font_faces(it->second, ev.first);
+    }
+  }
   impl_->external_css_ = std::move(css);
-  ++impl_->revision_;
+  if (!defer_link_events) ++impl_->revision_;
   for (const auto& ev : events) {
-    if (impl_->started_ && impl_->events_fired_) {
+    if (!defer_link_events && impl_->started_ && impl_->events_fired_) {
       impl_->invoke_link_loaded(ev.first, ev.second);
     } else {
       impl_->pending_link_events_[ev.first] = ev.second;

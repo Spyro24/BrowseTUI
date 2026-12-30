@@ -1060,7 +1060,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   html::ScopedWebFontRegistry font_scope(sess ? sess->font_registry() : nullptr);
   if (sess) {
     sess->set_viewport(std::max(8, tw), std::max(1, rows));
-    if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets);
+    if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets, true);
     e.state->scroll_offsets = sess->scroll_offsets_cells();
   }
   // Scripted pages mirror CSS motion paths into inline transforms; layout
@@ -1461,7 +1461,7 @@ bool Browser::poll_frames(HistoryEntry& e) const {
         const int vw = std::max(1, fs.viewport_w);
         const int vh = std::max(1, fs.viewport_h);
         sess->set_viewport(vw, vh);
-        if (fs.resources != nullptr) sess->set_external_css(fs.resources->stylesheets);
+        if (fs.resources != nullptr) sess->set_external_css(fs.resources->stylesheets, true);
         sess->set_scroll_state(fs.scroll_x * cell_w_px_, fs.scroll_y * cell_h_px_, vw * cell_w_px_, vh * cell_h_px_,
                                fs.content_h * cell_h_px_, fs.content_w * cell_w_px_);
         sess->tick();
@@ -1928,7 +1928,7 @@ bool Browser::tick() {
     const uint64_t before_gen = e.rendered_generation;
     if (sess != nullptr) {
       sess->set_viewport(std::max(8, vw_cols), std::max(1, vh_rows));
-      if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets);
+      if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets, true);
       // Before the first layout of a new or dirty page, leave scroll metrics
       // unknown so script scrollTo requests are queued unclamped and applied
       // after the upcoming layout supplies the real content width/height.

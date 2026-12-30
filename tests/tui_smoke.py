@@ -872,6 +872,20 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             if idx == 7:
                 js += "document.title='Slice Done';"
             self.reply(200, js, 'application/javascript')
+        elif path == '/cssslice':
+            links = ''.join("<link rel='stylesheet' href='/cssslice/%d.css'>" % i for i in range(8))
+            fillers = ''.join("<p>CFILL-%d</p>" % i for i in range(40))
+            body = ("<!doctype html><html><head><title>CSS slice</title>" + links +
+                    "<style>body{margin:0}</style></head><body>"
+                    "<p>CSS-FILLER-TOP</p><div id='out'>css-wait</div>" + fillers +
+                    "<script>var got=0;var ls=document.querySelectorAll('link');"
+                    "for(var i=0;i<ls.length;i++){ls[i].addEventListener('load',function(){"
+                    "var t=performance.now()+200;while(performance.now()<t){}"
+                    "got++;document.getElementById('out').textContent='cssload='+got;"
+                    "if(got===8)document.title='CSS Done';});}</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path.startswith('/cssslice/') and path.endswith('.css'):
+            self.reply(200, '.x%d{color:#123456}' % int(path[len('/cssslice/'):-4]), 'text/css')
         elif path == '/manyjs':
             scripts = ''.join("<script src='/manyjs/%d.js'></script>" % i for i in range(18))
             body = ("<!doctype html><html><head><title>Many JS</title></head><body>"
@@ -1728,6 +1742,24 @@ check('External JS' in s.g.text(0), 'external script updates the title')
 goto(s, '%s/manyjs' % BASE)
 want_many = 'many scripts ran:18:' + ','.join(str(i) for i in range(18)) + ','
 check(wait_for(s, lambda: want_many in page_text(s), 6.0), 'more than 16 external scripts all execute in document order')
+
+goto(s, '%s/cssslice' % BASE)
+check(wait_for(s, lambda: 'CSS-FILLER-TOP' in page_text(s), 2.0),
+      'page with many stylesheets shows content before link load events finish')
+t_scroll = time.time()
+os.write(s.fd, b' ')
+scrolled = False
+while time.time() - t_scroll < 1.2:
+    s.read(0.02)
+    if 'CSS-FILLER-TOP' not in page_text(s):
+        scrolled = True
+        break
+scroll_delay = time.time() - t_scroll
+check(scrolled and scroll_delay < 0.6,
+      'page scrolls while stylesheet load events are running (%.2fs)' % scroll_delay)
+check('CSS Done' not in s.g.text(0), 'stylesheet load events have not all run when scroll is handled')
+check(wait_for(s, lambda: 'CSS Done' in s.g.text(0), 6.0),
+      'all stylesheet load events still run')
 
 goto(s, '%s/scriptslice' % BASE)
 check(wait_for(s, lambda: 'FILLER-TOP' in page_text(s), 2.0),
