@@ -1489,7 +1489,12 @@ struct CssParser {
       : sheet(s), media(m), base_url(std::move(base)), external(ext), parse_depth(d), seen(seen_set) {}
 
   void parse_stylesheet(std::string_view css) {
-    std::string clean = strip_css_comments(css);
+    std::string clean_storage;
+    std::string_view clean = css;
+    if (css.find("/*") != std::string_view::npos) {
+      clean_storage = strip_css_comments(css);
+      clean = clean_storage;
+    }
     LayerCtx ctx;
     ctx.id = initial_layer == -2 ? -1 : initial_layer;
     ctx.primary_order = initial_layer_order;
@@ -2979,51 +2984,160 @@ void collect_style_sheets(const Document& doc, StyleSheet& sheet) {
   collect_style_sheets(doc, sheet, media, std::string(), nullptr);
 }
 
+namespace {
+
+struct SheetCacheKey {
+  uint64_t a = 0;
+  uint64_t b = 0;
+  size_t bytes = 0;
+  bool operator==(const SheetCacheKey&) const = default;
+};
+
+struct CachedSheet {
+  SheetCacheKey key;
+  std::shared_ptr<const StyleSheet> sheet;
+};
+
+void hash_word(uint64_t& a, uint64_t& b, uint64_t v) {
+  a ^= v + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2);
+  a *= 0x100000001b3ULL;
+  b ^= v + 0x517cc1b727220a95ULL + (b << 5) + (b >> 3);
+  b *= 0x9e3779b185ebca87ULL;
+}
+
+void hash_text(uint64_t& a, uint64_t& b, std::string_view text) {
+  hash_word(a, b, text.size());
+  for (const char c : text) {
+    const uint64_t u = static_cast<unsigned char>(c);
+    a = (a ^ u) * 1099511628211ULL;
+    b = (b + u) * 0x9e3779b185ebca87ULL;
+    b ^= b >> 29;
+  }
+}
+
+void hash_media(uint64_t& a, uint64_t& b, const MediaContext& m) {
+  hash_word(a, b, static_cast<uint64_t>(static_cast<uint32_t>(m.viewport_w_px)));
+  hash_word(a, b, static_cast<uint64_t>(static_cast<uint32_t>(m.viewport_h_px)));
+  const bool flags[] = {m.prefers_dark, m.prefers_reduced_motion, m.prefers_contrast_more,
+                        m.prefers_reduced_transparency, m.prefers_reduced_data, m.forced_colors,
+                        m.inverted_colors, m.monochrome, m.grid, m.scripting_enabled,
+                        m.pointer_fine, m.pointer_coarse, m.pointer_none, m.any_pointer_fine,
+                        m.any_pointer_coarse, m.any_pointer_none, m.hover_hover, m.hover_none,
+                        m.any_hover_hover, m.any_hover_none};
+  uint64_t bits = 0;
+  for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
+    if (flags[i]) bits |= 1ULL << i;
+  }
+  hash_word(a, b, bits);
+  hash_word(a, b, static_cast<uint64_t>(static_cast<uint32_t>(m.color_bits)));
+  hash_text(a, b, m.color_gamut);
+  hash_text(a, b, m.video_color_gamut);
+  hash_text(a, b, m.dynamic_range);
+  hash_text(a, b, m.video_dynamic_range);
+  hash_text(a, b, m.scan);
+  hash_text(a, b, m.light_level);
+  hash_text(a, b, m.update);
+  hash_text(a, b, m.display_mode);
+  hash_text(a, b, m.overflow_block);
+  hash_text(a, b, m.overflow_inline);
+  hash_text(a, b, m.environment_blending);
+  hash_text(a, b, m.nav_controls);
+  hash_text(a, b, m.device_posture);
+  hash_text(a, b, m.document_url);
+}
+
+}  // namespace
+
 void collect_style_sheets(const Document& doc, StyleSheet& sheet, const MediaContext& media,
                           const std::string& base_url, const std::map<std::string, std::string>* external,
                           const std::map<const Node*, std::string>* node_external) {
   const std::string base = document_base_url(doc, base_url);
   MediaContext effective = media;
   if (effective.document_url.empty()) effective.document_url = base_url;
-  walk_elements(doc.root.get(), [&](const Node& el) {
-    if (el.ns != Namespace::Html) return;
-    const std::string tag = lower_str(el.name);
-    if (tag == "link" && rel_has_stylesheet(el) && !el.has_attr("disabled")) {
-      const std::string* href = el.attr("href");
-      if (href == nullptr || trim_sv(*href).empty()) return;
-      const std::string* m = el.attr("media");
-      if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, effective)) return;
-      if (external == nullptr) return;
-      const std::string url = resolve_ref(base, *href);
-      // Apply every matching <link> in document order, even when two links
-      // share an href, so later rules win the cascade as in a browser.
-      std::string css;
-      bool found = false;
-      if (node_external != nullptr) {
-        const auto nit = node_external->find(&el);
-        if (nit != node_external->end()) {
-          css = nit->second;
-          found = true;
+
+  auto visit_sheets = [&](auto&& fn) {
+    walk_elements(doc.root.get(), [&](const Node& el) {
+      if (el.ns != Namespace::Html) return;
+      if (ieq(el.name, "link") && rel_has_stylesheet(el) && !el.has_attr("disabled")) {
+        const std::string* href = el.attr("href");
+        if (href == nullptr || trim_sv(*href).empty()) return;
+        const std::string* m = el.attr("media");
+        if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, effective)) return;
+        if (external == nullptr) return;
+        const std::string url = resolve_ref(base, *href);
+        // Apply every matching <link> in document order, even when two links
+        // share an href, so later rules win the cascade as in a browser.
+        if (node_external != nullptr) {
+          const auto nit = node_external->find(&el);
+          if (nit != node_external->end()) {
+            fn(std::string_view(nit->second), url);
+            return;
+          }
         }
-      }
-      if (!found) {
         const auto it = external->find(url);
         if (it == external->end()) return;
-        css = it->second;
+        fn(std::string_view(it->second), url);
+        return;
       }
-      CssParser parser(sheet, effective, url, external, 0, nullptr);
-      parser.parse_stylesheet(css);
-      return;
+      if (ieq(el.name, "style") && !el.has_attr("disabled")) {
+        const std::string* m = el.attr("media");
+        if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, effective)) return;
+        const std::string css = css_text_of(&el);
+        if (trim_sv(css).empty()) return;
+        fn(std::string_view(css), base);
+      }
+    });
+  };
+
+  constexpr size_t kMaxCachedSheets = 3;
+  constexpr size_t kMinCachedCssBytes = 4096;
+  thread_local std::vector<CachedSheet> cache;
+  const bool cacheable = sheet.empty();
+  SheetCacheKey key;
+  if (cacheable) {
+    hash_word(key.a, key.b, 0x4254554943535331ULL);
+    hash_text(key.a, key.b, base);
+    hash_media(key.a, key.b, effective);
+    if (external != nullptr) {
+      hash_word(key.a, key.b, external->size());
+      for (const auto& kv : *external) {
+        hash_text(key.a, key.b, kv.first);
+        hash_text(key.a, key.b, kv.second);
+      }
+    } else {
+      hash_word(key.a, key.b, 0);
     }
-    if (tag == "style" && !el.has_attr("disabled")) {
-      const std::string* m = el.attr("media");
-      if (m != nullptr && !trim_sv(*m).empty() && !media_query_matches(*m, effective)) return;
-      const std::string css = css_text_of(&el);
-      if (trim_sv(css).empty()) return;
-      CssParser parser(sheet, effective, base, external, 0, nullptr);
-      parser.parse_stylesheet(css);
+    visit_sheets([&](std::string_view css, const std::string& url) {
+      hash_word(key.a, key.b, 1);
+      hash_text(key.a, key.b, url);
+      hash_text(key.a, key.b, css);
+      key.bytes += css.size();
+    });
+    for (size_t i = 0; i < cache.size(); ++i) {
+      if (cache[i].key == key) {
+        sheet = *cache[i].sheet;
+        if (i + 1 < cache.size()) {
+          CachedSheet hit = std::move(cache[i]);
+          cache.erase(cache.begin() + static_cast<std::ptrdiff_t>(i));
+          cache.push_back(std::move(hit));
+        }
+        return;
+      }
     }
+  }
+
+  visit_sheets([&](std::string_view css, const std::string& url) {
+    CssParser parser(sheet, effective, url, external, 0, nullptr);
+    parser.parse_stylesheet(css);
   });
+
+  if (cacheable && key.bytes >= kMinCachedCssBytes && !sheet.empty()) {
+    CachedSheet entry;
+    entry.key = key;
+    entry.sheet = std::make_shared<const StyleSheet>(sheet);
+    if (cache.size() >= kMaxCachedSheets) cache.erase(cache.begin());
+    cache.push_back(std::move(entry));
+  }
 }
 
 std::vector<std::string> collect_stylesheet_links(const Document& doc, std::string_view document_url) {

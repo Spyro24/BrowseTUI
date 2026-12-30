@@ -2052,10 +2052,12 @@ void collect_inline_candidates(const std::vector<Declaration>& decls, const std:
   }
 }
 
-std::map<std::string, std::string> resolve_custom_props(const std::vector<Candidate>& sorted,
-                                                         const std::map<std::string, std::string>* inherited,
-                                                         const std::map<std::string, PropertyRegistration>& registrations,
-                                                         const PropEnv* prop_env = nullptr) {
+std::shared_ptr<const ComputedStyle::CustomProps> resolve_custom_props(
+    const std::vector<Candidate>& sorted,
+    const std::shared_ptr<const ComputedStyle::CustomProps>& inherited_ptr,
+    const std::map<std::string, PropertyRegistration>& registrations,
+    const PropEnv* prop_env = nullptr) {
+  const ComputedStyle::CustomProps* inherited = inherited_ptr.get();
   bool any_custom = false;
   for (const Candidate& c : sorted) {
     const std::string_view nm = candidate_name(c);
@@ -2064,7 +2066,7 @@ std::map<std::string, std::string> resolve_custom_props(const std::vector<Candid
       break;
     }
   }
-  if (!any_custom && (inherited == nullptr || inherited->empty()) && registrations.empty()) return {};
+  if (!any_custom && registrations.empty()) return inherited_ptr;
   struct Entry {
     long long rank = 0;
     bool important = false;
@@ -2104,13 +2106,33 @@ std::map<std::string, std::string> resolve_custom_props(const std::vector<Candid
   for (const auto& kv : stacks) {
     if (!kv.second.empty()) own[kv.first] = kv.second.back().value;
   }
-  std::map<std::string, std::string> base = inherited != nullptr ? *inherited : std::map<std::string, std::string>{};
-  for (const std::string& key : invalid) base.erase(key);
-  std::map<std::string, std::string> resolved = base;
-  for (const auto& reg : registrations) {
-    if (!reg.second.inherits) resolved.erase(reg.first);
-    if (reg.second.initial_value && resolved.find(reg.first) == resolved.end()) resolved[reg.first] = *reg.second.initial_value;
-  }
+  auto suppresses_inherit = [&](const std::string& name) { return invalid.count(name) != 0; };
+  auto base_lookup = [&](const std::string& name, std::string& out) -> bool {
+    const bool suppressed = suppresses_inherit(name);
+    const auto reg = registrations.find(name);
+    if (reg != registrations.end()) {
+      if (!reg->second.inherits) {
+        if (reg->second.initial_value) {
+          out = *reg->second.initial_value;
+          return true;
+        }
+        return false;
+      }
+      const bool missing = suppressed || inherited == nullptr || inherited->find(name) == inherited->end();
+      if (reg->second.initial_value && missing) {
+        out = *reg->second.initial_value;
+        return true;
+      }
+    }
+    if (!suppressed && inherited != nullptr) {
+      const auto inh = inherited->find(name);
+      if (inh != inherited->end()) {
+        out = inh->second;
+        return true;
+      }
+    }
+    return false;
+  };
   std::map<std::string, std::string> own_res;
   std::set<std::string> visiting;
   std::function<bool(const std::string&, std::string&)> resolve_one = [&](const std::string& name,
@@ -2121,14 +2143,7 @@ std::map<std::string, std::string> resolve_custom_props(const std::vector<Candid
       return true;
     }
     const auto it = own.find(name);
-    if (it == own.end()) {
-      const auto inh = base.find(name);
-      if (inh != base.end()) {
-        out = inh->second;
-        return true;
-      }
-      return false;
-    }
+    if (it == own.end()) return base_lookup(name, out);
     if (!visiting.insert(name).second) return false;  // cycle
     std::string tmp;
     auto resolver = [&](std::string_view ref, std::string& repl) -> bool {
@@ -2146,19 +2161,70 @@ std::map<std::string, std::string> resolve_custom_props(const std::vector<Candid
     out = tmp;
     return true;
   };
-  for (const auto& kv : own) {
-    std::string tmp;
-    if (!resolve_one(kv.first, tmp)) resolved.erase(kv.first);
-  }
-  for (const auto& kv : own_res) resolved[kv.first] = kv.second;
+  bool changed = false;
   for (const auto& reg : registrations) {
-    auto it = resolved.find(reg.first);
-    if (it != resolved.end() && !property_value_accepts_syntax(reg.second.syntax, it->second)) {
-      if (reg.second.initial_value) it->second = *reg.second.initial_value;
-      else resolved.erase(it);
+    std::string expected, actual;
+    const bool has_expected = base_lookup(reg.first, expected);
+    bool has_actual = false;
+    if (inherited != nullptr) {
+      const auto inh = inherited->find(reg.first);
+      if (inh != inherited->end()) {
+        has_actual = true;
+        actual = inh->second;
+      }
+    }
+    if (!has_expected) {
+      if (has_actual) changed = true;
+    } else if (!has_actual || actual != expected) {
+      changed = true;
     }
   }
-  return resolved;
+  std::vector<std::pair<std::string, std::string>> applied;
+  std::vector<std::string> erased_own;
+  applied.reserve(own.size() + registrations.size());
+  for (const auto& kv : own) {
+    std::string value;
+    bool ok = resolve_one(kv.first, value);
+    if (ok) {
+      const auto reg = registrations.find(kv.first);
+      if (reg != registrations.end() && !property_value_accepts_syntax(reg->second.syntax, value)) {
+        if (reg->second.initial_value) value = *reg->second.initial_value;
+        else ok = false;
+      }
+    }
+    std::string base_value;
+    const bool has_base = base_lookup(kv.first, base_value);
+    if (ok) {
+      if (!has_base || base_value != value) changed = true;
+      applied.emplace_back(kv.first, std::move(value));
+    } else {
+      if (has_base) changed = true;
+      erased_own.push_back(kv.first);
+    }
+  }
+  for (const auto& key : invalid) {
+    std::string expected, actual;
+    const bool has_expected = base_lookup(key, expected);
+    bool has_actual = false;
+    if (inherited != nullptr) {
+      const auto inh = inherited->find(key);
+      if (inh != inherited->end()) {
+        has_actual = true;
+        actual = inh->second;
+      }
+    }
+    if (has_expected != has_actual || (has_expected && expected != actual)) changed = true;
+  }
+  if (!changed) return inherited_ptr;
+  ComputedStyle::CustomProps resolved = inherited != nullptr ? *inherited : ComputedStyle::CustomProps{};
+  for (const std::string& key : invalid) resolved.erase(key);
+  for (const auto& reg : registrations) {
+    if (!reg.second.inherits) resolved.erase(reg.first);
+    if (reg.second.initial_value && resolved.find(reg.first) == resolved.end()) resolved[reg.first] = *reg.second.initial_value;
+  }
+  for (const std::string& key : erased_own) resolved.erase(key);
+  for (const auto& kv : applied) resolved[kv.first] = kv.second;
+  return std::make_shared<const ComputedStyle::CustomProps>(std::move(resolved));
 }
 
 }  // namespace
@@ -2563,8 +2629,7 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   if (cands.empty()) return;
   std::stable_sort(cands.begin(), cands.end(), candidate_less);
 
-  const ComputedStyle base = st;
-  const ComputedStyle* parent_style = ctx.parent != nullptr ? ctx.parent : &base;
+  const ComputedStyle* parent_style = ctx.parent != nullptr ? ctx.parent : &st;
   PropEnv env;
   env.element = &element;
   env.parent = parent_style;
@@ -2579,24 +2644,52 @@ void StyleSheet::apply_cascade(const Node& element, ComputedStyle& st, const Cas
   if (ctx.root_font_size_px != 16) root_px = ctx.root_font_size_px;
   env.root_font_px = std::max(1, root_px);
 
-  bool any_custom = false;
-  any_custom = !property_registrations_.empty();
-  for (const Candidate& c : cands) {
-    const std::string_view cn = candidate_name(c);
-    if (cn.size() >= 2 && cn[0] == '-' && cn[1] == '-') {
-      any_custom = true;
-      break;
+  auto resolved_custom = resolve_custom_props(cands, parent_style->custom_props, property_registrations_, &env);
+
+  // Most declarations never read the pre-cascade style. Only `revert`,
+  // `revert-layer`, and inherit/unset without a parent do. Copying the style
+  // for every element was expensive, so detect those cases, including
+  // keywords produced by var() or attr() substitution.
+  const auto may_revert = [&](const Candidate& c) {
+    const std::string_view raw = candidate_value(c);
+    const int kw = wide_keyword(raw);
+    if (kw == 4 || kw == 5) return true;
+    const bool has_var = raw.find("var(") != std::string_view::npos || raw.find("VAR(") != std::string_view::npos;
+    const bool has_attr = raw.find("attr(") != std::string_view::npos || raw.find("ATTR(") != std::string_view::npos;
+    if (has_attr) return true;
+    if (!has_var) return false;
+    static const ComputedStyle::CustomProps kEmptyCustom;
+    std::string expanded;
+    const auto* custom = resolved_custom.get();
+    if (!expand_vars(raw, custom != nullptr ? *custom : kEmptyCustom, expanded)) return false;
+    const std::string_view ev = trim_sv(expanded);
+    const int ekw = wide_keyword(ev);
+    if (ekw == 4 || ekw == 5) return true;
+    return ev.find("attr(") != std::string_view::npos || ev.find("ATTR(") != std::string_view::npos;
+  };
+  bool needs_base = ctx.parent == nullptr;
+  if (!needs_base) {
+    for (const Candidate& c : cands) {
+      const std::string_view nm = candidate_name(c);
+      if (nm.size() >= 2 && nm[0] == '-' && nm[1] == '-') continue;
+      if (may_revert(c)) {
+        needs_base = true;
+        break;
+      }
     }
   }
-  ComputedStyle::CustomProps resolved_custom;
-  const ComputedStyle::CustomProps* parent_custom = parent_style->custom_props.get();
-  if (any_custom) {
-    resolved_custom = resolve_custom_props(cands, parent_custom, property_registrations_, &env);
-    if (resolved_custom.empty()) st.custom_props.reset();
-    else st.custom_props = std::make_shared<const ComputedStyle::CustomProps>(resolved_custom);
-  } else {
-    st.custom_props = parent_style->custom_props;
+  std::optional<ComputedStyle> base_storage;
+  const ComputedStyle* base_ptr = &st;
+  if (needs_base) {
+    base_storage = st;
+    base_ptr = &*base_storage;
+    if (ctx.parent == nullptr) {
+      parent_style = base_ptr;
+      env.parent = parent_style;
+    }
   }
+  const ComputedStyle& base = *base_ptr;
+  st.custom_props = std::move(resolved_custom);
   const ComputedStyle::CustomProps* custom_props = st.custom_props.get();
   env.custom_props = custom_props;
   for (const Candidate& c : cands) {
@@ -2659,9 +2752,7 @@ void StyleSheet::apply_pseudo(const Node& element, ComputedStyle& st, PseudoElem
     }
   }
   if (pseudo_custom) {
-    const ComputedStyle::CustomProps resolved_custom = resolve_custom_props(cands, base.custom_props.get(), property_registrations_, &env);
-    if (resolved_custom.empty()) st.custom_props.reset();
-    else st.custom_props = std::make_shared<const ComputedStyle::CustomProps>(resolved_custom);
+    st.custom_props = resolve_custom_props(cands, base.custom_props, property_registrations_, &env);
   }
   const ComputedStyle::CustomProps* custom_props = st.custom_props.get();
   env.custom_props = custom_props;

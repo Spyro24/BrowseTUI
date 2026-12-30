@@ -1638,6 +1638,16 @@ void test_visibility_and_opacity_box_painting() {
   }
 }
 
+void test_revert_through_var() {
+  const ComputedStyle base = style_with_css("");
+  const ComputedStyle st = style_with_css(
+      "div { --r: revert; color: #00ff00; color: var(--r); }");
+  CHECK(st.fg.v == base.fg.v);
+  const ComputedStyle all = style_with_css(
+      "div { --r: revert-layer; color: #00ff00; all: var(--r); }");
+  CHECK(all.fg.v == base.fg.v);
+}
+
 }  // namespace
 
 int main() {
@@ -1655,6 +1665,7 @@ int main() {
   test_layout_gaps_table_columns_grid_fit_caption_and_multicol();
   test_css_wide_keywords_and_shorthands();
   test_fixed_and_sticky_scroll_offsets();
+  test_revert_through_var();
   test_motion_timelines_pseudos_and_fonts();
   test_scroll_features();
   test_grid_named_lines_and_subgrid();
