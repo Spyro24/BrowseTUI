@@ -1522,12 +1522,13 @@ bool Browser::flush_frame_session(HistoryEntry& e, FrameState& fs) const {
   return false;
 }
 
-void Browser::navigate_frame(HistoryEntry& e, FrameState& fs, const std::string& url) const {
+void Browser::navigate_frame(HistoryEntry& e, FrameState& fs, const std::string& url, bool post,
+                             const std::string& post_body) const {
   reset_frame_state(fs);
   fs.src = url;
   e.rendered_dirty = true;
   if (is_network_url(url)) {
-    fs.job = start_fetch(url);
+    fs.job = post ? start_fetch_post(url, post_body) : start_fetch(url);
     fs.loading = true;
   }
 }
@@ -1543,6 +1544,28 @@ FrameState* Browser::frame_for_node(const HistoryEntry& e, const html::Node* nod
     if (d != nullptr && d->root.get() == top) return fs;
   }
   return nullptr;
+}
+
+html::PageState* Browser::control_state_for(HistoryEntry& e, int ctl, int& local_ctl, FrameState** out_frame) const {
+  if (out_frame != nullptr) *out_frame = nullptr;
+  local_ctl = ctl;
+  if (e.rendered == nullptr || ctl < 0 || ctl >= static_cast<int>(e.rendered->controls.size())) return nullptr;
+  const html::ControlInfo& c = e.rendered->controls[static_cast<size_t>(ctl)];
+  FrameState* fs = nullptr;
+  if (c.frame_owner != nullptr) {
+    auto it = e.frames.find(c.frame_owner);
+    if (it != e.frames.end()) fs = it->second.get();
+  }
+  if (fs == nullptr && c.node != nullptr) fs = frame_for_node(e, c.node);
+  if (fs != nullptr) {
+    if (fs->state == nullptr) fs->state = std::make_shared<html::PageState>();
+    local_ctl = c.frame_ctl >= 0 ? c.frame_ctl : ctl;
+    if (local_ctl < 0 || local_ctl >= static_cast<int>(fs->state->values.size())) return nullptr;
+    if (out_frame != nullptr) *out_frame = fs;
+    return fs->state.get();
+  }
+  if (e.state == nullptr || local_ctl < 0 || local_ctl >= static_cast<int>(e.state->values.size())) return nullptr;
+  return e.state.get();
 }
 
 const html::FrameInfo* Browser::frame_info_for(const HistoryEntry& e, const html::Node* owner) const {
@@ -2421,13 +2444,16 @@ void Browser::activate_control(int ctl, int client_x, int client_y, int button, 
   HistoryEntry& e = tabs_[cur_].entry();
   if (e.state == nullptr || e.rendered == nullptr) return;
   if (ctl < 0 || ctl >= static_cast<int>(e.rendered->controls.size()) || ctl >= static_cast<int>(e.state->values.size())) return;
-  const html::ControlInfo& c = e.rendered->controls[static_cast<size_t>(ctl)];
+  const html::ControlInfo c = e.rendered->controls[static_cast<size_t>(ctl)];
   if (c.kind == html::ControlInfo::Kind::Hidden) return;
   if (c.disabled) {
     notice_ = "This control is disabled";
     return;
   }
-  FrameState* cfs = frame_for_node(e, c.node);
+  int local = ctl;
+  FrameState* cfs = nullptr;
+  html::PageState* state = control_state_for(e, ctl, local, &cfs);
+  if (cfs == nullptr && c.node != nullptr) cfs = frame_for_node(e, c.node);
   if (cfs != nullptr && c.node != nullptr) {
     if (cfs->session != nullptr) {
       const bool ok = client_x >= 0
@@ -2445,33 +2471,63 @@ void Browser::activate_control(int ctl, int client_x, int client_y, int button, 
     if (!ok) return;
     if (flush_session(e)) return;
   }
-  html::PageState::Value& v = e.state->values[static_cast<size_t>(ctl)];
+  if (state == nullptr) state = control_state_for(e, ctl, local, &cfs);
+  if (state == nullptr || local < 0 || local >= static_cast<int>(state->values.size())) return;
+  html::PageState::Value& v = state->values[static_cast<size_t>(local)];
+  auto mirror = [&]() {
+    if (state != e.state.get() && static_cast<size_t>(ctl) < e.state->values.size()) {
+      e.state->values[static_cast<size_t>(ctl)] = v;
+    }
+  };
+  auto fire_events = [&]() {
+    if (c.node == nullptr) return;
+    std::shared_ptr<dom::ScriptSession> sess = cfs != nullptr ? cfs->session : e.session;
+    if (sess == nullptr) return;
+    sess->dispatch_event(c.node, "input", true, false);
+    sess->dispatch_event(c.node, "change", true, false);
+    if (cfs != nullptr) flush_frame_session(e, *cfs);
+    else flush_session(e);
+  };
   const int old_focus = e.state->focus;
   e.state->focus = ctl;
   e.state->focus_link = -1;
+  if (cfs != nullptr && cfs->state != nullptr) cfs->state->focus = local;
+  auto sync_dom_checked = [](html::PageState* pst, FrameState* fs, const html::ControlInfo& info, bool checked) {
+    if (info.node == nullptr) return;
+    if (pst == nullptr || pst->values.empty()) return;
+    (void)fs;
+    auto* node = const_cast<html::Node*>(info.node);
+    if (checked) html::set_attr(*node, "checked", "");
+    else html::remove_attr(*node, "checked");
+  };
   switch (c.kind) {
     case html::ControlInfo::Kind::Checkbox:
       v.checked = !v.checked;
-      if (e.session != nullptr && c.node != nullptr) {
-        e.session->dispatch_event(c.node, "input", true, false);
-        e.session->dispatch_event(c.node, "change", true, false);
-        flush_session(e);
+      if (cfs != nullptr ? cfs->session != nullptr : e.session != nullptr) {
+        sync_dom_checked(state, cfs, c, v.checked);
       }
+      mirror();
+      fire_events();
       e.rendered_dirty = true;
       break;
     case html::ControlInfo::Kind::Radio: {
-      for (size_t i = 0; i < e.rendered->controls.size() && i < e.state->values.size(); ++i) {
+      for (size_t i = 0; i < e.rendered->controls.size(); ++i) {
         const html::ControlInfo& o = e.rendered->controls[i];
-        if (o.kind == html::ControlInfo::Kind::Radio && o.form == c.form && !c.name.empty() && o.name == c.name) {
-          e.state->values[i].checked = false;
-        }
+        if (o.kind != html::ControlInfo::Kind::Radio || o.form != c.form || c.name.empty() || o.name != c.name) continue;
+        int olocal = static_cast<int>(i);
+        FrameState* ofs = nullptr;
+        html::PageState* ost = control_state_for(e, static_cast<int>(i), olocal, &ofs);
+        if (ost == nullptr || olocal < 0 || olocal >= static_cast<int>(ost->values.size())) continue;
+        ost->values[static_cast<size_t>(olocal)].checked = false;
+        if (ofs != nullptr ? ofs->session != nullptr : e.session != nullptr) sync_dom_checked(ost, ofs, o, false);
+        if (ost != e.state.get() && i < e.state->values.size()) e.state->values[i].checked = false;
       }
       v.checked = true;
-      if (e.session != nullptr && c.node != nullptr) {
-        e.session->dispatch_event(c.node, "input", true, false);
-        e.session->dispatch_event(c.node, "change", true, false);
-        flush_session(e);
+      if (cfs != nullptr ? cfs->session != nullptr : e.session != nullptr) {
+        sync_dom_checked(state, cfs, c, true);
       }
+      mirror();
+      fire_events();
       e.rendered_dirty = true;
       break;
     }
@@ -2480,11 +2536,8 @@ void Browser::activate_control(int ctl, int client_x, int client_y, int button, 
         const int cur = std::clamp(v.selected, 0, static_cast<int>(c.options.size()) - 1);
         v.selected = (cur + 1) % static_cast<int>(c.options.size());
       }
-      if (e.session != nullptr && c.node != nullptr) {
-        e.session->dispatch_event(c.node, "input", true, false);
-        e.session->dispatch_event(c.node, "change", true, false);
-        flush_session(e);
-      }
+      mirror();
+      fire_events();
       e.rendered_dirty = true;
       break;
     case html::ControlInfo::Kind::Submit:
@@ -2499,6 +2552,7 @@ void Browser::activate_control(int ctl, int client_x, int client_y, int button, 
       break;
     default:  // text fields: focusing is the action
       v.caret = std::min(v.caret, v.text.size());
+      mirror();
       apply_focus_change(e, old_focus, ctl);
       break;
   }
@@ -2511,19 +2565,38 @@ void Browser::submit_form(int form, int submitter) {
     return;
   }
   const html::FormInfo f = e.rendered->forms[static_cast<size_t>(form)];
-  if (e.session != nullptr && f.node != nullptr) {
+  FrameState* ffs = nullptr;
+  if (f.frame_owner != nullptr) {
+    auto it = e.frames.find(f.frame_owner);
+    if (it != e.frames.end()) ffs = it->second.get();
+  }
+  if (ffs == nullptr && f.node != nullptr) ffs = frame_for_node(e, f.node);
+  if (ffs != nullptr && f.node != nullptr) {
+    if (ffs->session != nullptr) {
+      if (!ffs->session->dispatch_event(f.node, "submit", true, true)) return;
+      if (flush_frame_session(e, *ffs)) return;
+    }
+  } else if (e.session != nullptr && f.node != nullptr) {
     if (!e.session->dispatch_event(f.node, "submit", true, true)) return;
     if (flush_session(e)) return;
   }
+  auto value_for_control = [&](size_t i, html::PageState::Value& out) -> bool {
+    int local = static_cast<int>(i);
+    FrameState* cfs = nullptr;
+    html::PageState* st = control_state_for(e, static_cast<int>(i), local, &cfs);
+    if (st == nullptr || local < 0 || local >= static_cast<int>(st->values.size())) return false;
+    out = st->values[static_cast<size_t>(local)];
+    return true;
+  };
   if (f.raw_query) {
     // <isindex>: the field's text becomes the query string, with no name.
     std::string val;
-    for (size_t i = 0; i < e.rendered->controls.size() && i < e.state->values.size(); ++i) {
+    for (size_t i = 0; i < e.rendered->controls.size(); ++i) {
       const html::ControlInfo& c = e.rendered->controls[i];
-      if (c.form == form && !c.disabled && c.kind == html::ControlInfo::Kind::Text) {
-        val = e.state->values[i].text;
-        break;
-      }
+      if (c.form != form || c.disabled || c.kind != html::ControlInfo::Kind::Text) continue;
+      html::PageState::Value v;
+      if (value_for_control(i, v)) val = v.text;
+      break;
     }
     std::string url = f.resolved_action;
     if (!val.empty()) {
@@ -2531,7 +2604,8 @@ void Browser::submit_form(int form, int submitter) {
       url += url_encode(val);
     }
     notice_ = "Submitting search";
-    navigate_to(url, false, std::string());
+    if (ffs != nullptr) navigate_frame(e, *ffs, url);
+    else navigate_to(url, false, std::string());
     return;
   }
   std::string query;
@@ -2542,10 +2616,11 @@ void Browser::submit_form(int form, int submitter) {
     query.push_back('=');
     query += url_encode(val);
   };
-  for (size_t i = 0; i < e.rendered->controls.size() && i < e.state->values.size(); ++i) {
+  for (size_t i = 0; i < e.rendered->controls.size(); ++i) {
     const html::ControlInfo& c = e.rendered->controls[i];
-    const html::PageState::Value& v = e.state->values[i];
     if (c.form != form || c.disabled) continue;
+    html::PageState::Value v;
+    if (!value_for_control(i, v)) continue;
     switch (c.kind) {
       case html::ControlInfo::Kind::Text:
       case html::ControlInfo::Kind::Password:
@@ -2569,7 +2644,8 @@ void Browser::submit_form(int form, int submitter) {
   }
   if (f.method == "post") {
     notice_ = "Submitting form (POST)";
-    navigate_to(f.resolved_action, true, query);
+    if (ffs != nullptr) navigate_frame(e, *ffs, f.resolved_action, true, query);
+    else navigate_to(f.resolved_action, true, query);
   } else {
     std::string url = f.resolved_action;
     if (!query.empty()) {
@@ -2577,7 +2653,8 @@ void Browser::submit_form(int form, int submitter) {
       url += query;
     }
     notice_ = "Submitting form";
-    navigate_to(url, false, std::string());
+    if (ffs != nullptr) navigate_frame(e, *ffs, url);
+    else navigate_to(url, false, std::string());
   }
 }
 
@@ -2585,19 +2662,44 @@ void Browser::reset_form(int form) {
   HistoryEntry& e = tabs_[cur_].entry();
   if (form < 0 || e.state == nullptr || e.rendered == nullptr || form >= static_cast<int>(e.rendered->forms.size())) return;
   const html::FormInfo f = e.rendered->forms[static_cast<size_t>(form)];
-  if (e.session != nullptr && f.node != nullptr) {
+  FrameState* ffs = nullptr;
+  if (f.frame_owner != nullptr) {
+    auto it = e.frames.find(f.frame_owner);
+    if (it != e.frames.end()) ffs = it->second.get();
+  }
+  if (ffs == nullptr && f.node != nullptr) ffs = frame_for_node(e, f.node);
+  if (ffs != nullptr && f.node != nullptr) {
+    if (ffs->session != nullptr) {
+      if (!ffs->session->dispatch_event(f.node, "reset", true, true)) return;
+      if (flush_frame_session(e, *ffs)) return;
+    }
+  } else if (e.session != nullptr && f.node != nullptr) {
     if (!e.session->dispatch_event(f.node, "reset", true, true)) return;
   }
-  for (size_t i = 0; i < e.rendered->controls.size() && i < e.state->values.size(); ++i) {
+  for (size_t i = 0; i < e.rendered->controls.size(); ++i) {
     const html::ControlInfo& c = e.rendered->controls[i];
     if (c.form != form) continue;
-    html::PageState::Value& v = e.state->values[i];
+    int local = static_cast<int>(i);
+    FrameState* cfs = nullptr;
+    html::PageState* st = control_state_for(e, static_cast<int>(i), local, &cfs);
+    if (st == nullptr || local < 0 || local >= static_cast<int>(st->values.size())) continue;
+    html::PageState::Value& v = st->values[static_cast<size_t>(local)];
     v.text = c.default_text;
     v.caret = v.text.size();
     v.checked = c.default_checked;
     v.selected = c.default_selected;
+    if ((c.kind == html::ControlInfo::Kind::Checkbox || c.kind == html::ControlInfo::Kind::Radio) && c.node != nullptr &&
+        (cfs != nullptr ? cfs->session != nullptr : e.session != nullptr)) {
+      auto* node = const_cast<html::Node*>(c.node);
+      if (v.checked) html::set_attr(*node, "checked", "");
+      else html::remove_attr(*node, "checked");
+    }
+    if (st != e.state.get() && i < e.state->values.size()) e.state->values[i] = v;
   }
   e.state->focus = -1;
+  for (auto& kv : e.frames) {
+    if (kv.second != nullptr && kv.second->state != nullptr) kv.second->state->focus = -1;
+  }
   e.rendered_dirty = true;
   notice_ = "Form reset";
 }
@@ -2773,6 +2875,21 @@ bool Browser::refresh_control_runs(HistoryEntry& e, int ctl) {
 
 void Browser::apply_focus_change(HistoryEntry& e, int old_focus, int new_focus) {
   if (e.rendered == nullptr || e.state == nullptr) return;
+  for (auto& kv : e.frames) {
+    if (kv.second != nullptr && kv.second->state != nullptr) kv.second->state->focus = -1;
+  }
+  if (new_focus >= 0 && new_focus < static_cast<int>(e.rendered->controls.size())) {
+    int local = new_focus;
+    FrameState* fs = nullptr;
+    html::PageState* st = control_state_for(e, new_focus, local, &fs);
+    if (fs != nullptr && st != nullptr && fs->state != nullptr) {
+      fs->state->focus = local;
+      if (local >= 0 && local < static_cast<int>(fs->state->values.size()) &&
+          static_cast<size_t>(new_focus) < e.state->values.size()) {
+        e.state->values[static_cast<size_t>(new_focus)] = fs->state->values[static_cast<size_t>(local)];
+      }
+    }
+  }
   if (e.rendered->live_focus_styles) {
     e.rendered_dirty = true;
     e.page_cache_valid = false;
@@ -2804,9 +2921,17 @@ void Browser::page_tab_focus(bool backward) {
   if (next < 0) return;
   e.state->focus = next;
   e.state->focus_link = -1;
-  if (next < static_cast<int>(e.state->values.size())) {
-    html::PageState::Value& v = e.state->values[static_cast<size_t>(next)];
-    v.caret = std::min(v.caret, v.text.size());
+  {
+    int local = next;
+    FrameState* fs = nullptr;
+    html::PageState* st = control_state_for(e, next, local, &fs);
+    if (st != nullptr && local >= 0 && local < static_cast<int>(st->values.size())) {
+      html::PageState::Value& v = st->values[static_cast<size_t>(local)];
+      v.caret = std::min(v.caret, v.text.size());
+      if (st != e.state.get() && next < static_cast<int>(e.state->values.size())) {
+        e.state->values[static_cast<size_t>(next)] = v;
+      }
+    }
   }
   apply_focus_change(e, cur, next);
   // Scroll the focused control into view.
@@ -2835,7 +2960,11 @@ bool Browser::page_control_key(const term::KeyEvent& k) {
     return false;
   }
   const html::ControlInfo& c = e.rendered->controls[static_cast<size_t>(ctl)];
-  html::PageState::Value& v = e.state->values[static_cast<size_t>(ctl)];
+  int local = ctl;
+  FrameState* cfs = nullptr;
+  html::PageState* state = control_state_for(e, ctl, local, &cfs);
+  if (state == nullptr || local < 0 || local >= static_cast<int>(state->values.size())) return false;
+  html::PageState::Value& v = state->values[static_cast<size_t>(local)];
 
   if (k.kind == KeyKind::Tab) {
     page_tab_focus(k.shift);
@@ -2855,12 +2984,20 @@ bool Browser::page_control_key(const term::KeyEvent& k) {
   }
 
   v.caret = std::min(v.caret, v.text.size());
+  auto mirror = [&]() {
+    if (state != e.state.get() && static_cast<size_t>(ctl) < e.state->values.size()) {
+      e.state->values[static_cast<size_t>(ctl)] = v;
+    }
+  };
   auto sync_text = [&]() -> bool {
-    if (e.session == nullptr || c.node == nullptr) return false;
-    e.session->dispatch_event(c.node, "input", true, false);
+    std::shared_ptr<dom::ScriptSession> sess = cfs != nullptr ? cfs->session : e.session;
+    if (sess == nullptr || c.node == nullptr) return false;
+    sess->dispatch_event(c.node, "input", true, false);
+    if (cfs != nullptr) return flush_frame_session(e, *cfs);
     return flush_session(e);
   };
   auto changed = [&](bool text_changed) {
+    mirror();
     if (text_changed && sync_text()) return true;
     if (e.rendered->live_text_styles || !refresh_control_runs(e, ctl)) e.rendered_dirty = true;
     return true;

@@ -258,7 +258,8 @@ class Browser {
   bool resolve_frame(const HistoryEntry& e, const html::Node* owner, const std::string& url, int width, int height,
                      html::FrameDocumentView& out) const;
   bool flush_frame_session(HistoryEntry& e, FrameState& fs) const;
-  void navigate_frame(HistoryEntry& e, FrameState& fs, const std::string& url) const;
+  void navigate_frame(HistoryEntry& e, FrameState& fs, const std::string& url, bool post = false,
+                      const std::string& post_body = std::string()) const;
   FrameState* frame_for_node(const HistoryEntry& e, const html::Node* node) const;
   const html::FrameInfo* frame_info_for(const HistoryEntry& e, const html::Node* owner) const;
   bool scroll_frame_at(HistoryEntry& e, int viewport_row, int col, int dx, int dy) const;
@@ -281,6 +282,7 @@ class Browser {
                         bool shift = false, bool ctrl = false, bool alt = false);
   void submit_form(int form, int submitter);
   void reset_form(int form);
+  html::PageState* control_state_for(HistoryEntry& e, int ctl, int& local_ctl, FrameState** out_frame) const;
   bool page_control_key(const term::KeyEvent& k);
   void page_tab_focus(bool backward);
   // Updates a text control's rendered runs from PageState without a full

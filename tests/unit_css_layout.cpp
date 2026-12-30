@@ -1729,7 +1729,8 @@ void test_iframe_nested_layout() {
       "<iframe src=\"inner.html\" width=\"80\" height=\"54\"></iframe></body>",
       "text/html; charset=utf-8");
   const PageContent pc_inner = parse_page(
-      "<!doctype html><body style=\"margin:0\"><p>INNERTEXT</p><a href=\"/clicked\">INLINK</a></body>",
+      "<!doctype html><body style=\"margin:0\"><p>INNERTEXT</p><a href=\"/clicked\">INLINK</a>"
+      "<input id=\"cb\" type=\"checkbox\" name=\"c\"></body>",
       "text/html; charset=utf-8");
   PageState parent_state;
   PageState outer_state;
@@ -1796,6 +1797,12 @@ void test_iframe_nested_layout() {
     CHECK(inner->y >= outer->y);
     CHECK(inner->width <= outer->width);
     CHECK(inner->height <= outer->height);
+  }
+  CHECK(rp.controls.size() == 1);
+  if (!rp.controls.empty()) {
+    CHECK(rp.controls[0].frame_owner != nullptr);
+    CHECK(rp.controls[0].frame_owner == inner->owner);
+    CHECK(rp.controls[0].frame_ctl == 0);
   }
 }
 

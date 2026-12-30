@@ -68,6 +68,10 @@ struct ControlInfo {
   int field_cols = 20;  // textarea inner width in cells
   int field_rows = 2;   // textarea visible rows
   const Node* node = nullptr;  // source element (for script events)
+  // Set when this control lives inside an iframe: the iframe element that
+  // owns the child document and the control index in that frame's PageState.
+  const Node* frame_owner = nullptr;
+  int frame_ctl = -1;
 };
 
 struct FormInfo {
@@ -76,6 +80,9 @@ struct FormInfo {
   std::string method;            // lowercase "get" or "post"
   bool raw_query = false;        // <isindex>: GET ?<text>, no name and no '='
   const Node* node = nullptr;    // source <form> element, if any
+  // Set when this form lives inside an iframe, like ControlInfo::frame_owner.
+  const Node* frame_owner = nullptr;
+  int frame_form = -1;
 };
 
 // Mutable per-document form state: control values plus the keyboard focus.
@@ -91,6 +98,9 @@ struct PageState {
   int focus_link = -1;  // keyboard-focused link index, or -1
   // Per-element scrolling offsets (cells) for overflow: auto/scroll containers.
   std::map<const Node*, std::pair<int, int>> scroll_offsets;
+  // Original markup checked state for checkboxes/radios, so form reset keeps
+  // the default after script or clicks mutate the checked attribute.
+  std::map<const Node*, bool> checked_defaults;
   // When a script session handles CSS motion paths through inline transforms,
   // layout must not apply the same offset-path transform a second time.
   bool runtime_motion_paths = false;

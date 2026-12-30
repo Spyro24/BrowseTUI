@@ -964,6 +964,27 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
         elif path == '/frame_clicked':
             self.reply(200, "<!doctype html><html><body><p>FRAME CLICKED TARGET</p></body></html>",
                        'text/html; charset=utf-8')
+        elif path == '/frameform':
+            body = ("<!doctype html><html><body style='margin:0'><p style='margin:0'>PARENT-FORM</p>"
+                    "<iframe src='/frameformchild' style='display:block;width:50ch;height:8lh;border:0;margin:0'></iframe>"
+                    "</body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/frameformchild':
+            body = ("<!doctype html><html><body style='margin:0'>"
+                    "<p id='flog' style='margin:0'>flog=none</p>"
+                    "<form action='/frameformsubmit' method='get' style='margin:0'>"
+                    "<p style='margin:0'><input id='c' type='checkbox' name='c'> CHECK</p>"
+                    "<p style='margin:0'><input id='t' name='t' value='abc'></p>"
+                    "<p style='margin:0'><button id='s'>Sub</button> <button id='r' type='reset'>Reset</button></p>"
+                    "</form><script>"
+                    "document.getElementById('c').addEventListener('change',function(e){"
+                    "document.getElementById('flog').textContent='changed='+e.target.checked;});"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/frameformsubmit':
+            query = self.path.split('?', 1)[1] if '?' in self.path else ''
+            body = "<!doctype html><html><body><p>FRAME FORM SUBMITTED " + query + "</p></body></html>"
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/jsclicks':
             filler = ''.join('<p>spacer %d</p>' % i for i in range(40))
             body = ("<!doctype html><html><head><title>Clicks</title></head><body>"
@@ -1783,6 +1804,32 @@ if pos is not None:
     check(wait_for(s, lambda: 'OUTER-BOTTOM' in page_text(s)),
           'wheel over the outer iframe scrolls the outer iframe content')
     check('PARENT-TOP' in page_text(s), 'scrolling the outer iframe leaves the top page in place')
+goto(s, '%s/frameform' % BASE)
+check(wait_for(s, lambda: 'PARENT-FORM' in page_text(s) and 'CHECK' in page_text(s) and 'flog=none' in page_text(s)),
+      'iframe form page loads')
+pos = find_text(s, '[ ]')
+check(pos is not None, 'iframe checkbox is visible')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: '[x]' in page_text(s)), 'clicking an iframe checkbox toggles it')
+    check(wait_for(s, lambda: 'changed=true' in page_text(s)), 'iframe change event sees the checked value')
+pos = find_text(s, '[ Reset ]')
+check(pos is not None, 'iframe reset button is visible')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: '[x]' not in page_text(s) and '[ ]' in page_text(s)),
+          'iframe reset button resets the frame checkbox')
+pos = find_text(s, '[ ]')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: '[x]' in page_text(s)), 'iframe checkbox toggles again before submit')
+pos = find_text(s, '[ Sub ]')
+check(pos is not None, 'iframe submit button is visible')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: 'FRAME FORM SUBMITTED' in page_text(s)), 'iframe form submits inside the frame')
+    check(wait_for(s, lambda: 'c=on' in page_text(s)), 'iframe form submit sends the frame checkbox value')
+    check('%s/frameform' % BASE in s.g.text(1), 'iframe form submit keeps the top page URL')
 os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
 
 # h) URL given on the command line loads at startup

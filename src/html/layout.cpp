@@ -10086,12 +10086,21 @@ class Engine {
       }
       std::vector<int> form_map(child.forms.size(), -1);
       for (size_t i = 0; i < child.forms.size(); ++i) {
+        FormInfo cf = child.forms[i];
+        if (cf.frame_owner == nullptr) {
+          cf.frame_owner = n;
+          cf.frame_form = static_cast<int>(i);
+        }
         form_map[i] = static_cast<int>(page_.forms.size());
-        page_.forms.push_back(child.forms[i]);
+        page_.forms.push_back(std::move(cf));
       }
       std::vector<int> control_map(child.controls.size(), -1);
       for (size_t i = 0; i < child.controls.size(); ++i) {
         ControlInfo c = child.controls[i];
+        if (c.frame_owner == nullptr) {
+          c.frame_owner = n;
+          c.frame_ctl = static_cast<int>(i);
+        }
         if (c.form >= 0 && c.form < static_cast<int>(form_map.size())) c.form = form_map[static_cast<size_t>(c.form)];
         control_map[i] = static_cast<int>(page_.controls.size());
         page_.controls.push_back(std::move(c));
@@ -10568,7 +10577,11 @@ class Engine {
       if (const std::string* v = el->attr("value")) c.value = *v;
       c.form = cur_form_;
       c.disabled = el->has_attr("disabled");
-      c.default_checked = el->has_attr("checked");
+      auto dit = state_.checked_defaults.find(el);
+      if (dit == state_.checked_defaults.end()) {
+        dit = state_.checked_defaults.emplace(el, el->has_attr("checked")).first;
+      }
+      c.default_checked = dit->second;
       PageState::Value def;
       def.checked = c.default_checked;
       const int idx = add_control(std::move(c), def);
