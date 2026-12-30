@@ -9908,6 +9908,26 @@ class Engine {
         dw = std::max(1, static_cast<int>(std::lround(static_cast<double>(dh) * ratio_w / ratio_h)));
       }
     };
+    const std::string* alt = el->attr("alt");
+    // A very short image (for example a wordmark SVG shown at 1-2 terminal
+    // rows) turns into an unreadable strip of luminance characters.  When the
+    // author supplied alt text, show that instead of the garbled art.
+    const auto alt_is_more_readable = [&](const image::Image& img, int dw, int dh) {
+      if (alt == nullptr || alt->empty() || !st.visible) return false;
+      const int cell_w = std::max(1, cell_px_.w > 0 ? cell_px_.w : 8);
+      const int cell_h = std::max(1, cell_px_.h > 0 ? cell_px_.h : 18);
+      const double box_w = dw > 0 ? static_cast<double>(dw) : static_cast<double>(img.width);
+      const double box_h = dh > 0 ? static_cast<double>(dh) : static_cast<double>(img.height);
+      if (!(box_w > 0.0) || !(box_h > 0.0)) return false;
+      int cols = std::max(1, static_cast<int>(std::ceil(box_w / static_cast<double>(cell_w))));
+      int rows = std::max(1, static_cast<int>(std::ceil(box_h / static_cast<double>(cell_h))));
+      const int avail = std::max(1, cur_flow_.avail);
+      if (cols > avail) {
+        rows = std::max(1, static_cast<int>(std::lround(static_cast<double>(rows) * avail / cols)));
+        cols = avail;
+      }
+      return rows <= 2 && cols >= 4 && box_w / box_h >= 4.0;
+    };
     if (st.visible) {
       if (const std::string* src = el->attr("src"); src != nullptr && !src->empty()) {
         const std::string_view sv = trim_view(*src);
@@ -9919,8 +9939,10 @@ class Engine {
             if (image::decode_image_data_uri(sv, img, err)) {
               int dw = 0, dh = 0;
               display_size(img, dw, dh);
-              render_image_art(img, st, dw, dh, !block);
-              return;
+              if (!alt_is_more_readable(img, dw, dh)) {
+                render_image_art(img, st, dw, dh, !block);
+                return;
+              }
             }
           }
         } else if (images_ != nullptr) {
@@ -9933,14 +9955,15 @@ class Engine {
             if (it != images_->end() && it->second.image != nullptr && !it->second.image->empty()) {
               int dw = 0, dh = 0;
               display_size(*it->second.image, dw, dh);
-              render_image_art(*it->second.image, st, dw, dh, !block);
-              return;
+              if (!alt_is_more_readable(*it->second.image, dw, dh)) {
+                render_image_art(*it->second.image, st, dw, dh, !block);
+                return;
+              }
             }
           }
         }
       }
     }
-    const std::string* alt = el->attr("alt");
     if (alt == nullptr || alt->empty() || !st.visible) return;
     push_atom("[" + collapse_ws(*alt) + "]", run_style(st), -1, -1, false, false);
   }

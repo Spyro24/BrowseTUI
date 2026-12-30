@@ -6768,6 +6768,31 @@ void test_wikipedia_rendering_fixes() {
     CHECK(row > 0);
     if (row > 0) CHECK(line_width(tbl.lines[static_cast<size_t>(row - 1)]) == 40);
   }
+  // A wordmark image rendered as a 1-row luminance strip is unreadable; with
+  // alt text the alt label is shown instead of garbled art.
+  {
+    image::Image logo;
+    std::string lerr;
+    const bool logo_ok = btui::svg::decode_image(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"278\" height=\"40\">"
+        "<rect width=\"278\" height=\"40\" fill=\"#000000\"/></svg>",
+        logo, lerr);
+    CHECK(logo_ok);
+    if (logo_ok) {
+      std::map<std::string, ImageResource> images;
+      ImageResource res;
+      res.image = std::make_shared<image::Image>(logo);
+      images.emplace("http://e/wordmark.svg", std::move(res));
+      const PageContent pc = parse_page(
+          "<!doctype html><body style=\"margin:0\"><img src=\"/wordmark.svg\" alt=\"Wikipedia\" "
+          "style=\"width:120px;height:18px\"></body>",
+          "text/html; charset=utf-8");
+      PageState ps;
+      const RenderedPage rp = layout_document(pc.doc, ps, "http://e/", 80, &images, ImageCellPixels{8, 18});
+      CHECK(find_run(rp, "[Wikipedia]") != nullptr);
+      CHECK(find_run(rp, "\xE2\x96\x88") == nullptr);
+    }
+  }
   // SVG decoding is independent of the process numeric locale.
   {
     const char* prev = std::setlocale(LC_NUMERIC, nullptr);
