@@ -194,14 +194,21 @@ int main(int argc, char** argv) {
   btui::term::Screen screen(sz.cols, sz.rows);
 
   bool quit = false;
+  bool dirty = true;
   std::vector<btui::term::Event> events;
   while (!quit) {
     const btui::term::WinSize cur = term.size();
-    if (cur.cols != screen.width() || cur.rows != screen.height()) screen.resize(cur.cols, cur.rows);
+    if (cur.cols != screen.width() || cur.rows != screen.height()) {
+      screen.resize(cur.cols, cur.rows);
+      dirty = true;
+    }
 
-    browser.tick();
-    browser.render(screen);
-    screen.flush(STDOUT_FILENO);
+    if (browser.tick()) dirty = true;
+    if (dirty) {
+      browser.render(screen);
+      screen.flush(STDOUT_FILENO);
+      dirty = false;
+    }
 
     events.clear();
     term.poll(events, browser.poll_timeout_ms());
@@ -209,8 +216,9 @@ int main(int argc, char** argv) {
       if (ev.type == btui::term::EventType::Resize) {
         const btui::term::WinSize s2 = term.size();
         screen.resize(s2.cols, s2.rows);
+        dirty = true;
       }
-      browser.handle(ev, quit);
+      if (browser.handle(ev, quit)) dirty = true;
       if (quit) break;
     }
   }

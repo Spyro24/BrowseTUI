@@ -71,6 +71,14 @@ struct PageView {
   PagePos anchor() const { return PagePos{anchor_line, anchor_col}; }
 };
 
+// One displayed row. Internal pages and plain text fill text/style; an
+// HTML document fills runs (text mirrors the joined run text).
+struct PageLine {
+  std::string text;
+  term::Style style;
+  std::vector<html::PageRun> runs;
+};
+
 // One entry in a tab's session history: the URL, the user's cursor and
 // selection in that document, and the loaded document (or in-flight fetch).
 struct HistoryEntry {
@@ -89,12 +97,29 @@ struct HistoryEntry {
   mutable std::shared_ptr<PageResources> resources;  // loaded CSS/images, updated incrementally
   mutable uint64_t resources_rev = 0;
   mutable bool resource_pending = false;
+  mutable std::chrono::steady_clock::time_point resource_pending_since;
   mutable std::shared_ptr<html::RenderedPage> rendered;
   mutable std::chrono::steady_clock::time_point rendered_at;
   mutable int rendered_w = -1;
   mutable int rendered_h = -1;
   mutable int rendered_scroll = -1;
   mutable bool rendered_dirty = true;
+  mutable uint64_t rendered_generation = 0;
+  // Cached display rows for the current rendered document/viewport. Cursor and
+  // selection changes reuse them; any document/resource/focus change clears
+  // the cache so clicks and drawing stay in sync.
+  mutable std::vector<PageLine> page_cache;
+  mutable bool page_cache_valid = false;
+  mutable const FetchResult* page_cache_doc = nullptr;
+  mutable const html::RenderedPage* page_cache_rendered = nullptr;
+  mutable std::string page_cache_url;
+  mutable int page_cache_w = -1;
+  mutable int page_cache_rows = -1;
+  mutable int page_cache_theme = -1;
+  mutable int page_cache_cell_w = -1;
+  mutable int page_cache_cell_h = -1;
+  mutable int page_cache_line0 = -1;
+  mutable uint64_t page_cache_generation = 0;
   // Live scripting session for HTML documents (cloned DOM, timers, fetch).
   // Static documents (no scripts, inline handlers or javascript: URLs) skip
   // session creation so the JS bootstrap does not delay first paint.
@@ -142,9 +167,10 @@ class Browser {
   bool handle(const term::Event& ev, bool& quit);
   void render(term::Screen& s);
 
-  // Collect finished background fetches. Call once per loop iteration before
-  // render; sets a notice when the current page finishes loading.
-  void tick();
+  // Collect finished background fetches and run scripts/layout. Call once per
+  // loop iteration before render. Returns true when visible content, chrome,
+  // notice or layout changed so the caller needs to redraw.
+  bool tick();
   // Max time (ms) the caller should wait for input before calling tick()
   // again: 25 ms while any fetch is in flight, -1 (wait forever) otherwise.
   int poll_timeout_ms() const;
@@ -153,14 +179,6 @@ class Browser {
   const char* theme_name() const;
 
  private:
-  // One displayed row. Internal pages and plain text fill text/style; an
-  // HTML document fills runs (text mirrors the joined run text).
-  struct PageLine {
-    std::string text;
-    term::Style style;
-    std::vector<html::PageRun> runs;
-  };
-
   struct Layout {
     int w = 80;
     int h = 24;
@@ -266,7 +284,7 @@ class Browser {
   bool page_locked(const Tab& t) const { return t.lock_keys || t.lock_mouse; }
   PagePos page_hit(int mx, int my) const;
   std::string page_selection_text(const Tab& tab) const;
-  std::vector<PageLine> build_page(const Palette& p, const Tab& tab, int w, int rows) const;
+  const std::vector<PageLine>& build_page(const Palette& p, const Tab& tab, int w, int rows) const;
   void append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e, int tw,
                           int rows) const;
 
@@ -319,9 +337,27 @@ class Browser {
   bool about_open_ = false;
   bool pending_quit_ = false;
   bool dragging_ = false;  // left button held with the cursor in the page
+  struct PagePressState {
+    bool active = false;
+    const html::Node* target = nullptr;
+    int link = -1;
+    int ctl = -1;
+    int button = 0;
+    bool shift = false;
+    bool ctrl = false;
+    bool alt = false;
+  };
+  PagePressState page_press_;
   std::string notice_;
 
   Layout layout_;
+  mutable std::vector<PageLine> internal_page_cache_;
+  mutable std::string internal_cache_url_;
+  mutable int internal_cache_w_ = -1;
+  mutable int internal_cache_rows_ = -1;
+  mutable int internal_cache_theme_ = -1;
+  mutable bool internal_cache_lock_keys_ = false;
+  mutable bool internal_cache_lock_mouse_ = false;
 };
 
 }  // namespace btui::app

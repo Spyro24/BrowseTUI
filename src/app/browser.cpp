@@ -1075,6 +1075,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
         e.view.scroll));
     e.rendered_scroll = e.view.scroll;
     e.rendered_at = std::chrono::steady_clock::now();
+    ++e.rendered_generation;
   };
   run_layout();
   if (have_old && e.rendered != nullptr) {
@@ -1160,6 +1161,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   e.rendered_w = tw;
   e.rendered_h = rows;
   e.rendered_dirty = false;
+  ++e.rendered_generation;
   sync_session_scroll(e, std::max(8, tw), std::max(1, rows));
 }
 
@@ -1376,7 +1378,8 @@ void Browser::go_history(int delta) {
 
 void Browser::reload() { reload_tab(cur_); }
 
-void Browser::tick() {
+bool Browser::tick() {
+  bool changed = false;
   for (size_t ti = 0; ti < tabs_.size(); ++ti) {
     Tab& tab = tabs_[ti];
     for (size_t ei = 0; ei < tab.entries.size(); ++ei) {
@@ -1385,6 +1388,7 @@ void Browser::tick() {
       if (e.doc == nullptr) {
         FetchResult fr;
         if (take_fetch(*e.job, fr)) {
+          changed = true;
           e.doc = std::make_shared<const FetchResult>(std::move(fr));
           if (e.doc->ok) {
             const std::string final_url = e.doc->response.url.serialize();
@@ -1419,14 +1423,12 @@ void Browser::tick() {
           }
         }
       }
-      bool stylesheet_changed = false;
       auto pull_resources = [&]() -> bool {
         std::vector<ResourceUpdate> updates;
         if (!take_resources(*e.job, e.resources_rev, updates)) return false;
         if (e.resources == nullptr) e.resources = std::make_shared<PageResources>();
         for (ResourceUpdate& up : updates) {
           if (up.is_stylesheet) {
-            stylesheet_changed = true;
             if (up.failed) {
               e.resources->stylesheets.erase(up.url);
               e.resources->failed_stylesheets.push_back(up.url);
@@ -1443,10 +1445,20 @@ void Browser::tick() {
       bool got = pull_resources();
       const bool done = fetch_done(*e.job);
       if (done) got = pull_resources() || got;
-      if (got) e.resource_pending = true;
-      if (stylesheet_changed || (e.resource_pending && (done || e.rendered == nullptr))) {
+      const auto now = std::chrono::steady_clock::now();
+      if (got && !e.resource_pending) {
+        e.resource_pending = true;
+        e.resource_pending_since = now;
+      }
+      // Coalesce resource updates into one relayout: pages with many remote
+      // stylesheets would otherwise re-run layout for every stylesheet that
+      // arrives. The first paint and load completion still render promptly.
+      const bool resource_window_elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - e.resource_pending_since).count() >= 120;
+      if (e.resource_pending && (done || e.rendered == nullptr || resource_window_elapsed)) {
         e.rendered_dirty = true;
         e.resource_pending = false;
+        if (ti == cur_ && ei == tab.hist) changed = true;
       }
       if (done) {
         e.job.reset();
@@ -1465,6 +1477,10 @@ void Browser::tick() {
     const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : std::max(1, layout_.h - 3);
     int vh_rows = document_viewport_rows(e);
     auto sess = ensure_session(e);
+    const bool active = (ti == cur_ && tab.hist < tab.entries.size());
+    const bool was_dirty = e.rendered_dirty;
+    const html::RenderedPage* before_render = e.rendered.get();
+    const uint64_t before_gen = e.rendered_generation;
     if (sess != nullptr) {
       sess->set_viewport(std::max(8, vw_cols), std::max(1, vh_rows));
       if (e.resources != nullptr) sess->set_external_css(e.resources->stylesheets);
@@ -1480,6 +1496,10 @@ void Browser::tick() {
     // Lay out after running scripts so DOM changes from the same tick are
     // included in this single layout pass instead of forcing a second one.
     ensure_rendered(e, vw_cols, vh_rows);
+    if (active && (e.rendered.get() != before_render || e.rendered_generation != before_gen ||
+                   e.rendered_dirty != was_dirty)) {
+      changed = true;
+    }
     if (e.rendered != nullptr) vh_rows = document_viewport_rows(e);
     if (sess == nullptr) continue;
     sync_session_scroll(e, vw_cols, vh_rows);
@@ -1487,15 +1507,22 @@ void Browser::tick() {
     if (sess->take_page_scroll_request(req_x, req_y)) {
       const int content_cols = e.rendered != nullptr ? std::max(vw_cols, e.rendered->content_width) : vw_cols;
       const int content_lines = e.rendered != nullptr ? e.rendered_line0 + static_cast<int>(e.rendered->lines.size()) : page_rows;
+      const int old_x = e.view.scroll_x;
+      const int old_y = e.view.scroll;
       e.view.scroll_x = std::clamp(req_x / cell_w_px_, 0, std::max(0, content_cols - vw_cols));
       e.view.scroll = std::clamp(req_y / cell_h_px_, 0, std::max(0, content_lines - page_rows));
       sync_session_scroll(e, vw_cols, vh_rows);
       e.rendered_dirty = true;
+      if (active && (e.view.scroll_x != old_x || e.view.scroll != old_y)) changed = true;
     }
     sync_session_revision(e);
     std::vector<dom::Navigation> navs = sess->take_navigations();
-    if (!navs.empty()) process_session_navigations(ti, navs);
+    if (!navs.empty()) {
+      process_session_navigations(ti, navs);
+      changed = true;
+    }
   }
+  return changed;
 }
 
 int Browser::poll_timeout_ms() const {
@@ -2246,6 +2273,7 @@ bool Browser::refresh_control_runs(HistoryEntry& e, int ctl) {
       }
       replace_field(lines[li], a, b, field_runs);
     }
+    if (found) ++e.rendered_generation;
     return found;
   }
 
@@ -2305,6 +2333,7 @@ bool Browser::refresh_control_runs(HistoryEntry& e, int ctl) {
     }
     replace_field(lines[li], a, b, field_runs);
   }
+  ++e.rendered_generation;
   return true;
 }
 
@@ -2312,6 +2341,7 @@ void Browser::apply_focus_change(HistoryEntry& e, int old_focus, int new_focus) 
   if (e.rendered == nullptr || e.state == nullptr) return;
   if (e.rendered->live_focus_styles) {
     e.rendered_dirty = true;
+    e.page_cache_valid = false;
     return;
   }
   auto refresh = [&](int ctl) {
@@ -2576,7 +2606,7 @@ std::string Browser::page_selection_text(const Tab& tab) const {
   if (b.line < a.line || (b.line == a.line && b.col < a.col)) std::swap(a, b);
 
   const Palette& p = palette();
-  const std::vector<PageLine> lines = build_page(p, tab, layout_.w, layout_.page_rows);
+  const std::vector<PageLine>& lines = build_page(p, tab, layout_.w, layout_.page_rows);
   const int tw = std::max(0, layout_.page_tw);
   const int skip_x = std::max(0, v.scroll_x);
   std::string out;
@@ -3296,7 +3326,7 @@ void Browser::render_page(term::Screen& s, const Palette& p) {
   PageView& v = tab.view();
 
   if (tw >= 4 && vh > 0) {
-    const std::vector<PageLine> lines = build_page(p, tab, w, vh);
+    const std::vector<PageLine>& lines = build_page(p, tab, w, vh);
     const int n = static_cast<int>(lines.size());
     layout_.page_nlines = n;
     layout_.page_line_w.resize(static_cast<size_t>(n));
@@ -3382,12 +3412,47 @@ void Browser::render_status(term::Screen& s, const Palette& p, const Tab& tab) {
   }
 }
 
-std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& tab, int w, int rows) const {
-  std::vector<PageLine> lines;
+const std::vector<PageLine>& Browser::build_page(const Palette& p, const Tab& tab, int w, int rows) const {
+  const std::string url = tab.url();
+  if (is_network_url(url)) {
+    const HistoryEntry& e = tab.entry();
+    const int theme = static_cast<int>(theme_);
+    if (e.page_cache_valid && !e.rendered_dirty && e.page_cache_doc == e.doc.get() &&
+        e.page_cache_rendered == e.rendered.get() && e.page_cache_generation == e.rendered_generation &&
+        e.page_cache_url == url && e.page_cache_w == w && e.page_cache_rows == rows &&
+        e.page_cache_theme == theme && e.page_cache_cell_w == cell_w_px_ &&
+        e.page_cache_cell_h == cell_h_px_ && e.page_cache_line0 == e.rendered_line0) {
+      return e.page_cache;
+    }
+    e.page_cache.clear();
+    int x_left = 0;
+    int tw = 0;
+    page_geometry(w, x_left, tw);
+    append_loaded_page(e.page_cache, p, e, tw, rows);
+    e.page_cache_valid = true;
+    e.page_cache_doc = e.doc.get();
+    e.page_cache_rendered = e.rendered.get();
+    e.page_cache_generation = e.rendered_generation;
+    e.page_cache_url = url;
+    e.page_cache_w = w;
+    e.page_cache_rows = rows;
+    e.page_cache_theme = theme;
+    e.page_cache_cell_w = cell_w_px_;
+    e.page_cache_cell_h = cell_h_px_;
+    e.page_cache_line0 = e.rendered_line0;
+    return e.page_cache;
+  }
+  const int theme = static_cast<int>(theme_);
+  if (internal_cache_url_ == url && internal_cache_w_ == w && internal_cache_rows_ == rows &&
+      internal_cache_theme_ == theme && internal_cache_lock_keys_ == tab.lock_keys &&
+      internal_cache_lock_mouse_ == tab.lock_mouse) {
+    return internal_page_cache_;
+  }
+  internal_page_cache_.clear();
+  std::vector<PageLine>& lines = internal_page_cache_;
   auto add = [&](std::string text, const Style& st) { lines.push_back(PageLine{std::move(text), st, {}}); };
   auto blank = [&]() { lines.push_back(PageLine{std::string(), p.page, {}}); };
 
-  const std::string url = tab.url();
   if (url.empty() || url == "btui://newtab") {
     if (w >= 30) {
       add("btui", p.page_heading);
@@ -3465,7 +3530,13 @@ std::vector<Browser::PageLine> Browser::build_page(const Palette& p, const Tab& 
     blank();
     add("btui opens http, https and btui:// addresses.", p.page);
   }
-  return lines;
+  internal_cache_url_ = url;
+  internal_cache_w_ = w;
+  internal_cache_rows_ = rows;
+  internal_cache_theme_ = theme;
+  internal_cache_lock_keys_ = tab.lock_keys;
+  internal_cache_lock_mouse_ = tab.lock_mouse;
+  return internal_page_cache_;
 }
 
 void Browser::append_loaded_page(std::vector<PageLine>& lines, const Palette& p, const HistoryEntry& e, int tw,
