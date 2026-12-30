@@ -8541,12 +8541,22 @@ class Engine {
           }
           return 0;
         };
+        auto contains_control = [](const Node* node, auto&& self) -> bool {
+          if (node == nullptr || node->type != NodeType::Element || node->ns != Namespace::Html) return false;
+          if (node->name == "input" || node->name == "select" || node->name == "textarea") return true;
+          for (const auto& ch : node->children) {
+            if (self(ch.get(), self)) return true;
+          }
+          return false;
+        };
         std::vector<SelfAlign> row_sa(cnt, SelfAlign::Auto);
         std::vector<int> baselines(cnt, 0);
         int max_baseline = 0;
+        int max_baseline_all = 0;
         for (size_t k = 0; k < cnt; ++k) {
           row_sa[k] = effective_self(items[row[k]].cs, st.align_items);
           baselines[k] = first_baseline_row(natural[k]);
+          max_baseline_all = std::max(max_baseline_all, baselines[k]);
           if (row_sa[k] == SelfAlign::Baseline) max_baseline = std::max(max_baseline, baselines[k]);
         }
         if (max_baseline > 0) {
@@ -8568,6 +8578,14 @@ class Engine {
           }
           int off = 0;
           if (sa == SelfAlign::Baseline) off = max_baseline - baselines[k];
+          else if (sa == SelfAlign::Stretch && items[row[k]].node != nullptr &&
+                   contains_control(items[row[k]].node, contains_control) && baselines[k] < max_baseline_all) {
+            // A stretched wrapper around a single-line control (for example
+            // Wikipedia's search field beside a bordered button) keeps its
+            // text aligned with the other control's content row instead of
+            // sticking to the top border of the flex line.
+            off = max_baseline_all - baselines[k];
+          }
           else if (sa == SelfAlign::Center) off = (row_h - static_cast<int>(ln.size())) / 2;
           else if (sa == SelfAlign::FlexEnd) off = row_h - static_cast<int>(ln.size());
           off = std::max(0, off);

@@ -6731,10 +6731,10 @@ void test_wikipedia_rendering_fixes() {
     CHECK(input_row >= 0);
     CHECK(button_row >= 0);
     if (input_row >= 0 && button_row >= 0) {
-      // The button sits beside the field, not rows down inside it.
-      CHECK(input_row <= 1);
+      // The button and placeholder share the field's content row.
+      CHECK(input_row <= 2);
       CHECK(button_row <= 2);
-      CHECK(button_row <= input_row + 1);
+      CHECK(button_row == input_row);
       CHECK(col_of(search, button_row, "Suchen") >= col_of(search, input_row, "Wikipedia") + 10);
     }
     // top:50% in an auto-height positioned box computes to auto (static
