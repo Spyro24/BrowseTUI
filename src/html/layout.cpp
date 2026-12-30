@@ -11642,11 +11642,20 @@ class Engine {
         const int ce = estimate_width_styled(c.get(), cst, depth + 1);
         est = std::max(est, ce);
       }
-      if (est > 0) cur_flow_.avail = std::clamp(est, 1, tavail);
+      // A display:table box with a definite width (for example width:100%)
+      // still fills that width when its children are wrapped in anonymous
+      // table rows/cells (Wikipedia's .hauptseite-box uses block children).
+      const bool definite_w = st.width >= 0;
+      if (definite_w) {
+        cur_flow_.avail = tavail;
+        used_w = tavail;
+      } else {
+        if (est > 0) cur_flow_.avail = std::clamp(est, 1, tavail);
+        used_w = est > 0 ? std::clamp(est, 1, tavail) : tavail;
+      }
       walk_children(table, st, depth + 1);
       flush();
       cur_flow_ = saved_flow;
-      used_w = est > 0 ? std::clamp(est, 1, tavail) : tavail;
       return;
     }
 

@@ -6753,6 +6753,21 @@ void test_wikipedia_rendering_fixes() {
         ps, 20);
     CHECK(line_with(definite, "MID") == 5);
   }
+  // display:table with width:100% and block children (Wikipedia's
+  // .hauptseite-box) wraps them in anonymous table cells but still fills the
+  // containing block instead of shrinking to the widest text.
+  {
+    PageState ps;
+    const RenderedPage tbl = layout_css(
+        "<!doctype html><head><style>body{margin:0}.wrap{width:40ch}"
+        ".box{display:table;width:100%}.content{border:1px solid #000;padding:0 1ch}"
+        "</style></head><body><div class=\"wrap\"><div class=\"box\">"
+        "<h2>TITLE</h2><div class=\"content\">CONTENT</div></div></div></body>",
+        ps, 60);
+    const int row = line_with(tbl, "CONTENT");
+    CHECK(row > 0);
+    if (row > 0) CHECK(line_width(tbl.lines[static_cast<size_t>(row - 1)]) == 40);
+  }
   // SVG decoding is independent of the process numeric locale.
   {
     const char* prev = std::setlocale(LC_NUMERIC, nullptr);
