@@ -12498,17 +12498,28 @@ class Engine {
       w = std::max(w, st.box_sizing == BoxSizing::BorderBox ? st.width : st.width + box_h);
     }
     w = std::clamp(w, 1, cb_w);
-    const int h = static_cast<int>(sink.size());
+    int h = static_cast<int>(sink.size());
+    // Content positioned entirely above the page (for example a skip link
+    // parked at top:-9999px) is offscreen and must not be clamped onto row 0;
+    // partially visible boxes lose only their clipped top rows.
+    const auto crop_above_top = [&](int y) -> bool {
+      if (y >= 0) return true;
+      const int drop = -y;
+      if (drop >= static_cast<int>(sink.size())) return false;
+      sink.erase(sink.begin(), sink.begin() + static_cast<std::ptrdiff_t>(drop));
+      h = static_cast<int>(sink.size());
+      return true;
+    };
     if (fixed) {
       int y = 0;
       if (st.has_top) y = st.top;
       else if (st.has_bottom) y = std::max(0, viewport_rows_ - st.bottom - h);
-      y = std::max(0, y);
+      if (!crop_above_top(y)) return;
+      if (y < 0) y = 0;
       int x = 0;
       if (st.has_left) x = st.left;
       else if (st.has_right) x = std::max(0, width_ - st.right - w);
       x = std::clamp(x, 0, std::max(0, width_ - 1));
-      if (y < 0) y = 0;
       add_box_info(n, x, y, w, h, 0, 0, w, h, false, true);
       ScrollLayer layer;
       layer.node = n;
@@ -12530,6 +12541,7 @@ class Engine {
     int y = static_y;
     if (st.has_top) y = cb_y + st.top;
     else if (st.has_bottom) y = cb_y + cb_h - st.bottom - h;
+    if (!crop_above_top(y)) return;
     if (y < 0) y = 0;
     int x = static_x;
     if (st.has_left) x = cb_x + st.left;

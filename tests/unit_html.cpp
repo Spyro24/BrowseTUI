@@ -6793,6 +6793,24 @@ void test_wikipedia_rendering_fixes() {
       CHECK(find_run(rp, "\xE2\x96\x88") == nullptr);
     }
   }
+  // Absolutely positioned skip links parked above the page stay offscreen
+  // instead of being clamped to row 0; partially clipped boxes keep their
+  // visible lower rows.
+  {
+    PageState ps;
+    const RenderedPage skip = layout_css(
+        "<!doctype html><body style=\"margin:0\"><a style=\"position:absolute;top:-9999px;left:0\">"
+        "Skip to content</a><p style=\"margin:0\">MAIN</p></body>",
+        ps, 40);
+    CHECK(line_with(skip, "Skip to content") < 0);
+    CHECK(line_with(skip, "MAIN") >= 0);
+    const RenderedPage clipped = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"position:relative;height:3lh\">"
+        "<span style=\"position:absolute;top:-1lh;left:0\">TOP<br>LOW</span></div></body>",
+        ps, 40);
+    CHECK(line_with(clipped, "TOP") < 0);
+    CHECK(line_with(clipped, "LOW") == 0);
+  }
   // SVG decoding is independent of the process numeric locale.
   {
     const char* prev = std::setlocale(LC_NUMERIC, nullptr);
