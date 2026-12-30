@@ -64,24 +64,43 @@ void publish_stylesheet_failed(LoadJob& job, const std::string& url) {
   ++job.resource_revision;
 }
 
-// Fetches the document's remote <img src> images (PNG/GIF) and decodes them.
-// Runs on background worker threads while the page is already displayed;
-// each finished image bumps the resource revision so the UI can redraw.
+// Fetches the document's remote <img src> images (PNG/GIF/JPEG/SVG) and
+// decodes them. Runs on background worker threads while the page is already
+// displayed; each finished image bumps the resource revision so the UI can redraw.
 void fetch_page_images(const std::vector<std::string>& urls, LoadJob& job) {
   if (urls.empty()) return;
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kImageBudgetMs);
   std::atomic<size_t> next{0};
 
+  // CDNs often append .webp to a JPEG/PNG URL. Without a WebP decoder, try
+  // the original URL first and fall back to the same URL without the suffix
+  // when the original cannot be fetched or decoded.
+  const auto without_webp = [](const std::string& url) {
+    const size_t query = url.find_first_of("?#");
+    const std::string_view path = std::string_view(url).substr(0, query);
+    if (path.size() < 5) return std::string();
+    const std::string_view tail = path.substr(path.size() - 5);
+    if (tail != ".webp" && tail != ".WEBP") return std::string();
+    return std::string(path.substr(0, path.size() - 5)) +
+           (query == std::string::npos ? std::string() : url.substr(query));
+  };
+
   const auto worker = [&]() {
     for (;;) {
       const size_t idx = next.fetch_add(1);
       if (idx >= urls.size()) return;
       html::ImageResource res;
-      const auto now = std::chrono::steady_clock::now();
-      if (now >= deadline) {
-        res.error = "timed out";
-      } else {
+      std::vector<std::string> candidates;
+      candidates.push_back(urls[idx]);
+      const std::string alt = without_webp(urls[idx]);
+      if (!alt.empty()) candidates.push_back(alt);
+      for (const std::string& candidate : candidates) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          if (res.error.empty()) res.error = "timed out";
+          break;
+        }
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
         const int ms = static_cast<int>(std::max<long long>(250, std::min<long long>(left, kImageTimeoutMs)));
         net::RequestOptions ro;
@@ -89,25 +108,32 @@ void fetch_page_images(const std::vector<std::string>& urls, LoadJob& job) {
         ro.idle_timeout_ms = ms;
         ro.total_timeout_ms = ms;
         ro.max_body_bytes = kMaxImageBytes;
+        ro.headers.emplace_back("Accept", "image/png,image/gif,image/jpeg,image/svg+xml,*/*;q=0.8");
         net::HttpClient client;
-        const auto got = client.get(urls[idx], ro);
+        const auto got = client.get(candidate, ro);
         if (!got) {
           res.error = got.error().message.empty() ? "fetch failed" : got.error().message;
-        } else if (got->status < 200 || got->status >= 300) {
-          res.error = "HTTP " + std::to_string(got->status);
-        } else {
-          auto img = std::make_shared<image::Image>();
-          std::string err;
-          const std::string ctype = got->header_or("content-type", "");
-          const bool maybe_svg = ctype.find("svg") != std::string::npos || svg::looks_like_svg(got->body);
-          if (image::decode_image(got->body, *img, err)) {
-            res.image = std::move(img);
-          } else if (maybe_svg && svg::decode_image(got->body, *img, err)) {
-            res.image = std::move(img);
-          } else {
-            res.error = std::move(err);
-          }
+          continue;
         }
+        if (got->status < 200 || got->status >= 300) {
+          res.error = "HTTP " + std::to_string(got->status);
+          continue;
+        }
+        auto img = std::make_shared<image::Image>();
+        std::string err;
+        const std::string ctype = got->header_or("content-type", "");
+        const bool maybe_svg = ctype.find("svg") != std::string::npos || svg::looks_like_svg(got->body);
+        if (image::decode_image(got->body, *img, err)) {
+          res.image = std::move(img);
+          res.error.clear();
+          break;
+        }
+        if (maybe_svg && svg::decode_image(got->body, *img, err)) {
+          res.image = std::move(img);
+          res.error.clear();
+          break;
+        }
+        res.error = err.empty() ? "unknown image format" : err;
       }
       publish_image(job, urls[idx], std::move(res));
     }

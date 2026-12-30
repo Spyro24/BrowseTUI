@@ -782,6 +782,14 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/gif':
             self.reply(200, GIF_4X2, 'image/gif')
+        elif path == '/photo':
+            self.reply(200, GIF_4X2, 'image/gif')
+        elif path == '/photo.webp':
+            self.reply(404, b'no webp variant', 'text/plain')
+        elif path == '/orig.webp':
+            self.reply(200, GIF_4X2, 'image/gif')
+        elif path == '/orig':
+            self.reply(200, PNG_4X2, 'image/png')
         elif path == '/badgif':
             self.reply(200, b'this is not a gif file at all', 'image/gif')
         elif path == '/frogfind.gif':
@@ -807,6 +815,16 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             body = ('<!doctype html><html><head><title>Missing image</title></head><body>'
                     '<p>before</p><img src="/does-not-exist.png" alt="remote missing fallback">'
                     '<p>after</p></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/webpimg':
+            body = ('<!doctype html><html><head><title>WebP fallback</title></head><body>'
+                    '<p>before</p><img src="/photo.webp" alt="webp fallback">'
+                    '<p>after</p></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/origimg':
+            body = ('<!doctype html><html><head><title>Original image</title></head><body>'
+                    '<p>orig-before</p><img src="/orig.webp" alt="orig alt">'
+                    '<p>orig-after</p></body></html>')
             self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/chunked':
             self.send_response(200)
@@ -1515,6 +1533,14 @@ check(art_xs and max(art_xs) - min(art_xs) + 1 <= 80, 'calibrated 1x2 px FrogFin
 goto(s, '%s/img404' % BASE)
 check(wait_for(s, lambda: 'remote missing fallback' in page_text(s)), 'missing remote image falls back to alt text')
 check(not any(is_art(y, x) for y in range(5, 23) for x in range(80)), 'missing remote image draws no image cells')
+
+goto(s, '%s/webpimg' % BASE)
+check(wait_for(s, lambda: 'before' in page_text(s) and '▀▀█▀' in page_text(s)), 'a .webp image URL falls back to the original format')
+check('webp fallback' not in page_text(s), 'webp fallback image alt text is not shown when the fallback decodes')
+
+goto(s, '%s/origimg' % BASE)
+check(wait_for(s, lambda: 'orig-before' in page_text(s) and '▀▀█▀' in page_text(s)), 'a .webp image URL uses the original URL when it decodes')
+check(hits.get('/orig.webp', 0) == 1 and hits.get('/orig', 0) == 0, 'decodable original .webp URL does not request the suffix-less fallback')
 os.write(s.fd, b'q'); s.wait_exit(1.5); s.close()
 
 
