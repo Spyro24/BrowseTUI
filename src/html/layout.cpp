@@ -9124,6 +9124,55 @@ class Engine {
     int sum_non_auto = 0;
     for (int c = 0; c < ncols; ++c) sum_non_auto += col_w[static_cast<size_t>(c)];
     const int gaps_w = col_gap * (ncols - 1);
+    // Implicit `auto` grid tracks were widened to their items' max-content
+    // widths above.  When that overflows the grid (for example a display:grid
+    // card with gap but no grid-template-columns inside a narrow column), cap
+    // the auto tracks to the available width so their text wraps instead of
+    // spilling into neighbouring columns.
+    {
+      int auto_sum = 0, auto_count = 0, non_auto_sum = 0;
+      for (int c = 0; c < ncols; ++c) {
+        const size_t ci = static_cast<size_t>(c);
+        if (col_auto[ci]) {
+          auto_sum += col_w[ci];
+          ++auto_count;
+        } else {
+          non_auto_sum += col_w[ci];
+        }
+      }
+      if (auto_count > 0 && auto_sum > 0 && non_auto_sum + auto_sum + gaps_w > content_w) {
+        const int budget = std::max(auto_count, content_w - non_auto_sum - gaps_w);
+        if (budget < auto_sum) {
+          int assigned = 0;
+          for (int c = 0; c < ncols; ++c) {
+            const size_t ci = static_cast<size_t>(c);
+            if (!col_auto[ci]) continue;
+            const int w = std::max(1, static_cast<int>(static_cast<long long>(col_w[ci]) * budget / auto_sum));
+            col_w[ci] = std::min(w, budget);
+            assigned += col_w[ci];
+          }
+          for (int c = 0; assigned < budget; ++c) {
+            const size_t ci = static_cast<size_t>(c % ncols);
+            if (!col_auto[ci]) continue;
+            ++col_w[ci];
+            ++assigned;
+          }
+          while (assigned > budget) {
+            int pick = -1;
+            for (int c = 0; c < ncols; ++c) {
+              const size_t ci = static_cast<size_t>(c);
+              if (!col_auto[ci] || col_w[ci] <= 1) continue;
+              if (pick < 0 || col_w[ci] > col_w[static_cast<size_t>(pick)]) pick = c;
+            }
+            if (pick < 0) break;
+            --col_w[static_cast<size_t>(pick)];
+            --assigned;
+          }
+          sum_non_auto = 0;
+          for (int c = 0; c < ncols; ++c) sum_non_auto += col_w[static_cast<size_t>(c)];
+        }
+      }
+    }
     // Grow max-bounded minmax() tracks up to their limits before flexible
     // tracks or auto stretching consume the remaining space.
     int bounded_free = content_w - sum_non_auto - gaps_w;

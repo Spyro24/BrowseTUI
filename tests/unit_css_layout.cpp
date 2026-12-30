@@ -1850,6 +1850,26 @@ void test_inline_iframe_flow() {
   }
 }
 
+void test_grid_implicit_auto_columns_shrink() {
+  // A display:grid box without grid-template-columns has one implicit auto
+  // column.  Its max-content width must not overflow the grid container when
+  // nested inside a narrow column (BBC card grids); otherwise the text runs
+  // across neighbouring columns.
+  const RenderedPage rp = layout_css(
+      "<!doctype html><head><style>body{margin:0}"
+      ".outer{display:grid;width:100ch;grid-template-columns:repeat(3,1fr);column-gap:2ch}"
+      ".inner{display:grid;gap:1lh}"
+      "</style></head><body><div class=\"outer\"><div>LEFT</div><div>MIDDLE</div>"
+      "<div><div class=\"inner\">The attacks took place as a large prisoner exchange between Moscow and Kyiv "
+      "was due to be carried out.</div></div></div></body>",
+      120);
+  const int row = line_with(rp, "The attacks");
+  const int carried = line_with(rp, "carried");
+  CHECK(row >= 0);
+  CHECK(carried > row);
+  for (const PageLine& ln : rp.lines) CHECK(line_width(ln) <= 100);
+}
+
 void test_revert_through_var() {
   const ComputedStyle base = style_with_css("");
   const ComputedStyle st = style_with_css(
@@ -1881,6 +1901,7 @@ int main() {
   test_inline_hit_target_nodes();
   test_iframe_nested_layout();
   test_inline_iframe_flow();
+  test_grid_implicit_auto_columns_shrink();
   test_revert_through_var();
   test_motion_timelines_pseudos_and_fonts();
   test_scroll_features();
