@@ -69,10 +69,19 @@ class ScriptSession {
   // (e.g. a click). Returns false when a listener called preventDefault.
   bool dispatch_event(const html::Node* target, const std::string& type,
                       bool bubbles = true, bool cancelable = true);
+  // Dispatches a trusted mouse/pointer event with viewport coordinates in CSS
+  // pixels. Returns false when a listener called preventDefault.
+  bool dispatch_mouse_event(const html::Node* target, const std::string& type,
+                            int client_x, int client_y, int button = 0, int buttons = 0,
+                            bool shift = false, bool ctrl = false, bool alt = false,
+                            bool bubbles = true, bool cancelable = true);
   // Dispatches a click event and runs the element's default action (links
   // navigate or run javascript: URLs, checkboxes toggle, buttons submit).
-  // Returns false when a listener cancelled the default action.
-  bool click_node(const html::Node* target);
+  // When client_x >= 0 the click event carries viewport coordinates (CSS px)
+  // and mouse button/modifier state. Returns false when a listener cancelled
+  // the default action.
+  bool click_node(const html::Node* target, int client_x = -1, int client_y = -1, int button = 0,
+                  bool shift = false, bool ctrl = false, bool alt = false);
   // Updates document.URL after a same-document history traversal.
   void set_document_url(const std::string& url);
   // Updates the CSS/media viewport in terminal cells.

@@ -921,6 +921,40 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
                     "history.pushState({},'','/state-path'); document.getElementById('h').textContent='pushed';});"
                     "</script></body></html>")
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/jsclicks':
+            filler = ''.join('<p>spacer %d</p>' % i for i in range(40))
+            body = ("<!doctype html><html><head><title>Clicks</title></head><body>"
+                    "<p id='log'>ev=none</p><p id='coords'>coords=none</p>"
+                    "<p id='btnlog'>btn=none</p><p id='timer'>timer-pending</p>"
+                    "<p><a id='prevent' href='/page2'>Prevent link</a></p>"
+                    "<p id='plain'>Plain target</p>"
+                    "<p><button id='btn'>Btn click</button></p>"
+                    "<p><input id='cb' type='checkbox'></p>"
+                    "<div>prefix <span style='display:inline-block;position:relative;width:15ch'>base"
+                    "<a id='ov' href='/page2' style='position:absolute;left:0;top:0'>OVERLAY</a>"
+                    "</span> suffix</div>"
+                    "<div>" + filler + "</div>"
+                    "<p><a id='low' href='/page2'>Low link</a></p>"
+                    "<script>"
+                    "var ev=[];"
+                    "function el(i){return document.getElementById(i);}"
+                    "var ts=['pointerdown','mousedown','pointerup','mouseup','click'];"
+                    "for(var i=0;i<ts.length;i++)(function(t){"
+                    "el('prevent').addEventListener(t,function(e){"
+                    "ev.push(t); el('log').textContent='ev='+ev.join('>');"
+                    "if(t==='pointerdown') el('coords').textContent='pd='+e.clientX+','+e.clientY+':'+"
+                    "String(e instanceof PointerEvent)+':'+String(e instanceof MouseEvent)+':'+e.button+':'+e.buttons;"
+                    "if(t==='click'){e.preventDefault(); el('log').textContent+='|prevented';}"
+                    "});})(ts[i]);"
+                    "el('btn').addEventListener('click',function(e){"
+                    "el('btnlog').textContent='btnclick='+e.clientX+','+e.clientY+':prevented='+e.defaultPrevented;"
+                    "});"
+                    "el('plain').addEventListener('click',function(e){"
+                    "el('plain').textContent='plain='+e.clientX+','+e.clientY+':'+e.button+':'+e.buttons;"
+                    "});"
+                    "setTimeout(function(){el('timer').textContent='timer-fired';},600);"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
         else:
             self.reply(404, b'no such route')
 
@@ -1603,6 +1637,59 @@ pos = find_text(s, '[ Go ]')
 click(s, pos[0] + 1, pos[1])
 check(wait_for(s, lambda: 'pushed' in page_text(s)), 'pushState click handler runs')
 check(wait_for(s, lambda: '/state-path' in s.g.text(1)), 'pushState updates the address bar')
+os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
+
+s = Session(); s.read(0.6)
+goto(s, '%s/jsclicks' % BASE)
+check(wait_for(s, lambda: 'Prevent link' in page_text(s)), 'click test page renders')
+rev0 = [s.g.rev_cells(y) for y in range(2, 23)]
+s.send('\x1b[<0;6;24M\x1b[<0;6;24m', 0.25)  # status row is outside the page viewport
+check([s.g.rev_cells(y) for y in range(2, 23)] == rev0, 'clicking the status row is ignored by the page')
+pos = find_text(s, 'Prevent link')
+check(pos is not None, 'preventDefault link is visible')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: 'ev=pointerdown>mousedown>pointerup>mouseup>click|prevented' in page_text(s)),
+          'mouse and pointer events fire in order and click preventDefault is honoured')
+    check(wait_for(s, lambda: ('pd=%d,%d:true:true:0:1' % ((pos[0] + 1) * 8, (pos[1] - 2) * 18)) in page_text(s)),
+          'pointerdown carries mapped viewport coordinates and button state')
+    check('%s/jsclicks' % BASE in s.g.text(1), 'prevented link stays on the page')
+pos = find_text(s, 'Plain target')
+check(pos is not None, 'plain element target is visible')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: 'plain=%d,%d:0:0' % ((pos[0] + 1) * 8, (pos[1] - 2) * 18) in page_text(s)),
+          'click reaches a plain element listener with mapped coordinates')
+pos = find_text(s, 'Btn click')
+check(pos is not None, 'test button is visible')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: 'btnclick=' in page_text(s) and 'prevented=false' in page_text(s)),
+          'button click reaches its click listener with button 0')
+pos = find_text(s, '[ ]')
+check(pos is not None, 'checkbox is visible before click')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: '[x]' in page_text(s)), 'clicking a checkbox toggles it using the cached page layout')
+check(wait_for(s, lambda: 'timer-fired' in page_text(s), 2.0), 'timer callback still runs after clicks')
+pos = find_text(s, 'OVERLAY')
+check(pos is not None, 'absolute overlay link is visible')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: 'Another local page entirely.' in page_text(s)),
+          'clicking a link inside an absolute overlay navigates')
+goto(s, '%s/jsclicks' % BASE)
+check(wait_for(s, lambda: 'Prevent link' in page_text(s)), 'click test page reloads')
+for _ in range(6):
+    if find_text(s, 'Low link') is not None:
+        break
+    s.send(' ', 0.2)
+pos = find_text(s, 'Low link')
+check(pos is not None, 'low link is visible after scrolling')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: 'Another local page entirely.' in page_text(s)),
+          'clicking a link after scrolling hits the scrolled cell')
 os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
 
 # h) URL given on the command line loads at startup

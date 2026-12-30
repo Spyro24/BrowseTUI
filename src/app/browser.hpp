@@ -234,9 +234,11 @@ class Browser {
   html::PageState* entry_state(const HistoryEntry& e) const;
   // Interaction with a laid-out page.
   const html::PageRun* run_at(int line, int col) const;
-  bool page_press(int line, int col);
-  void follow_link(int link);
-  void activate_control(int ctl);
+  bool page_target_at(int line, int col, int& link, int& ctl, const html::Node*& node) const;
+  void follow_link(int link, int client_x = -1, int client_y = -1, int button = 0, bool shift = false,
+                   bool ctrl = false, bool alt = false);
+  void activate_control(int ctl, int client_x = -1, int client_y = -1, int button = 0,
+                        bool shift = false, bool ctrl = false, bool alt = false);
   void submit_form(int form, int submitter);
   void reset_form(int form);
   bool page_control_key(const term::KeyEvent& k);
@@ -277,7 +279,9 @@ class Browser {
   void page_wheel(int delta, int mx = -1, int my = -1);
   int scroll_snap_offset(const html::BoxInfo& container, bool horizontal, int desired);
   void apply_page_snap(PageView& v);
-  void page_click(int mx, int my);
+  void page_click(int mx, int my, int button = 0, bool shift = false, bool ctrl = false, bool alt = false);
+  void page_release(int mx, int my);
+  void page_mouse_move(int mx, int my);
   void page_drag_to(int mx, int my);
   void page_finish_drag();
   void release_page_lock();

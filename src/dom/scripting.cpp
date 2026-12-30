@@ -3502,10 +3502,49 @@ bool ScriptSession::dispatch_event(const html::Node* target, const std::string& 
   return not_canceled;
 }
 
-bool ScriptSession::click_node(const html::Node* target) {
+bool ScriptSession::dispatch_mouse_event(const html::Node* target, const std::string& type,
+                                         int client_x, int client_y, int button, int buttons,
+                                         bool shift, bool ctrl, bool alt, bool bubbles, bool cancelable) {
+  if (!impl_->started_) return true;
+  const int id = target != nullptr ? impl_->id_of(target) : 0;
+  js::Value fn;
+  if (!impl_->rt_.get_property(impl_->rt_.global_object(), "__btui_fire_mouse_event", fn) ||
+      !impl_->rt_.is_callable_value(fn)) {
+    return impl_->fire_event_id(id, type, bubbles, cancelable);
+  }
+  js::Value out;
+  std::string err;
+  if (!impl_->rt_.invoke(fn, impl_->rt_.global_object(),
+                         {js::Value::number(static_cast<double>(id)), js::Value::string_utf8(type),
+                          js::Value::number(static_cast<double>(client_x)),
+                          js::Value::number(static_cast<double>(client_y)),
+                          js::Value::number(static_cast<double>(button)),
+                          js::Value::number(static_cast<double>(buttons)), js::Value::boolean(shift),
+                          js::Value::boolean(ctrl), js::Value::boolean(alt), js::Value::boolean(bubbles),
+                          js::Value::boolean(cancelable)},
+                         out, err)) {
+    if (!err.empty()) impl_->errors_.push_back(err);
+    return true;
+  }
+  bool not_canceled = true;
+  if (out.is_boolean()) not_canceled = out.boolean();
+  else impl_->rt_.to_boolean(out, not_canceled);
+  js::Value ignored;
+  std::string merr;
+  if (!impl_->rt_.drain_microtasks(merr)) impl_->errors_.push_back(merr);
+  (void)ignored;
+  return not_canceled;
+}
+
+bool ScriptSession::click_node(const html::Node* target, int client_x, int client_y, int button,
+                               bool shift, bool ctrl, bool alt) {
   if (!impl_->started_ || target == nullptr) return true;
   const int id = impl_->id_of(target);
-  if (!impl_->fire_event_id(id, "click", true, true)) return false;
+  const bool ok = client_x >= 0
+                      ? dispatch_mouse_event(target, "click", client_x, client_y, button, 0, shift, ctrl,
+                                             alt, true, true)
+                      : impl_->fire_event_id(id, "click", true, true);
+  if (!ok) return false;
   std::vector<js::Value> args;
   args.push_back(js::Value::string_utf8("default_click"));
   args.push_back(js::Value::number(static_cast<double>(id)));

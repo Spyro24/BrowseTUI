@@ -708,6 +708,10 @@ bool Browser::is_network_url(const std::string& url) {
 }
 
 void Browser::start_entry_load(HistoryEntry& e) {
+  page_press_ = {};
+  dragging_ = false;
+  e.resource_pending = false;
+  e.resource_pending_since = {};
   e.doc.reset();
   e.job.reset();
   e.loading = false;
@@ -1363,6 +1367,7 @@ void Browser::go_history(int delta) {
   Tab& t = tabs_[cur_];
   const int n = static_cast<int>(t.hist) + delta;
   if (n < 0 || n >= static_cast<int>(t.entries.size())) return;
+  page_press_ = {};
   t.hist = static_cast<size_t>(n);
   // Each history entry keeps its own scroll/cursor/selection and document;
   // going back or forward never refetches.
@@ -1560,11 +1565,13 @@ void Browser::new_tab() {
   editing_ = false;
   menu_open_ = false;
   dragging_ = false;
+  page_press_ = {};
 }
 
 void Browser::close_tab(size_t idx) {
   if (idx >= tabs_.size()) return;
   dragging_ = false;
+  page_press_ = {};
   if (tabs_.size() <= 1) {
     pending_quit_ = true;
     return;
@@ -1595,6 +1602,7 @@ void Browser::reopen_tab() {
   cur_ = pos;
   editing_ = false;
   dragging_ = false;
+  page_press_ = {};
 }
 
 void Browser::switch_tab(size_t idx) {
@@ -1603,6 +1611,7 @@ void Browser::switch_tab(size_t idx) {
   editing_ = false;
   addr_select_all_ = false;
   dragging_ = false;
+  page_press_ = {};
 }
 
 void Browser::step_tab(int delta) {
@@ -1940,40 +1949,49 @@ const html::PageRun* Browser::run_at(int line, int col) const {
   return nullptr;
 }
 
-// A press on the laid-out page: links navigate, controls activate, and any
-// other spot clears the focused control and falls through to text selection.
-bool Browser::page_press(int line, int col) {
-  HistoryEntry& e = tabs_[cur_].entry();
-  if (e.state == nullptr || e.rendered == nullptr) return false;
-  const html::PageRun* run = run_at(line, col);
-  if (run != nullptr) {
-    const int link = run->link;
-    const int ctl = run->control;
-    if (link >= 0 && link < static_cast<int>(e.rendered->links.size())) {
-      follow_link(link);
+bool Browser::page_target_at(int line, int col, int& link, int& ctl, const html::Node*& node) const {
+  link = -1;
+  ctl = -1;
+  node = nullptr;
+  const HistoryEntry& e = tabs_[cur_].entry();
+  if (e.rendered == nullptr) return false;
+  if (const html::PageRun* run = run_at(line, col)) {
+    if (run->link >= 0 && run->link < static_cast<int>(e.rendered->links.size())) {
+      link = run->link;
+      node = e.rendered->links[static_cast<size_t>(link)].node;
       return true;
     }
-    if (ctl >= 0 && ctl < static_cast<int>(e.rendered->controls.size())) {
-      activate_control(ctl);
+    if (run->control >= 0 && run->control < static_cast<int>(e.rendered->controls.size())) {
+      ctl = run->control;
+      node = e.rendered->controls[static_cast<size_t>(ctl)].node;
       return true;
     }
   }
-  if (e.state->focus >= 0) {
-    const int old_focus = e.state->focus;
-    e.state->focus = -1;
-    apply_focus_change(e, old_focus, -1);
+  // Plain elements (for example <div onclick>) also receive mouse events.
+  // Pick the smallest laid-out box containing the clicked cell.
+  const int docrow = line - e.rendered_line0;
+  int best_area = 0;
+  for (const html::BoxInfo& b : e.rendered->boxes) {
+    if (b.node == nullptr || b.width <= 0 || b.height <= 0) continue;
+    const int top = b.y + e.rendered_scroll;
+    if (docrow < top || docrow >= top + b.height || col < b.x || col >= b.x + b.width) continue;
+    const int area = b.width * b.height;
+    if (node == nullptr || area < best_area) {
+      node = b.node;
+      best_area = area;
+    }
   }
-  return false;
+  return node != nullptr;
 }
 
-void Browser::follow_link(int link) {
+void Browser::follow_link(int link, int client_x, int client_y, int button, bool shift, bool ctrl, bool alt) {
   HistoryEntry& e = tabs_[cur_].entry();
   if (e.rendered == nullptr || link < 0 || link >= static_cast<int>(e.rendered->links.size())) return;
   const html::LinkInfo li = e.rendered->links[static_cast<size_t>(link)];
   if (e.session != nullptr && li.node != nullptr) {
     // Click event listeners run first; click_node also runs the default
     // action (href navigation or javascript: URL) unless it was cancelled.
-    if (!e.session->click_node(li.node)) return;
+    if (!e.session->click_node(li.node, client_x, client_y, button, shift, ctrl, alt)) return;
     if (flush_session(e)) return;
     if (li.resolved.empty()) {
       notice_ = "This link has no web address";
@@ -1997,7 +2015,8 @@ void Browser::follow_link(int link) {
   }
 }
 
-void Browser::activate_control(int ctl) {
+void Browser::activate_control(int ctl, int client_x, int client_y, int button, bool shift, bool ctrl,
+                               bool alt) {
   HistoryEntry& e = tabs_[cur_].entry();
   if (e.state == nullptr || e.rendered == nullptr) return;
   if (ctl < 0 || ctl >= static_cast<int>(e.rendered->controls.size()) || ctl >= static_cast<int>(e.state->values.size())) return;
@@ -2008,7 +2027,11 @@ void Browser::activate_control(int ctl) {
     return;
   }
   if (e.session != nullptr && c.node != nullptr) {
-    if (!e.session->dispatch_event(c.node, "click", true, true)) return;
+    const bool ok = client_x >= 0
+                        ? e.session->dispatch_mouse_event(c.node, "click", client_x, client_y, button, 0,
+                                                          shift, ctrl, alt, true, true)
+                        : e.session->dispatch_event(c.node, "click", true, true);
+    if (!ok) return;
     if (flush_session(e)) return;
   }
   html::PageState::Value& v = e.state->values[static_cast<size_t>(ctl)];
@@ -2550,16 +2573,146 @@ std::string Browser::focused_control_hint() const {
   }
 }
 
-void Browser::page_click(int mx, int my) {
-  PageView& v = tabs_[cur_].view();
+void Browser::page_click(int mx, int my, int button, bool shift, bool ctrl, bool alt) {
+  if (layout_.page_rows <= 0 || layout_.page_tw <= 0 || my < layout_.page_y0 ||
+      my >= layout_.page_y0 + layout_.page_rows || mx < layout_.page_x0 ||
+      mx >= layout_.page_x0 + layout_.page_tw) {
+    return;
+  }
+  Tab& tab = tabs_[cur_];
+  PageView& v = tab.view();
   const PagePos pt = page_hit(mx, my);
-  if (page_press(pt.line, pt.col)) return;
+  HistoryEntry& e = tab.entry();
+  if (button == 0 && e.rendered != nullptr && e.state != nullptr) {
+    const int docrow = pt.line - e.rendered_line0;
+    const int doccol = pt.col;
+    for (const html::BoxInfo& b : e.rendered->boxes) {
+      if (!b.scroll_container || b.scrollbar_none || b.width <= 0 || b.height <= 0 ||
+          (!b.scrollbar_thin && !b.scrollbar_custom_color)) {
+        continue;
+      }
+      const int box_top = b.y + e.rendered_scroll;
+      if (b.scroll_height > b.height && doccol == b.x + b.width - 1 && docrow >= box_top &&
+          docrow < box_top + b.height) {
+        const int delta = docrow < box_top + b.height / 2 ? -std::max(1, b.height) : std::max(1, b.height);
+        if (scroll_nested_at(my - layout_.page_y0, mx - layout_.page_x0 + v.scroll_x, delta)) return;
+      }
+      if (b.scroll_width > b.width && docrow == box_top + b.height - 1 && doccol >= b.x &&
+          doccol < b.x + b.width) {
+        const int delta = doccol < b.x + b.width / 2 ? -std::max(1, b.width) : std::max(1, b.width);
+        if (scroll_nested_xy_at(my - layout_.page_y0, mx - layout_.page_x0 + v.scroll_x, delta, 0)) return;
+      }
+    }
+  }
+  int link = -1;
+  int ctl = -1;
+  const html::Node* target = nullptr;
+  const bool has_target = page_target_at(pt.line, pt.col, link, ctl, target);
+  const bool interactive = link >= 0 || ctl >= 0;
+  if (has_target) {
+    dragging_ = false;
+    page_press_.active = true;
+    page_press_.target = target;
+    page_press_.link = link;
+    page_press_.ctl = ctl;
+    page_press_.button = button;
+    page_press_.shift = shift;
+    page_press_.ctrl = ctrl;
+    page_press_.alt = alt;
+    if (e.session != nullptr && target != nullptr) {
+      const int cx = std::max(0, mx - layout_.page_x0) * cell_w_px_;
+      const int cy = std::max(0, my - layout_.page_y0) * cell_h_px_;
+      e.session->dispatch_mouse_event(target, "pointerdown", cx, cy, button, 1, shift, ctrl, alt);
+      e.session->dispatch_mouse_event(target, "mousedown", cx, cy, button, 1, shift, ctrl, alt);
+      if (flush_session(e)) {
+        page_press_ = {};
+        dragging_ = false;
+        return;
+      }
+    }
+    if (interactive) return;
+  }
+  if (e.state != nullptr && e.state->focus >= 0) {
+    const int old_focus = e.state->focus;
+    e.state->focus = -1;
+    apply_focus_change(e, old_focus, -1);
+  }
   v.cur_line = pt.line;
   v.cur_col = pt.col;
   v.sel = true;  // anchor for a drag; a click without dragging leaves it empty
   v.anchor_line = pt.line;
   v.anchor_col = pt.col;
   dragging_ = true;
+}
+
+void Browser::page_release(int mx, int my) {
+  if (!page_press_.active) return;
+  const PagePressState press = page_press_;
+  page_press_ = {};
+  HistoryEntry& e = tabs_[cur_].entry();
+  const int cx = std::max(0, mx - layout_.page_x0) * cell_w_px_;
+  const int cy = std::max(0, my - layout_.page_y0) * cell_h_px_;
+  if (e.session != nullptr && press.target != nullptr) {
+    e.session->dispatch_mouse_event(press.target, "pointerup", cx, cy, press.button, 0, press.shift,
+                                    press.ctrl, press.alt);
+    e.session->dispatch_mouse_event(press.target, "mouseup", cx, cy, press.button, 0, press.shift,
+                                    press.ctrl, press.alt);
+    if (flush_session(e)) return;
+  }
+  bool same = false;
+  if (layout_.page_rows > 0 && layout_.page_tw > 0 && my >= layout_.page_y0 &&
+      my < layout_.page_y0 + layout_.page_rows && mx >= layout_.page_x0 &&
+      mx < layout_.page_x0 + layout_.page_tw) {
+    const PagePos pt = page_hit(mx, my);
+    int link = -1;
+    int ctl = -1;
+    const html::Node* target = nullptr;
+    if (page_target_at(pt.line, pt.col, link, ctl, target)) {
+      same = target == press.target && link == press.link && ctl == press.ctl;
+    }
+  }
+  if (press.link >= 0 || press.ctl >= 0) {
+    if (!same) return;
+    if (press.link >= 0) {
+      follow_link(press.link, cx, cy, press.button, press.shift, press.ctrl, press.alt);
+    } else {
+      activate_control(press.ctl, cx, cy, press.button, press.shift, press.ctrl, press.alt);
+    }
+    return;
+  }
+  if (same && e.session != nullptr && press.target != nullptr) {
+    e.session->dispatch_mouse_event(press.target, "click", cx, cy, press.button, 0, press.shift,
+                                    press.ctrl, press.alt, true, true);
+    if (flush_session(e)) {
+      dragging_ = false;
+      return;
+    }
+  }
+  if (dragging_) page_finish_drag();
+}
+
+void Browser::page_mouse_move(int mx, int my) {
+  if (layout_.page_rows <= 0 || layout_.page_tw <= 0 || my < layout_.page_y0 ||
+      mx < layout_.page_x0 || mx >= layout_.page_x0 + layout_.page_tw) {
+    return;
+  }
+  const int clamped_y = std::min(my, layout_.page_y0 + layout_.page_rows - 1);
+  Tab& tab = tabs_[cur_];
+  if (page_press_.active) {
+    HistoryEntry& e = tab.entry();
+    if (e.session != nullptr && page_press_.target != nullptr) {
+      const int cx = std::max(0, mx - layout_.page_x0) * cell_w_px_;
+      const int cy = std::max(0, clamped_y - layout_.page_y0) * cell_h_px_;
+      e.session->dispatch_mouse_event(page_press_.target, "pointermove", cx, cy, page_press_.button, 1,
+                                      page_press_.shift, page_press_.ctrl, page_press_.alt);
+      e.session->dispatch_mouse_event(page_press_.target, "mousemove", cx, cy, page_press_.button, 1,
+                                      page_press_.shift, page_press_.ctrl, page_press_.alt);
+    }
+    if (dragging_) page_drag_to(mx, clamped_y);
+    if (e.session != nullptr && page_press_.target != nullptr) flush_session(e);
+    return;
+  }
+  if (dragging_) page_drag_to(mx, clamped_y);
 }
 
 void Browser::page_drag_to(int mx, int my) {
@@ -2632,6 +2785,7 @@ void Browser::release_page_lock() {
   t.lock_keys = false;
   t.lock_mouse = false;
   dragging_ = false;
+  page_press_ = {};
   notice_ = "Released page lock on " + what;
 }
 
@@ -3041,32 +3195,39 @@ void Browser::on_mouse(const term::MouseEvent& m) {
   const int my = m.y;
 
   if (about_open_) {
-    if (m.kind == Kind::Press) about_open_ = false;
+    if (m.kind == Kind::Press) {
+      about_open_ = false;
+      page_press_ = {};
+    }
     return;
   }
 
-  // Dragging inside the page: motion moves the cursor, release finishes it.
-  if (dragging_) {
+  // Dragging or pressing on an interactive page target: motion updates it,
+  // release finishes the drag or dispatches mouseup/click.
+  if (page_press_.active || dragging_) {
     if (m.kind == Kind::Move) {
       if (tabs_[cur_].lock_mouse) return;
-      if (my >= layout_.page_y0) page_drag_to(mx, my);
+      page_mouse_move(mx, my);
       return;
     }
     if (m.kind == Kind::Release) {
-      page_finish_drag();
+      if (page_press_.active) page_release(mx, my);
+      else page_finish_drag();
       return;
     }
   }
 
   if (m.kind == Kind::WheelUp || m.kind == Kind::WheelDown ||
       m.kind == Kind::WheelLeft || m.kind == Kind::WheelRight) {
-    if (menu_open_ || my < layout_.page_y0) return;
+    page_press_ = {};
+    if (menu_open_ || my < layout_.page_y0 || my >= layout_.page_y0 + layout_.page_rows) return;
     if (m.kind == Kind::WheelLeft) page_wheel_xy(-3, 0, mx, my, false);
     else if (m.kind == Kind::WheelRight) page_wheel_xy(+3, 0, mx, my, false);
     else page_wheel_xy(0, m.kind == Kind::WheelUp ? -3 : +3, mx, my, m.shift);
     return;
   }
   if (m.kind != Kind::Press) return;
+  page_press_ = {};
 
   if (my == 0) {
     for (size_t slot = 0; slot < layout_.tab_index.size(); ++slot) {
@@ -3117,7 +3278,7 @@ void Browser::on_mouse(const term::MouseEvent& m) {
     return;
   }
   if (m.button != 0) return;
-  page_click(mx, my);
+  page_click(mx, my, m.button, m.shift, m.ctrl, m.alt);
 }
 
 // ----------------------------------------------------------------- rendering

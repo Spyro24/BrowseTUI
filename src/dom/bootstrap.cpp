@@ -192,6 +192,16 @@ const char* bootstrap_js() {
     ev.isTrusted = true;
     return dispatchToId(id, ev);
   };
+  G.__btui_fire_mouse_event = function (id, type, x, y, button, buttons, shift, ctrl, alt, bubbles, cancelable) {
+    var init = { bubbles: bubbles !== false, cancelable: cancelable !== false,
+      clientX: Number(x) || 0, clientY: Number(y) || 0,
+      button: Number(button) || 0, buttons: Number(buttons) || 0,
+      shiftKey: !!shift, ctrlKey: !!ctrl, altKey: !!alt, metaKey: false };
+    var pointer = String(type).indexOf('pointer') === 0;
+    var ev = pointer ? new PointerEvent(type, init) : new MouseEvent(type, init);
+    ev.isTrusted = true;
+    return dispatchToId(id, ev);
+  };
   G.addEventListener = function (type, fn, opts) { addEvt(0, type, fn, opts); };
   G.removeEventListener = function (type, fn, opts) { removeEvt(0, type, fn, opts); };
   G.dispatchEvent = function (ev) { return dispatchToId(0, ev); };
@@ -239,6 +249,18 @@ const char* bootstrap_js() {
   }
   MouseEvent.prototype = Object.create(Event.prototype);
   MouseEvent.prototype.constructor = MouseEvent;
+
+  function PointerEvent(type, init) {
+    MouseEvent.call(this, type, init);
+    this.pointerId = init && init.pointerId !== undefined ? Number(init.pointerId) : 1;
+    this.pointerType = init && init.pointerType !== undefined ? String(init.pointerType) : 'mouse';
+    this.isPrimary = init && init.isPrimary !== undefined ? !!init.isPrimary : true;
+    this.width = init && init.width !== undefined ? Number(init.width) : 1;
+    this.height = init && init.height !== undefined ? Number(init.height) : 1;
+    this.pressure = init && init.pressure !== undefined ? Number(init.pressure) : 0;
+  }
+  PointerEvent.prototype = Object.create(MouseEvent.prototype);
+  PointerEvent.prototype.constructor = PointerEvent;
 
   function KeyboardEvent(type, init) {
     Event.call(this, type, init);
@@ -1845,6 +1867,7 @@ const char* bootstrap_js() {
   });
   // Event handler properties (onclick, onload, ...).
   var handlerNames = ['click','dblclick','mousedown','mouseup','mousemove','mouseover','mouseout','mouseenter','mouseleave',
+    'pointerdown','pointerup','pointermove','pointerover','pointerout','pointerenter','pointerleave','pointercancel',
     'keydown','keyup','keypress','input','change','submit','reset','focus','blur','load','error','abort','select',
     'contextmenu','wheel','scroll','resize','touchstart','touchend','touchmove','drag','dragstart','dragover','drop'];
   (function () {
@@ -6555,6 +6578,7 @@ const char* bootstrap_js() {
   G.Event = Event;
   G.CustomEvent = CustomEvent;
   G.MouseEvent = MouseEvent;
+  G.PointerEvent = PointerEvent;
   G.KeyboardEvent = KeyboardEvent;
   G.FocusEvent = FocusEvent;
   G.InputEvent = InputEvent;

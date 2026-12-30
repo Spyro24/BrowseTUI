@@ -419,6 +419,50 @@ int main() {
     }
   }
   {
+    // Trusted mouse/pointer events carry coordinates and button state; click
+    // cancellation blocks default actions, and link clicks run default_click.
+    auto sp = make_session(
+        "<!doctype html><html><body>"
+        "<div id='outer'><button id='btn'>Go</button></div>"
+        "<a id='lnk' href='/next'>Next</a>"
+        "<p id='log'></p><script>"
+        "var log=[];"
+        "function sync(){ document.getElementById('log').setAttribute('data-log', log.join('|')); }"
+        "var b=document.getElementById('btn');"
+        "var types=['pointerdown','mousedown','pointerup','mouseup','click'];"
+        "for (var i=0;i<types.length;i++) (function(t){ b.addEventListener(t, function(e){"
+        "log.push(t+':'+e.clientX+','+e.clientY+':'+e.button+':'+e.buttons+':'+"
+        "String(e instanceof PointerEvent)+':'+String(e instanceof MouseEvent)+':'+String(e.isTrusted));"
+        "if (t==='click') e.preventDefault(); sync(); }); })(types[i]);"
+        "var l=document.getElementById('lnk');"
+        "l.addEventListener('click', function(e){ log.push('lclick:'+e.clientX+','+e.clientY+':'+"
+        "e.button+':'+String(e.defaultPrevented)); sync(); });"
+        "document.getElementById('outer').addEventListener('click', function(){ log.push('outer'); sync(); });"
+        "</script></body></html>", "https://example.test/");
+    auto& s = *sp;
+    pump(s, 10);
+    auto* btn = by_id(s.document()->root.get(), "btn");
+    auto* log = by_id(s.document()->root.get(), "log");
+    CHECK(btn != nullptr && log != nullptr);
+    CHECK(s.dispatch_mouse_event(btn, "pointerdown", 24, 18, 0, 1));
+    CHECK(s.dispatch_mouse_event(btn, "mousedown", 24, 18, 0, 1));
+    CHECK(s.dispatch_mouse_event(btn, "pointerup", 24, 18, 0, 0));
+    CHECK(s.dispatch_mouse_event(btn, "mouseup", 24, 18, 0, 0));
+    CHECK(!s.dispatch_mouse_event(btn, "click", 24, 18, 0, 0));
+    const std::string* v = log ? log->attr("data-log") : nullptr;
+    CHECK(v && *v == "pointerdown:24,18:0:1:true:true:true|mousedown:24,18:0:1:false:true:true|"
+                     "pointerup:24,18:0:0:true:true:true|mouseup:24,18:0:0:false:true:true|"
+                     "click:24,18:0:0:false:true:true|outer");
+    auto* lnk = by_id(s.document()->root.get(), "lnk");
+    CHECK(lnk != nullptr);
+    CHECK(s.click_node(lnk, 32, 36, 0, false, false, false));
+    auto navs = s.take_navigations();
+    CHECK(navs.size() == 1);
+    if (navs.size() == 1) CHECK(navs[0].url == "https://example.test/next");
+    v = log ? log->attr("data-log") : nullptr;
+    CHECK(v && std::string(*v).find("lclick:32,36:0:false") != std::string::npos);
+  }
+  {
     // Timers, clearTimeout, microtasks / promises.
     auto sp = make_session(
         "<!doctype html><html><body><div id='o'></div><script>"
