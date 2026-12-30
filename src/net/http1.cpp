@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -35,6 +37,85 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 Error make_err(ErrorCode code, std::string message) { return Error{code, std::move(message)}; }
+
+// Short-lived DNS cache shared by the main fetch and resource workers. Many
+// pages load a dozen CSS files and images from the same host; resolving the
+// name for every connection is pure overhead.
+struct CachedAddr {
+  sockaddr_storage ss{};
+  socklen_t len = 0;
+  int family = AF_UNSPEC;
+  int socktype = SOCK_STREAM;
+  int protocol = 0;
+};
+
+struct DnsEntry {
+  Clock::time_point expires;
+  std::vector<CachedAddr> addrs;
+};
+
+std::mutex& dns_mutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::map<std::string, DnsEntry>& dns_cache() {
+  static std::map<std::string, DnsEntry> cache;
+  return cache;
+}
+
+bool resolve_cached(const std::string& host, const std::string& port, std::vector<CachedAddr>& out,
+                    std::string& err) {
+  const std::string key = host + "\x1f" + port;
+  const auto now = Clock::now();
+  {
+    std::lock_guard<std::mutex> lock(dns_mutex());
+    auto& cache = dns_cache();
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+      if (it->second.expires > now && !it->second.addrs.empty()) {
+        out = it->second.addrs;
+        return true;
+      }
+      cache.erase(it);
+    }
+  }
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  const int gai = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
+  if (gai != 0 || res == nullptr) {
+    err = "could not resolve host '" + host + "': " + ::gai_strerror(gai);
+    return false;
+  }
+  out.clear();
+  for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+    if (ai->ai_addr == nullptr || ai->ai_addrlen > sizeof(sockaddr_storage)) continue;
+    CachedAddr a;
+    std::memcpy(&a.ss, ai->ai_addr, ai->ai_addrlen);
+    a.len = ai->ai_addrlen;
+    a.family = ai->ai_family;
+    a.socktype = ai->ai_socktype;
+    a.protocol = ai->ai_protocol;
+    out.push_back(a);
+  }
+  ::freeaddrinfo(res);
+  if (out.empty()) {
+    err = "could not resolve host '" + host + "': no addresses";
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(dns_mutex());
+    auto& cache = dns_cache();
+    if (cache.size() >= 128) cache.clear();
+    DnsEntry e;
+    e.expires = now + std::chrono::seconds(60);
+    e.addrs = out;
+    cache[key] = std::move(e);
+  }
+  return true;
+}
 
 #if defined(__GLIBC__) && (defined(_GNU_SOURCE) || defined(__USE_GNU))
 std::string sys_err(int e) {
@@ -105,6 +186,17 @@ class Conn {
   // >0 bytes read, 0 on EOF, -1 on error (e filled).
   long read_some(char* out, size_t cap, Deadline& dl, const RequestOptions& o, Error& e);
   bool write_all(std::string_view data, Deadline& dl, const RequestOptions& o, Error& e);
+
+  // True when an idle keep-alive connection has not been closed by the peer
+  // and has no unread bytes waiting.
+  bool healthy_idle() const {
+    if (fd_ < 0) return false;
+    if (ssl_ != nullptr && SSL_pending(ssl_) > 0) return false;
+    pollfd p{fd_, POLLIN, 0};
+    const int r = ::poll(&p, 1, 0);
+    if (r < 0) return false;
+    return r == 0;
+  }
 
  private:
   Error run_tls(Deadline& dl, const RequestOptions& o);
@@ -214,21 +306,14 @@ Error Conn::open(const Url& url, const RequestOptions& o, Deadline& dl) {
   if (port <= 0) return make_err(ErrorCode::BadUrl, "URL has no usable port");
   const std::string port_s = std::to_string(port);
 
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  addrinfo* res = nullptr;
-  const int gai = ::getaddrinfo(host_.c_str(), port_s.c_str(), &hints, &res);
-  if (gai != 0 || res == nullptr) {
-    return make_err(ErrorCode::Dns, "could not resolve host '" + host_ + "': " + ::gai_strerror(gai));
-  }
+  std::vector<CachedAddr> queue;
+  std::string dns_err;
+  if (!resolve_cached(host_, port_s, queue, dns_err)) return make_err(ErrorCode::Dns, dns_err);
 
   struct Attempt {
     int fd = -1;
     Clock::time_point started;
   };
-  std::vector<addrinfo*> queue;
-  for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) queue.push_back(ai);
   std::vector<Attempt> pending;
   size_t next_idx = 0;
 
@@ -238,13 +323,13 @@ Error Conn::open(const Url& url, const RequestOptions& o, Deadline& dl) {
   // is exhausted.
   auto launch_one = [&]() -> int {
     while (next_idx < queue.size()) {
-      addrinfo* ai = queue[next_idx++];
-      const int fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
+      const CachedAddr& ai = queue[next_idx++];
+      const int fd = ::socket(ai.family, ai.socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai.protocol);
       if (fd < 0) {
         last = make_err(ErrorCode::Connect, "socket failed: " + sys_err(errno));
         continue;
       }
-      if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+      if (::connect(fd, reinterpret_cast<const sockaddr*>(&ai.ss), ai.len) == 0) {
         fd_ = fd;
         return 1;
       }
@@ -350,7 +435,6 @@ Error Conn::open(const Url& url, const RequestOptions& o, Deadline& dl) {
     }
   }
   for (const Attempt& a : pending) ::close(a.fd);
-  ::freeaddrinfo(res);
   if (!connected) return last;
   dl.touch();
 
@@ -468,6 +552,86 @@ bool Conn::write_all(std::string_view data, Deadline& dl, const RequestOptions& 
   return true;
 }
 
+// Idle keep-alive connections, keyed by scheme://host:port. Each entry is
+// owned by the pool between requests and checked out by one thread at a time.
+struct IdleConnection {
+  std::unique_ptr<Conn> conn;
+  Clock::time_point since;
+};
+
+std::string connection_key(const Url& url) {
+  std::string host = url.host;
+  for (char& c : host) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return url.scheme + "://" + host + ":" + std::to_string(url.effective_port());
+}
+
+std::mutex& pool_mutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::map<std::string, std::vector<IdleConnection>>& connection_pool() {
+  static std::map<std::string, std::vector<IdleConnection>> pool;
+  return pool;
+}
+
+void prune_pool_locked() {
+  const auto now = Clock::now();
+  auto& pool = connection_pool();
+  for (auto it = pool.begin(); it != pool.end();) {
+    auto& v = it->second;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const IdleConnection& c) {
+              return now - c.since > std::chrono::seconds(10);
+            }),
+            v.end());
+    if (v.empty()) it = pool.erase(it);
+    else ++it;
+  }
+}
+
+std::unique_ptr<Conn> acquire_connection(const Url& url, const RequestOptions& opts, Deadline& dl, Error& e,
+                                         bool* reused = nullptr) {
+  if (reused != nullptr) *reused = false;
+  const std::string key = connection_key(url);
+  {
+    std::lock_guard<std::mutex> lock(pool_mutex());
+    prune_pool_locked();
+    auto it = connection_pool().find(key);
+    if (it != connection_pool().end()) {
+      auto& idle = it->second;
+      while (!idle.empty()) {
+        std::unique_ptr<Conn> c = std::move(idle.back().conn);
+        idle.pop_back();
+        if (c != nullptr && c->healthy_idle()) {
+          if (reused != nullptr) *reused = true;
+          return c;
+        }
+      }
+      if (idle.empty()) connection_pool().erase(it);
+    }
+  }
+  auto c = std::make_unique<Conn>();
+  e = c->open(url, opts, dl);
+  if (!e.ok()) return nullptr;
+  return c;
+}
+
+void release_connection(std::unique_ptr<Conn> conn, const Url& url) {
+  if (conn == nullptr || !conn->healthy_idle()) return;
+  const std::string key = connection_key(url);
+  std::lock_guard<std::mutex> lock(pool_mutex());
+  prune_pool_locked();
+  auto& pool = connection_pool();
+  size_t total = 0;
+  for (const auto& kv : pool) total += kv.second.size();
+  if (total >= 24) return;
+  auto& idle = pool[key];
+  if (idle.size() >= 4) idle.erase(idle.begin());
+  idle.push_back(IdleConnection{std::move(conn), Clock::now()});
+}
+
 // Buffered reader over a Conn.
 class Reader {
  public:
@@ -514,6 +678,9 @@ class Reader {
     return true;
   }
 
+  bool has_buffered() const { return pos_ < buf_.size(); }
+  bool received_any() const { return received_any_; }
+
   // Reads until EOF, enforcing the cap.
   bool read_to_eof(std::string& out, size_t cap, Error& e) {
     for (;;) {
@@ -549,7 +716,10 @@ class Reader {
       pos_ = 0;
     }
     const long n = conn_.read_some(tmp_, sizeof tmp_, dl_, opts_, e);
-    if (n > 0) buf_.append(tmp_, static_cast<size_t>(n));
+    if (n > 0) {
+      received_any_ = true;
+      buf_.append(tmp_, static_cast<size_t>(n));
+    }
     return n;
   }
 
@@ -559,6 +729,7 @@ class Reader {
   std::string buf_;
   size_t pos_ = 0;
   bool eof_ = false;
+  bool received_any_ = false;
   char tmp_[16384];
 };
 
@@ -1334,10 +1505,6 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
     }
     if (cur.host.empty()) return make_err(ErrorCode::BadUrl, "URL has no host name");
 
-    Conn conn;
-    Error e = conn.open(cur, opts, dl);
-    if (!e.ok()) return e;
-
     // Request.
     const auto find_header = [&custom_headers, &eq_ci](std::string_view name) -> const std::string* {
       for (const auto& kv : custom_headers) {
@@ -1378,20 +1545,59 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
       req += "Content-Type: " + (custom_type != nullptr && !custom_type->empty() ? *custom_type : post_type) + "\r\n";
       req += "Content-Length: " + std::to_string(post_body.size()) + "\r\n";
     }
-    req += "Connection: close\r\n";
+    req += "Connection: keep-alive\r\n";
     req += "\r\n";
     if (send_body) req += post_body;
-    if (!conn.write_all(req, dl, opts, e)) return e;
 
-    Reader reader(conn, dl, opts);
-
-    // Response head, skipping interim 1xx responses.
+    Error e;
     Head head;
-    for (int interim = 0;; ++interim) {
-      if (!read_head(reader, opts, head, e)) return e;
-      if (head.status == 101) return make_err(ErrorCode::Protocol, "unexpected 101 Switching Protocols");
-      if (head.status >= 200) break;
-      if (interim >= 8) return make_err(ErrorCode::Protocol, "too many interim 1xx responses");
+    std::unique_ptr<Conn> conn;
+    std::unique_ptr<Reader> reader;
+    bool retried_stale = false;
+    const auto retryable_stale_error = [](const Error& err) {
+      return err.code == ErrorCode::ConnectionClosed || err.code == ErrorCode::Io;
+    };
+    for (;;) {
+      bool reused = false;
+      conn = acquire_connection(cur, opts, dl, e, &reused);
+      if (conn == nullptr) return e;
+      if (!conn->write_all(req, dl, opts, e)) {
+        if (reused && !retried_stale && !send_body && retryable_stale_error(e)) {
+          retried_stale = true;
+          conn.reset();
+          continue;
+        }
+        return e;
+      }
+      reader = std::make_unique<Reader>(*conn, dl, opts);
+      // Response head, skipping interim 1xx responses.
+      Head attempt_head;
+      bool head_ok = false;
+      for (int interim = 0;; ++interim) {
+        if (!read_head(*reader, opts, attempt_head, e)) break;
+        if (attempt_head.status == 101) return make_err(ErrorCode::Protocol, "unexpected 101 Switching Protocols");
+        if (attempt_head.status >= 200) {
+          head_ok = true;
+          break;
+        }
+        if (interim >= 8) {
+          e = make_err(ErrorCode::Protocol, "too many interim 1xx responses");
+          break;
+        }
+      }
+      if (head_ok) {
+        head = std::move(attempt_head);
+        break;
+      }
+      if (reused && !retried_stale && !send_body && !reader->received_any() && retryable_stale_error(e)) {
+        // The server closed this idle keep-alive socket just as we reused it.
+        // Retry once on a fresh connection without any response bytes seen.
+        retried_stale = true;
+        reader.reset();
+        conn.reset();
+        continue;
+      }
+      return e;
     }
     if (opts.use_cookies) store_response_cookies(head.headers, cur);
 
@@ -1447,6 +1653,7 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
     // Transfer-Encoding is present; the same is true for null-body statuses.
     const bool bodyless = eq_ci(method, "HEAD") || (head.status >= 100 && head.status < 200) ||
                           head.status == 204 || head.status == 205 || head.status == 304;
+    bool self_delimited = bodyless;
     if (!bodyless) {
       TransferEncoding te;
       if (!parse_transfer_encoding(resp.headers, te, e)) return e;
@@ -1454,22 +1661,24 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
       uint64_t cl = 0;
       if (!parse_content_length(resp.headers, has_cl, cl, e)) return e;
       if (te.present && te.chunked) {
-        if (!read_chunked(reader, resp.body, opts.max_body_bytes, e)) return e;
+        if (!read_chunked(*reader, resp.body, opts.max_body_bytes, e)) return e;
+        self_delimited = true;
       } else if (te.present) {
         if (te.other_coding) {
           return make_err(ErrorCode::UnsupportedEncoding, "unsupported transfer encoding");
         }
         // Transfer-Encoding without chunked: body runs until the connection closes.
-        if (!reader.read_to_eof(resp.body, opts.max_body_bytes, e)) return e;
+        if (!reader->read_to_eof(resp.body, opts.max_body_bytes, e)) return e;
       } else if (has_cl) {
         if (cl > opts.max_body_bytes) {
           return make_err(ErrorCode::TooLarge, "response body of " + std::to_string(cl) + " bytes exceeds the limit of " +
                                                    std::to_string(opts.max_body_bytes) + " bytes");
         }
         resp.body.reserve(static_cast<size_t>(cl));
-        if (!reader.read_exact(static_cast<size_t>(cl), resp.body, e)) return e;
+        if (!reader->read_exact(static_cast<size_t>(cl), resp.body, e)) return e;
+        self_delimited = true;
       } else {
-        if (!reader.read_to_eof(resp.body, opts.max_body_bytes, e)) return e;
+        if (!reader->read_to_eof(resp.body, opts.max_body_bytes, e)) return e;
       }
     }
 
@@ -1489,6 +1698,17 @@ Result<Response> HttpClient::fetch(const Url& start, const RequestOptions& opts)
         resp.body = std::move(decoded);
       }
     }
+    bool keep_alive = self_delimited && !reader->has_buffered() && resp.http_version == "1.1";
+    for (const auto& kv : resp.headers) {
+      if (kv.first != "connection") continue;
+      std::string v = kv.second;
+      for (char& c : v) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      }
+      if (v.find("close") != std::string::npos) keep_alive = false;
+      if (resp.http_version == "1.0" && v.find("keep-alive") != std::string::npos) keep_alive = self_delimited;
+    }
+    if (keep_alive) release_connection(std::move(conn), cur);
     resp.redirects = std::move(redirects);
     return resp;
   }

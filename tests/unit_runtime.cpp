@@ -2,6 +2,7 @@
 // stylesheet link events.
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -161,6 +162,178 @@ class OneShotServer {
   uint16_t port_ = 0;
   std::string response_;
   std::string request_;
+  std::thread worker_;
+};
+
+// Serves two sequential responses on one accepted connection and records how
+// many connections were accepted, to verify HTTP keep-alive reuse.
+class KeepAliveServer {
+ public:
+  KeepAliveServer() {
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd_ < 0) return;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || ::listen(listen_fd_, 1) != 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+      return;
+    }
+    socklen_t len = sizeof addr;
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return;
+    port_ = ntohs(addr.sin_port);
+    worker_ = std::thread([this] { serve(); });
+  }
+  ~KeepAliveServer() {
+    join();
+    if (listen_fd_ >= 0) ::close(listen_fd_);
+  }
+  KeepAliveServer(const KeepAliveServer&) = delete;
+  KeepAliveServer& operator=(const KeepAliveServer&) = delete;
+
+  bool ok() const { return listen_fd_ >= 0; }
+  std::string url(const std::string& path = "/") const {
+    return "http://127.0.0.1:" + std::to_string(port_) + path;
+  }
+  void join() {
+    if (worker_.joinable()) worker_.join();
+  }
+  int connections() const { return connections_; }
+  const std::vector<std::string>& requests() const { return requests_; }
+
+ private:
+  void serve() {
+    const int fd = ::accept(listen_fd_, nullptr, nullptr);
+    if (fd < 0) return;
+    ++connections_;
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    for (int i = 0; i < 2; ++i) {
+      std::string req;
+      char buf[4096];
+      while (req.find("\r\n\r\n") == std::string::npos) {
+        const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+        if (n <= 0) break;
+        req.append(buf, static_cast<size_t>(n));
+        if (req.size() > 65536) break;
+      }
+      if (req.find("\r\n\r\n") == std::string::npos) break;
+      requests_.push_back(req);
+      const std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+      size_t off = 0;
+      while (off < resp.size()) {
+        const ssize_t n = ::send(fd, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+      }
+    }
+    ::close(fd);
+  }
+
+  int listen_fd_ = -1;
+  uint16_t port_ = 0;
+  int connections_ = 0;
+  std::vector<std::string> requests_;
+  std::thread worker_;
+};
+
+// Keeps the first connection alive for one reuse, then closes it without a
+// response when the second request arrives, to test stale-pool retry.
+class StaleKeepAliveServer {
+ public:
+  StaleKeepAliveServer() {
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd_ < 0) return;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || ::listen(listen_fd_, 2) != 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+      return;
+    }
+    socklen_t len = sizeof addr;
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return;
+    port_ = ntohs(addr.sin_port);
+    worker_ = std::thread([this] { serve(); });
+  }
+  ~StaleKeepAliveServer() {
+    join();
+    if (listen_fd_ >= 0) ::close(listen_fd_);
+  }
+  StaleKeepAliveServer(const StaleKeepAliveServer&) = delete;
+  StaleKeepAliveServer& operator=(const StaleKeepAliveServer&) = delete;
+
+  bool ok() const { return listen_fd_ >= 0; }
+  std::string url(const std::string& path = "/") const {
+    return "http://127.0.0.1:" + std::to_string(port_) + path;
+  }
+  void join() {
+    if (worker_.joinable()) worker_.join();
+  }
+  int connections() const { return connections_; }
+  const std::vector<std::string>& requests() const { return requests_; }
+
+ private:
+  static bool read_request(int fd, std::string& req) {
+    req.clear();
+    char buf[4096];
+    while (req.find("\r\n\r\n") == std::string::npos) {
+      const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+      if (n <= 0) return false;
+      req.append(buf, static_cast<size_t>(n));
+      if (req.size() > 65536) return false;
+    }
+    return true;
+  }
+  static void send_response(int fd, const char* status_body, size_t body_len) {
+    const std::string resp = std::string("HTTP/1.1 200 OK\r\nContent-Length: ") +
+                             std::to_string(body_len) + "\r\n\r\n" + status_body;
+    size_t off = 0;
+    while (off < resp.size()) {
+      const ssize_t n = ::send(fd, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
+      if (n <= 0) break;
+      off += static_cast<size_t>(n);
+    }
+  }
+  void serve() {
+    const int fd = ::accept(listen_fd_, nullptr, nullptr);
+    if (fd < 0) return;
+    ++connections_;
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    std::string req;
+    if (!read_request(fd, req)) {
+      ::close(fd);
+      return;
+    }
+    requests_.push_back(req);
+    send_response(fd, "first", 5);
+    // Drop the reused connection without replying to its second request.
+    if (read_request(fd, req)) requests_.push_back(req);
+    ::close(fd);
+    pollfd p{listen_fd_, POLLIN, 0};
+    if (::poll(&p, 1, 3000) <= 0) return;
+    const int fd2 = ::accept(listen_fd_, nullptr, nullptr);
+    if (fd2 < 0) return;
+    ++connections_;
+    ::setsockopt(fd2, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (!read_request(fd2, req)) {
+      ::close(fd2);
+      return;
+    }
+    requests_.push_back(req);
+    send_response(fd2, "second", 6);
+    ::close(fd2);
+  }
+
+  int listen_fd_ = -1;
+  uint16_t port_ = 0;
+  int connections_ = 0;
+  std::vector<std::string> requests_;
   std::thread worker_;
 };
 }  // namespace
@@ -682,6 +855,48 @@ int main() {
       CHECK(res->body.empty());
     }
     CHECK(srv.request().rfind("HEAD /head HTTP/1.1\r\n", 0) == 0);
+  }
+  {
+    // Two requests to the same origin reuse one keep-alive connection.
+    KeepAliveServer srv;
+    CHECK(srv.ok());
+    net::RequestOptions ro;
+    ro.connect_timeout_ms = 1500;
+    ro.idle_timeout_ms = 1500;
+    ro.total_timeout_ms = 1500;
+    net::HttpClient client;
+    const auto r1 = client.get(srv.url("/one"), ro);
+    const auto r2 = client.get(srv.url("/two"), ro);
+    srv.join();
+    CHECK(r1.ok() && r1->status == 200 && r1->body == "ok");
+    CHECK(r2.ok() && r2->status == 200 && r2->body == "ok");
+    CHECK(srv.connections() == 1);
+    CHECK(srv.requests().size() == 2);
+    if (srv.requests().size() == 2) {
+      CHECK(srv.requests()[0].rfind("GET /one HTTP/1.1\r\n", 0) == 0);
+      CHECK(srv.requests()[1].rfind("GET /two HTTP/1.1\r\n", 0) == 0);
+    }
+  }
+  {
+    // A reused keep-alive connection that the server closed just before the
+    // next request is retried once on a fresh connection.
+    StaleKeepAliveServer srv;
+    CHECK(srv.ok());
+    net::RequestOptions ro;
+    ro.connect_timeout_ms = 1500;
+    ro.idle_timeout_ms = 1500;
+    ro.total_timeout_ms = 1500;
+    net::HttpClient client;
+    const auto r1 = client.get(srv.url("/first"), ro);
+    CHECK(r1.ok() && r1->status == 200 && r1->body == "first");
+    const auto r2 = client.get(srv.url("/second"), ro);
+    srv.join();
+    CHECK(r2.ok() && r2->status == 200 && r2->body == "second");
+    CHECK(srv.connections() == 2);
+    CHECK(srv.requests().size() == 3);
+    if (!srv.requests().empty()) {
+      CHECK(srv.requests().back().rfind("GET /second HTTP/1.1\r\n", 0) == 0);
+    }
   }
   std::printf("Runtime tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
