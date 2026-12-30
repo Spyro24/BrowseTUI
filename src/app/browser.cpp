@@ -1443,13 +1443,43 @@ bool Browser::poll_frames(HistoryEntry& e) const {
       if (fs.state == nullptr) fs.state = std::make_shared<html::PageState>();
       auto sess = ensure_frame_session(e, fs, fs.src);
       if (sess != nullptr) {
-        sess->set_viewport(std::max(1, fs.viewport_w), std::max(1, fs.viewport_h));
+        const html::FrameInfo* fi = nullptr;
+        if (e.rendered != nullptr) {
+          for (const html::FrameInfo& cand : e.rendered->frames) {
+            if (cand.owner != fs.owner) continue;
+            if (fi == nullptr || cand.width * cand.height < fi->width * fi->height) fi = &cand;
+          }
+        }
+        if (fi != nullptr) {
+          fs.viewport_w = std::max(1, fi->width);
+          fs.viewport_h = std::max(1, fi->height);
+          fs.content_w = std::max(fs.viewport_w, fi->content_width);
+          fs.content_h = std::max(fs.viewport_h, fi->content_height);
+        }
+        const int vw = std::max(1, fs.viewport_w);
+        const int vh = std::max(1, fs.viewport_h);
+        sess->set_viewport(vw, vh);
         if (fs.resources != nullptr) sess->set_external_css(fs.resources->stylesheets);
+        sess->set_scroll_state(fs.scroll_x * cell_w_px_, fs.scroll_y * cell_h_px_, vw * cell_w_px_, vh * cell_h_px_,
+                               fs.content_h * cell_h_px_, fs.content_w * cell_w_px_);
         sess->tick();
         const uint64_t rev = sess->revision();
         if (rev != fs.session_rev) {
           fs.session_rev = rev;
           dirty = true;
+        }
+        if (fi != nullptr) {
+          int req_x = 0;
+          int req_y = 0;
+          if (sess->take_page_scroll_request(req_x, req_y)) {
+            const int nx = std::clamp(req_x / std::max(1, cell_w_px_), 0, std::max(0, fs.content_w - fs.viewport_w));
+            const int ny = std::clamp(req_y / std::max(1, cell_h_px_), 0, std::max(0, fs.content_h - fs.viewport_h));
+            if (nx != fs.scroll_x || ny != fs.scroll_y) {
+              fs.scroll_x = nx;
+              fs.scroll_y = ny;
+              dirty = true;
+            }
+          }
         }
         std::vector<dom::Navigation> navs = sess->take_navigations();
         for (const dom::Navigation& nav : navs) {
@@ -1894,6 +1924,12 @@ bool Browser::tick() {
     // Lay out after running scripts so DOM changes from the same tick are
     // included in this single layout pass instead of forcing a second one.
     ensure_rendered(e, vw_cols, vh_rows);
+    // A frame script session may be created during layout resolution; run it
+    // and apply any scroll/DOM change before the frame is shown.
+    if (poll_frames(e)) {
+      e.rendered_dirty = true;
+      ensure_rendered(e, vw_cols, vh_rows);
+    }
     if (active && (e.rendered.get() != before_render || e.rendered_generation != before_gen ||
                    e.rendered_dirty != was_dirty)) {
       changed = true;

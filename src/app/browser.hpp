@@ -89,6 +89,8 @@ struct FrameState {
   std::shared_ptr<LoadJob> job;
   std::shared_ptr<const FetchResult> doc;
   bool loading = false;
+  int content_w = 0;
+  int content_h = 0;
   std::shared_ptr<PageResources> resources;
   uint64_t resources_rev = 0;
   bool resource_pending = false;

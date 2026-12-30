@@ -985,6 +985,18 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             query = self.path.split('?', 1)[1] if '?' in self.path else ''
             body = "<!doctype html><html><body><p>FRAME FORM SUBMITTED " + query + "</p></body></html>"
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/framescript':
+            body = ("<!doctype html><html><body style='margin:0'><p style='margin:0'>SCRIPT-PARENT</p>"
+                    "<iframe src='/framescriptchild' style='display:block;width:40ch;height:5lh;border:0;margin:0'></iframe>"
+                    "</body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/framescriptchild':
+            body = ("<!doctype html><html><body style='margin:0'>"
+                    "<p style='margin:0'>SCRIPT-TOP</p>"
+                    + ''.join("<p style='margin:0'>SLINE%d</p>" % i for i in range(2, 10)) +
+                    "<p style='margin:0'>SCRIPT-BOTTOM</p>"
+                    "<script>window.scrollTo(0, 180);</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/jsclicks':
             filler = ''.join('<p>spacer %d</p>' % i for i in range(40))
             body = ("<!doctype html><html><head><title>Clicks</title></head><body>"
@@ -1830,6 +1842,12 @@ if pos is not None:
     check(wait_for(s, lambda: 'FRAME FORM SUBMITTED' in page_text(s)), 'iframe form submits inside the frame')
     check(wait_for(s, lambda: 'c=on' in page_text(s)), 'iframe form submit sends the frame checkbox value')
     check('%s/frameform' % BASE in s.g.text(1), 'iframe form submit keeps the top page URL')
+goto(s, '%s/framescript' % BASE)
+check(wait_for(s, lambda: 'SCRIPT-PARENT' in page_text(s)),
+      'scripted frame scroll page loads')
+check(wait_for(s, lambda: 'SCRIPT-BOTTOM' in page_text(s)),
+      'window.scrollTo inside a frame scrolls that frame')
+check('SCRIPT-PARENT' in page_text(s), 'scripted frame scroll leaves the top page in place')
 os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
 
 # h) URL given on the command line loads at startup
