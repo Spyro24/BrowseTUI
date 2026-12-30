@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -137,6 +138,37 @@ struct BoxInfo {
   int scrollbar_gutter = 0;  // 0 auto, 1 stable, 2 stable both-edges
 };
 
+// Document and state supplied by the browser for one <iframe> child document.
+struct FrameDocumentView {
+  const Document* doc = nullptr;
+  std::string url;
+  const std::map<std::string, ImageResource>* images = nullptr;
+  const std::map<std::string, std::string>* stylesheets = nullptr;
+  const std::map<const Node*, std::string>* node_stylesheets = nullptr;
+  PageState* state = nullptr;
+  int scroll_x = 0;
+  int scroll_y = 0;
+  bool loaded = false;
+};
+using FrameDocumentResolver = std::function<bool(const Node* iframe, const std::string& resolved_src, int width,
+                                                 int height, FrameDocumentView& out)>;
+
+// Geometry of one embedded frame in document coordinates. Nested frames are
+// flattened into the outermost page with translated coordinates.
+struct FrameInfo {
+  const Node* owner = nullptr;  // the <iframe> element in its parent document
+  std::string src;              // resolved URL of the frame document
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+  int scroll_x = 0;
+  int scroll_y = 0;
+  int content_width = 0;
+  int content_height = 0;
+  bool loaded = false;
+};
+
 // A fixed or sticky box kept out of the normal flow so page scrolling only
 // needs to composite these layers instead of laying out the document again.
 struct ScrollLayer {
@@ -155,6 +187,7 @@ struct RenderedPage {
   std::vector<ControlInfo> controls;
   std::vector<FormInfo> forms;
   std::vector<BoxInfo> boxes;
+  std::vector<FrameInfo> frames;
   std::vector<ScrollLayer> scroll_layers;
   // Widest laid-out line in cells, including lines wider than the viewport
   // (used for horizontal page scroll metrics and ScrollTimeline ranges).
@@ -192,7 +225,8 @@ RenderedPage layout_document(const Document& doc, PageState& state, const std::s
                              const std::map<std::string, std::string>* stylesheets = nullptr,
                              int viewport_rows = 24,
                              const std::map<const Node*, std::string>* node_stylesheets = nullptr,
-                             int scroll_y = 0);
+                             int scroll_y = 0,
+                             const FrameDocumentResolver* frame_resolver = nullptr);
 
 // Scroll-independent layout (at scroll_y 0) with fixed/sticky overlay layers
 // kept separate. compose_scroll() produces the view for another scroll offset
@@ -202,7 +236,9 @@ RenderedPage layout_document_base(const Document& doc, PageState& state, const s
                                   ImageCellPixels cell_pixels = {},
                                   const std::map<std::string, std::string>* stylesheets = nullptr,
                                   int viewport_rows = 24,
-                                  const std::map<const Node*, std::string>* node_stylesheets = nullptr);
+                                  const std::map<const Node*, std::string>* node_stylesheets = nullptr,
+                                  const FrameDocumentResolver* frame_resolver = nullptr,
+                                  int frame_depth = 0);
 RenderedPage compose_scroll(const RenderedPage& base, int scroll_y);
 
 // Plain UTF-8 text of a line's runs (no trailing spaces stripped).

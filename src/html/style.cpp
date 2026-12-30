@@ -3362,7 +3362,7 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
     if (el.ns == Namespace::Svg || el.ns == Namespace::MathMl) st.display = Display::InlineBlock;
     return st;
   }
-  if (in_tags(tag, {"head", "title", "meta", "link", "style", "script", "template", "iframe", "noembed", "noframes",
+  if (in_tags(tag, {"head", "title", "meta", "link", "style", "script", "template", "noembed", "noframes",
                     "canvas", "audio", "source", "track", "datalist", "map", "param", "base", "area", "embed"})) {
     st.display = Display::None;
     return st;
@@ -3387,7 +3387,7 @@ ComputedStyle ua_style(const Node& el, const ComputedStyle& parent) {
     st.display = Display::Block;
     st.pre_space = true;
   }
-  if (in_tags(tag, {"input", "select", "button", "img", "svg", "math", "object", "progress", "meter", "video"}))
+  if (in_tags(tag, {"input", "select", "button", "img", "svg", "math", "object", "progress", "meter", "video", "iframe"}))
     st.display = Display::InlineBlock;
   if (tag == "dialog" && !el.has_attr("open")) st.display = Display::None;
 

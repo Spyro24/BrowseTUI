@@ -9,11 +9,13 @@
 #include <string_view>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "html/font_face.hpp"
 #include "image/art.hpp"
+#include "net/url.hpp"
 #include "image/png.hpp"
 #include "version.hpp"
 
@@ -716,6 +718,7 @@ void Browser::start_entry_load(HistoryEntry& e) {
   e.job.reset();
   e.loading = false;
   e.session.reset();
+  e.frames.clear();
   e.session_rev = 0;
   e.scripting_checked = false;
   e.scripting_needed = false;
@@ -1072,6 +1075,11 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   }
   const std::map<const html::Node*, std::string>* node_sheets =
       sess != nullptr && !sess->link_css_overrides().empty() ? &sess->link_css_overrides() : nullptr;
+  ensure_frames(e);
+  html::FrameDocumentResolver frame_resolver = [this, &e](const html::Node* owner, const std::string& url,
+                                                           int width, int height, html::FrameDocumentView& out) {
+    return resolve_frame(e, owner, url, width, height, out);
+  };
   const std::shared_ptr<const html::RenderedPage> old_render = e.rendered;
   std::vector<html::PageState::Value> old_values;
   int old_focus = -1;
@@ -1085,7 +1093,8 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   auto run_layout = [&]() {
     e.rendered_base = std::make_shared<html::RenderedPage>(html::layout_document_base(
         source_doc, *e.state, final_url, std::max(8, tw), images,
-        html::ImageCellPixels{cell_w_px_, cell_h_px_}, sheets, std::max(1, rows), node_sheets));
+        html::ImageCellPixels{cell_w_px_, cell_h_px_}, sheets, std::max(1, rows), node_sheets,
+        &frame_resolver));
     e.rendered = std::make_shared<html::RenderedPage>(html::compose_scroll(*e.rendered_base, e.view.scroll));
     e.rendered_scroll = e.view.scroll;
     e.rendered_at = std::chrono::steady_clock::now();
@@ -1230,6 +1239,354 @@ std::shared_ptr<dom::ScriptSession> Browser::ensure_session(const HistoryEntry& 
   e.session_rev = sess->revision();
   e.rendered_dirty = true;
   return sess;
+}
+
+namespace {
+std::string trim_ws(std::string_view s) {
+  size_t a = 0, b = s.size();
+  while (a < b && std::isspace(static_cast<unsigned char>(s[a])) != 0) ++a;
+  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1])) != 0) --b;
+  return std::string(s.substr(a, b - a));
+}
+std::string resolve_ref_url(const std::string& base, const std::string& raw) {
+  const auto base_u = base.empty() ? std::nullopt : net::parse_url(base);
+  if (const auto u = net::parse_url(trim_ws(raw), base_u ? &*base_u : nullptr)) return u->serialize();
+  return trim_ws(raw);
+}
+int frame_base_top(const HistoryEntry& e, const html::FrameInfo& f) {
+  if (e.rendered == nullptr) return f.y;
+  // compose_scroll() shifts non-fixed boxes/frames only when the page has
+  // overlay layers; without layers rendered frames stay in document rows.
+  return f.y + (e.rendered->scroll_layers.empty() ? 0 : e.rendered_scroll);
+}
+void reset_frame_state(FrameState& fs) {
+  fs.doc.reset();
+  fs.job.reset();
+  fs.loading = false;
+  fs.resources.reset();
+  fs.resources_rev = 0;
+  fs.resource_pending = false;
+  fs.state.reset();
+  fs.session.reset();
+  fs.session_rev = 0;
+  fs.scripting_checked = false;
+  fs.scripting_needed = false;
+  fs.scroll_x = 0;
+  fs.scroll_y = 0;
+}
+}  // namespace
+
+std::shared_ptr<dom::ScriptSession> Browser::ensure_frame_session(const HistoryEntry& e, FrameState& fs,
+                                                                  const std::string& url) const {
+  (void)e;
+  if (fs.doc == nullptr || !fs.doc->ok || !fs.doc->page.is_html) return nullptr;
+  if (fs.session != nullptr) return fs.session;
+  if (!fs.scripting_checked) {
+    fs.scripting_checked = true;
+    fs.scripting_needed = document_needs_scripting(fs.doc->page.doc);
+  }
+  if (!fs.scripting_needed && fs.resources != nullptr) {
+    for (const auto& kv : fs.resources->stylesheets) {
+      if (css_needs_animation_runtime(kv.second)) {
+        fs.scripting_needed = true;
+        break;
+      }
+    }
+  }
+  if (!fs.scripting_needed) return nullptr;
+  const std::string final_url = url.empty() ? fs.doc->response.url.serialize() : url;
+  auto sess = std::make_shared<dom::ScriptSession>(fs.doc->page.doc, final_url);
+  fs.session = sess;
+  fs.session_rev = 0;
+  sess->set_viewport(std::max(1, fs.viewport_w), std::max(1, fs.viewport_h));
+  sess->set_external_css(fs.resources != nullptr ? fs.resources->stylesheets : fs.doc->page.stylesheets);
+  sess->start();
+  if (fs.resources != nullptr) {
+    for (const std::string& failed : fs.resources->failed_stylesheets) {
+      sess->notify_stylesheet_loaded(failed, false);
+    }
+  }
+  fs.session_rev = sess->revision();
+  return sess;
+}
+
+void Browser::ensure_frames(const HistoryEntry& e) const {
+  if (e.doc == nullptr || !e.doc->ok || !e.doc->page.is_html) return;
+  struct DocEntry {
+    const html::Document* doc = nullptr;
+    std::string url;
+    int depth = 0;
+  };
+  std::vector<DocEntry> queue;
+  const html::Document* root_doc = e.session != nullptr ? e.session->document() : &e.doc->page.doc;
+  const std::string root_url = e.session != nullptr ? e.session->url() : e.doc->response.url.serialize();
+  if (root_doc == nullptr) return;
+  queue.push_back(DocEntry{root_doc, root_url, 0});
+  std::unordered_set<const html::Node*> reachable;
+  size_t budget = 48;
+  while (!queue.empty()) {
+    const DocEntry de = queue.back();
+    queue.pop_back();
+    if (de.doc == nullptr || de.doc->root == nullptr) continue;
+    std::vector<const html::Node*> stack;
+    stack.push_back(de.doc->root.get());
+    while (!stack.empty()) {
+      const html::Node* n = stack.back();
+      stack.pop_back();
+      if (n == nullptr) continue;
+      if (n->is_html("iframe")) {
+        std::string raw;
+        if (const std::string* s = n->attr("src")) raw = *s;
+        const std::string resolved = raw.empty() ? std::string("about:blank") : resolve_ref_url(de.url, raw);
+        reachable.insert(n);
+        auto it = e.frames.find(n);
+        std::shared_ptr<FrameState> fs;
+        if (it == e.frames.end()) {
+          fs = std::make_shared<FrameState>();
+          fs->owner = n;
+          e.frames[n] = fs;
+        } else {
+          fs = it->second;
+        }
+        if (fs->attr_src != resolved) {
+          reset_frame_state(*fs);
+          fs->owner = n;
+          fs->attr_src = resolved;
+          fs->src = resolved;
+        }
+        if (fs->doc == nullptr && fs->job == nullptr && !fs->loading && is_network_url(resolved) && budget > 0) {
+          --budget;
+          fs->job = start_fetch(resolved);
+          fs->loading = true;
+        }
+        if (fs->doc != nullptr && fs->doc->ok) {
+          if (fs->state == nullptr) fs->state = std::make_shared<html::PageState>();
+          auto fsess = ensure_frame_session(e, *fs, fs->src);
+          const html::Document* child_doc = fsess != nullptr ? fsess->document() : &fs->doc->page.doc;
+          const std::string child_url = fsess != nullptr ? fsess->url() : fs->doc->response.url.serialize();
+          if (de.depth < 6 && child_doc != nullptr) queue.push_back(DocEntry{child_doc, child_url, de.depth + 1});
+        }
+      }
+      for (const auto& c : n->children) {
+        if (c != nullptr) stack.push_back(c.get());
+      }
+    }
+  }
+  for (auto it = e.frames.begin(); it != e.frames.end();) {
+    if (reachable.count(it->first) == 0) it = e.frames.erase(it);
+    else ++it;
+  }
+}
+
+bool Browser::poll_frames(HistoryEntry& e) const {
+  bool dirty = false;
+  std::vector<std::shared_ptr<FrameState>> list;
+  list.reserve(e.frames.size());
+  for (auto& kv : e.frames) list.push_back(kv.second);
+  for (const std::shared_ptr<FrameState>& fsp : list) {
+    FrameState& fs = *fsp;
+    if (fs.job != nullptr) {
+      if (fs.doc == nullptr) {
+        FetchResult fr;
+        if (take_fetch(*fs.job, fr)) {
+          fs.doc = std::make_shared<const FetchResult>(std::move(fr));
+          fs.state = std::make_shared<html::PageState>();
+          fs.session.reset();
+          fs.session_rev = 0;
+          fs.scripting_checked = false;
+          fs.scripting_needed = false;
+          fs.scroll_x = 0;
+          fs.scroll_y = 0;
+          dirty = true;
+        }
+      }
+      auto pull_resources = [&]() -> bool {
+        std::vector<ResourceUpdate> updates;
+        if (!take_resources(*fs.job, fs.resources_rev, updates)) return false;
+        if (fs.resources == nullptr) fs.resources = std::make_shared<PageResources>();
+        for (ResourceUpdate& up : updates) {
+          if (up.is_stylesheet) {
+            if (up.failed) {
+              fs.resources->stylesheets.erase(up.url);
+              fs.resources->failed_stylesheets.push_back(up.url);
+              if (fs.session != nullptr) fs.session->notify_stylesheet_loaded(up.url, false);
+            } else {
+              fs.resources->stylesheets[up.url] = std::move(up.css);
+            }
+          } else {
+            fs.resources->images[up.url] = std::move(up.image);
+          }
+        }
+        return !updates.empty();
+      };
+      bool got = pull_resources();
+      const bool done = fetch_done(*fs.job);
+      if (done) got = pull_resources() || got;
+      const auto now = std::chrono::steady_clock::now();
+      if (got && !fs.resource_pending) {
+        fs.resource_pending = true;
+        fs.resource_pending_since = now;
+      }
+      const bool window_elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - fs.resource_pending_since).count() >= 120;
+      if (fs.resource_pending && (done || fs.doc == nullptr || window_elapsed)) {
+        fs.resource_pending = false;
+        dirty = true;
+      }
+      if (done) {
+        fs.job.reset();
+        fs.loading = false;
+        dirty = true;
+      }
+    }
+    if (fs.doc != nullptr && fs.doc->ok && fs.doc->page.is_html) {
+      if (fs.state == nullptr) fs.state = std::make_shared<html::PageState>();
+      auto sess = ensure_frame_session(e, fs, fs.src);
+      if (sess != nullptr) {
+        sess->set_viewport(std::max(1, fs.viewport_w), std::max(1, fs.viewport_h));
+        if (fs.resources != nullptr) sess->set_external_css(fs.resources->stylesheets);
+        sess->tick();
+        const uint64_t rev = sess->revision();
+        if (rev != fs.session_rev) {
+          fs.session_rev = rev;
+          dirty = true;
+        }
+        std::vector<dom::Navigation> navs = sess->take_navigations();
+        for (const dom::Navigation& nav : navs) {
+          if (nav.kind == dom::NavKind::Navigate || nav.kind == dom::NavKind::Reload) {
+            navigate_frame(e, fs, nav.kind == dom::NavKind::Reload ? fs.src : nav.url);
+            dirty = true;
+            break;
+          }
+          if (nav.kind == dom::NavKind::PushState || nav.kind == dom::NavKind::ReplaceState) {
+            if (sess != nullptr) sess->set_document_url(nav.url);
+            dirty = true;
+          }
+        }
+      }
+    }
+  }
+  return dirty;
+}
+
+bool Browser::resolve_frame(const HistoryEntry& e, const html::Node* owner, const std::string& url, int width,
+                            int height, html::FrameDocumentView& out) const {
+  auto it = e.frames.find(owner);
+  if (it == e.frames.end() || it->second == nullptr) return false;
+  FrameState& fs = *it->second;
+  if (fs.doc == nullptr || !fs.doc->ok || !fs.doc->page.is_html) return false;
+  fs.viewport_w = std::max(1, width);
+  fs.viewport_h = std::max(1, height);
+  if (fs.state == nullptr) fs.state = std::make_shared<html::PageState>();
+  auto sess = ensure_frame_session(e, fs, url.empty() ? fs.src : url);
+  if (sess != nullptr) {
+    sess->set_viewport(std::max(1, width), std::max(1, height));
+    out.url = sess->url();
+  } else {
+    out.url = fs.doc->response.url.serialize();
+  }
+  out.doc = sess != nullptr ? sess->document() : &fs.doc->page.doc;
+  if (out.doc == nullptr) return false;
+  out.images = fs.resources != nullptr ? &fs.resources->images : &fs.doc->page.images;
+  out.stylesheets = fs.resources != nullptr ? &fs.resources->stylesheets : &fs.doc->page.stylesheets;
+  out.node_stylesheets = sess != nullptr && !sess->link_css_overrides().empty() ? &sess->link_css_overrides() : nullptr;
+  out.state = fs.state.get();
+  out.scroll_x = fs.scroll_x;
+  out.scroll_y = fs.scroll_y;
+  out.loaded = true;
+  return true;
+}
+
+bool Browser::flush_frame_session(HistoryEntry& e, FrameState& fs) const {
+  if (fs.session == nullptr) return false;
+  const uint64_t rev = fs.session->revision();
+  if (rev != fs.session_rev) {
+    fs.session_rev = rev;
+    e.rendered_dirty = true;
+  }
+  std::vector<dom::Navigation> navs = fs.session->take_navigations();
+  for (const dom::Navigation& nav : navs) {
+    if (nav.kind == dom::NavKind::Navigate) {
+      navigate_frame(e, fs, nav.url);
+      return true;
+    }
+    if (nav.kind == dom::NavKind::Reload) {
+      navigate_frame(e, fs, fs.src);
+      return true;
+    }
+    if (nav.kind == dom::NavKind::PushState || nav.kind == dom::NavKind::ReplaceState) {
+      fs.session->set_document_url(nav.url);
+      e.rendered_dirty = true;
+    }
+  }
+  return false;
+}
+
+void Browser::navigate_frame(HistoryEntry& e, FrameState& fs, const std::string& url) const {
+  reset_frame_state(fs);
+  fs.src = url;
+  e.rendered_dirty = true;
+  if (is_network_url(url)) {
+    fs.job = start_fetch(url);
+    fs.loading = true;
+  }
+}
+
+FrameState* Browser::frame_for_node(const HistoryEntry& e, const html::Node* node) const {
+  if (node == nullptr) return nullptr;
+  const html::Node* top = node;
+  while (top->parent != nullptr) top = top->parent;
+  for (const auto& kv : e.frames) {
+    FrameState* fs = kv.second.get();
+    if (fs == nullptr || fs->doc == nullptr || !fs->doc->ok) continue;
+    const html::Document* d = fs->session != nullptr ? fs->session->document() : &fs->doc->page.doc;
+    if (d != nullptr && d->root.get() == top) return fs;
+  }
+  return nullptr;
+}
+
+const html::FrameInfo* Browser::frame_info_for(const HistoryEntry& e, const html::Node* owner) const {
+  if (e.rendered == nullptr || owner == nullptr) return nullptr;
+  const html::FrameInfo* best = nullptr;
+  for (const html::FrameInfo& f : e.rendered->frames) {
+    if (f.owner != owner) continue;
+    if (best == nullptr || f.width * f.height < best->width * best->height) best = &f;
+  }
+  return best;
+}
+
+bool Browser::scroll_frame_at(HistoryEntry& e, int viewport_row, int col, int dx, int dy) const {
+  if (e.rendered == nullptr) return false;
+  const html::FrameInfo* hit = nullptr;
+  int best_area = 0;
+  for (const html::FrameInfo& f : e.rendered->frames) {
+    if (f.width <= 0 || f.height <= 0) continue;
+    const int top = frame_base_top(e, f);
+    if (col < f.x || col >= f.x + f.width || viewport_row < top || viewport_row >= top + f.height) continue;
+    const int area = f.width * f.height;
+    if (hit == nullptr || area < best_area) {
+      hit = &f;
+      best_area = area;
+    }
+  }
+  if (hit == nullptr) return false;
+  auto it = e.frames.find(hit->owner);
+  if (it == e.frames.end() || it->second == nullptr) return false;
+  FrameState& fs = *it->second;
+  const int max_x = std::max(0, hit->content_width - hit->width);
+  const int max_y = std::max(0, hit->content_height - hit->height);
+  const int nx = dx != 0 ? std::clamp(fs.scroll_x + dx, 0, max_x) : fs.scroll_x;
+  const int ny = dy != 0 ? std::clamp(fs.scroll_y + dy, 0, max_y) : fs.scroll_y;
+  if (nx == fs.scroll_x && ny == fs.scroll_y) return false;
+  fs.scroll_x = nx;
+  fs.scroll_y = ny;
+  if (fs.session != nullptr) {
+    fs.session->set_scroll_state(fs.scroll_x * cell_w_px_, fs.scroll_y * cell_h_px_, fs.viewport_w * cell_w_px_,
+                                 fs.viewport_h * cell_h_px_, hit->content_height * cell_h_px_,
+                                 hit->content_width * cell_w_px_);
+  }
+  e.rendered_dirty = true;
+  return true;
 }
 
 void Browser::sync_session_revision(HistoryEntry& e) const {
@@ -1494,6 +1851,8 @@ bool Browser::tick() {
     int vh_rows = document_viewport_rows(e);
     auto sess = ensure_session(e);
     const bool active = (ti == cur_ && tab.hist < tab.entries.size());
+    ensure_frames(e);
+    if (poll_frames(e)) e.rendered_dirty = true;
     const bool was_dirty = e.rendered_dirty;
     const html::RenderedPage* before_render = e.rendered.get();
     const uint64_t before_gen = e.rendered_generation;
@@ -1551,6 +1910,13 @@ int Browser::poll_timeout_ms() const {
   for (const Tab& tab : tabs_) {
     for (const HistoryEntry& e : tab.entries) {
       if (e.loading && e.job != nullptr) consider(e.doc == nullptr ? 10 : 25);
+      for (const auto& kv : e.frames) {
+        const FrameState* fs = kv.second.get();
+        if (fs == nullptr) continue;
+        if (fs->loading && fs->job != nullptr) consider(fs->doc == nullptr ? 10 : 25);
+        if (fs->session != nullptr && fs->session->has_pending_work()) consider(fs->session->next_timeout_ms());
+        if (fs->resource_pending) consider(120);
+      }
     }
     if (!tab.entries.empty()) {
       const HistoryEntry& e = tab.entry();
@@ -1820,6 +2186,12 @@ bool Browser::scroll_nested_xy_at(int row, int col, int dx, int dy, int* rem_x, 
   if (e.rendered == nullptr || e.state == nullptr || (dx == 0 && dy == 0)) return false;
   row -= e.rendered_line0;
   row += e.view.scroll - e.rendered_scroll;
+  const int base_row = row + e.rendered_scroll;
+  if (scroll_frame_at(e, base_row, col, dx, dy)) {
+    if (rem_x != nullptr) *rem_x = 0;
+    if (rem_y != nullptr) *rem_y = 0;
+    return true;
+  }
   const html::BoxInfo* target = nullptr;
   int best_area = 0;
   for (const html::BoxInfo& b : e.rendered->boxes) {
@@ -2003,6 +2375,20 @@ void Browser::follow_link(int link, int client_x, int client_y, int button, bool
   HistoryEntry& e = tabs_[cur_].entry();
   if (e.rendered == nullptr || link < 0 || link >= static_cast<int>(e.rendered->links.size())) return;
   const html::LinkInfo li = e.rendered->links[static_cast<size_t>(link)];
+  FrameState* lfs = frame_for_node(e, li.node);
+  if (lfs != nullptr && li.node != nullptr) {
+    if (lfs->session != nullptr) {
+      if (!lfs->session->click_node(li.node, client_x, client_y, button, shift, ctrl, alt)) return;
+      if (flush_frame_session(e, *lfs)) return;
+    }
+    if (li.resolved.empty()) {
+      notice_ = "This link has no web address";
+      return;
+    }
+    if (is_network_url(li.resolved)) navigate_frame(e, *lfs, li.resolved);
+    else notice_ = "Can't open link: " + (li.href.empty() ? li.resolved : li.href);
+    return;
+  }
   if (e.session != nullptr && li.node != nullptr) {
     // Click event listeners run first; click_node also runs the default
     // action (href navigation or javascript: URL) unless it was cancelled.
@@ -2041,7 +2427,17 @@ void Browser::activate_control(int ctl, int client_x, int client_y, int button, 
     notice_ = "This control is disabled";
     return;
   }
-  if (e.session != nullptr && c.node != nullptr) {
+  FrameState* cfs = frame_for_node(e, c.node);
+  if (cfs != nullptr && c.node != nullptr) {
+    if (cfs->session != nullptr) {
+      const bool ok = client_x >= 0
+                          ? cfs->session->dispatch_mouse_event(c.node, "click", client_x, client_y, button, 0,
+                                                               shift, ctrl, alt, true, true)
+                          : cfs->session->dispatch_event(c.node, "click", true, true);
+      if (!ok) return;
+      if (flush_frame_session(e, *cfs)) return;
+    }
+  } else if (e.session != nullptr && c.node != nullptr) {
     const bool ok = client_x >= 0
                         ? e.session->dispatch_mouse_event(c.node, "click", client_x, client_y, button, 0,
                                                           shift, ctrl, alt, true, true)
@@ -2634,12 +3030,28 @@ void Browser::page_click(int mx, int my, int button, bool shift, bool ctrl, bool
     page_press_.shift = shift;
     page_press_.ctrl = ctrl;
     page_press_.alt = alt;
-    if (e.session != nullptr && target != nullptr) {
-      const int cx = std::max(0, mx - layout_.page_x0) * cell_w_px_;
-      const int cy = std::max(0, my - layout_.page_y0) * cell_h_px_;
-      e.session->dispatch_mouse_event(target, "pointerdown", cx, cy, button, 1, shift, ctrl, alt);
-      e.session->dispatch_mouse_event(target, "mousedown", cx, cy, button, 1, shift, ctrl, alt);
-      if (flush_session(e)) {
+    const int cx = std::max(0, mx - layout_.page_x0) * cell_w_px_;
+    const int cy = std::max(0, my - layout_.page_y0) * cell_h_px_;
+    FrameState* fstate = frame_for_node(e, target);
+    std::shared_ptr<dom::ScriptSession> target_session = e.session;
+    int evx = cx, evy = cy;
+    if (fstate != nullptr) {
+      page_press_.frame_owner = fstate->owner;
+      if (const html::FrameInfo* fi = frame_info_for(e, fstate->owner)) {
+        const int docrow = pt.line - e.rendered_line0;
+        const int frame_top = frame_base_top(e, *fi);
+        evx = std::max(0, pt.col - fi->x) * cell_w_px_;
+        evy = std::max(0, docrow - frame_top) * cell_h_px_;
+        page_press_.frame_x = evx;
+        page_press_.frame_y = evy;
+      }
+      target_session = fstate->session;
+    }
+    if (target_session != nullptr && target != nullptr) {
+      target_session->dispatch_mouse_event(target, "pointerdown", evx, evy, button, 1, shift, ctrl, alt);
+      target_session->dispatch_mouse_event(target, "mousedown", evx, evy, button, 1, shift, ctrl, alt);
+      const bool navigated = fstate != nullptr ? flush_frame_session(e, *fstate) : flush_session(e);
+      if (navigated) {
         page_press_ = {};
         dragging_ = false;
         return;
@@ -2667,12 +3079,21 @@ void Browser::page_release(int mx, int my) {
   HistoryEntry& e = tabs_[cur_].entry();
   const int cx = std::max(0, mx - layout_.page_x0) * cell_w_px_;
   const int cy = std::max(0, my - layout_.page_y0) * cell_h_px_;
-  if (e.session != nullptr && press.target != nullptr) {
-    e.session->dispatch_mouse_event(press.target, "pointerup", cx, cy, press.button, 0, press.shift,
-                                    press.ctrl, press.alt);
-    e.session->dispatch_mouse_event(press.target, "mouseup", cx, cy, press.button, 0, press.shift,
-                                    press.ctrl, press.alt);
-    if (flush_session(e)) return;
+  FrameState* pfs = nullptr;
+  if (press.frame_owner != nullptr) {
+    auto it = e.frames.find(press.frame_owner);
+    if (it != e.frames.end()) pfs = it->second.get();
+  }
+  const int px = pfs != nullptr ? press.frame_x : cx;
+  const int py = pfs != nullptr ? press.frame_y : cy;
+  std::shared_ptr<dom::ScriptSession> press_session = pfs != nullptr ? pfs->session : e.session;
+  if (press_session != nullptr && press.target != nullptr) {
+    press_session->dispatch_mouse_event(press.target, "pointerup", px, py, press.button, 0, press.shift,
+                                        press.ctrl, press.alt);
+    press_session->dispatch_mouse_event(press.target, "mouseup", px, py, press.button, 0, press.shift,
+                                        press.ctrl, press.alt);
+    const bool navigated = pfs != nullptr ? flush_frame_session(e, *pfs) : flush_session(e);
+    if (navigated) return;
   }
   bool same = false;
   if (layout_.page_rows > 0 && layout_.page_tw > 0 && my >= layout_.page_y0 &&
@@ -2689,16 +3110,20 @@ void Browser::page_release(int mx, int my) {
   if (press.link >= 0 || press.ctl >= 0) {
     if (!same) return;
     if (press.link >= 0) {
-      follow_link(press.link, cx, cy, press.button, press.shift, press.ctrl, press.alt);
+      follow_link(press.link, pfs != nullptr ? press.frame_x : cx, pfs != nullptr ? press.frame_y : cy,
+                  press.button, press.shift, press.ctrl, press.alt);
     } else {
-      activate_control(press.ctl, cx, cy, press.button, press.shift, press.ctrl, press.alt);
+      activate_control(press.ctl, pfs != nullptr ? press.frame_x : cx, pfs != nullptr ? press.frame_y : cy,
+                       press.button, press.shift, press.ctrl, press.alt);
     }
     return;
   }
-  if (same && e.session != nullptr && press.target != nullptr) {
-    e.session->dispatch_mouse_event(press.target, "click", cx, cy, press.button, 0, press.shift,
-                                    press.ctrl, press.alt, true, true);
-    if (flush_session(e)) {
+  std::shared_ptr<dom::ScriptSession> click_session = pfs != nullptr ? pfs->session : e.session;
+  if (same && click_session != nullptr && press.target != nullptr) {
+    click_session->dispatch_mouse_event(press.target, "click", px, py, press.button, 0, press.shift,
+                                        press.ctrl, press.alt, true, true);
+    const bool navigated = pfs != nullptr ? flush_frame_session(e, *pfs) : flush_session(e);
+    if (navigated) {
       dragging_ = false;
       return;
     }
@@ -2715,16 +3140,26 @@ void Browser::page_mouse_move(int mx, int my) {
   Tab& tab = tabs_[cur_];
   if (page_press_.active) {
     HistoryEntry& e = tab.entry();
-    if (e.session != nullptr && page_press_.target != nullptr) {
-      const int cx = std::max(0, mx - layout_.page_x0) * cell_w_px_;
-      const int cy = std::max(0, clamped_y - layout_.page_y0) * cell_h_px_;
-      e.session->dispatch_mouse_event(page_press_.target, "pointermove", cx, cy, page_press_.button, 1,
-                                      page_press_.shift, page_press_.ctrl, page_press_.alt);
-      e.session->dispatch_mouse_event(page_press_.target, "mousemove", cx, cy, page_press_.button, 1,
-                                      page_press_.shift, page_press_.ctrl, page_press_.alt);
+    FrameState* pfs = nullptr;
+    if (page_press_.frame_owner != nullptr) {
+      auto it = e.frames.find(page_press_.frame_owner);
+      if (it != e.frames.end()) pfs = it->second.get();
+    }
+    std::shared_ptr<dom::ScriptSession> move_session = pfs != nullptr ? pfs->session : e.session;
+    if (move_session != nullptr && page_press_.target != nullptr) {
+      const int cx = pfs != nullptr ? page_press_.frame_x : std::max(0, mx - layout_.page_x0) * cell_w_px_;
+      const int cy = pfs != nullptr ? page_press_.frame_y
+                                    : std::max(0, clamped_y - layout_.page_y0) * cell_h_px_;
+      move_session->dispatch_mouse_event(page_press_.target, "pointermove", cx, cy, page_press_.button, 1,
+                                         page_press_.shift, page_press_.ctrl, page_press_.alt);
+      move_session->dispatch_mouse_event(page_press_.target, "mousemove", cx, cy, page_press_.button, 1,
+                                         page_press_.shift, page_press_.ctrl, page_press_.alt);
     }
     if (dragging_) page_drag_to(mx, clamped_y);
-    if (e.session != nullptr && page_press_.target != nullptr) flush_session(e);
+    if (move_session != nullptr && page_press_.target != nullptr) {
+      if (pfs != nullptr) flush_frame_session(e, *pfs);
+      else flush_session(e);
+    }
     return;
   }
   if (dragging_) page_drag_to(mx, clamped_y);

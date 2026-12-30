@@ -3319,10 +3319,12 @@ class Engine {
   Engine(const Document& doc, PageState& state, const std::string& base_url, int width,
          const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels,
          const std::map<std::string, std::string>* stylesheets, int viewport_rows,
-         const std::map<const Node*, std::string>* node_stylesheets, int scroll_y)
+         const std::map<const Node*, std::string>* node_stylesheets, int scroll_y,
+         const FrameDocumentResolver* frame_resolver, int frame_depth)
       : doc_(doc), state_(state), base_url_(base_url), width_(std::max(8, width)), images_(images),
         cell_px_(cell_pixels), stylesheets_(stylesheets), node_stylesheets_(node_stylesheets),
-        viewport_rows_(std::max(1, viewport_rows)), scroll_y_(std::max(0, scroll_y)) {
+        viewport_rows_(std::max(1, viewport_rows)), scroll_y_(std::max(0, scroll_y)),
+        frame_resolver_(frame_resolver), frame_depth_(frame_depth) {
     if (const auto u = net::parse_url(base_url_)) {
       base_obj_ = *u;
       base_ok_ = true;
@@ -9994,6 +9996,189 @@ class Engine {
     push_atom("[video]", run_style(st), -1, -1, false, false);
   }
 
+  void render_iframe(const Node* n, const ComputedStyle& st, const Flow& flow) {
+    flush();
+    const int cell_w = cell_px_.w > 0 ? cell_px_.w : 8;
+    const int cell_h = cell_px_.h > 0 ? cell_px_.h : 18;
+    const int pad_l = std::max(0, st.padding_left);
+    const int pad_r = std::max(0, st.padding_right);
+    const int pad_t = std::max(0, st.padding_top);
+    const int pad_b = std::max(0, st.padding_bottom);
+    const int bl = st.border_left.visible() ? 1 : 0;
+    const int br = st.border_right.visible() ? 1 : 0;
+    const int bt = st.border_top.visible() ? 1 : 0;
+    const int bb = st.border_bottom.visible() ? 1 : 0;
+    const int frame_h = pad_l + pad_r + bl + br;
+    const int frame_v = pad_t + pad_b + bt + bb;
+    int attr_w = px_dim_attr(n, "width");
+    int attr_h = px_dim_attr(n, "height");
+    if (attr_w <= 0) attr_w = 300;
+    if (attr_h <= 0) attr_h = 150;
+    int total_w = st.width >= 0 ? (st.box_sizing == BoxSizing::BorderBox ? std::max(1, st.width)
+                                                                        : std::max(1, st.width + frame_h))
+                                : std::max(1, (attr_w + cell_w - 1) / cell_w);
+    int total_h = st.height >= 0 ? (st.box_sizing == BoxSizing::BorderBox ? std::max(1, st.height)
+                                                                         : std::max(1, st.height + frame_v))
+                                 : std::max(1, (attr_h + cell_h - 1) / cell_h);
+    if (st.min_width > 0) total_w = std::max(total_w, st.min_width + frame_h);
+    if (st.max_width >= 0) total_w = std::min(total_w, std::max(1, st.max_width + frame_h));
+    if (st.min_height > 0) total_h = std::max(total_h, st.min_height + frame_v);
+    if (st.max_height >= 0) total_h = std::min(total_h, std::max(1, st.max_height + frame_v));
+    const int content_w = std::max(1, total_w - frame_h);
+    const int content_h = std::max(1, total_h - frame_v);
+
+    ComputedStyle place_st = st;
+    place_st.width = content_w;
+    place_st.height = total_h;
+    place_st.box_sizing = BoxSizing::ContentBox;
+    const BoxGeom g = block_geom(place_st, flow);
+    const int ml = std::max(0, st.margin_left);
+    const int mr = std::max(0, st.margin_right);
+    int align_off = 0;
+    const int need_w = total_w + ml + mr;
+    if (flow.align == TextAlign::Center) align_off = std::max(0, (flow.avail - need_w) / 2);
+    else if (flow.align == TextAlign::Right) align_off = std::max(0, flow.avail - need_w);
+    const int left = std::max(0, g.box_left + align_off);
+
+    flush();
+    space_before(st.margin_before);
+    for (int i = 0; i < g.vertical_shift; ++i) push_blank_line();
+    const int origin_x = scope_x_off() + left;
+    const int origin_y = scope_base_y() + static_cast<int>(out_->size());
+    const int content_x0 = origin_x + bl + pad_l;
+    const int content_y0 = origin_y + bt + pad_t;
+
+    std::string src_raw;
+    if (const std::string* s = n->attr("src")) src_raw = trim_view(*s);
+    if (src_raw.empty()) src_raw = "about:blank";
+    std::string resolved = src_raw;
+    if (const auto u = net::parse_url(trim_view(src_raw), base_ok_ ? &base_obj_ : nullptr)) resolved = u->serialize();
+
+    FrameDocumentView fv;
+    bool loaded = false;
+    if (st.visible && frame_resolver_ != nullptr && *frame_resolver_ && frame_depth_ < 6) {
+      loaded = (*frame_resolver_)(n, resolved, content_w, content_h, fv);
+    }
+    RenderedPage child;
+    const int child_scroll_x = loaded ? std::max(0, fv.scroll_x) : 0;
+    const int child_scroll_y = loaded ? std::max(0, fv.scroll_y) : 0;
+    if (loaded && fv.doc != nullptr && fv.state != nullptr) {
+      const std::string child_url = fv.url.empty() ? resolved : fv.url;
+      RenderedPage base = layout_document_base(*fv.doc, *fv.state, child_url, content_w, fv.images, cell_px_,
+                                               fv.stylesheets, content_h, fv.node_stylesheets, frame_resolver_,
+                                               frame_depth_ + 1);
+      child = compose_scroll(base, child_scroll_y);
+    }
+
+    std::vector<PageLine> content(static_cast<size_t>(content_h));
+    if (st.visible && loaded && !child.lines.empty()) {
+      for (int r = 0; r < content_h; ++r) {
+        const int idx = child_scroll_y + r;
+        if (idx >= 0 && idx < static_cast<int>(child.lines.size())) content[static_cast<size_t>(r)] = child.lines[static_cast<size_t>(idx)];
+      }
+      if (child_scroll_x > 0) crop_lines_left(content, child_scroll_x);
+      for (PageLine& ln : content) clip_line_cells(ln, content_w, false);
+
+      std::vector<int> link_map(child.links.size(), -1);
+      for (size_t i = 0; i < child.links.size(); ++i) {
+        link_map[i] = static_cast<int>(page_.links.size());
+        page_.links.push_back(child.links[i]);
+      }
+      std::vector<int> form_map(child.forms.size(), -1);
+      for (size_t i = 0; i < child.forms.size(); ++i) {
+        form_map[i] = static_cast<int>(page_.forms.size());
+        page_.forms.push_back(child.forms[i]);
+      }
+      std::vector<int> control_map(child.controls.size(), -1);
+      for (size_t i = 0; i < child.controls.size(); ++i) {
+        ControlInfo c = child.controls[i];
+        if (c.form >= 0 && c.form < static_cast<int>(form_map.size())) c.form = form_map[static_cast<size_t>(c.form)];
+        control_map[i] = static_cast<int>(page_.controls.size());
+        page_.controls.push_back(std::move(c));
+      }
+      for (PageLine& ln : content) {
+        for (PageRun& r : ln.runs) {
+          if (r.link >= 0 && r.link < static_cast<int>(link_map.size())) r.link = link_map[static_cast<size_t>(r.link)];
+          else if (r.link >= 0) r.link = -1;
+          if (r.control >= 0 && r.control < static_cast<int>(control_map.size())) {
+            r.control = control_map[static_cast<size_t>(r.control)];
+          } else if (r.control >= 0) {
+            r.control = -1;
+          }
+        }
+      }
+      const bool child_composed = !child.scroll_layers.empty();
+      for (const BoxInfo& cb : child.boxes) {
+        BoxInfo nb = cb;
+        nb.x = content_x0 + cb.x - child_scroll_x;
+        nb.y = content_y0 + cb.y - (child_composed ? 0 : child_scroll_y);
+        const int l = std::max(nb.x, content_x0);
+        const int t = std::max(nb.y, content_y0);
+        const int r = std::min(nb.x + nb.width, content_x0 + content_w);
+        const int b = std::min(nb.y + nb.height, content_y0 + content_h);
+        if (r <= l || b <= t) continue;
+        nb.x = l;
+        nb.y = t;
+        nb.width = r - l;
+        nb.height = b - t;
+        page_.boxes.push_back(nb);
+      }
+      for (const FrameInfo& cf : child.frames) {
+        FrameInfo nf = cf;
+        nf.x = content_x0 + cf.x - child_scroll_x;
+        nf.y = content_y0 + cf.y - (child_composed ? 0 : child_scroll_y);
+        const int l = std::max(nf.x, content_x0);
+        const int t = std::max(nf.y, content_y0);
+        const int r = std::min(nf.x + nf.width, content_x0 + content_w);
+        const int b = std::min(nf.y + nf.height, content_y0 + content_h);
+        if (r <= l || b <= t) continue;
+        nf.x = l;
+        nf.y = t;
+        nf.width = r - l;
+        nf.height = b - t;
+        page_.frames.push_back(nf);
+      }
+      FrameInfo f;
+      f.owner = n;
+      f.src = resolved;
+      f.x = content_x0;
+      f.y = content_y0;
+      f.width = content_w;
+      f.height = content_h;
+      f.scroll_x = child_scroll_x;
+      f.scroll_y = child_scroll_y;
+      f.content_width = std::max(content_w, child.content_width);
+      f.content_height = std::max(content_h, static_cast<int>(child.lines.size()));
+      f.loaded = true;
+      page_.frames.push_back(f);
+    } else if (st.visible && loaded) {
+      FrameInfo f;
+      f.owner = n;
+      f.src = resolved;
+      f.x = content_x0;
+      f.y = content_y0;
+      f.width = content_w;
+      f.height = content_h;
+      f.scroll_x = child_scroll_x;
+      f.scroll_y = child_scroll_y;
+      f.content_width = content_w;
+      f.content_height = content_h;
+      f.loaded = false;
+      page_.frames.push_back(f);
+    }
+
+    std::vector<PageLine> boxed = frame_box(st, std::move(content), content_w, total_h);
+    if (static_cast<int>(boxed.size()) < total_h) boxed.resize(static_cast<size_t>(total_h));
+    else if (static_cast<int>(boxed.size()) > total_h) boxed.resize(static_cast<size_t>(total_h));
+    const int box_w = transform_total_width(st, content_w);
+    const int box_h = static_cast<int>(boxed.size());
+    if (n != nullptr) {
+      add_box_info(n, origin_x, origin_y, box_w, box_h, 0, 0, box_w, box_h, false, false, &st);
+    }
+    append_shifted_lines(std::move(boxed), left, true, flow.bg);
+    space_after(st.margin_after);
+  }
+
   void render_hr(const ComputedStyle& st, const Flow& flow) {
     int n = std::max(4, std::min(flow.avail, 200));
     if (st.width >= 0) n = std::clamp(st.width, 1, std::max(1, flow.avail));
@@ -12540,6 +12725,10 @@ class Engine {
       render_image(n, st);
       return;
     }
+    if (tag == "iframe") {
+      render_iframe(n, st, cur_flow_);
+      return;
+    }
     if (tag == "video") {
       render_video(n, st);
       return;
@@ -12776,6 +12965,8 @@ class Engine {
   const std::map<const Node*, std::string>* node_stylesheets_ = nullptr;
   int viewport_rows_ = 24;
   int scroll_y_ = 0;
+  const FrameDocumentResolver* frame_resolver_ = nullptr;
+  int frame_depth_ = 0;
   std::vector<ScrollLayer> scroll_layers_;
   mutable bool scroll_dependent_ = false;
   MediaContext media_;
@@ -12805,8 +12996,10 @@ class Engine {
   RenderedPage layout_document_base(const Document& doc, PageState& state, const std::string& base_url, int width,
                                   const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels,
                                   const std::map<std::string, std::string>* stylesheets, int viewport_rows,
-                                  const std::map<const Node*, std::string>* node_stylesheets) {
-  Engine e(doc, state, base_url, width, images, cell_pixels, stylesheets, viewport_rows, node_stylesheets, 0);
+                                  const std::map<const Node*, std::string>* node_stylesheets,
+                                  const FrameDocumentResolver* frame_resolver, int frame_depth) {
+  Engine e(doc, state, base_url, width, images, cell_pixels, stylesheets, viewport_rows, node_stylesheets, 0,
+           frame_resolver, frame_depth);
   return e.run();
 }
 
@@ -12857,6 +13050,16 @@ RenderedPage compose_scroll(const RenderedPage& base, int scroll_y) {
     }
     b.y += pin;
   }
+  for (FrameInfo& f : out.frames) {
+    f.y -= scroll_y;
+    int pin = 0;
+    for (const ScrollLayer& layer : base.scroll_layers) {
+      if (!layer.sticky) continue;
+      if (!in_layer(f.owner, layer.node)) continue;
+      pin = std::max(pin, std::max(0, scroll_y + layer.top - layer.y));
+    }
+    f.y += pin;
+  }
   int content_w = out.content_width;
   for (const PageLine& ln : out.lines) content_w = std::max(content_w, line_cells_used(ln));
   out.content_width = content_w;
@@ -12866,9 +13069,10 @@ RenderedPage compose_scroll(const RenderedPage& base, int scroll_y) {
 RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
                              const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels,
                              const std::map<std::string, std::string>* stylesheets, int viewport_rows,
-                             const std::map<const Node*, std::string>* node_stylesheets, int scroll_y) {
+                             const std::map<const Node*, std::string>* node_stylesheets, int scroll_y,
+                             const FrameDocumentResolver* frame_resolver) {
   RenderedPage base = layout_document_base(doc, state, base_url, width, images, cell_pixels, stylesheets,
-                                           viewport_rows, node_stylesheets);
+                                           viewport_rows, node_stylesheets, frame_resolver);
   return compose_scroll(base, scroll_y);
 }
 

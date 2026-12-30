@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -79,6 +80,30 @@ struct PageLine {
   std::vector<html::PageRun> runs;
 };
 
+// One embedded <iframe>: its own fetch, resources, form state and script
+// session, plus the frame's internal scroll offset in cells.
+struct FrameState {
+  const html::Node* owner = nullptr;
+  std::string attr_src;  // resolved src attribute last seen on the iframe element
+  std::string src;       // resolved URL currently loaded (or loading)
+  std::shared_ptr<LoadJob> job;
+  std::shared_ptr<const FetchResult> doc;
+  bool loading = false;
+  std::shared_ptr<PageResources> resources;
+  uint64_t resources_rev = 0;
+  bool resource_pending = false;
+  std::chrono::steady_clock::time_point resource_pending_since;
+  std::shared_ptr<html::PageState> state;
+  std::shared_ptr<dom::ScriptSession> session;
+  uint64_t session_rev = 0;
+  bool scripting_checked = false;
+  bool scripting_needed = false;
+  int scroll_x = 0;
+  int scroll_y = 0;
+  int viewport_w = 38;
+  int viewport_h = 9;
+};
+
 // One entry in a tab's session history: the URL, the user's cursor and
 // selection in that document, and the loaded document (or in-flight fetch).
 struct HistoryEntry {
@@ -127,6 +152,7 @@ struct HistoryEntry {
   // Static documents (no scripts, inline handlers or javascript: URLs) skip
   // session creation so the JS bootstrap does not delay first paint.
   mutable std::shared_ptr<dom::ScriptSession> session;
+  mutable std::map<const html::Node*, std::shared_ptr<FrameState>> frames;
   mutable uint64_t session_rev = 0;
   mutable bool scripting_checked = false;
   mutable bool scripting_needed = false;
@@ -225,6 +251,17 @@ class Browser {
   void push_state_tab(size_t ti, const std::string& url, bool replace);
   void process_session_navigations(size_t ti, const std::vector<dom::Navigation>& navs);
   std::shared_ptr<dom::ScriptSession> ensure_session(const HistoryEntry& e) const;
+  std::shared_ptr<dom::ScriptSession> ensure_frame_session(const HistoryEntry& e, FrameState& fs,
+                                                           const std::string& url) const;
+  void ensure_frames(const HistoryEntry& e) const;
+  bool poll_frames(HistoryEntry& e) const;
+  bool resolve_frame(const HistoryEntry& e, const html::Node* owner, const std::string& url, int width, int height,
+                     html::FrameDocumentView& out) const;
+  bool flush_frame_session(HistoryEntry& e, FrameState& fs) const;
+  void navigate_frame(HistoryEntry& e, FrameState& fs, const std::string& url) const;
+  FrameState* frame_for_node(const HistoryEntry& e, const html::Node* node) const;
+  const html::FrameInfo* frame_info_for(const HistoryEntry& e, const html::Node* owner) const;
+  bool scroll_frame_at(HistoryEntry& e, int viewport_row, int col, int dx, int dy) const;
   void sync_session_revision(HistoryEntry& e) const;
   // Syncs DOM changes and processes any navigations queued by scripts for
   // the active tab. Returns true when a navigation was processed.
@@ -347,6 +384,9 @@ class Browser {
   struct PagePressState {
     bool active = false;
     const html::Node* target = nullptr;
+    const html::Node* frame_owner = nullptr;
+    int frame_x = 0;
+    int frame_y = 0;
     int link = -1;
     int ctl = -1;
     int button = 0;

@@ -1723,6 +1723,82 @@ void test_inline_hit_target_nodes() {
   CHECK(found_box);
 }
 
+void test_iframe_nested_layout() {
+  const PageContent pc_outer = parse_page(
+      "<!doctype html><body style=\"margin:0\"><p>OUTERTEXT</p>"
+      "<iframe src=\"inner.html\" width=\"80\" height=\"54\"></iframe></body>",
+      "text/html; charset=utf-8");
+  const PageContent pc_inner = parse_page(
+      "<!doctype html><body style=\"margin:0\"><p>INNERTEXT</p><a href=\"/clicked\">INLINK</a></body>",
+      "text/html; charset=utf-8");
+  PageState parent_state;
+  PageState outer_state;
+  PageState inner_state;
+  std::map<std::string, std::string> empty_sheets;
+  std::map<std::string, ImageResource> empty_images;
+  FrameDocumentResolver resolver = [&](const Node*, const std::string& src, int, int,
+                                       FrameDocumentView& out) {
+    if (src == "http://e/outer.html") {
+      out.doc = &pc_outer.doc;
+      out.url = src;
+      out.images = &empty_images;
+      out.stylesheets = &empty_sheets;
+      out.node_stylesheets = nullptr;
+      out.state = &outer_state;
+      out.loaded = true;
+      return true;
+    }
+    if (src == "http://e/inner.html") {
+      out.doc = &pc_inner.doc;
+      out.url = src;
+      out.images = &empty_images;
+      out.stylesheets = &empty_sheets;
+      out.node_stylesheets = nullptr;
+      out.state = &inner_state;
+      out.loaded = true;
+      return true;
+    }
+    return false;
+  };
+  const PageContent pc_parent = parse_page(
+      "<!doctype html><body style=\"margin:0\"><p>PARENTTEXT</p>"
+      "<iframe src=\"outer.html\" width=\"160\" height=\"108\"></iframe></body>",
+      "text/html; charset=utf-8");
+  const RenderedPage rp = layout_document(pc_parent.doc, parent_state, "http://e/", 40, nullptr, {}, nullptr, 24,
+                                          nullptr, 0, &resolver);
+  CHECK(rp.lines.size() >= 7);
+  bool saw_parent = false, saw_outer = false, saw_inner = false, saw_link = false;
+  for (const PageLine& ln : rp.lines) {
+    for (const PageRun& r : ln.runs) {
+      if (r.text.find("PARENTTEXT") != std::string::npos) saw_parent = true;
+      if (r.text.find("OUTERTEXT") != std::string::npos) saw_outer = true;
+      if (r.text.find("INNERTEXT") != std::string::npos) saw_inner = true;
+      if (r.text.find("INLINK") != std::string::npos && r.link >= 0 && r.link < static_cast<int>(rp.links.size())) {
+        saw_link = true;
+        CHECK(rp.links[static_cast<size_t>(r.link)].resolved == "http://e/clicked");
+      }
+    }
+  }
+  CHECK(saw_parent);
+  CHECK(saw_outer);
+  CHECK(saw_inner);
+  CHECK(saw_link);
+  CHECK(rp.frames.size() >= 2);
+  const FrameInfo* outer = nullptr;
+  const FrameInfo* inner = nullptr;
+  for (const FrameInfo& f : rp.frames) {
+    if (f.src == "http://e/outer.html") outer = &f;
+    if (f.src == "http://e/inner.html") inner = &f;
+  }
+  CHECK(outer != nullptr && inner != nullptr);
+  if (outer != nullptr && inner != nullptr) {
+    CHECK(inner->x >= outer->x);
+    CHECK(inner->y >= outer->y);
+    CHECK(inner->width <= outer->width);
+    CHECK(inner->height <= outer->height);
+  }
+}
+
 void test_revert_through_var() {
   const ComputedStyle base = style_with_css("");
   const ComputedStyle st = style_with_css(
@@ -1752,6 +1828,7 @@ int main() {
   test_fixed_and_sticky_scroll_offsets();
   test_scroll_compose_reuses_layers();
   test_inline_hit_target_nodes();
+  test_iframe_nested_layout();
   test_revert_through_var();
   test_motion_timelines_pseudos_and_fonts();
   test_scroll_features();

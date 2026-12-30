@@ -935,6 +935,35 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
                     "document.getElementById('boxout').textContent='box:'+e.target.id;});"
                     "</script></body></html>")
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/nestedframes':
+            body = ("<!doctype html><html><head><title>Nested frames</title></head>"
+                    "<body style='margin:0'><p id='ptop'>PARENT-TOP</p>"
+                    "<iframe id='outer' src='/frame_outer' style='display:block;width:60ch;height:10lh;"
+                    "border:0;padding:0;margin:0'></iframe>"
+                    "<p>PARENT-BOTTOM</p></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/frame_outer':
+            body = ("<!doctype html><html><body style='margin:0'><p>OUTER-TOP</p>"
+                    "<iframe id='inner' src='/frame_inner' style='display:block;width:44ch;height:5lh;"
+                    "border:0;padding:0;margin:0'></iframe>"
+                    + ''.join('<p>OFILL%d</p>' % i for i in range(8)) +
+                    "<p>OUTER-BOTTOM</p></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/frame_inner':
+            body = ("<!doctype html><html><body style='margin:0'>"
+                    "<p><span id='innerlink'>INNER-LINK</span></p>"
+                    "<p id='innerlog'>inner=none</p>"
+                    + ''.join('<p>ILINE%d</p>' % i for i in range(2, 6)) +
+                    "<p><a id='innernav' href='/frame_clicked'>INNER-NAV</a></p>"
+                    "<p>INNER-BOTTOM</p>"
+                    "<script>"
+                    "document.getElementById('innerlink').addEventListener('click',function(){"
+                    "document.getElementById('innerlog').textContent='inner:clicked';});"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/frame_clicked':
+            self.reply(200, "<!doctype html><html><body><p>FRAME CLICKED TARGET</p></body></html>",
+                       'text/html; charset=utf-8')
         elif path == '/jsclicks':
             filler = ''.join('<p>spacer %d</p>' % i for i in range(40))
             body = ("<!doctype html><html><head><title>Clicks</title></head><body>"
@@ -1717,6 +1746,43 @@ check(pos is not None, 'inline-block box is visible')
 if pos is not None:
     click(s, pos[0] + 5, pos[1] + 1)
     check(wait_for(s, lambda: 'box:box' in page_text(s)), 'click in an inline-block box blank area targets the box')
+goto(s, '%s/nestedframes' % BASE)
+check(wait_for(s, lambda: 'PARENT-TOP' in page_text(s) and 'OUTER-TOP' in page_text(s)),
+      'parent page and outer iframe load')
+check(wait_for(s, lambda: 'INNER-LINK' in page_text(s) and 'inner=none' in page_text(s)),
+      'nested inner iframe loads and appears inside the outer frame')
+check('INNER-BOTTOM' not in page_text(s), 'inner iframe content below its viewport is clipped before scrolling')
+pos = find_text(s, 'INNER-LINK')
+check(pos is not None, 'inner iframe span is visible')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: 'inner:clicked' in page_text(s)),
+          'click reaches an inline element in the nested iframe')
+    check('%s/nestedframes' % BASE in s.g.text(1), 'clicking inside the inner frame does not navigate the top page')
+pos = find_text(s, 'ILINE2')
+check(pos is not None, 'inner iframe filler line is visible')
+if pos is not None:
+    for _ in range(4):
+        s.send('\x1b[<65;%d;%dM' % (pos[0] + 1, pos[1] + 1), 0.3)
+    check(wait_for(s, lambda: 'INNER-BOTTOM' in page_text(s)),
+          'wheel over the inner iframe scrolls the inner iframe content')
+    check('PARENT-TOP' in page_text(s) and 'OUTER-TOP' in page_text(s),
+          'scrolling the inner iframe leaves the outer frame and top page in place')
+pos = find_text(s, 'INNER-NAV')
+check(pos is not None, 'inner iframe link is visible after inner scroll')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: 'FRAME CLICKED TARGET' in page_text(s)),
+          'clicking a link inside the inner iframe loads the target in that frame')
+    check('%s/nestedframes' % BASE in s.g.text(1), 'nested frame link navigation keeps the top page URL')
+pos = find_text(s, 'OFILL0')
+check(pos is not None, 'outer iframe content is visible')
+if pos is not None:
+    for _ in range(5):
+        s.send('\x1b[<65;%d;%dM' % (pos[0] + 1, pos[1] + 1), 0.3)
+    check(wait_for(s, lambda: 'OUTER-BOTTOM' in page_text(s)),
+          'wheel over the outer iframe scrolls the outer iframe content')
+    check('PARENT-TOP' in page_text(s), 'scrolling the outer iframe leaves the top page in place')
 os.write(s.fd, b'q'); s.wait_exit(1.0); s.close()
 
 # h) URL given on the command line loads at startup
