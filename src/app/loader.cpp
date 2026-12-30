@@ -31,7 +31,6 @@ constexpr size_t kImageWorkers = 8;
 constexpr size_t kCssWorkers = 8;
 constexpr size_t kMaxStylesheetBytes = 1024u * 1024u;
 constexpr int kCssTimeoutMs = 5000;
-constexpr int kCssBudgetMs = 10000;
 constexpr int kMaxCssImportDepth = 4;
 
 bool is_http_url(std::string_view url) {
@@ -313,7 +312,6 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
                             std::vector<std::string>& mask_urls, const html::Document* doc,
                             html::Encoding environment) {
   if (initial.empty()) return;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kCssBudgetMs);
   struct Pending {
     std::string url;
     int depth = 0;
@@ -342,17 +340,14 @@ void fetch_page_stylesheets(const std::vector<std::string>& initial, LoadJob& jo
         ++active;
         ++started;
       }
-      const auto now = std::chrono::steady_clock::now();
       bool fetched = false;
       std::string body;
       html::Encoding used_environment = cur.environment;
-      if (now < deadline) {
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        const int ms = static_cast<int>(std::max<long long>(250, std::min<long long>(left, kCssTimeoutMs)));
+      {
         net::RequestOptions ro;
-        ro.connect_timeout_ms = ms;
-        ro.idle_timeout_ms = ms;
-        ro.total_timeout_ms = ms;
+        ro.connect_timeout_ms = kCssTimeoutMs;
+        ro.idle_timeout_ms = kCssTimeoutMs;
+        ro.total_timeout_ms = kCssTimeoutMs;
         ro.max_body_bytes = kMaxStylesheetBytes;
         net::HttpClient client;
         const auto got = client.get(cur.url, ro);
