@@ -99,6 +99,9 @@ struct HistoryEntry {
   mutable bool resource_pending = false;
   mutable std::chrono::steady_clock::time_point resource_pending_since;
   mutable std::shared_ptr<html::RenderedPage> rendered;
+  // Scroll-independent base layout for fixed/sticky pages; scrolling composes
+  // e.rendered from this without laying out the document again.
+  mutable std::shared_ptr<html::RenderedPage> rendered_base;
   mutable std::chrono::steady_clock::time_point rendered_at;
   mutable int rendered_w = -1;
   mutable int rendered_h = -1;

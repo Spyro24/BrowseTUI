@@ -3346,6 +3346,7 @@ class Engine {
     summary_markers_.clear();
     page_bfc_.floats.clear();
     page_bfc_.layers.clear();
+    scroll_layers_.clear();
     scopes_.clear();
     scopes_.push_back(LayoutScope{&page_bfc_, 0, 0});
     out_of_flow_root_ = nullptr;
@@ -3356,6 +3357,8 @@ class Engine {
     composite_layers(top_, page_bfc_.layers);
     apply_text_shadows(top_);
     page_.lines = std::move(top_);
+    page_.scroll_layers = std::move(scroll_layers_);
+    for (ScrollLayer& layer : page_.scroll_layers) apply_text_shadows(layer.lines);
     if (state_.values.size() > page_.controls.size()) state_.values.resize(page_.controls.size());
     while (state_.values.size() < page_.controls.size()) state_.values.emplace_back();
     if (state_.focus < -1 || state_.focus >= static_cast<int>(page_.controls.size())) state_.focus = -1;
@@ -3363,6 +3366,9 @@ class Engine {
     if (page_.lines.size() > kMaxLines) page_.lines.resize(kMaxLines);
     int content_w = width_;
     for (const PageLine& ln : page_.lines) content_w = std::max(content_w, line_cells_used(ln));
+    for (const ScrollLayer& layer : page_.scroll_layers) {
+      for (const PageLine& ln : layer.lines) content_w = std::max(content_w, layer.x + line_cells_used(ln));
+    }
     page_.content_width = content_w;
     page_.scroll_dependent = scroll_dependent_;
   }
@@ -5479,7 +5485,7 @@ class Engine {
       }
     }
     b.x = x - acc_scroll_x;
-    b.y = y_doc - scroll_y_ - acc_scroll_y;
+    b.y = y_doc - acc_scroll_y;
     b.width = w;
     b.height = h;
     b.scroll_left = scroll_left;
@@ -5537,7 +5543,7 @@ class Engine {
           acc_scroll_y += sc.scroll_y;
         }
         it->x = x - acc_scroll_x;
-        it->y = y_doc - scroll_y_ - acc_scroll_y;
+        it->y = y_doc - acc_scroll_y;
         it->width = w;
         it->height = h;
       }
@@ -6584,19 +6590,43 @@ class Engine {
   // Extra rows to push a sticky box down so it sticks to the viewport top at
   // the supplied scroll offset (approximation: the whole document is laid out
   // and the scroll offset shifts the viewport window).
+  int nested_scroll_total() const {
+    int nested_scroll = 0;
+    for (const LayoutScope& sc : scopes_) nested_scroll += sc.scroll_y;
+    return nested_scroll;
+  }
+
+  bool sticky_is_layered(const ComputedStyle& st) const {
+    return st.position == Position::Sticky && st.has_top && nested_scroll_total() == 0;
+  }
+
+  // Emits a page-level sticky box as a composited layer plus blank flow
+  // placeholders, so scrolling only moves the layer instead of relaying out.
+  void emit_sticky_layer(const Node* n, const ComputedStyle& st, std::vector<PageLine>& lines, int left) {
+    scroll_dependent_ = true;
+    ScrollLayer layer;
+    layer.node = n;
+    layer.sticky = true;
+    layer.x = scope_x_off() + left;
+    layer.y = scope_base_y() + static_cast<int>(out_->size());
+    layer.top = std::max(0, st.top);
+    layer.z = st.z_index_auto ? 1 : (st.z_index >= 0 ? st.z_index + 1 : st.z_index);
+    const size_t count = lines.size();
+    layer.lines = std::move(lines);
+    scroll_layers_.push_back(std::move(layer));
+    for (size_t i = 0; i < count; ++i) push_blank_line();
+  }
+
   int sticky_top_shift(const ComputedStyle& st) const {
     if (st.position != Position::Sticky || !st.has_top) return 0;
     scroll_dependent_ = true;
-    int nested_scroll = 0;
-    for (const LayoutScope& sc : scopes_) nested_scroll += sc.scroll_y;
+    const int nested_scroll = nested_scroll_total();
     if (nested_scroll > 0) {
       const int cur_local_y = static_cast<int>(out_->size());
       const int want_local_y = nested_scroll + std::max(0, st.top);
       return std::max(0, want_local_y - cur_local_y);
     }
-    const int cur_doc_y = scope_base_y() + static_cast<int>(out_->size());
-    const int want_doc_y = scroll_y_ + std::max(0, st.top);
-    return std::max(0, want_doc_y - cur_doc_y);
+    return 0;
   }
 
   // Paints character-cell scrollbar thumbs/tracks for overflow containers.
@@ -6961,9 +6991,11 @@ class Engine {
     }
     flush();
     space_before(st.margin_before);
-    const int sticky = sticky_top_shift(st);
+    const bool layered_sticky = sticky_is_layered(st);
+    const int sticky = layered_sticky ? 0 : sticky_top_shift(st);
     for (int i = 0; i < g.vertical_shift + sticky; ++i) push_blank_line();
-    append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
+    if (layered_sticky) emit_sticky_layer(n, st, lines, box_left);
+    else append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
     space_after(st.margin_after);
   }
 
@@ -7027,9 +7059,11 @@ class Engine {
                  scroll_container, false, &st);
     flush();
     space_before(st.margin_before);
-    const int sticky = sticky_top_shift(st);
+    const bool layered_sticky = sticky_is_layered(st);
+    const int sticky = layered_sticky ? 0 : sticky_top_shift(st);
     for (int i = 0; i < g.vertical_shift + sticky; ++i) push_blank_line();
-    append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
+    if (layered_sticky) emit_sticky_layer(n, st, lines, box_left);
+    else append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
     space_after(st.margin_after);
   }
 
@@ -11264,9 +11298,11 @@ class Engine {
     }
     space_before(st.margin_before);
     for (PageLine& ln : top_caps) out_->push_back(std::move(ln));
-    const int sticky = sticky_top_shift(st);
+    const bool layered_sticky = sticky_is_layered(st);
+    const int sticky = layered_sticky ? 0 : sticky_top_shift(st);
     for (int i = 0; i < g.vertical_shift + sticky; ++i) push_blank_line();
-    append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
+    if (layered_sticky) emit_sticky_layer(table, st, lines, box_left);
+    else append_shifted_lines(std::move(lines), box_left, true, parent_flow.bg);
     for (PageLine& ln : bottom_caps) out_->push_back(std::move(ln));
     space_after(st.margin_after);
   }
@@ -12160,9 +12196,9 @@ class Engine {
     w = std::clamp(w, 1, cb_w);
     const int h = static_cast<int>(sink.size());
     if (fixed) {
-      int y = scroll_y_;
-      if (st.has_top) y += st.top;
-      else if (st.has_bottom) y += std::max(0, viewport_rows_ - st.bottom - h);
+      int y = 0;
+      if (st.has_top) y = st.top;
+      else if (st.has_bottom) y = std::max(0, viewport_rows_ - st.bottom - h);
       y = std::max(0, y);
       int x = 0;
       if (st.has_left) x = st.left;
@@ -12170,12 +12206,14 @@ class Engine {
       x = std::clamp(x, 0, std::max(0, width_ - 1));
       if (y < 0) y = 0;
       add_box_info(n, x, y, w, h, 0, 0, w, h, false, true);
-      FloatLayer layer;
+      ScrollLayer layer;
+      layer.node = n;
+      layer.sticky = false;
       layer.y = y;
       layer.x = x;
       layer.z = st.z_index_auto ? 1 : (st.z_index >= 0 ? st.z_index + 1 : st.z_index);
       layer.lines = std::move(sink);
-      page_bfc_.layers.push_back(std::move(layer));
+      scroll_layers_.push_back(std::move(layer));
       return;
     }
     if (scopes_.empty() || scopes_.back().bfc == nullptr) return;
@@ -12738,6 +12776,7 @@ class Engine {
   const std::map<const Node*, std::string>* node_stylesheets_ = nullptr;
   int viewport_rows_ = 24;
   int scroll_y_ = 0;
+  std::vector<ScrollLayer> scroll_layers_;
   mutable bool scroll_dependent_ = false;
   MediaContext media_;
   MatchState match_state_;
@@ -12763,13 +12802,74 @@ class Engine {
 
 }  // namespace
 
-  RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
+  RenderedPage layout_document_base(const Document& doc, PageState& state, const std::string& base_url, int width,
+                                  const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels,
+                                  const std::map<std::string, std::string>* stylesheets, int viewport_rows,
+                                  const std::map<const Node*, std::string>* node_stylesheets) {
+  Engine e(doc, state, base_url, width, images, cell_pixels, stylesheets, viewport_rows, node_stylesheets, 0);
+  return e.run();
+}
+
+RenderedPage compose_scroll(const RenderedPage& base, int scroll_y) {
+  scroll_y = std::max(0, scroll_y);
+  RenderedPage out = base;
+  if (base.scroll_layers.empty()) return out;
+  std::vector<const ScrollLayer*> ordered;
+  ordered.reserve(base.scroll_layers.size());
+  for (const ScrollLayer& layer : base.scroll_layers) ordered.push_back(&layer);
+  if (ordered.size() > 1) {
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](const ScrollLayer* a, const ScrollLayer* b) { return a->z < b->z; });
+  }
+  for (const ScrollLayer* lp : ordered) {
+    const ScrollLayer& layer = *lp;
+    if (layer.x < 0) continue;
+    const int y = layer.sticky ? std::max(layer.y, scroll_y + layer.top) : scroll_y + layer.y;
+    const int need = y + static_cast<int>(layer.lines.size());
+    if (need > static_cast<int>(out.lines.size()) && need <= static_cast<int>(kMaxLines)) {
+      out.lines.resize(static_cast<size_t>(std::max(0, need)));
+    }
+    for (size_t i = 0; i < layer.lines.size(); ++i) {
+      const int ty = y + static_cast<int>(i);
+      if (ty < 0 || ty >= static_cast<int>(out.lines.size())) continue;
+      int cursor = layer.x;
+      for (const PageRun& r : layer.lines[i].runs) {
+        place_run_at(out.lines[static_cast<size_t>(ty)], cursor, r);
+        cursor += cells_of(r.text);
+      }
+    }
+  }
+  const auto in_layer = [&](const Node* node, const Node* owner) {
+    if (node == nullptr || owner == nullptr) return false;
+    for (const Node* p = node; p != nullptr; p = p->parent) {
+      if (p == owner) return true;
+    }
+    return false;
+  };
+  for (BoxInfo& b : out.boxes) {
+    if (b.fixed) continue;
+    b.y -= scroll_y;
+    int pin = 0;
+    for (const ScrollLayer& layer : base.scroll_layers) {
+      if (!layer.sticky) continue;
+      if (!in_layer(b.node, layer.node)) continue;
+      pin = std::max(pin, std::max(0, scroll_y + layer.top - layer.y));
+    }
+    b.y += pin;
+  }
+  int content_w = out.content_width;
+  for (const PageLine& ln : out.lines) content_w = std::max(content_w, line_cells_used(ln));
+  out.content_width = content_w;
+  return out;
+}
+
+RenderedPage layout_document(const Document& doc, PageState& state, const std::string& base_url, int width,
                              const std::map<std::string, ImageResource>* images, ImageCellPixels cell_pixels,
                              const std::map<std::string, std::string>* stylesheets, int viewport_rows,
                              const std::map<const Node*, std::string>* node_stylesheets, int scroll_y) {
-  Engine e(doc, state, base_url, width, images, cell_pixels, stylesheets, viewport_rows, node_stylesheets,
-           scroll_y);
-  return e.run();
+  RenderedPage base = layout_document_base(doc, state, base_url, width, images, cell_pixels, stylesheets,
+                                           viewport_rows, node_stylesheets);
+  return compose_scroll(base, scroll_y);
 }
 
 std::string line_text(const PageLine& line) {

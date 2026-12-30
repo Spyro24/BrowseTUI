@@ -726,6 +726,7 @@ void Browser::start_entry_load(HistoryEntry& e) {
   e.resources_rev = 0;
   e.resource_pending = false;
   e.rendered.reset();
+  e.rendered_base.reset();
   e.rendered_line0 = 0;
   e.rendered_w = -1;
   e.rendered_h = -1;
@@ -1041,7 +1042,16 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
   const bool scroll_layout = e.rendered != nullptr && e.rendered_scroll != e.view.scroll &&
                              e.rendered->scroll_dependent;
   if (e.rendered != nullptr && e.rendered_w == tw && e.rendered_h == rows &&
-      !scroll_layout && !e.rendered_dirty) return;
+      !e.rendered_dirty) {
+    if (!scroll_layout) return;
+    if (e.rendered_base != nullptr) {
+      e.rendered = std::make_shared<html::RenderedPage>(html::compose_scroll(*e.rendered_base, e.view.scroll));
+      e.rendered_scroll = e.view.scroll;
+      e.rendered_at = std::chrono::steady_clock::now();
+      ++e.rendered_generation;
+      return;
+    }
+  }
   auto sess = ensure_session(e);
   html::ScopedWebFontRegistry font_scope(sess ? sess->font_registry() : nullptr);
   if (sess) {
@@ -1073,10 +1083,10 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
     old_focus_link = e.state->focus_link;
   }
   auto run_layout = [&]() {
-    e.rendered = std::make_shared<html::RenderedPage>(html::layout_document(
+    e.rendered_base = std::make_shared<html::RenderedPage>(html::layout_document_base(
         source_doc, *e.state, final_url, std::max(8, tw), images,
-        html::ImageCellPixels{cell_w_px_, cell_h_px_}, sheets, std::max(1, rows), node_sheets,
-        e.view.scroll));
+        html::ImageCellPixels{cell_w_px_, cell_h_px_}, sheets, std::max(1, rows), node_sheets));
+    e.rendered = std::make_shared<html::RenderedPage>(html::compose_scroll(*e.rendered_base, e.view.scroll));
     e.rendered_scroll = e.view.scroll;
     e.rendered_at = std::chrono::steady_clock::now();
     ++e.rendered_generation;
@@ -1413,6 +1423,7 @@ bool Browser::tick() {
           }
           e.state.reset();
           e.rendered.reset();
+          e.rendered_base.reset();
           e.rendered_w = -1;
           e.rendered_h = -1;
           e.rendered_dirty = true;
@@ -1958,12 +1969,16 @@ bool Browser::page_target_at(int line, int col, int& link, int& ctl, const html:
   if (const html::PageRun* run = run_at(line, col)) {
     if (run->link >= 0 && run->link < static_cast<int>(e.rendered->links.size())) {
       link = run->link;
-      node = e.rendered->links[static_cast<size_t>(link)].node;
+      node = run->node != nullptr ? run->node : e.rendered->links[static_cast<size_t>(link)].node;
       return true;
     }
     if (run->control >= 0 && run->control < static_cast<int>(e.rendered->controls.size())) {
       ctl = run->control;
-      node = e.rendered->controls[static_cast<size_t>(ctl)].node;
+      node = run->node != nullptr ? run->node : e.rendered->controls[static_cast<size_t>(ctl)].node;
+      return true;
+    }
+    if (run->node != nullptr) {
+      node = run->node;
       return true;
     }
   }
@@ -3529,7 +3544,6 @@ void Browser::render_page(term::Screen& s, const Palette& p) {
       }
     }
   }
-
   render_status(s, p, tab);
 }
 

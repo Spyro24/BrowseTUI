@@ -137,12 +137,25 @@ struct BoxInfo {
   int scrollbar_gutter = 0;  // 0 auto, 1 stable, 2 stable both-edges
 };
 
+// A fixed or sticky box kept out of the normal flow so page scrolling only
+// needs to composite these layers instead of laying out the document again.
+struct ScrollLayer {
+  const Node* node = nullptr;
+  int x = 0;
+  int y = 0;      // fixed: viewport row; sticky: natural document row
+  int top = 0;    // sticky top offset in rows
+  bool sticky = false;
+  int z = 1;
+  std::vector<PageLine> lines;
+};
+
 struct RenderedPage {
   std::vector<PageLine> lines;
   std::vector<LinkInfo> links;
   std::vector<ControlInfo> controls;
   std::vector<FormInfo> forms;
   std::vector<BoxInfo> boxes;
+  std::vector<ScrollLayer> scroll_layers;
   // Widest laid-out line in cells, including lines wider than the viewport
   // (used for horizontal page scroll metrics and ScrollTimeline ranges).
   int content_width = 0;
@@ -180,6 +193,17 @@ RenderedPage layout_document(const Document& doc, PageState& state, const std::s
                              int viewport_rows = 24,
                              const std::map<const Node*, std::string>* node_stylesheets = nullptr,
                              int scroll_y = 0);
+
+// Scroll-independent layout (at scroll_y 0) with fixed/sticky overlay layers
+// kept separate. compose_scroll() produces the view for another scroll offset
+// by copying this layout and compositing the layers; it skips full layout.
+RenderedPage layout_document_base(const Document& doc, PageState& state, const std::string& base_url, int width,
+                                  const std::map<std::string, ImageResource>* images = nullptr,
+                                  ImageCellPixels cell_pixels = {},
+                                  const std::map<std::string, std::string>* stylesheets = nullptr,
+                                  int viewport_rows = 24,
+                                  const std::map<const Node*, std::string>* node_stylesheets = nullptr);
+RenderedPage compose_scroll(const RenderedPage& base, int scroll_y);
 
 // Plain UTF-8 text of a line's runs (no trailing spaces stripped).
 std::string line_text(const PageLine& line);

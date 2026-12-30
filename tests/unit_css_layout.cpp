@@ -907,6 +907,48 @@ void test_fixed_and_sticky_scroll_offsets() {
   CHECK(!plain.scroll_dependent);
 }
 
+void test_scroll_compose_reuses_layers() {
+  const std::string html =
+      "<!doctype html><body style=\"margin:0\">"
+      "<div id=fix style=\"position:fixed;top:1lh\">FIX</div>"
+      "<div id=normal style=\"height:20lh\"></div>"
+      "<div id=stick style=\"position:sticky;top:3lh\">STICK</div>"
+      "<div style=\"height:8lh\"></div></body>";
+  PageState ps;
+  const PageContent pc = parse_page(html, "text/html; charset=utf-8");
+  const RenderedPage base = layout_document_base(pc.doc, ps, "http://e/", 30, nullptr, {}, nullptr, 10);
+  CHECK(base.scroll_dependent);
+  CHECK(base.scroll_layers.size() == 2);
+  CHECK(line_with(base, "FIX") == -1);
+  CHECK(line_with(base, "STICK") == -1);
+  const RenderedPage c0 = compose_scroll(base, 0);
+  const RenderedPage c5 = compose_scroll(base, 5);
+  const RenderedPage c30 = compose_scroll(base, 30);
+  CHECK(line_with(c0, "FIX") == 1);
+  CHECK(line_with(c0, "STICK") == 20);
+  CHECK(line_with(c5, "FIX") == 6);
+  CHECK(line_with(c5, "STICK") == 20);
+  CHECK(line_with(c30, "FIX") == 31);
+  CHECK(line_with(c30, "STICK") == 33);
+  const Node* fix = find_node_by_id(pc.doc.root.get(), "fix");
+  const Node* normal = find_node_by_id(pc.doc.root.get(), "normal");
+  const Node* stick = find_node_by_id(pc.doc.root.get(), "stick");
+  const auto box_y = [](const RenderedPage& rp, const Node* node) {
+    for (const BoxInfo& b : rp.boxes) if (b.node == node) return b.y;
+    return -9999;
+  };
+  const auto fixed_box_y = [](const RenderedPage& rp, const Node* node) {
+    for (const BoxInfo& b : rp.boxes) if (b.node == node && b.fixed) return b.y;
+    return -9999;
+  };
+  CHECK(fixed_box_y(c0, fix) == 1 && fixed_box_y(c5, fix) == 1);
+  CHECK(box_y(c5, normal) == box_y(c0, normal) - 5);
+  CHECK(box_y(c0, stick) == 20 && box_y(c30, stick) == 3);
+  const RenderedPage direct = layout_css_scroll(html, 30, 10, 30);
+  CHECK(line_with(direct, "FIX") == line_with(c30, "FIX"));
+  CHECK(line_with(direct, "STICK") == line_with(c30, "STICK"));
+}
+
 void test_motion_timelines_pseudos_and_fonts() {
   const int BLUE = rgb_to_xterm(0, 0, 255);
   {
@@ -1708,6 +1750,7 @@ int main() {
   test_layout_gaps_table_columns_grid_fit_caption_and_multicol();
   test_css_wide_keywords_and_shorthands();
   test_fixed_and_sticky_scroll_offsets();
+  test_scroll_compose_reuses_layers();
   test_inline_hit_target_nodes();
   test_revert_through_var();
   test_motion_timelines_pseudos_and_fonts();
