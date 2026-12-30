@@ -12631,6 +12631,11 @@ class Engine {
       const Node* saved;
       ~NodeRestore() { e->cur_node_ = saved; }
     } node_restore{this, cur_node_};
+    struct WalkLinkRestore {
+      Engine* e;
+      int saved;
+      ~WalkLinkRestore() { e->cur_link_ = saved; }
+    } walk_link_restore{this, cur_link_};
     cur_node_ = n;
 
     // SVG: a nested <svg> renders as an art block; other SVG-namespace nodes at
@@ -12782,15 +12787,9 @@ class Engine {
           }
           return;
         }
-        // A block-level anchor keeps its link on all content laid out in block
-        // formatting (e.g. a logo link wrapping images).
-        const int saved_link = cur_link_;
+        // A block-level or inline-block anchor keeps its link on all content
+        // laid out below (e.g. a card link wrapping inline children).
         cur_link_ = link;
-        struct LinkRestore {
-          Engine* e;
-          int saved;
-          ~LinkRestore() { e->cur_link_ = saved; }
-        } link_restore{this, saved_link};
         // Fall through to the block/inline-block layout below.
       }
       // <a> without href: ordinary inline element.

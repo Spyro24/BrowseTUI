@@ -925,6 +925,7 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             body = ("<!doctype html><html><head><title>Inline click</title></head><body>"
                     "<div id='outer'>prefix <span id='tag'>SPAN TARGET</span> suffix</div>"
                     "<div><span id='box' style='display:inline-block;width:8ch;height:2lh'>BOX</span></div>"
+                    "<div><a id='card' href='/page2' style='display:inline-block'><strong>CARD LINK</strong></a></div>"
                     "<p id='out'>out=none</p><p id='outerout'>outer=none</p><p id='boxout'>box=none</p>"
                     "<script>"
                     "document.getElementById('tag').addEventListener('click',function(e){"
@@ -1779,6 +1780,12 @@ check(pos is not None, 'inline-block box is visible')
 if pos is not None:
     click(s, pos[0] + 5, pos[1] + 1)
     check(wait_for(s, lambda: 'box:box' in page_text(s)), 'click in an inline-block box blank area targets the box')
+pos = find_text(s, 'CARD LINK')
+check(pos is not None, 'inline-block anchor link is visible')
+if pos is not None:
+    click(s, pos[0] + 1, pos[1])
+    check(wait_for(s, lambda: 'Another local page entirely.' in page_text(s)),
+          'clicking an inline-block anchor follows its link')
 goto(s, '%s/nestedframes' % BASE)
 check(wait_for(s, lambda: 'PARENT-TOP' in page_text(s) and 'OUTER-TOP' in page_text(s)),
       'parent page and outer iframe load')

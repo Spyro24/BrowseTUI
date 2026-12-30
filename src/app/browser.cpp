@@ -2397,6 +2397,14 @@ bool Browser::page_target_at(int line, int col, int& link, int& ctl, const html:
   node = nullptr;
   const HistoryEntry& e = tabs_[cur_].entry();
   if (e.rendered == nullptr) return false;
+  auto link_for_node = [&](const html::Node* n) {
+    for (const html::Node* q = n; q != nullptr; q = q->parent) {
+      for (size_t i = 0; i < e.rendered->links.size(); ++i) {
+        if (e.rendered->links[i].node == q) return static_cast<int>(i);
+      }
+    }
+    return -1;
+  };
   if (const html::PageRun* run = run_at(line, col)) {
     if (run->link >= 0 && run->link < static_cast<int>(e.rendered->links.size())) {
       link = run->link;
@@ -2410,6 +2418,8 @@ bool Browser::page_target_at(int line, int col, int& link, int& ctl, const html:
     }
     if (run->node != nullptr) {
       node = run->node;
+      const int ancestor_link = link_for_node(node);
+      if (ancestor_link >= 0) link = ancestor_link;
       return true;
     }
   }
@@ -2427,6 +2437,7 @@ bool Browser::page_target_at(int line, int col, int& link, int& ctl, const html:
       best_area = area;
     }
   }
+  if (node != nullptr) link = link_for_node(node);
   return node != nullptr;
 }
 
