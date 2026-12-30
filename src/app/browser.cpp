@@ -722,6 +722,7 @@ void Browser::start_entry_load(HistoryEntry& e) {
   e.session_rev = 0;
   e.scripting_checked = false;
   e.scripting_needed = false;
+  e.initial_paint_done = false;
   // A load starts with a fresh document state and layout; the old rendered
   // page must not be used with the new document.
   e.state.reset();
@@ -1055,7 +1056,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
       return;
     }
   }
-  auto sess = ensure_session(e);
+  auto sess = e.initial_paint_done ? ensure_session(e) : nullptr;
   html::ScopedWebFontRegistry font_scope(sess ? sess->font_registry() : nullptr);
   if (sess) {
     sess->set_viewport(std::max(8, tw), std::max(1, rows));
@@ -1101,6 +1102,7 @@ void Browser::ensure_rendered(const HistoryEntry& e, int tw, int rows) const {
     ++e.rendered_generation;
   };
   run_layout();
+  e.initial_paint_done = true;
   if (have_old && e.rendered != nullptr) {
     const std::vector<html::ControlInfo>& old_controls = old_render->controls;
     const std::vector<html::ControlInfo>& new_controls = e.rendered->controls;
@@ -1837,6 +1839,7 @@ bool Browser::tick() {
           e.rendered_w = -1;
           e.rendered_h = -1;
           e.rendered_dirty = true;
+          e.initial_paint_done = false;
           e.view = PageView{};
           if (ti == cur_ && ei == tab.hist) {
             const FetchResult& d = *e.doc;
@@ -1902,7 +1905,7 @@ bool Browser::tick() {
     const int vw_cols = layout_.page_tw > 0 ? layout_.page_tw : std::max(8, layout_.w);
     const int page_rows = layout_.page_rows > 0 ? layout_.page_rows : std::max(1, layout_.h - 3);
     int vh_rows = document_viewport_rows(e);
-    auto sess = ensure_session(e);
+    auto sess = e.initial_paint_done ? ensure_session(e) : nullptr;
     const bool active = (ti == cur_ && tab.hist < tab.entries.size());
     ensure_frames(e);
     if (poll_frames(e)) e.rendered_dirty = true;

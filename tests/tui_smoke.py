@@ -844,6 +844,13 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
                     "setTimeout(function(){ document.getElementById('b').textContent='timer ran'; }, 120);"
                     "</script></body></html>")
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/slowfirstpaint':
+            body = ("<!doctype html><html><head><title>Slow script</title></head><body>"
+                    "<p>FIRST-PAINT-STATIC</p><p id='later'>script-pending</p>"
+                    "<script>var until=performance.now()+1000; while(performance.now()<until){} "
+                    "document.getElementById('later').textContent='SCRIPT-FINISHED';</script>"
+                    "</body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/ext.js':
             self.reply(200, "document.title='External JS'; document.body.appendChild(document.createTextNode('ext ran'));",
                        'application/javascript')
@@ -1675,6 +1682,14 @@ check(wait_for(s, lambda: 'timer ran' in page_text(s), 3.0), 'setTimeout callbac
 check('After JS' in s.g.text(0), 'document.title updates the tab title')
 check('appended' in page_text(s), 'script-created nodes are rendered')
 check('initial' not in page_text(s) and 'no timer' not in page_text(s), 'DOM text replacements are reflected')
+
+goto(s, '%s/slowfirstpaint' % BASE)
+check('FIRST-PAINT-STATIC' in page_text(s),
+      'static page content paints before a slow inline script finishes')
+check('script-pending' in page_text(s) and 'SCRIPT-FINISHED' not in page_text(s),
+      'the script has not run yet at first paint')
+check(wait_for(s, lambda: 'SCRIPT-FINISHED' in page_text(s), 4.0),
+      'the deferred inline script still runs and updates the page')
 
 goto(s, '%s/jsext' % BASE)
 check(wait_for(s, lambda: 'ext ran' in page_text(s), 4.0), 'external script is fetched and executed')

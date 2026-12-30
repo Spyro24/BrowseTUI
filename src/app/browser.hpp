@@ -158,6 +158,9 @@ struct HistoryEntry {
   mutable uint64_t session_rev = 0;
   mutable bool scripting_checked = false;
   mutable bool scripting_needed = false;
+  // The raw document is laid out once before the script session is created,
+  // so script parsing/fetching cannot delay the first visible content.
+  mutable bool initial_paint_done = false;
   // Index of the first laid-out HTML line in the browser's page lines (the
   // response header lines come before it).
   mutable int rendered_line0 = 0;
