@@ -1044,11 +1044,32 @@ struct ScriptSession::Impl {
     return false;
   }
 
-  // Returns false when an external script fetch is still pending.
+  // Returns false when an external script fetch is still pending. External
+  // scripts are fetched in parallel (up to a small cap) and executed in
+  // document order once their bytes have arrived.
   bool advance_scripts() {
     if (!scripts_dirty_ && script_jobs_.empty()) return true;
     scripts_dirty_ = false;
     std::vector<html::Node*> scripts = collect_scripts();
+    constexpr size_t kMaxScriptFetches = 16;
+    for (html::Node* s : scripts) {
+      if (executed_scripts_.count(s)) continue;
+      if (!is_connected(s)) {
+        if (script_jobs_.erase(s)) executed_scripts_.insert(s);
+        continue;
+      }
+      std::string type;
+      if (const std::string* t = s->attr("type")) type = lower_ascii(trim_ws(*t));
+      if (!is_js_type(type)) continue;
+      const std::string* src_attr = s->attr("src");
+      if (src_attr == nullptr || trim_ws(*src_attr).empty()) continue;
+      if (script_jobs_.count(s)) continue;
+      if (script_jobs_.size() >= kMaxScriptFetches) break;
+      const std::string resolved = resolve_url_str(*src_attr);
+      if (resolved.empty()) continue;
+      const bool cors = s->has_attr("crossorigin");
+      script_jobs_[s] = start_script_job(resolved, cors);
+    }
     for (html::Node* s : scripts) {
       if (executed_scripts_.count(s)) continue;
       if (!is_connected(s)) {
@@ -1071,9 +1092,9 @@ struct ScriptSession::Impl {
         }
         auto jt = script_jobs_.find(s);
         if (jt == script_jobs_.end()) {
-          const bool cors = s->has_attr("crossorigin");
-          auto job = start_script_job(resolved, cors);
-          script_jobs_[s] = job;
+          // More external scripts than the prefetch cap: fetch the next batch
+          // on the following tick instead of skipping this script.
+          scripts_dirty_ = true;
           return false;
         }
         auto job = jt->second;
@@ -1106,7 +1127,7 @@ struct ScriptSession::Impl {
       execute_script(code, url_);
       current_script_ = previous_script;
     }
-    return true;
+    return script_jobs_.empty();
   }
 
   // ------------------------------------------------------------ text/html
@@ -3436,7 +3457,7 @@ bool ScriptSession::has_pending_work() const {
 
 int ScriptSession::next_timeout_ms() const {
   if (!impl_->started_) return -1;
-  if (!impl_->events_fired_) return 0;
+  if (!impl_->events_fired_) return impl_->has_async_requests() ? 10 : 0;
   if (impl_->has_async_requests()) return 25;
   if (impl_->timers_.empty()) return -1;
   const auto now = std::chrono::steady_clock::now();

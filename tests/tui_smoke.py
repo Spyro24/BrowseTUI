@@ -851,6 +851,18 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             body = ("<!doctype html><html><head><title>Ext</title></head><body>"
                     "<script src='/ext.js'></script></body></html>")
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/manyjs':
+            scripts = ''.join("<script src='/manyjs/%d.js'></script>" % i for i in range(18))
+            body = ("<!doctype html><html><head><title>Many JS</title></head><body>"
+                    "<div id='out'>waiting</div>" + scripts + "</body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path.startswith('/manyjs/') and path.endswith('.js'):
+            idx = int(path[len('/manyjs/'):-3])
+            js = "window.__many=(window.__many||0)+1;window.__manyOrder=(window.__manyOrder||'')+'%d,';" % idx
+            if idx == 17:
+                js += ("document.getElementById('out').textContent='many scripts ran:'+"
+                       "(window.__many===18?'18':'bad')+':'+window.__manyOrder;")
+            self.reply(200, js, 'application/javascript')
         elif path == '/api/text':
             self.reply(200, b'api-data')
         elif path == '/redir':
@@ -1556,6 +1568,10 @@ check('initial' not in page_text(s) and 'no timer' not in page_text(s), 'DOM tex
 goto(s, '%s/jsext' % BASE)
 check(wait_for(s, lambda: 'ext ran' in page_text(s), 4.0), 'external script is fetched and executed')
 check('External JS' in s.g.text(0), 'external script updates the title')
+
+goto(s, '%s/manyjs' % BASE)
+want_many = 'many scripts ran:18:' + ','.join(str(i) for i in range(18)) + ','
+check(wait_for(s, lambda: want_many in page_text(s), 6.0), 'more than 16 external scripts all execute in document order')
 
 goto(s, '%s/jsfetch' % BASE)
 check(wait_for(s, lambda: 'got:api-data' in page_text(s), 4.0), 'fetch() resolves a same-origin response')
