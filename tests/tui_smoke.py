@@ -780,6 +780,15 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
                     '<p>before</p><img src="data:image/png;base64,' + PNG_1X2_B64 + '" alt="fallback">'
                     '<p>after</p></body></html>')
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/imgsync':
+            imgs = ''.join('<img src="/imgsync/%d.png" alt="">' % i for i in range(8))
+            body = ('<!doctype html><html><head><title>Image batch</title></head><body>'
+                    '<p>IMGSYNC-BASE</p><p>' + imgs + '</p></body></html>')
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path.startswith('/imgsync/') and path.endswith('.png'):
+            idx = int(path[len('/imgsync/'):-4])
+            time.sleep(0.08 if idx < 4 else 0.25)
+            self.reply(200, PNG_4X2, 'image/png')
         elif path == '/gif':
             self.reply(200, GIF_4X2, 'image/gif')
         elif path == '/photo':
@@ -1621,6 +1630,24 @@ goto(s, '%s/png' % BASE)
 check(wait_for(s, lambda: s.g.cells[5][0] == '▌'), '4x2 PNG samples two colours in one cell with default cells')
 check(s.g.fg[5][0] == 9 and s.g.bg[5][0] == 12, 'PNG cell uses red ink and blue background')
 check(all(c is None for c in s.g.fg[5][1:]) and all(c is None for c in s.g.bg[5][1:]), 'a one-column image leaves the rest of the row unstyled')
+
+# Image batches arriving in waves coalesce into one relayout instead of
+# repainting once per wave.
+os.write(s.fd, b'\x0c'); s.read(0.03)
+os.write(s.fd, ('%s/imgsync' % BASE).encode()); s.read(0.03)
+os.write(s.fd, b'\r')
+art_counts = []
+t_start = time.time()
+while time.time() - t_start < 1.4:
+    s.read(0.01)
+    n_art = sum(1 for y in range(2, 23) for x in range(80) if is_art(y, x))
+    if not art_counts or art_counts[-1] != n_art:
+        art_counts.append(n_art)
+    if art_counts[-1] >= 8 and time.time() - t_start > 0.6:
+        break
+check(art_counts and art_counts[-1] >= 8, 'all batched images appear (%r)' % (art_counts,))
+check(len(art_counts) <= 2 and (len(art_counts) == 1 or (art_counts[0] == 0 and len(art_counts) == 2)),
+      'an image batch repaints once instead of per wave (%r)' % (art_counts,))
 
 # Calibrate the character cell to 1 x 2 px through the settings menu so the
 # remaining image checks can inspect individual pixel cells.

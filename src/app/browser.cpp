@@ -713,7 +713,10 @@ void Browser::start_entry_load(HistoryEntry& e) {
   page_press_ = {};
   dragging_ = false;
   e.resource_pending = false;
+  e.resource_pending_css = false;
+  e.resource_pending_images = false;
   e.resource_pending_since = {};
+  e.resource_last_update = {};
   e.doc.reset();
   e.job.reset();
   e.loading = false;
@@ -729,6 +732,10 @@ void Browser::start_entry_load(HistoryEntry& e) {
   e.resources.reset();
   e.resources_rev = 0;
   e.resource_pending = false;
+  e.resource_pending_css = false;
+  e.resource_pending_images = false;
+  e.resource_pending_since = {};
+  e.resource_last_update = {};
   e.rendered.reset();
   e.rendered_base.reset();
   e.rendered_line0 = 0;
@@ -1866,12 +1873,15 @@ bool Browser::tick() {
           }
         }
       }
+      bool got_css = false;
+      bool got_images = false;
       auto pull_resources = [&]() -> bool {
         std::vector<ResourceUpdate> updates;
         if (!take_resources(*e.job, e.resources_rev, updates)) return false;
         if (e.resources == nullptr) e.resources = std::make_shared<PageResources>();
         for (ResourceUpdate& up : updates) {
           if (up.is_stylesheet) {
+            got_css = true;
             if (up.failed) {
               e.resources->stylesheets.erase(up.url);
               e.resources->failed_stylesheets.push_back(up.url);
@@ -1880,6 +1890,7 @@ bool Browser::tick() {
               e.resources->stylesheets[up.url] = std::move(up.css);
             }
           } else {
+            got_images = true;
             e.resources->images[up.url] = std::move(up.image);
           }
         }
@@ -1889,18 +1900,38 @@ bool Browser::tick() {
       const bool done = fetch_done(*e.job);
       if (done) got = pull_resources() || got;
       const auto now = std::chrono::steady_clock::now();
-      if (got && !e.resource_pending) {
-        e.resource_pending = true;
-        e.resource_pending_since = now;
+      if (got) {
+        if (!e.resource_pending) {
+          e.resource_pending = true;
+          e.resource_pending_since = now;
+          e.resource_pending_css = false;
+          e.resource_pending_images = false;
+        }
+        if (got_css) e.resource_pending_css = true;
+        if (got_images) e.resource_pending_images = true;
+        e.resource_last_update = now;
       }
-      // Coalesce resource updates into one relayout: pages with many remote
-      // stylesheets would otherwise re-run layout for every stylesheet that
-      // arrives. The first paint and load completion still render promptly.
-      const bool resource_window_elapsed =
-          std::chrono::duration_cast<std::chrono::milliseconds>(now - e.resource_pending_since).count() >= 120;
-      if (e.resource_pending && (done || e.rendered == nullptr || resource_window_elapsed)) {
+      // Coalesce resource updates into one relayout. Stylesheets settle for a
+      // short quiet window so parallel CSS files share one styled paint;
+      // images wait for the load to finish (or a longer quiet period) so each
+      // background image arrival does not stall the UI with a full relayout.
+      bool apply_resources = false;
+      if (e.resource_pending) {
+        if (done || e.rendered == nullptr) {
+          apply_resources = true;
+        } else {
+          const auto quiet = std::chrono::duration_cast<std::chrono::milliseconds>(now - e.resource_last_update).count();
+          const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - e.resource_pending_since).count();
+          if (e.resource_pending_css && quiet >= 60) apply_resources = true;
+          else if (!e.resource_pending_css && e.resource_pending_images && quiet >= 500) apply_resources = true;
+          else if (waited >= 1500) apply_resources = true;
+        }
+      }
+      if (apply_resources) {
         e.rendered_dirty = true;
         e.resource_pending = false;
+        e.resource_pending_css = false;
+        e.resource_pending_images = false;
         if (ti == cur_ && ei == tab.hist) changed = true;
       }
       if (done) {

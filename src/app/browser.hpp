@@ -124,7 +124,10 @@ struct HistoryEntry {
   mutable std::shared_ptr<PageResources> resources;  // loaded CSS/images, updated incrementally
   mutable uint64_t resources_rev = 0;
   mutable bool resource_pending = false;
+  mutable bool resource_pending_css = false;
+  mutable bool resource_pending_images = false;
   mutable std::chrono::steady_clock::time_point resource_pending_since;
+  mutable std::chrono::steady_clock::time_point resource_last_update;
   mutable std::shared_ptr<html::RenderedPage> rendered;
   // Scroll-independent base layout for fixed/sticky pages; scrolling composes
   // e.rendered from this without laying out the document again.
