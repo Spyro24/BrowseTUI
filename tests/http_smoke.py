@@ -900,6 +900,83 @@ class _PtySession:
             pass
 
 
+class _KeepAliveServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr):
+        self.connections = 0
+        self.requests = 0
+        self.img_cond = threading.Condition()
+        self.img_waiting = 0
+        super().__init__(addr, _KeepAliveHandler)
+
+
+class _KeepAliveHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.server.connections += 1
+        sock = self.request
+        sock.settimeout(5.0)
+        buf = b""
+        while True:
+            while b"\r\n\r\n" not in buf:
+                try:
+                    data = sock.recv(4096)
+                except (OSError, socket.timeout):
+                    return
+                if not data:
+                    return
+                buf += data
+            head, _, buf = buf.partition(b"\r\n\r\n")
+            line = head.split(b"\r\n", 1)[0].decode("latin1")
+            parts = line.split(" ")
+            target = parts[1] if len(parts) > 1 else ""
+            self.server.requests += 1
+            if target.startswith("/ka") and target.endswith(".gif"):
+                # Release a full worker wave together so all eight connections
+                # become idle at the same moment; a small idle pool then has
+                # to discard connections and re-handshake on the next wave.
+                with self.server.img_cond:
+                    self.server.img_waiting += 1
+                    if self.server.img_waiting >= 8:
+                        self.server.img_cond.notify_all()
+                    else:
+                        self.server.img_cond.wait(timeout=0.35)
+                    self.server.img_waiting -= 1
+                body, ctype = PTY_GIF, "image/gif"
+            elif target == "/kahtml":
+                imgs = " ".join(f'<img src="/ka{i}.gif" alt="KA{i:02d}">' for i in range(24))
+                body = ('<!doctype html><html><head><title>Keep Alive</title></head>'
+                        '<body style="margin:0">' + imgs + '<p>KA-END</p></body></html>').encode()
+                ctype = "text/html; charset=utf-8"
+            else:
+                body, ctype = b"not found", "text/plain"
+            hdr = (f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n"
+                   f"Connection: keep-alive\r\n\r\n").encode()
+            try:
+                sock.sendall(hdr + body)
+            except OSError:
+                return
+
+
+def run_keepalive_test():
+    srv = _KeepAliveServer(("127.0.0.1", 0))
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    s = _PtySession(f"http://127.0.0.1:{port}/kahtml")
+    try:
+        gone = s.wait_for(lambda t: "KA-END" in t and all(f"KA{i:02d}" not in t for i in range(24)), 8.0)
+        check("keep-alive image-heavy page loads all images", gone)
+        # 24 images with 8 parallel workers and 16 idle slots per host should
+        # reuse at most one connection per worker plus the document connection.
+        check("parallel image requests reuse keep-alive connections", srv.connections <= 10,
+              f"connections={srv.connections} requests={srv.requests}")
+    finally:
+        s.close()
+        srv.shutdown()
+        srv.server_close()
+
+
 def run_resource_tests(base):
     # More than the old 16-image loader cap (and 64-image collector cap):
     # every image on the page must be fetched and replace its alt text.
@@ -1106,6 +1183,7 @@ def main():
 
     # ---- interactive resource loading (images, fallbacks, inline CSS assets)
     run_resource_tests(base)
+    run_keepalive_test()
 
     # ---- CLI validation
     code, out, err, _ = run(["--timeout", "1"])

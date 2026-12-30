@@ -626,9 +626,12 @@ void release_connection(std::unique_ptr<Conn> conn, const Url& url) {
   auto& pool = connection_pool();
   size_t total = 0;
   for (const auto& kv : pool) total += kv.second.size();
-  if (total >= 24) return;
+  if (total >= 64) return;
   auto& idle = pool[key];
-  if (idle.size() >= 4) idle.erase(idle.begin());
+  // Keep enough idle connections for the page's parallel image/CSS workers
+  // so bursts of subresources reuse their TLS sessions instead of repeating
+  // a handshake for every few images.
+  if (idle.size() >= 16) idle.erase(idle.begin());
   idle.push_back(IdleConnection{std::move(conn), Clock::now()});
 }
 
