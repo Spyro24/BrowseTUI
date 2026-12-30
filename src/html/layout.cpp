@@ -5,8 +5,6 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iterator>
@@ -114,6 +112,16 @@ int cells_of(std::string_view utf8) {
   int w = 0;
   size_t i = 0;
   while (i < utf8.size()) {
+    const unsigned char c = static_cast<unsigned char>(utf8[i]);
+    if (c >= 0x20 && c < 0x7f) {
+      ++w;
+      ++i;
+      continue;
+    }
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
     const char32_t cp = term::next_cp(utf8, i);
     const int cw = term::char_width(cp);
     if (cw > 0) w += cw;
@@ -8325,9 +8333,29 @@ class Engine {
     for (size_t sy = 0; sy < src.size(); ++sy) {
       const size_t ty = static_cast<size_t>(y) + sy;
       if (ty >= dst.size()) dst.resize(ty + 1);
+      const PageLine& sl = src[sy];
+      if (sl.runs.empty()) continue;
+      PageLine& dl = dst[ty];
+      int dst_w = 0;
+      for (const PageRun& r : dl.runs) dst_w += cells_of(r.text);
+      // The common placement case appends to (or starts) the destination
+      // line. Avoid rebuilding the line once per run, which is quadratic for
+      // image art lines with many short coloured runs.
+      if (dl.runs.empty() || x >= dst_w) {
+        if (x > dst_w) {
+          PageRun pad;
+          pad.text.assign(static_cast<size_t>(x - dst_w), ' ');
+          add_run_pl(dl, pad);
+        }
+        for (const PageRun& r : sl.runs) {
+          if (r.text.empty()) continue;
+          add_run_pl(dl, r);
+        }
+        continue;
+      }
       int cursor = x;
-      for (const PageRun& r : src[sy].runs) {
-        place_run_at(dst[ty], cursor, r);
+      for (const PageRun& r : sl.runs) {
+        place_run_at(dl, cursor, r);
         cursor += cells_of(r.text);
       }
       (void)max_w;
@@ -13221,6 +13249,7 @@ RenderedPage layout_document(const Document& doc, PageState& state, const std::s
                              const FrameDocumentResolver* frame_resolver) {
   RenderedPage base = layout_document_base(doc, state, base_url, width, images, cell_pixels, stylesheets,
                                            viewport_rows, node_stylesheets, frame_resolver);
+  if (scroll_y == 0 && base.scroll_layers.empty()) return base;
   return compose_scroll(base, scroll_y);
 }
 
