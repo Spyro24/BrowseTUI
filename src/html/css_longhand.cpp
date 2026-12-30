@@ -3061,6 +3061,13 @@ bool apply_longhand(ComputedStyle& st, std::string_view name, std::string_view v
       return true;
     }
     const bool vertical = n == "top" || n == "bottom";
+    // Percentage top/bottom in a containing block without a definite height
+    // computes to auto (the static position), not against the viewport.
+    if (vertical && env.percent_rows < 0 && v.find('%') != std::string_view::npos) {
+      has = false;
+      dst = 0;
+      return true;
+    }
     const auto c = len_cells(v, vertical, env, st, true);
     if (!c) return false;
     has = true;

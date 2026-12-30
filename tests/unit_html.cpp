@@ -6703,6 +6703,56 @@ void test_wikipedia_rendering_fixes() {
     CHECK(line_with(below, "Y") >= 0);
     CHECK(line_with(below, "X") != line_with(below, "Y"));
   }
+  // Vector 2022 search form: the absolute search icon uses top:50% inside an
+  // auto-height position:relative input box.  That percentage is indefinite
+  // and must behave as auto instead of resolving against the viewport height,
+  // otherwise the icon drops ~half a screen down and stretches the form.
+  {
+    PageState ps;
+    const RenderedPage search = layout_css(
+        "<!doctype html><head><style>body{margin:0}"
+        ".cdx-search-input{display:flex;width:60ch;border:1px solid #a2a9b1}"
+        ".cdx-search-input__input-wrapper{flex-grow:1;position:relative;margin:-1px}"
+        ".cdx-text-input{position:relative;overflow:hidden;min-width:20ch}"
+        ".cdx-text-input__input{display:block;box-sizing:border-box;width:100%;min-height:32px;"
+        "max-height:2rem;border:1px solid #a2a9b1;padding:4px 8px}"
+        ".cdx-text-input__icon{position:absolute;top:50%;left:8px;width:20px;height:20px;"
+        "display:inline-block;background-color:#202122}"
+        ".cdx-search-input__end-button{flex-shrink:0;display:inline-flex;align-items:center;"
+        "min-height:32px;border:1px solid #a2a9b1;padding:0 1ch}"
+        "</style></head><body><form class=\"cdx-search-input\">"
+        "<div class=\"cdx-search-input__input-wrapper\"><div class=\"cdx-text-input\">"
+        "<input class=\"cdx-text-input__input\" type=\"search\" placeholder=\"Wikipedia durchsuchen\">"
+        "<span class=\"cdx-text-input__icon cdx-text-input__start-icon\"></span></div></div>"
+        "<button class=\"cdx-search-input__end-button\">Suchen</button></form></body>",
+        ps, 120, 48);
+    const int input_row = line_with(search, "Wikipedia durchsuchen");
+    const int button_row = line_with(search, "Suchen");
+    CHECK(input_row >= 0);
+    CHECK(button_row >= 0);
+    if (input_row >= 0 && button_row >= 0) {
+      // The button sits beside the field, not rows down inside it.
+      CHECK(input_row <= 1);
+      CHECK(button_row <= 2);
+      CHECK(button_row <= input_row + 1);
+      CHECK(col_of(search, button_row, "Suchen") >= col_of(search, input_row, "Wikipedia") + 10);
+    }
+    // top:50% in an auto-height positioned box computes to auto (static
+    // position) instead of half the viewport height.
+    const RenderedPage overlay = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"position:relative\">before"
+        "<span style=\"position:absolute;top:50%;left:0\">ICON</span></div></body>",
+        ps, 40, 48);
+    CHECK(line_with(overlay, "ICON") >= 0);
+    CHECK(line_with(overlay, "ICON") < 3);
+    // A percentage top inside a definite-height positioned box still resolves
+    // against that box's height.
+    const RenderedPage definite = layout_css(
+        "<!doctype html><body style=\"margin:0\"><div style=\"position:relative;height:10lh\">"
+        "<span style=\"position:absolute;top:50%;left:0\">MID</span></div></body>",
+        ps, 20);
+    CHECK(line_with(definite, "MID") == 5);
+  }
   // SVG decoding is independent of the process numeric locale.
   {
     const char* prev = std::setlocale(LC_NUMERIC, nullptr);
