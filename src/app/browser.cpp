@@ -1610,6 +1610,20 @@ const html::FrameInfo* Browser::frame_info_for(const HistoryEntry& e, const html
   return best;
 }
 
+bool Browser::frame_event_coords(const HistoryEntry& e, const html::Node* owner, int mx, int my, int& out_x,
+                                 int& out_y) const {
+  const html::FrameInfo* fi = frame_info_for(e, owner);
+  if (fi == nullptr || fi->width <= 0 || fi->height <= 0) return false;
+  const PagePos pt = page_hit(mx, my);
+  const int docrow = pt.line - e.rendered_line0;
+  const int frame_top = frame_base_top(e, *fi);
+  const int col = std::clamp(pt.col - fi->x, 0, fi->width - 1);
+  const int row = std::clamp(docrow - frame_top, 0, fi->height - 1);
+  out_x = col * cell_w_px_;
+  out_y = row * cell_h_px_;
+  return true;
+}
+
 bool Browser::scroll_frame_at(HistoryEntry& e, int viewport_row, int col, int dx, int dy) const {
   if (e.rendered == nullptr) return false;
   const html::FrameInfo* hit = nullptr;
@@ -3271,8 +3285,12 @@ void Browser::page_release(int mx, int my) {
     auto it = e.frames.find(press.frame_owner);
     if (it != e.frames.end()) pfs = it->second.get();
   }
-  const int px = pfs != nullptr ? press.frame_x : cx;
-  const int py = pfs != nullptr ? press.frame_y : cy;
+  int px = cx, py = cy;
+  if (pfs != nullptr) {
+    px = press.frame_x;
+    py = press.frame_y;
+    frame_event_coords(e, pfs->owner, mx, my, px, py);
+  }
   std::shared_ptr<dom::ScriptSession> press_session = pfs != nullptr ? pfs->session : e.session;
   if (press_session != nullptr && press.target != nullptr) {
     press_session->dispatch_mouse_event(press.target, "pointerup", px, py, press.button, 0, press.shift,
@@ -3297,11 +3315,9 @@ void Browser::page_release(int mx, int my) {
   if (press.link >= 0 || press.ctl >= 0) {
     if (!same) return;
     if (press.link >= 0) {
-      follow_link(press.link, pfs != nullptr ? press.frame_x : cx, pfs != nullptr ? press.frame_y : cy,
-                  press.button, press.shift, press.ctrl, press.alt);
+      follow_link(press.link, px, py, press.button, press.shift, press.ctrl, press.alt);
     } else {
-      activate_control(press.ctl, pfs != nullptr ? press.frame_x : cx, pfs != nullptr ? press.frame_y : cy,
-                       press.button, press.shift, press.ctrl, press.alt);
+      activate_control(press.ctl, px, py, press.button, press.shift, press.ctrl, press.alt);
     }
     return;
   }
@@ -3334,9 +3350,13 @@ void Browser::page_mouse_move(int mx, int my) {
     }
     std::shared_ptr<dom::ScriptSession> move_session = pfs != nullptr ? pfs->session : e.session;
     if (move_session != nullptr && page_press_.target != nullptr) {
-      const int cx = pfs != nullptr ? page_press_.frame_x : std::max(0, mx - layout_.page_x0) * cell_w_px_;
-      const int cy = pfs != nullptr ? page_press_.frame_y
-                                    : std::max(0, clamped_y - layout_.page_y0) * cell_h_px_;
+      int cx = std::max(0, mx - layout_.page_x0) * cell_w_px_;
+      int cy = std::max(0, clamped_y - layout_.page_y0) * cell_h_px_;
+      if (pfs != nullptr) {
+        cx = page_press_.frame_x;
+        cy = page_press_.frame_y;
+        frame_event_coords(e, pfs->owner, mx, clamped_y, cx, cy);
+      }
       move_session->dispatch_mouse_event(page_press_.target, "pointermove", cx, cy, page_press_.button, 1,
                                          page_press_.shift, page_press_.ctrl, page_press_.alt);
       move_session->dispatch_mouse_event(page_press_.target, "mousemove", cx, cy, page_press_.button, 1,

@@ -993,6 +993,22 @@ class PageHandler(http.server.BaseHTTPRequestHandler):
             query = self.path.split('?', 1)[1] if '?' in self.path else ''
             body = "<!doctype html><html><body><p>FRAME FORM SUBMITTED " + query + "</p></body></html>"
             self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/framepointer':
+            body = ("<!doctype html><html><body style='margin:0'><p style='margin:0'>FRAME-POINTER</p>"
+                    "<iframe src='/framepointerchild' style='display:block;width:50ch;height:8lh;border:0;margin:0'></iframe>"
+                    "</body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
+        elif path == '/framepointerchild':
+            body = ("<!doctype html><html><body style='margin:0'>"
+                    "<p id='log' style='margin:0'>drag=none</p>"
+                    "<p id='target' style='margin:0'>DRAG TARGET</p>"
+                    "<script>var log=document.getElementById('log'), t=document.getElementById('target');"
+                    "t.addEventListener('pointerdown',function(e){"
+                    "log.textContent='down='+e.clientX+','+e.clientY;});"
+                    "t.addEventListener('pointermove',function(e){"
+                    "log.textContent='move='+e.clientX+','+e.clientY;});"
+                    "</script></body></html>")
+            self.reply(200, body, 'text/html; charset=utf-8')
         elif path == '/framescript':
             body = ("<!doctype html><html><body style='margin:0'><p style='margin:0'>SCRIPT-PARENT</p>"
                     "<iframe src='/framescriptchild' style='display:block;width:40ch;height:5lh;border:0;margin:0'></iframe>"
@@ -1864,6 +1880,37 @@ if pos is not None:
     check(wait_for(s, lambda: 'FRAME FORM SUBMITTED' in page_text(s)), 'iframe form submits inside the frame')
     check(wait_for(s, lambda: 'c=on' in page_text(s)), 'iframe form submit sends the frame checkbox value')
     check('%s/frameform' % BASE in s.g.text(1), 'iframe form submit keeps the top page URL')
+goto(s, '%s/framepointer' % BASE)
+check(wait_for(s, lambda: 'FRAME-POINTER' in page_text(s) and 'DRAG TARGET' in page_text(s)),
+      'iframe pointer page loads')
+pos = find_text(s, 'DRAG TARGET')
+check(pos is not None, 'iframe drag target is visible')
+if pos is not None:
+    px0 = pos[0] + 2
+    py0 = pos[1]
+    s.send('\x1b[<0;%d;%dM' % (px0 + 1, py0 + 1), 0.15)
+    check(wait_for(s, lambda: 'down=' in page_text(s)), 'pointerdown inside an iframe is reported')
+    down = None
+    for line in page_text(s).splitlines():
+        if 'down=' in line:
+            down = line.split('down=', 1)[1].split()[0]
+    s.send('\x1b[<32;%d;%dM' % (px0 + 6, py0 + 1), 0.3)
+    check(wait_for(s, lambda: 'move=' in page_text(s)), 'pointermove inside an iframe is reported')
+    moved = None
+    for line in page_text(s).splitlines():
+        if 'move=' in line:
+            moved = line.split('move=', 1)[1].split()[0]
+    check(down is not None and moved is not None and down != moved,
+          'iframe pointermove updates client coordinates')
+    if down is not None and moved is not None:
+        try:
+            dx, dy = [int(v) for v in down.split(',')]
+            mx, my = [int(v) for v in moved.split(',')]
+            check(mx == dx + 5 * 8 and my == dy,
+                  'iframe pointermove coordinates match the dragged cell offset')
+        except ValueError:
+            check(False, 'iframe pointermove coordinates parse')
+    s.send('\x1b[<0;%d;%dM' % (px0 + 6, py0 + 1), 0.2)
 goto(s, '%s/framescript' % BASE)
 check(wait_for(s, lambda: 'SCRIPT-PARENT' in page_text(s)),
       'scripted frame scroll page loads')

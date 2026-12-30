@@ -267,6 +267,8 @@ class Browser {
                       const std::string& post_body = std::string()) const;
   FrameState* frame_for_node(const HistoryEntry& e, const html::Node* node) const;
   const html::FrameInfo* frame_info_for(const HistoryEntry& e, const html::Node* owner) const;
+  bool frame_event_coords(const HistoryEntry& e, const html::Node* owner, int mx, int my, int& out_x,
+                          int& out_y) const;
   bool scroll_frame_at(HistoryEntry& e, int viewport_row, int col, int dx, int dy) const;
   void sync_session_revision(HistoryEntry& e) const;
   // Syncs DOM changes and processes any navigations queued by scripts for
